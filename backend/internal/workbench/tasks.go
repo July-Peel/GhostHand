@@ -14,15 +14,19 @@ import (
 
 const ForceCancelDelay = 5 * time.Second
 
+// SSH device chats run on the controller and can use connection tools before the device is online.
+const sshBrainTask = `t.source='brain' AND EXISTS (SELECT 1 FROM device_ssh_credentials ssh
+	JOIN device_credentials c ON c.device_id=ssh.device_id WHERE ssh.device_id=d.id AND c.revoked_at IS NULL)`
+
 const eligibleTasks = `
 	FROM tasks t
 	JOIN devices d ON d.id=t.device_id
 	WHERE d.is_demo=0 AND t.source<>'chat' AND (
 		(t.state IN ('queued','dispatched') AND t.expires_at<=?)
 		OR (t.state='queued' AND d.task_protocol>=1 AND (t.source NOT IN ('brain','mcp') OR (d.task_protocol>=2 AND json_array_length(d.mcp_tools)>0))
-			AND d.conn_state IN ('online','unstable')
+			AND ((` + sshBrainTask + `) OR (d.conn_state IN ('online','unstable')
+				AND EXISTS (SELECT 1 FROM device_sessions s WHERE s.device_id=d.id AND s.conn_gen=d.conn_gen AND s.disconnected_at IS NULL)))
 			AND NOT EXISTS (SELECT 1 FROM device_rdp_credentials r WHERE r.device_id=d.id AND r.relock_until>?)
-			AND EXISTS (SELECT 1 FROM device_sessions s WHERE s.device_id=d.id AND s.conn_gen=d.conn_gen AND s.disconnected_at IS NULL)
 			AND (t.assign_seq IS NOT NULL OR (
 				SELECT COUNT(*) + CASE WHEN t.lane='bg' THEN EXISTS (
 					SELECT 1 FROM device_operations x WHERE x.device_id=t.device_id AND x.kind='log.collect' AND x.state='queued'
@@ -120,7 +124,7 @@ func (s *Service) dispatchTask(ctx context.Context) error {
 					now, now, assignment.TaskID); err != nil {
 					return err
 				}
-				if err := addTaskEvent(ctx, tx, assignment.TaskID, "queue", "accepted", "SSH 节点已就绪，开始执行", now); err != nil {
+				if err := addTaskEvent(ctx, tx, assignment.TaskID, "queue", "accepted", "开始处理 SSH 设备任务", now); err != nil {
 					return err
 				}
 				return RecordChange(ctx, tx, device)

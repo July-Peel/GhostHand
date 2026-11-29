@@ -330,7 +330,8 @@ func checkBrainReady(ctx context.Context, q brainStateQuery, id string) error {
 	var state proto.TaskState
 	var control string
 	var ready bool
-	err := q.QueryRowContext(ctx, `SELECT t.state,t.control,t.source='chat' OR (t.stalled=0 AND d.task_protocol>=2 AND d.conn_state IN ('online','unstable')
+	err := q.QueryRowContext(ctx, `SELECT t.state,t.control,t.source='chat' OR (`+sshBrainTask+`) OR
+		(t.stalled=0 AND d.task_protocol>=2 AND d.conn_state IN ('online','unstable')
 		AND EXISTS(SELECT 1 FROM device_sessions x WHERE x.device_id=d.id AND x.conn_gen=d.conn_gen AND x.disconnected_at IS NULL))
 		FROM tasks t JOIN devices d ON d.id=t.device_id WHERE t.id=?`, id).Scan(&state, &control, &ready)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !brainActive(state)) {
@@ -385,8 +386,10 @@ func (s *Service) deviceAutoApprove(ctx context.Context, device string) bool {
 
 func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnlock) (string, error) {
 	var selfName, raw string
-	var autoApprove bool
-	if err := s.store.QueryRowContext(ctx, "SELECT name, mcp_tools, auto_approve=1 FROM devices WHERE id=?", task.device).Scan(&selfName, &raw, &autoApprove); err != nil {
+	var autoApprove, selfSSH bool
+	if err := s.store.QueryRowContext(ctx, `SELECT name, mcp_tools, auto_approve=1,
+		EXISTS (SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id) FROM devices d WHERE id=?`, task.device).
+		Scan(&selfName, &raw, &autoApprove, &selfSSH); err != nil {
 		return "", err
 	}
 	var advertised []proto.MCPTool
@@ -418,6 +421,12 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 	} else if !autoApprove {
 		modelTools = append(slices.Clone(tools), proto.ConfirmTool)
 	}
+	hasSSHTarget := selfSSH || slices.ContainsFunc(mentioned, func(device MCPDevice) bool { return device.SSHManaged })
+	if hasSSHTarget {
+		for _, tool := range MCPSSHConnectionTools {
+			modelTools = append(modelTools, AddressedMCPTool(tool, false))
+		}
+	}
 	images, err := s.loadTaskUserImages(ctx, task.id)
 	if err != nil {
 		return "", err
@@ -432,8 +441,12 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 	}
 	defer session.Clear()
 	session.SetInstructions(config.Instructions)
-	if strings.Contains(task.prompt, "@") {
-		session.PrependHistory([]brain.Message{{Role: "developer", Text: mentionInstructions(task.device, selfName, mentioned)}})
+	if hasSSHTarget || strings.Contains(task.prompt, "@") {
+		instructions := mentionInstructions(task.device, selfName, mentioned)
+		if hasSSHTarget {
+			instructions += "\n" + sshChatInstructions
+		}
+		session.PrependHistory([]brain.Message{{Role: "developer", Text: instructions}})
 	}
 	runner := chatToolRunner{service: s, task: task, remote: configs[settings.WebDAV]}
 	local := localChatTools{name: selfName, crossDevice: len(mentioned) > 0, allowed: allowed, unlock: unlock}
@@ -461,7 +474,7 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 		attempts += len(turn.Calls)
 		calls := s.planChatCalls(ctx, task, turn.Calls, mentioned)
 		observations, err := runChatCalls(ctx, calls, func(ctx context.Context, call chatToolCall) (brain.Observation, error) {
-			if call.problem == "" && call.device == task.device && call.name != proto.ToolConfirm {
+			if call.problem == "" && call.device == task.device && call.name != proto.ToolConfirm && !isSSHConnectionTool(call.name) {
 				return runner.executeLocal(ctx, call, &local)
 			}
 			return runner.execute(ctx, call)
@@ -642,6 +655,10 @@ func limitText(s string, n int) string {
 
 func toolLabel(tool string) string {
 	switch tool {
+	case mcpSSHConnect:
+		return "连接 SSH"
+	case mcpSSHDisconnect:
+		return "断开 SSH"
 	case proto.ToolStatus:
 		return "读取设备状态"
 	case proto.ToolProcesses:

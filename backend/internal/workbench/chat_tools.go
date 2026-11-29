@@ -28,9 +28,9 @@ func (s *Service) planChatCalls(ctx context.Context, task brainTask, calls []bra
 		p := chatToolCall{name: call.Name, args: call.Args}
 		switch {
 		case call.Name == MCPDevicesTool.Name && crossDevice:
-		case call.Name != proto.ToolConfirm && !IsMCPToolAllowed(call.Name):
+		case call.Name != proto.ToolConfirm && !IsMCPToolAllowed(call.Name) && !isSSHConnectionTool(call.Name):
 			p.problem = "未知的设备工具。"
-		case !crossDevice:
+		case !crossDevice && !isSSHConnectionTool(call.Name):
 			p.device = task.device
 		default:
 			defaultDevice := task.device

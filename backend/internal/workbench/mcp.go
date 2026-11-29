@@ -65,6 +65,10 @@ var MCPSSHConnectionTools = [...]proto.MCPTool{
 	},
 }
 
+func isSSHConnectionTool(name string) bool {
+	return name == mcpSSHConnect || name == mcpSSHDisconnect
+}
+
 // AddressedMCPTool adds the server's routing field to the node's tool schema.
 func AddressedMCPTool(tool proto.MCPTool, requireDevice bool) proto.MCPTool {
 	return addressedMCPTool(tool, requireDevice, "设备 ID 或唯一设备名称")
@@ -185,11 +189,8 @@ func (s *Service) MCPCapabilities(ctx context.Context, device string) ([]proto.M
 	return CanonicalTools(tools), CanonicalResources(resources), nil
 }
 
-// CallMCP dispatches controller tools directly and queues device tools in the serialized device lane.
+// CallMCP runs tools for authenticated MCP clients.
 func (s *Service) CallMCP(ctx context.Context, user int64, device, tool string, args json.RawMessage) (proto.MCPResult, error) {
-	if tool == mcpSSHConnect || tool == mcpSSHDisconnect {
-		return s.callSSHConnection(ctx, user, device, tool, args)
-	}
 	return s.callMCP(ctx, user, device, mcpCommand{Tool: tool, Args: args}, "", nil)
 }
 
@@ -255,6 +256,9 @@ func (s *Service) MCPDeviceID(ctx context.Context, target string) (string, error
 func (s *Service) callMCP(ctx context.Context, user int64, target string, command mcpCommand, auditAction string, origin *brainTask) (proto.MCPResult, error) {
 	var result proto.MCPResult
 	tool, args, quiet := command.Tool, command.Args, command.Quiet
+	if isSSHConnectionTool(tool) {
+		return s.callSSHConnection(ctx, user, target, tool, args)
+	}
 	if !IsMCPToolAllowed(tool) {
 		return result, ErrUnsupported
 	}

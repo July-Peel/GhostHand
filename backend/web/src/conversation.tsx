@@ -696,7 +696,7 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
   const canCancel = controllable && ['queued', 'dispatched', 'running', 'paused', 'waiting_user'].includes(card.state)
   const offline = device.conn_state === 'offline' || device.conn_state === 'sleeping'
   let queueText = '等待执行'
-  if (offline) {
+  if (offline && !(device.ssh_managed && card.source === 'brain')) {
     queueText = '设备离线 · ' + timeFormat.format(card.expires_at) + ' 到期'
   } else if (!device.is_demo && !device.task_protocol) {
     queueText = '等待设备接入聊天任务'

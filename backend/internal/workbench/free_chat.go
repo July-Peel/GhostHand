@@ -16,8 +16,11 @@ import (
 
 const FreeChatDeviceID = "__chat__"
 
+const sshChatInstructions = `用户要求登录 SSH 设备时使用 ssh_connect，设备离线时也可调用。用户要求断开 SSH 时使用 ssh_disconnect。`
+
 const freeChatInstructions = `当前频道是「随意闲聊」，没有绑定设备。普通问答、代码、文本和图片请求可直接回答。
-仅在用户要求查看或操作设备时调用设备工具。为设备工具和跨设备的 human_confirm 传入实际目标的 device_id。目标已在引用上下文中确定时直接使用，缺少设备信息时再调用 devices_list。目标无法唯一确定时向用户询问。`
+仅在用户要求查看或操作设备时调用设备工具。为设备工具和跨设备的 human_confirm 传入实际目标的 device_id。目标已在引用上下文中确定时直接使用，缺少设备信息时再调用 devices_list。目标无法唯一确定时向用户询问。
+` + sshChatInstructions
 
 var (
 	ErrFreeChatDisabled = errors.New("请先在「系统设置 → 模型接口」配置服务地址、API Key 和模型。")
@@ -98,8 +101,11 @@ func (s *Service) freeChatHistory(ctx context.Context, task string) ([]brain.Mes
 }
 
 func freeChatTools() []proto.MCPTool {
-	tools := make([]proto.MCPTool, 0, len(proto.DeviceTools)+2)
+	tools := make([]proto.MCPTool, 0, len(proto.DeviceTools)+len(MCPSSHConnectionTools)+2)
 	tools = append(tools, MCPDevicesTool, AddressedMCPTool(proto.ConfirmTool, false))
+	for _, tool := range MCPSSHConnectionTools {
+		tools = append(tools, AddressedMCPTool(tool, true))
+	}
 	for _, tool := range proto.DeviceTools {
 		tools = append(tools, AddressedMCPTool(tool, true))
 	}
