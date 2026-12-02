@@ -10,6 +10,8 @@ import (
 	"ghosthand/proto"
 )
 
+var errUnsupportedOperation = errors.New("unsupported operation")
+
 func (a *agent) runOperations(ctx context.Context, managed bool) {
 	select {
 	case <-ctx.Done():
@@ -39,6 +41,9 @@ func (a *agent) runOperations(ctx context.Context, managed bool) {
 			outcome := proto.OperationOutcome{ID: op.Operation.ID, Success: err == nil, Detail: "completed"}
 			if op.Kind == proto.AgentUpdate {
 				outcome.Detail = "节点已运行上传的 Core"
+			}
+			if op.Kind == proto.AndroidAPKUpdate {
+				outcome.Detail = "GhostHand APK 已更新"
 			}
 			if err != nil {
 				outcome.Detail = err.Error()
@@ -93,12 +98,20 @@ func (a *agent) runOperation(ctx context.Context, op pendingOperation, managed b
 		return true, false, a.collectThenUpload(ctx, op.Operation)
 	case proto.AgentUpdate:
 		return true, false, a.runCoreUpdate(ctx, op.Operation)
+	case proto.AndroidAPKUpdate:
+		return true, false, a.runPlatformUpdate(ctx, op.Operation)
+	case proto.DeviceReboot, proto.DeviceWake, proto.DeviceScreenOff:
+		err := platformOperation(ctx, op.Kind)
+		if currentPlatform() == proto.Android && err == nil && op.Kind != proto.DeviceReboot {
+			refreshPlatformState(ctx, a.platform)
+		}
+		return true, false, err
 	case proto.AgentRollback:
 		return true, false, errors.New("节点为无文件模式，请直接替换程序并用固定密钥重新启动接入")
 	case proto.AgentUninstall:
 		return true, false, a.uninstall(ctx, op)
 	default:
-		return true, false, errors.New("unsupported operation")
+		return true, false, errUnsupportedOperation
 	}
 }
 

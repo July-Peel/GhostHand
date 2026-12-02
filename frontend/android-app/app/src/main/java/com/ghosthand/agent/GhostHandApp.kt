@@ -1,0 +1,20 @@
+package com.ghosthand.agent
+
+import android.app.Application
+import android.content.Context
+import com.ghosthand.agent.service.GhostHandAccessibilityService
+import com.topjohnwu.superuser.Shell
+import kotlinx.coroutines.flow.MutableStateFlow
+
+class GhostHandApp : Application() {
+    val accessibility = MutableStateFlow<GhostHandAccessibilityService?>(null)
+    val connected = MutableStateFlow(false)
+
+    override fun onCreate() {
+        super.onCreate()
+        Shell.setDefaultBuilder(Shell.Builder.create().setTimeout(15))
+    }
+}
+
+internal val Context.ghostHand: GhostHandApp
+    get() = applicationContext as GhostHandApp

@@ -7,7 +7,7 @@ import { api, devicesKey, errorText } from './api'
 
 export const connections = { online: '在线', unstable: '连接不稳', sleeping: '休眠中', offline: '离线' }
 export const desktops = { unlocked: '桌面可用', locked: '已锁屏', screen_off: '屏幕关闭', no_session: '未登录', headless: '无界面' }
-const helpers = { ready: '就绪', restarting: '恢复中', unavailable: '不可用', none: '无需执行器' }
+export const helpers = { ready: '就绪', restarting: '恢复中', unavailable: '不可用', none: '无需执行器' }
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
 export function DeviceIcon({ device }: { device: Device }) {
@@ -120,8 +120,8 @@ export function Details({ device, csrf, close, onToggleAutoApprove, policyPendin
       <dl className="details-list">
         <div><dt>连接</dt><dd><Connection state={device.conn_state} /></dd></div>
         <div><dt>电量</dt><dd><Battery device={device} />{device.battery_pct === null && '不适用'}</dd></div>
-        <div><dt>桌面</dt><dd>{desktops[device.desktop_state]}</dd></div>
-        <div><dt>执行器</dt><dd>{helpers[device.helper_state]}</dd></div>
+        <div><dt>{device.platform === 'android' ? '屏幕' : '桌面'}</dt><dd>{desktops[device.desktop_state]}</dd></div>
+        <div><dt>{device.platform === 'android' ? '无障碍执行器' : '执行器'}</dt><dd>{helpers[device.helper_state]}</dd></div>
         <div><dt>架构</dt><dd>{device.arch}</dd></div>
         <div><dt>分组</dt><dd>{device.group}</dd></div>
         <div><dt>最后在线</dt><dd>{dateFormat.format(device.last_seen_at)}</dd></div>

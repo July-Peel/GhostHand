@@ -63,6 +63,16 @@ export type ConfirmCard = {
 
 export type StatusCard = Pick<Device, 'battery_pct' | 'charging' | 'os_version' | 'arch' | 'desktop_state'> & {
   title: string
+  android?: {
+    helper_state: Device['helper_state']
+    root_manager: string
+    battery_temp_c?: number
+    cpu_pct?: number
+    logical_cpu_count: number
+    memory?: { total_bytes: number; available_bytes: number }
+    disks?: { drive: string; total_bytes: number; free_bytes: number }[]
+    local_ips?: string[]
+  }
 }
 
 type MessageBase = { id: number; sender: 'user' | 'agent' | 'system'; text: string; created_at: number }

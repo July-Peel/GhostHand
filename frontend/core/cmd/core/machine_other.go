@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !android && (!linux || !android_agent)
 
 package main
 

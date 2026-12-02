@@ -1,3 +1,5 @@
+//go:build linux && !android && !android_agent
+
 package main
 
 import (

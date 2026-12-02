@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LoaderCircle, RefreshCw } from 'lucide-react'
-import { agentAPI, browserExtensionKey, connectionKey, linuxInstallerNames, sshKey, windowsInstallerNames } from './agent-api'
-import type { LinuxInstallerFile, LinuxInstallerName, OperationKind, Pairing, SSHAuthKind, WindowsInstallerFile, WindowsInstallerName } from './agent-api'
+import { agentAPI, androidInstallerNames, browserExtensionKey, connectionKey, linuxInstallerNames, sshKey, windowsInstallerNames } from './agent-api'
+import type { InstallerFile, OperationKind, Pairing, SSHAuthKind, WindowsInstallerFile, WindowsInstallerName } from './agent-api'
 import { devicesKey, errorText, FREE_CHAT_ID } from './api'
 import type { Device, Session } from './api'
 import { connections, Panel } from './device-ui'
@@ -80,6 +80,7 @@ export function BrowserExtensionSection({ device, session }: { device: Device; s
 const pairingPlatforms = ['Windows', 'Linux', 'Android', 'SSH'] as const
 const windowsInstallerFilesKey = ['pairing', 'windows-files'] as const
 const linuxInstallerFilesKey = ['pairing', 'linux-files'] as const
+const androidInstallerFilesKey = ['pairing', 'android-files'] as const
 
 function WindowsInstallerFileRow({ name, saved, statusLoaded, csrf }: {
   name: WindowsInstallerName
@@ -127,24 +128,26 @@ function WindowsInstallerFileRow({ name, saved, statusLoaded, csrf }: {
   </li>
 }
 
-function LinuxInstallerFileRow({ name, saved, statusLoaded, csrf }: {
-  name: LinuxInstallerName
-  saved: LinuxInstallerFile | undefined
+function InstallerFileRow<Name extends string>({ name, saved, statusLoaded, filesKey, uploadFile, downloadURL }: {
+  name: Name
+  saved: InstallerFile<Name> | undefined
   statusLoaded: boolean
-  csrf: string
+  filesKey: readonly string[]
+  uploadFile: (file: File, progress: (percent: number) => void) => Promise<InstallerFile<Name>>
+  downloadURL?: string
 }) {
   const client = useQueryClient()
   const input = useRef<HTMLInputElement>(null)
   const [progress, setProgress] = useState(0)
-  const mutationKey = ['pairing', 'linux-upload', name] as const
+  const mutationKey = [...filesKey, 'upload', name] as const
   const upload = useMutation({
     mutationKey,
-    mutationFn: (file: File) => agentAPI.uploadLinuxInstallerFile(name, file, csrf, setProgress),
+    mutationFn: (file: File) => uploadFile(file, setProgress),
     onSuccess: async savedFile => {
-      await client.cancelQueries({ queryKey: linuxInstallerFilesKey, exact: true })
-      client.setQueryData<LinuxInstallerFile[]>(linuxInstallerFilesKey, files =>
+      await client.cancelQueries({ queryKey: filesKey, exact: true })
+      client.setQueryData<InstallerFile<Name>[]>(filesKey, files =>
         files && [...files.filter(file => file.name !== name), savedFile])
-      void client.invalidateQueries({ queryKey: linuxInstallerFilesKey, exact: true })
+      void client.invalidateQueries({ queryKey: filesKey, exact: true })
     },
   })
   const uploading = useIsMutating({ mutationKey, exact: true }) > 0
@@ -169,6 +172,7 @@ function LinuxInstallerFileRow({ name, saved, statusLoaded, csrf }: {
       {percent === undefined ? '上传中…' : percent === 100 ? '100% · 保存中' : `${percent}%`}
     </span> : <button type="button" className="secondary-button" aria-label={`${action} ${name}`}
       onClick={() => input.current?.click()}>{action}</button>}
+    {saved && downloadURL && <a className="text-button" href={downloadURL} download>下载</a>}
     {upload.isError && <p role="alert">{errorText(upload.error)}</p>}
   </li>
 }
@@ -232,6 +236,11 @@ export function PairingPanel({ session, devices, onSelectDevice, close }: {
   const pairing = useQuery({ queryKey: keyQuery, queryFn: ({ signal }) => agentAPI.getPairing(signal), gcTime: 0 })
   const files = useQuery({ queryKey: windowsInstallerFilesKey, queryFn: ({ signal }) => agentAPI.windowsInstallerFiles(signal) })
   const linuxFiles = useQuery({ queryKey: linuxInstallerFilesKey, queryFn: ({ signal }) => agentAPI.linuxInstallerFiles(signal) })
+  const androidFiles = useQuery({
+    queryKey: androidInstallerFilesKey,
+    queryFn: ({ signal }) => agentAPI.androidInstallerFiles(signal),
+    enabled: platform === 'Android',
+  })
   const [confirmRotate, setConfirmRotate] = useState(false)
   const [copied, setCopied] = useState<'key' | 'svc' | 'linux' | null>(null)
   const rotate = useMutation({
@@ -348,8 +357,9 @@ export function PairingPanel({ session, devices, onSelectDevice, close }: {
           {linuxFiles.isPending && <p role="status">正在读取上传状态…</p>}
           {linuxFiles.isError && <p role="alert">{errorText(linuxFiles.error)} <button type="button" className="text-button" onClick={() => void linuxFiles.refetch()}>重试</button></p>}
           <ul className="pairing-files">
-            {linuxInstallerNames.map(name => <LinuxInstallerFileRow key={name} name={name}
-              saved={linuxFiles.data?.find(file => file.name === name)} statusLoaded={linuxFiles.isSuccess} csrf={session.csrf_token} />)}
+            {linuxInstallerNames.map(name => <InstallerFileRow key={name} name={name} filesKey={linuxInstallerFilesKey}
+              saved={linuxFiles.data?.find(file => file.name === name)} statusLoaded={linuxFiles.isSuccess}
+              uploadFile={(file, progress) => agentAPI.uploadLinuxInstallerFile(name, file, session.csrf_token, progress)} />)}
           </ul>
           {pairing.isPending && <p role="status">正在读取服务端接入密钥…</p>}
           {pairing.isError && <p role="alert">{errorText(pairing.error)} <button type="button" className="text-button" onClick={() => void pairing.refetch()}>重试</button></p>}
@@ -376,7 +386,32 @@ export function PairingPanel({ session, devices, onSelectDevice, close }: {
         />
       </div>
 
-      <div className="pairing-empty" role="tabpanel" id={panelId + '-Android'} aria-labelledby={panelId + '-tab-Android'} hidden={platform !== 'Android'} tabIndex={0} />
+      <div role="tabpanel" id={panelId + '-Android'} aria-labelledby={panelId + '-tab-Android'} hidden={platform !== 'Android'}>
+        <section className="agent-section pairing-install">
+          <h3>Android 安装包</h3>
+          <p>适用于已 Root 的 Android 9–15 ARM64 手机。Core 单独上传后可用于远程升级。</p>
+          {androidFiles.isPending && <p role="status">正在读取上传状态…</p>}
+          {androidFiles.isError && <p role="alert">{errorText(androidFiles.error)} <button type="button" className="text-button" onClick={() => void androidFiles.refetch()}>重试</button></p>}
+          <ul className="pairing-files">
+            {androidInstallerNames.map(name => <InstallerFileRow key={name} name={name} filesKey={androidInstallerFilesKey}
+              saved={androidFiles.data?.find(file => file.name === name)} statusLoaded={androidFiles.isSuccess}
+              uploadFile={(file, progress) => agentAPI.uploadAndroidInstallerFile(name, file, session.csrf_token, progress)}
+              downloadURL={agentAPI.androidInstallerURL(name)} />)}
+          </ul>
+        </section>
+        <section className="agent-section">
+          <h3>通过 APK 接入</h3>
+          <p>安装 GhostHand.apk 并授权 Root，点击「安装核心模块」。扫描下方二维码，核对地址并保存配对，Core 会立即连接。</p>
+          <h3>通过 Root 管理器接入</h3>
+          <p>在 Magisk、KernelSU 或 APatch 导入 ghosthand-module.zip 并重启。打开已安装的 GhostHand，扫描下方二维码并保存配对。</p>
+          <p>需要操作手机界面时，在 Android 设置中启用 GhostHand 执行器的无障碍服务。</p>
+          {pairing.isPending && <p role="status">正在读取服务端接入密钥…</p>}
+          {pairing.isError && <p role="alert">{errorText(pairing.error)} <button type="button" className="text-button" onClick={() => void pairing.refetch()}>重试</button></p>}
+        </section>
+        <PairingKeySection panelId={panelId + '-android-key'} details={details} copiedKey={copied === 'key'}
+          onCopyKey={text => void copyText('key', text)} confirmRotate={confirmRotate}
+          setConfirmRotate={setConfirmRotate} rotate={rotate} />
+      </div>
 
       <div role="tabpanel" id={panelId + '-SSH'} aria-labelledby={panelId + '-tab-SSH'} hidden={platform !== 'SSH'}>
         <section className="agent-section">
@@ -603,6 +638,7 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
 const operationNames: Record<OperationKind, string> = {
   'log.collect': '拉取日志', 'agent.restart': '重启 Core', 'helper.restart': '重启执行器',
   'agent.update': '升级节点', 'agent.rollback': '回滚', 'agent.uninstall': '卸载 GhostHand',
+  'android.apk_update': '升级执行器 APK', 'device.reboot': '重启手机', 'device.wake': '唤醒屏幕', 'device.screen_off': '熄屏',
 }
 const operationStates = { queued: '待处理', succeeded: '已完成', failed: '失败' }
 
@@ -610,7 +646,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const client = useQueryClient()
   const key = connectionKey(device.id)
   const [hours, setHours] = useState(4)
-  const [confirm, setConfirm] = useState<'revoke' | 'agent.rollback' | 'agent.uninstall' | null>(null)
+  const [confirm, setConfirm] = useState<'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | null>(null)
   const history = useQuery({
     queryKey: key, queryFn: ({ signal }) => agentAPI.history(device.id, signal),
     refetchInterval: query => query.state.data?.operations.some(operation => operation.state === 'queued') ? 5000 : false,
@@ -635,7 +671,10 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const uninstallPending = outstanding('agent.uninstall')
   const updatePending = outstanding('agent.update')
   const busy = action.isPending || !data || data.revoked || uninstallPending
-  const supportsMaintenancePlatform = device.platform === 'windows' || device.platform === 'linux'
+  const android = device.platform === 'android'
+  const supportsMaintenancePlatform = device.platform === 'windows' || device.platform === 'linux' || android
+  const online = device.conn_state === 'online'
+  const maintenancePending = updatePending || outstanding('android.apk_update') || outstanding('device.reboot')
 
   return (
     <>
@@ -655,16 +694,29 @@ export function DeviceOperations({ device, session }: { device: Device; session:
             min={1} max={168} required aria-label="日志小时数" /> 小时</label>
           <button className="secondary-button" disabled={busy || outstanding('log.collect')}>拉取日志</button>
           {supportsMaintenancePlatform && <button type="button" className="secondary-button"
-            disabled={busy || !data?.can_update || device.conn_state !== 'online' || updatePending || outstanding('agent.restart') || outstanding('agent.rollback')}
+            disabled={busy || !data?.can_update || device.conn_state !== 'online' || maintenancePending || outstanding('agent.restart') || outstanding('agent.rollback')}
             title="使用「接入设备」中已上传的 Core，升级期间设备会短暂断开"
             onClick={() => action.mutate('agent.update')}>
-            {updatePending || (action.isPending && action.variables === 'agent.update') ? '升级中…' : '升级节点'}
+            {updatePending || (action.isPending && action.variables === 'agent.update') ? '升级中…' : android ? '升级 Core' : '升级节点'}
           </button>}
         </form>
         <div className="agent-actions">
-          <button type="button" className="secondary-button" disabled={busy || updatePending || outstanding('agent.restart')} onClick={() => action.mutate('agent.restart')}>重启 Core</button>
+          <button type="button" className="secondary-button" disabled={busy || maintenancePending || outstanding('agent.restart')} onClick={() => action.mutate('agent.restart')}>重启 Core</button>
+          {(device.platform === 'windows' || android) && <button type="button" className="secondary-button"
+            disabled={busy || maintenancePending || outstanding('helper.restart')} onClick={() => action.mutate('helper.restart')}>
+            {android ? '重启执行器 APK' : '重启执行器'}
+          </button>}
+          {android && <>
+            <button type="button" className="secondary-button" disabled={busy || !online || !data?.can_update || maintenancePending}
+              onClick={() => action.mutate('android.apk_update')}>升级执行器 APK</button>
+            <button type="button" className="secondary-button" disabled={busy || !online || outstanding('device.wake')}
+              onClick={() => action.mutate('device.wake')}>唤醒屏幕</button>
+            <button type="button" className="secondary-button" disabled={busy || !online || outstanding('device.screen_off')}
+              onClick={() => action.mutate('device.screen_off')}>熄屏</button>
+            <button type="button" className="secondary-button" disabled={busy || !online || maintenancePending}
+              onClick={() => setConfirm('device.reboot')}>重启手机</button>
+          </>}
           {device.platform === 'windows' && <>
-            <button type="button" className="secondary-button" disabled={busy || outstanding('helper.restart')} onClick={() => action.mutate('helper.restart')}>重启执行器</button>
             <button type="button" className="secondary-button" disabled={busy || updatePending || outstanding('agent.rollback')} onClick={() => setConfirm('agent.rollback')}>回滚版本</button>
           </>}
           <button type="button" className="text-button" disabled={busy} onClick={() => setConfirm('revoke')}>吊销凭证</button>
@@ -680,6 +732,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
           <div className="agent-confirm">
             {confirm === 'agent.uninstall'
               ? <p>卸载「{device.name}」上的 GhostHand？节点收到指令后会删除服务、程序及本地配置和日志。重新接入需要安装并配对。</p>
+              : confirm === 'device.reboot' ? <p>确认重启「{device.name}」？连接与当前任务将中断。</p>
               : <p>{confirm === 'revoke' ? '吊销会立即断开设备。再次连接需要重新配对。' : '回滚会重启 Core 并恢复上一个可用版本。'}</p>}
             <div className="agent-actions">
               <button type="button" className="secondary-button" disabled={busy} onClick={() => action.mutate(confirm)}>

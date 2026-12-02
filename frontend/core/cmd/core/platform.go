@@ -10,26 +10,38 @@ import (
 	"ghosthand/proto"
 )
 
+type heartbeatTimer interface {
+	Chan() <-chan time.Time
+	Reset(time.Duration)
+	Stop()
+}
+
+type standardHeartbeatTimer struct{ *time.Ticker }
+
+func (t standardHeartbeatTimer) Chan() <-chan time.Time { return t.C }
+
 type host struct {
-	mu            sync.Mutex
-	desktop       string
-	helper        string
-	battery       *int
-	charging      *bool
-	sampledAt     time.Time
-	sentPct       *int
-	sentAC        *bool
-	ipc           *helperLink
-	overlayMu     sync.Mutex
-	taskOverlay   taskOverlay
-	controls      chan overlayControl
-	wake          chan struct{}
-	changed       chan struct{}
-	restart       chan chan error
-	sleeping      atomic.Bool
-	awakeDesired  atomic.Bool
-	awakeChanged  chan struct{}
-	sessionEvents chan struct{}
+	captureMu          sync.Mutex
+	androidMaintenance sync.RWMutex
+	mu                 sync.Mutex
+	desktop            string
+	helper             string
+	battery            *int
+	charging           *bool
+	sampledAt          time.Time
+	sentPct            *int
+	sentAC             *bool
+	ipc                *helperLink
+	overlayMu          sync.Mutex
+	taskOverlay        taskOverlay
+	controls           chan overlayControl
+	wake               chan struct{}
+	changed            chan struct{}
+	restart            chan chan error
+	sleeping           atomic.Bool
+	awakeDesired       atomic.Bool
+	awakeChanged       chan struct{}
+	sessionEvents      chan struct{}
 }
 
 func newHost(desktop, helper string) *host {

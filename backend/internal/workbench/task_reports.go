@@ -13,12 +13,31 @@ import (
 var ErrTaskMessage = errors.New("invalid task message")
 
 type StatusSnapshot struct {
-	Title        string `json:"title"`
-	OSVersion    string `json:"os_version"`
-	Arch         string `json:"arch"`
-	BatteryPct   *int   `json:"battery_pct"`
-	Charging     *bool  `json:"charging"`
-	DesktopState string `json:"desktop_state"`
+	Title        string                `json:"title"`
+	OSVersion    string                `json:"os_version"`
+	Arch         string                `json:"arch"`
+	BatteryPct   *int                  `json:"battery_pct"`
+	Charging     *bool                 `json:"charging"`
+	DesktopState string                `json:"desktop_state"`
+	Android      *androidStatusDetails `json:"android,omitempty"`
+}
+
+type androidStatusDetails struct {
+	HelperState        string   `json:"helper_state"`
+	RootManager        string   `json:"root_manager"`
+	BatteryTemperature *float64 `json:"battery_temp_c,omitempty"`
+	CPU                *float64 `json:"cpu_pct,omitempty"`
+	LogicalCPUs        int      `json:"logical_cpu_count"`
+	Memory             *struct {
+		Total     uint64 `json:"total_bytes"`
+		Available uint64 `json:"available_bytes"`
+	} `json:"memory,omitempty"`
+	Disks []struct {
+		Path  string `json:"drive"`
+		Total uint64 `json:"total_bytes"`
+		Free  uint64 `json:"free_bytes"`
+	} `json:"disks,omitempty"`
+	IPs []string `json:"local_ips,omitempty"`
 }
 
 type MediaCard struct {
@@ -251,10 +270,22 @@ func publishResult(ctx context.Context, tx *sql.Tx, device string, capability pr
 			return ErrTaskMessage
 		}
 		var snapshot StatusSnapshot
-		err := tx.QueryRowContext(ctx, "SELECT os_version,arch,desktop_state FROM devices WHERE id=?", device).
-			Scan(&snapshot.OSVersion, &snapshot.Arch, &snapshot.DesktopState)
+		var platform proto.Platform
+		err := tx.QueryRowContext(ctx, "SELECT os_version,arch,desktop_state,platform FROM devices WHERE id=?", device).
+			Scan(&snapshot.OSVersion, &snapshot.Arch, &snapshot.DesktopState, &platform)
 		if err != nil {
 			return err
+		}
+		if platform == proto.Android && capability == proto.DeviceInfo {
+			var details androidStatusDetails
+			if json.Unmarshal(result.Result, &details) != nil {
+				return ErrTaskMessage
+			}
+			snapshot.Android = &details
+			switch state.DesktopState {
+			case "screen_off", "locked", "unlocked", "no_session":
+				snapshot.DesktopState = state.DesktopState
+			}
 		}
 		snapshot.Title = commandFor(capability).Title
 		snapshot.BatteryPct, snapshot.Charging = state.BatteryPct, state.Charging

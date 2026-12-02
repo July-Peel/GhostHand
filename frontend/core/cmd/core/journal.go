@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -128,12 +129,17 @@ func (j *journal) enqueueLocked(kind proto.MessageType, payload any) (uint64, er
 func (j *journal) enqueueCaps(payload proto.CapabilitiesReport) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	for _, frame := range j.outbox {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	for i := len(j.outbox) - 1; i >= 0; i-- {
+		frame := j.outbox[i]
 		if frame.Type == proto.CapsReport {
-			var existing proto.CapabilitiesReport
-			if json.Unmarshal(frame.Payload, &existing) == nil && existing.Hash == payload.Hash {
+			if bytes.Equal(frame.Payload, raw) {
 				return nil
 			}
+			break
 		}
 	}
 	if _, err := j.enqueueLocked(proto.CapsReport, payload); err != nil {

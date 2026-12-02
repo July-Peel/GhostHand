@@ -140,6 +140,48 @@ var LinuxResources = []MCPResource{
 	{URI: "ghosthand://device/processes", Name: "当前进程", MIMEType: "application/json"},
 }
 
+var AndroidRootToolNames = map[string]bool{
+	ToolStatus: true, ToolShellExec: true, ToolScriptRun: true, ToolFSList: true,
+	ToolFSRead: true, ToolFSWrite: true, ToolProcesses: true, ToolProcessManage: true,
+	ToolPowerScreen: true, ToolLaunch: true,
+}
+
+var AndroidToolNames = func() map[string]bool {
+	names := make(map[string]bool)
+	for name := range AndroidRootToolNames {
+		names[name] = true
+	}
+	for _, name := range []string{ToolInspect, ToolObserve, ToolClick, ToolInput, ToolKey, ToolScroll, ToolWait, ToolClipboard} {
+		names[name] = true
+	}
+	return names
+}()
+
+func androidTools(names map[string]bool) []MCPTool {
+	var tools []MCPTool
+	for _, tool := range DeviceTools {
+		if names[tool.Name] {
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+var AndroidRootTools = androidTools(AndroidRootToolNames)
+var AndroidTools = androidTools(AndroidToolNames)
+
+var AndroidRootResources = []MCPResource{
+	{URI: "ghosthand://device/status", Name: "设备状态", MIMEType: "application/json"},
+	{URI: "ghosthand://device/processes", Name: "当前进程", MIMEType: "application/json"},
+}
+
+var AndroidResources = []MCPResource{
+	{URI: "ghosthand://device/status", Name: "设备状态", MIMEType: "application/json"},
+	{URI: "ghosthand://device/desktop", Name: "屏幕画面", MIMEType: "image/jpeg"},
+	{URI: "ghosthand://device/processes", Name: "当前进程", MIMEType: "application/json"},
+	{URI: "ghosthand://device/clipboard", Name: "系统剪贴板", MIMEType: "text/plain"},
+}
+
 var ConfirmTool = MCPTool{ToolConfirm, "向管理员请求确认涉及外部高风险业务影响或人机验证码的操作。",
 	toolSchema(`"summary":{"type":"string","maxLength":500},"risk_action":{"type":"string","maxLength":80},"attachment_id":{"type":"string","maxLength":26}`, `"summary","risk_action"`), "guardrail"}
 

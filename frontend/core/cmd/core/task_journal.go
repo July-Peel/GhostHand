@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"runtime"
 
 	"ghosthand/launcher/state"
 	"ghosthand/proto"
@@ -30,7 +29,7 @@ func validTaskFrame(frame proto.Envelope) bool {
 		if json.Unmarshal(frame.Payload, &task) != nil || !proto.TaskIDPattern.MatchString(task.TaskID) || task.ExpiresAt <= 0 {
 			return false
 		}
-		for _, cap := range proto.TaskCapabilities(proto.Platform(runtime.GOOS)) {
+		for _, cap := range proto.TaskCapabilities(currentPlatform()) {
 			if cap.ID == task.Capability && cap.Lane == task.Lane {
 				return true
 			}

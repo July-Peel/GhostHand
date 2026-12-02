@@ -70,8 +70,8 @@ func brainUnavailable(device Device, config settings.Configuration) string {
 	if config.Endpoint == "" || config.Label == "" {
 		return "尚未配置 AI 模型接口。请在「系统设置 → 模型接口」填写服务地址并选择模型，或使用下方快捷指令。"
 	}
-	if device.Demo || (device.Platform != proto.Windows && device.Platform != proto.Linux) {
-		return "AI 任务需要已配对的 Windows 或 Linux 执行器。"
+	if device.Demo || (device.Platform != proto.Windows && device.Platform != proto.Linux && device.Platform != proto.Android) {
+		return "AI 任务需要已配对的 Windows、Linux 或 Android 执行器。"
 	}
 	return ""
 }
@@ -380,16 +380,17 @@ func (s *Service) writeBrainReady(ctx context.Context, id string, write func(*sq
 
 func (s *Service) deviceAutoApprove(ctx context.Context, device string) bool {
 	var auto bool
-	_ = s.store.QueryRowContext(ctx, "SELECT auto_approve=1 FROM devices WHERE id=?", device).Scan(&auto)
+	_ = s.store.QueryRowContext(ctx, "SELECT auto_approve=1 AND platform<>'android' FROM devices WHERE id=?", device).Scan(&auto)
 	return auto
 }
 
 func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnlock) (string, error) {
 	var selfName, raw string
+	var platform proto.Platform
 	var autoApprove, selfSSH bool
-	if err := s.store.QueryRowContext(ctx, `SELECT name, mcp_tools, auto_approve=1,
+	if err := s.store.QueryRowContext(ctx, `SELECT name, mcp_tools, platform, auto_approve=1 AND platform<>'android',
 		EXISTS (SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id) FROM devices d WHERE id=?`, task.device).
-		Scan(&selfName, &raw, &autoApprove, &selfSSH); err != nil {
+		Scan(&selfName, &raw, &platform, &autoApprove, &selfSSH); err != nil {
 		return "", err
 	}
 	var advertised []proto.MCPTool
@@ -440,7 +441,7 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 		return "", err
 	}
 	defer session.Clear()
-	session.SetInstructions(config.Instructions)
+	session.SetInstructions(brain.ResolveInstructionsForPlatform(platform, config.Instructions))
 	if hasSSHTarget || strings.Contains(task.prompt, "@") {
 		instructions := mentionInstructions(task.device, selfName, mentioned)
 		if hasSSHTarget {

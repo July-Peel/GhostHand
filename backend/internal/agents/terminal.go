@@ -64,7 +64,7 @@ func (s *Service) ReserveTerminal(ctx context.Context, device string) (*Terminal
 	if err != nil {
 		return nil, err
 	}
-	if (platform != proto.Windows && platform != proto.Linux) || demo {
+	if (platform != proto.Windows && platform != proto.Linux && platform != proto.Android) || demo {
 		return nil, ErrTerminalUnsupported
 	}
 	if state != proto.Online && state != proto.Unstable {

@@ -1,0 +1,6 @@
+id=ghosthand
+name=GhostHand Agent
+version=0.5.0
+versionCode=500
+author=GhostHand
+description=GhostHand companion for paired Android devices

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,7 +24,7 @@ import (
 var version = "0.4.0"
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == coreUpdateCheck {
+	if (len(os.Args) == 2 || (len(os.Args) == 3 && os.Args[2] == string(currentPlatform()))) && os.Args[1] == coreUpdateCheck {
 		fmt.Println(proto.CoreUpdateComponent)
 		return
 	}
@@ -52,6 +53,7 @@ func run() error {
 	}
 
 	flags := flag.NewFlagSet("ghosthand-core", flag.ContinueOnError)
+	configPath := flags.String("config", "", "load pairing configuration from a JSON file")
 	server := flags.String("server", os.Getenv("GH_SERVER"), "controller HTTP/HTTPS origin")
 	key := flags.String("key", os.Getenv("GH_KEY"), "controller fixed node access key")
 	pin := flags.String("fingerprint", os.Getenv("GH_FINGERPRINT"), "optional controller TLS leaf SHA-256 fingerprint")
@@ -77,6 +79,39 @@ func run() error {
 		return uninstallServiceFlag()
 	}
 
+	if *configPath != "" {
+		data, err := os.ReadFile(*configPath)
+		if err != nil {
+			return err
+		}
+		var saved struct {
+			Server      string
+			Key         string
+			Fingerprint string
+			Name        string
+			Group       string
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return err
+		}
+		set := make(map[string]bool)
+		flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if !set["server"] {
+			*server = saved.Server
+		}
+		if !set["key"] {
+			*key = saved.Key
+		}
+		if !set["fingerprint"] {
+			*pin = saved.Fingerprint
+		}
+		if !set["name"] && saved.Name != "" {
+			*name = saved.Name
+		}
+		if !set["group"] {
+			*group = saved.Group
+		}
+	}
 	srv := strings.TrimRight(strings.TrimSpace(*server), "/")
 	accessKey := strings.TrimSpace(*key)
 	if srv == "" || accessKey == "" {
@@ -94,7 +129,7 @@ func run() error {
 		return fmt.Errorf("read machine identifier: %w", err)
 	}
 	helperPath := strings.TrimSpace(*helper)
-	if helperPath == "" && runtime.GOOS == "windows" {
+	if helperPath == "" && currentPlatform() == proto.Windows {
 		if exe, err := os.Executable(); err == nil {
 			candidate := filepath.Join(filepath.Dir(exe), state.HelperName)
 			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
@@ -119,9 +154,15 @@ func run() error {
 
 func start(cfg configuration, helper string, service bool) error {
 	logBuf := initMemoryLogger(service)
-	ctx, stop := osSignal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := osSignal.NotifyContext(context.Background(), append([]os.Signal{os.Interrupt, syscall.SIGTERM}, platformSignals()...)...)
 	defer stop()
 
+	if currentPlatform() == proto.Android {
+		if err := coreUpdateOrigin(cfg.Server); err != nil {
+			return err
+		}
+	}
+	configurePlatformTransport()
 	client, err := transport(cfg)
 	if err != nil {
 		return err
@@ -148,7 +189,7 @@ func start(cfg configuration, helper string, service bool) error {
 		taskChanges:  make(chan struct{}, 1),
 		background:   make(chan struct{}, 4),
 		sshEvents:    make(chan sshOutbound, 64),
-		canUninstall: service && (runtime.GOOS == "windows" || runtime.GOOS == "linux"),
+		canUninstall: service && (currentPlatform() == proto.Windows || currentPlatform() == proto.Linux || currentPlatform() == proto.Android),
 	}
 	if service && supportsCoreUpdate(exe) {
 		digest, err := coreBinarySHA256(exe)
@@ -208,6 +249,10 @@ func (a *agent) enrollWithRetry(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-a.platform.wake:
+			timer.Stop()
+			delay = time.Second
+			continue
 		case <-timer.C:
 		}
 		delay = min(delay*2, 20*time.Second)
@@ -229,7 +274,7 @@ func (a *agent) enroll(ctx context.Context) error {
 		Token:     token,
 		Name:      cfg.Name,
 		Group:     cfg.Group,
-		Platform:  proto.Platform(runtime.GOOS),
+		Platform:  currentPlatform(),
 		Arch:      runtime.GOARCH,
 		OSVersion: osVersion(),
 	}

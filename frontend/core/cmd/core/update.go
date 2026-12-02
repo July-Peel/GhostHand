@@ -52,10 +52,8 @@ func (a *agent) runCoreUpdate(ctx context.Context, op proto.Operation) error {
 		return errors.New("远程升级需要受支持的 Core 服务安装")
 	}
 	cfg := *a.cfg.Load()
-	origin, err := url.Parse(cfg.Server)
-	if err != nil || (origin.Scheme != "https" && !(origin.Scheme == "http" &&
-		(strings.EqualFold(origin.Hostname(), "localhost") || net.ParseIP(origin.Hostname()).IsLoopback()))) {
-		return errors.New("远程升级需要 HTTPS 控制端")
+	if err := coreUpdateOrigin(cfg.Server); err != nil {
+		return err
 	}
 	if err := verifyCoreRelease(cfg, op.Release); err != nil {
 		return err
@@ -63,6 +61,19 @@ func (a *agent) runCoreUpdate(ctx context.Context, op proto.Operation) error {
 	if op.Release.SHA256 == a.coreSHA256 {
 		return nil
 	}
+	return a.applyCoreRelease(ctx, op)
+}
+
+func coreUpdateOrigin(server string) error {
+	origin, err := url.Parse(server)
+	if err != nil || (origin.Scheme != "https" && !(origin.Scheme == "http" &&
+		(strings.EqualFold(origin.Hostname(), "localhost") || net.ParseIP(origin.Hostname()).IsLoopback()))) {
+		return errors.New("远程升级需要 HTTPS 控制端")
+	}
+	return nil
+}
+
+func (a *agent) applyCoreRelease(ctx context.Context, op proto.Operation) error {
 	stage := coreUpdateDir(a.corePath, op.ID)
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return fmt.Errorf("创建 Core 升级目录: %w", err)
@@ -83,7 +94,11 @@ func (a *agent) runCoreUpdate(ctx context.Context, op proto.Operation) error {
 		return fmt.Errorf("下载 Core 升级文件: %w", err)
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	check := exec.CommandContext(checkCtx, candidate, coreUpdateCheck)
+	checkArgs := []string{coreUpdateCheck}
+	if currentPlatform() == proto.Android {
+		checkArgs = append(checkArgs, string(proto.Android))
+	}
+	check := exec.CommandContext(checkCtx, candidate, checkArgs...)
 	quietCoreUpdateCheck(check)
 	output, err := check.Output()
 	cancel()
@@ -121,7 +136,11 @@ func (a *agent) runCoreUpdate(ctx context.Context, op proto.Operation) error {
 }
 
 func verifyCoreRelease(cfg configuration, release *proto.Release) error {
-	if release == nil || release.Component != proto.CoreUpdateComponent || release.Platform != proto.Platform(runtime.GOOS) ||
+	return verifyRelease(cfg, release, proto.CoreUpdateComponent)
+}
+
+func verifyRelease(cfg configuration, release *proto.Release, component string) error {
+	if release == nil || release.Component != component || release.Platform != currentPlatform() ||
 		release.Arch != runtime.GOARCH || release.Size <= 0 || release.Size > proto.MaxCoreUpdateSize {
 		return errors.New("Core 升级清单与此设备不匹配")
 	}

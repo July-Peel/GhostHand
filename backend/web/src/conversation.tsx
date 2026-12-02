@@ -4,7 +4,7 @@ import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-q
 import { Activity, ArrowLeft, ArrowUp, BatteryCharging, Camera, Check, ChevronDown, CircleAlert, Copy, Download, Info, LoaderCircle, Plug, PlugZap, Plus, Send, Shield, Terminal, Trash2, X, Zap } from 'lucide-react'
 import { api, devicesKey, errorText, FREE_CHAT_ID, messagesKey } from './api'
 import type { Command, ConfirmCard, Device, MediaCard, Message, Session, StatusCard, TaskAction, TaskCard } from './api'
-import { Battery, Connection, Details, DeviceIcon, Panel, desktops } from './device-ui'
+import { Battery, Connection, Details, DeviceIcon, Panel, desktops, helpers } from './device-ui'
 import { detectMentionQuery, deviceMentionTokens, renderDeviceMentions } from './device-mentions'
 import { BrowserExtensionSection, DeviceOperations, SSHSection } from './agent-ui'
 import { agentAPI, connectionKey, sshKey } from './agent-api'
@@ -46,8 +46,9 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const isFreeChat = device.id === FREE_CHAT_ID
   const isWindowsDevice = !isFreeChat && !device.is_demo && device.platform === 'windows'
   const isLinuxDevice = !isFreeChat && !device.is_demo && device.platform === 'linux'
+  const isAndroidDevice = !isFreeChat && !device.is_demo && device.platform === 'android'
   const isSSHDevice = isLinuxDevice && device.ssh_managed
-  const isAgentAICapable = isWindowsDevice || isLinuxDevice
+  const isAgentAICapable = isWindowsDevice || isLinuxDevice || isAndroidDevice
   const terminalOnline = device.conn_state === 'online' || device.conn_state === 'unstable'
   const chatBusy = isFreeChat && device.task_state !== 'idle'
   const [activeTerminal, setActiveTerminal] = useState<TerminalShell | null>(null)
@@ -93,7 +94,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const activeMention = mentionOptions[activeMentionIndex]
   const availableCommands = isFreeChat ? [] : commands.filter(command => {
     if (device.is_demo) return command.capability !== 'screen.capture'
-    return device.platform === 'windows' || command.capability === 'device.info'
+    return isWindowsDevice || isAndroidDevice || command.capability === 'device.info'
   })
   const prefix = draft.trim().toLowerCase()
   const suggestions = !activeMention && !slashDismissed && prefix.startsWith('/')
@@ -373,12 +374,12 @@ export function Conversation({ device, devices, commands, session, opened, back 
               <span>{terminalShellNames[shell]}</span>
             </button>
           ))}
-          {isLinuxDevice && (
+          {(isLinuxDevice || isAndroidDevice) && (
             <button
               type="button"
               className="terminal-launch-button"
               disabled={!terminalOnline}
-              title={terminalOnline ? '打开远程 Shell 终端' : '设备离线，无法打开 Shell 终端'}
+              title={terminalOnline ? isAndroidDevice ? '打开 Android Root Shell' : '打开远程 Shell 终端' : '设备离线，无法打开 Shell 终端'}
               onClick={() => setActiveTerminal('sh')}
             >
               <Terminal size={13} aria-hidden="true" />
@@ -762,6 +763,8 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
 }
 
 function StatusMessage({ card }: { card: StatusCard }) {
+  const android = card.android
+  const size = (bytes: number) => (bytes / (1024 ** 3)).toFixed(1) + ' GiB'
   return (
     <article className="message-card status-card">
       <header className="card-header">
@@ -772,7 +775,16 @@ function StatusMessage({ card }: { card: StatusCard }) {
         <div><dt>电量</dt><dd>{card.battery_pct === null ? '不适用' : card.battery_pct + '%'}</dd></div>
         {card.charging !== null && <div><dt>充电状态</dt><dd>{card.charging ? '充电中' : '未充电'}</dd></div>}
         <div><dt>系统</dt><dd>{card.os_version} · {card.arch}</dd></div>
-        <div><dt>桌面</dt><dd>{desktops[card.desktop_state]}</dd></div>
+        <div><dt>{android ? '屏幕' : '桌面'}</dt><dd>{desktops[card.desktop_state]}</dd></div>
+        {android && <>
+          <div><dt>Root</dt><dd>{android.root_manager}</dd></div>
+          <div><dt>无障碍执行器</dt><dd>{helpers[android.helper_state]}</dd></div>
+          {android.battery_temp_c !== undefined && <div><dt>电池温度</dt><dd>{android.battery_temp_c.toFixed(1)} °C</dd></div>}
+          <div><dt>CPU</dt><dd>{android.logical_cpu_count} 核{android.cpu_pct !== undefined ? ' · ' + android.cpu_pct.toFixed(1) + '%' : ''}</dd></div>
+          {android.memory && <div><dt>可用内存</dt><dd>{size(android.memory.available_bytes)} / {size(android.memory.total_bytes)}</dd></div>}
+          {android.disks?.map(disk => <div key={disk.drive}><dt>{disk.drive}</dt><dd>{size(disk.free_bytes)} / {size(disk.total_bytes)}</dd></div>)}
+          {!!android.local_ips?.length && <div><dt>本机地址</dt><dd>{android.local_ips.join('、')}</dd></div>}
+        </>}
       </dl>
     </article>
   )

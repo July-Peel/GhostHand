@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,24 +26,26 @@ type sshOutbound struct {
 }
 
 type agent struct {
-	cfg          atomic.Pointer[configuration]
-	client       *http.Client
-	local        *journal
-	logs         *memLogBuffer
-	platform     *host
-	browser      *browserBridge
-	ssh          *sshrunner.Manager
-	sshEvents    chan sshOutbound
-	corePath     string
-	coreSHA256   string
-	helperPath   string
-	operations   chan struct{}
-	taskChanges  chan struct{}
-	background   chan struct{}
-	canUninstall bool
-	welcomed     chan struct{}
-	firstWelcome sync.Once
-	rdpMu        sync.Mutex
+	cfg                     atomic.Pointer[configuration]
+	client                  *http.Client
+	local                   *journal
+	logs                    *memLogBuffer
+	platform                *host
+	browser                 *browserBridge
+	ssh                     *sshrunner.Manager
+	sshEvents               chan sshOutbound
+	corePath                string
+	coreSHA256              string
+	helperPath              string
+	operations              chan struct{}
+	taskChanges             chan struct{}
+	background              chan struct{}
+	canUninstall            bool
+	welcomed                chan struct{}
+	firstWelcome            sync.Once
+	rdpMu                   sync.Mutex
+	androidHeartbeatCeiling int
+	androidHeartbeatLast    int
 }
 
 func (a *agent) enqueueSSHOutbound(kind proto.MessageType, payload any) {
@@ -81,8 +82,13 @@ func (a *agent) connect(ctx context.Context) {
 			return
 		}
 		if errors.Is(err, errReconnect) || errors.Is(err, errSleeping) {
+			a.androidHeartbeatCeiling = 0
 			delay = time.Second
 			continue
+		}
+		if a.androidHeartbeatLast > 60 {
+			a.androidHeartbeatCeiling = max(60, (a.androidHeartbeatLast-1)/60*60)
+			a.androidHeartbeatLast = 0
 		}
 		if time.Since(started) > 20*time.Second {
 			delay = time.Second
@@ -132,24 +138,28 @@ func (a *agent) session(ctx context.Context) error {
 		pendingResults = nil
 	}
 	snapshot := a.platform.snapshot()
-	platform := proto.Platform(runtime.GOOS)
+	platform := currentPlatform()
 	hello := proto.HelloPayload{
 		DeviceID: cfg.DeviceID, Token: cfg.Token, Platform: platform, AgentVersion: version,
 		CoreSHA256:         a.coreSHA256,
 		DesktopOperations:  platform == proto.Windows,
-		TerminalOperations: platform == proto.Windows || platform == proto.Linux,
+		TerminalOperations: platform == proto.Windows || platform == proto.Linux || platform == proto.Android,
 		LastAck:            lastAck, Fresh: fresh, CapsHash: proto.TaskCapabilitiesHash(platform), RunningTasks: running, State: snapshot,
 		TaskInventory: true, PendingTaskResults: pendingResults,
 	}
 	if a.canUninstall {
-		if platform == proto.Linux {
+		if platform == proto.Android {
+			hello.CapsHash = proto.AndroidUninstallCapsHash
+		} else if platform == proto.Linux {
 			hello.CapsHash = proto.LinuxUninstallCapsHash
 		} else {
 			hello.CapsHash = proto.WindowsUninstallCapsHash
 		}
 	}
 	if a.coreSHA256 != "" {
-		if platform == proto.Linux {
+		if platform == proto.Android {
+			hello.CapsHash = proto.AndroidUpdateCapsHash
+		} else if platform == proto.Linux {
 			hello.CapsHash = proto.LinuxUpdateCapsHash
 		} else {
 			hello.CapsHash = proto.WindowsUpdateCapsHash
@@ -188,24 +198,39 @@ func (a *agent) session(ctx context.Context) error {
 			return err
 		}
 	}
+	platformStatus(a.platform.snapshot(), true)
+	defer func() { platformStatus(a.platform.snapshot(), false) }()
 	a.firstWelcome.Do(func() { close(a.welcomed) })
 	slog.Info("controller connected", "generation", welcome.ConnGen, "version", version)
-	if welcome.NeedCaps {
-		report := proto.CapabilitiesReport{Hash: hello.CapsHash, CapsReportPayload: proto.CapsReportPayload{
-			Capabilities: proto.TaskCapabilities(platform), FlowsCached: []string{},
-		}}
-		if platform == proto.Windows {
-			report.Tools = proto.DeviceTools
-			report.Resources = proto.DeviceResources
-		} else if platform == proto.Linux {
-			report.Tools = proto.LinuxTools
-			report.Resources = proto.LinuxResources
-		}
-		if err := a.local.enqueueCaps(report); err != nil {
+	helperReady := snapshot.HelperState == "ready"
+	if welcome.NeedCaps || platform == proto.Android {
+		if err := a.local.enqueueCaps(capabilitiesReport(platform, hello.CapsHash, helperReady)); err != nil {
 			return err
 		}
 	}
-	return a.exchange(ctx, conn, time.Duration(welcome.HeartbeatSec)*time.Second, lastAck, welcome.LastAck, welcome.TaskHeartbeat)
+	return a.exchange(ctx, conn, time.Duration(welcome.HeartbeatSec)*time.Second, lastAck, welcome.LastAck, welcome.TaskHeartbeat, welcome.HeartbeatMaxSec, hello.CapsHash, helperReady)
+}
+
+func capabilitiesReport(platform proto.Platform, hash string, helperReady bool) proto.CapabilitiesReport {
+	report := proto.CapabilitiesReport{Hash: hash, CapsReportPayload: proto.CapsReportPayload{
+		Capabilities: proto.TaskCapabilities(platform), FlowsCached: []string{},
+	}}
+	if platform == proto.Windows {
+		report.Tools = proto.DeviceTools
+		report.Resources = proto.DeviceResources
+	} else if platform == proto.Android {
+		if helperReady {
+			report.Tools = proto.AndroidTools
+			report.Resources = proto.AndroidResources
+		} else {
+			report.Tools = proto.AndroidRootTools
+			report.Resources = proto.AndroidRootResources
+		}
+	} else if platform == proto.Linux {
+		report.Tools = proto.LinuxTools
+		report.Resources = proto.LinuxResources
+	}
+	return report
 }
 
 func write(ctx context.Context, conn *websocket.Conn, kind proto.MessageType, payload any, ack uint64) error {
@@ -228,7 +253,7 @@ type readResult struct {
 	err   error
 }
 
-func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval time.Duration, inbound, sent uint64, taskHeartbeat bool) error {
+func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval time.Duration, inbound, sent uint64, taskHeartbeat bool, maxHeartbeatSec int, capsHash string, helperReady bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	terminals := newTerminalManager(ctx, a.ssh)
 	terminalWriterDone := make(chan struct{})
@@ -276,8 +301,67 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			}
 		}
 	}()
-	ticker := time.NewTicker(interval)
+	ticker := newHeartbeatTimer(interval)
 	defer ticker.Stop()
+	android := currentPlatform() == proto.Android
+	maxHeartbeatSec = max(int(interval/time.Second), min(240, maxHeartbeatSec))
+	if a.androidHeartbeatCeiling > 0 {
+		maxHeartbeatSec = min(maxHeartbeatSec, a.androidHeartbeatCeiling)
+	}
+	stable := 0
+	periodicPing := false
+	var releasePing func()
+	releaseWake := func() {
+		if releasePing != nil {
+			releasePing()
+			releasePing = nil
+		}
+	}
+	defer releaseWake()
+	updateInterval := func(snapshot proto.DeviceState) {
+		if !android {
+			return
+		}
+		next := 60
+		if snapshot.DesktopState == "screen_off" && snapshot.Charging != nil && !*snapshot.Charging {
+			next = 120
+			if stable >= 6 {
+				next = 240
+			} else if stable >= 3 {
+				next = 180
+			}
+		} else {
+			stable = 0
+		}
+		next = min(next, maxHeartbeatSec)
+		a.androidHeartbeatLast = next
+		newInterval := time.Duration(next) * time.Second
+		if newInterval != interval {
+			interval = newInterval
+			ticker.Reset(interval)
+		}
+	}
+	sendState := func(kind proto.MessageType) error {
+		snapshot := a.platform.snapshot()
+		if android && helperReady != (snapshot.HelperState == "ready") {
+			helperReady = snapshot.HelperState == "ready"
+			if err := a.local.enqueueCaps(capabilitiesReport(proto.Android, capsHash, helperReady)); err != nil {
+				return err
+			}
+		}
+		updateInterval(snapshot)
+		if android {
+			seconds := int(interval / time.Second)
+			snapshot.HeartbeatSec = &seconds
+		}
+		if err := write(ctx, conn, kind, snapshot, inbound); err != nil {
+			return err
+		}
+		a.platform.reportedPower(snapshot)
+		platformStatus(snapshot, true)
+		return nil
+	}
+
 	var taskTicker *time.Ticker
 	var taskTick <-chan time.Time
 	defer func() {
@@ -291,12 +375,12 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 	desktopResults := make(chan proto.DesktopResult, 8)
 	desktopSlots := make(chan struct{}, 8)
 	sshCallSlots := make(chan struct{}, 16)
-	if err := a.sendState(ctx, conn, proto.Ping, inbound); err != nil {
+	if err := sendState(proto.Ping); err != nil {
 		return err
 	}
 	for {
 		if a.platform.sleeping.Load() {
-			if err := a.sendState(ctx, conn, proto.StateSleeping, inbound); err != nil {
+			if err := sendState(proto.StateSleeping); err != nil {
 				return err
 			}
 			wait := time.NewTimer(750 * time.Millisecond)
@@ -343,7 +427,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			return errReconnect
 		case <-a.platform.changed:
 			if !a.platform.sleeping.Load() {
-				if err := a.sendState(ctx, conn, proto.StateUpdate, inbound); err != nil {
+				if err := sendState(proto.StateUpdate); err != nil {
 					return err
 				}
 			}
@@ -357,7 +441,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			if result.Kind == proto.BrowserExtensionStatusRequest {
 				kind = proto.BrowserExtensionStatusResult
 			}
-			if err := a.sendState(ctx, conn, proto.StateUpdate, inbound); err != nil {
+			if err := sendState(proto.StateUpdate); err != nil {
 				return err
 			}
 			if err := write(ctx, conn, kind, result, inbound); err != nil {
@@ -376,8 +460,12 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			}
 		case <-timeout:
 			return errHeartbeat
-		case <-ticker.C:
-			if err := a.sendState(ctx, conn, proto.Ping, inbound); err != nil {
+		case <-ticker.Chan():
+			releaseWake()
+			releasePing = heartbeatWakeLock()
+			refreshPlatformState(ctx, a.platform)
+			periodicPing = true
+			if err := sendState(proto.Ping); err != nil {
 				return err
 			}
 			deadline.Reset(10 * time.Second)
@@ -441,13 +529,27 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			} else if frame.Type == proto.Pong {
 				deadline.Stop()
 				timeout = nil
+				releaseWake()
+				if android && periodicPing {
+					periodicPing = false
+					if snapshot := a.platform.snapshot(); snapshot.DesktopState == "screen_off" && snapshot.Charging != nil && !*snapshot.Charging {
+						stable++
+					}
+					previous := interval
+					updateInterval(a.platform.snapshot())
+					if interval != previous {
+						if err := sendState(proto.StateUpdate); err != nil {
+							return err
+						}
+					}
+				}
 			} else {
 				if isTaskFrame(frame.Type) {
 					signal(a.taskChanges)
 				} else {
 					signal(a.operations)
 				}
-				if err := a.sendState(ctx, conn, proto.Ping, inbound); err != nil {
+				if err := sendState(proto.Ping); err != nil {
 					return err
 				}
 			}
@@ -509,15 +611,6 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 	return nil
 }
 
-func (a *agent) sendState(ctx context.Context, conn *websocket.Conn, kind proto.MessageType, ack uint64) error {
-	snapshot := a.platform.snapshot()
-	if err := write(ctx, conn, kind, snapshot, ack); err != nil {
-		return err
-	}
-	a.platform.reportedPower(snapshot)
-	return nil
-}
-
 func (a *agent) occupyBackground(ctx context.Context) (func(), error) {
 	select {
 	case a.background <- struct{}{}:
@@ -533,11 +626,11 @@ func validOperation(frame proto.Envelope) bool {
 		return false
 	}
 	switch frame.Type {
-	case proto.AgentUpdate:
+	case proto.AgentUpdate, proto.AndroidAPKUpdate:
 		return op.Release != nil && state.IDPattern.MatchString(op.Release.ID)
 	case proto.LogCollect:
 		return op.Hours >= 1 && op.Hours <= 168
-	case proto.AgentRestart, proto.HelperRestart, proto.AgentRollback:
+	case proto.AgentRestart, proto.HelperRestart, proto.AgentRollback, proto.DeviceReboot, proto.DeviceWake, proto.DeviceScreenOff:
 		return true
 	case proto.AgentUninstall:
 		return op.Hours == 0 && op.Release == nil

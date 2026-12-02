@@ -27,7 +27,7 @@ func (s *Service) requestConfirmation(ctx context.Context, t brainTask, target, 
 	var auto bool
 	err = s.writeBrainReady(ctx, t.id, func(tx *sql.Tx) error {
 		if target != FreeChatDeviceID {
-			if err := tx.QueryRowContext(ctx, "SELECT auto_approve=1 FROM devices WHERE id=?", target).Scan(&auto); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT auto_approve=1 AND platform<>'android' FROM devices WHERE id=?", target).Scan(&auto); err != nil {
 				return err
 			}
 			if auto {

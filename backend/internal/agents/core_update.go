@@ -19,6 +19,7 @@ import (
 var (
 	ErrCoreUpdateUnsupported = errors.New("device does not support remote Core updates")
 	ErrCoreUpdateOffline     = errors.New("device must be online for a Core update")
+	ErrAndroidAPKMissing     = errors.New("no Android executor APK has been uploaded")
 	ErrCoreUpdateMissing     = errors.New("no Core installer has been uploaded for this platform")
 	ErrCoreUpdateArch        = errors.New("uploaded Core does not match the device architecture")
 )
@@ -46,11 +47,24 @@ func coreUpdateTarget(ctx context.Context, q rowQuerier, id string) (proto.Platf
 }
 
 func (s *Service) queueCoreUpdate(ctx context.Context, user int64, device string) (string, error) {
+	return s.queueReleaseUpdate(ctx, user, device, proto.AgentUpdate)
+}
+
+func (s *Service) queueReleaseUpdate(ctx context.Context, user int64, device string, kind proto.MessageType) (string, error) {
 	platform, arch, err := coreUpdateTarget(ctx, s.store, device)
 	if err != nil {
 		return "", err
 	}
-	staged, release, err := s.stageCoreRelease(platform, arch)
+	var staged string
+	var release proto.Release
+	if kind == proto.AndroidAPKUpdate {
+		if platform != proto.Android || arch != "arm64" {
+			return "", ErrCoreUpdateUnsupported
+		}
+		staged, release, err = s.stageAndroidAPKRelease()
+	} else {
+		staged, release, err = s.stageCoreRelease(platform, arch)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -75,7 +89,7 @@ func (s *Service) queueCoreUpdate(ctx context.Context, user int64, device string
 			Scan(&release.ID, &release.Signature); err != nil {
 			return err
 		}
-		operationID, err = queue(ctx, tx, user, device, proto.AgentUpdate, 0, &release)
+		operationID, err = queue(ctx, tx, user, device, kind, 0, &release)
 		if err != nil {
 			return err
 		}
@@ -98,6 +112,8 @@ func (s *Service) stageCoreRelease(platform proto.Platform, arch string) (string
 		file, info, err = s.OpenWindowsInstallerFile("ghosthand-core.exe")
 	case proto.Linux:
 		file, info, err = s.OpenLinuxInstallerFile("ghosthand-core")
+	case proto.Android:
+		file, info, err = s.OpenAndroidInstallerFile("ghosthand-core")
 	default:
 		return "", proto.Release{}, ErrCoreUpdateUnsupported
 	}
@@ -109,9 +125,29 @@ func (s *Service) stageCoreRelease(platform proto.Platform, arch string) (string
 	}
 	defer file.Close()
 	if (platform == proto.Windows && (arch != "amd64" || !isWindowsAMD64Executable(file))) ||
-		(platform == proto.Linux && linuxExecutableArch(file) != arch) {
+		(platform == proto.Linux && linuxExecutableArch(file) != arch) ||
+		(platform == proto.Android && (arch != "arm64" || linuxExecutableArch(file) != arch)) {
 		return "", proto.Release{}, ErrCoreUpdateArch
 	}
+	return s.stageRelease(file, info.Size(), platform, arch, proto.CoreUpdateComponent)
+}
+
+func (s *Service) stageAndroidAPKRelease() (string, proto.Release, error) {
+	file, info, err := s.OpenAndroidInstallerFile("GhostHand.apk")
+	if errors.Is(err, ErrMissing) {
+		return "", proto.Release{}, ErrAndroidAPKMissing
+	}
+	if err != nil {
+		return "", proto.Release{}, err
+	}
+	defer file.Close()
+	if !validAndroidInstaller("GhostHand.apk", file, info.Size()) {
+		return "", proto.Release{}, ErrInvalid
+	}
+	return s.stageRelease(file, info.Size(), proto.Android, "arm64", proto.AndroidAPKUpdateComponent)
+}
+
+func (s *Service) stageRelease(file *os.File, size int64, platform proto.Platform, arch, component string) (string, proto.Release, error) {
 	id, err := proto.NewID()
 	if err != nil {
 		return "", proto.Release{}, err
@@ -123,7 +159,7 @@ func (s *Service) stageCoreRelease(platform proto.Platform, arch string) (string
 	}
 	digest := hex.EncodeToString(hash.Sum(nil))
 	release := proto.Release{ID: id, Version: digest, Platform: platform, Arch: arch,
-		Component: proto.CoreUpdateComponent, Size: info.Size(), SHA256: digest}
+		Component: component, Size: size, SHA256: digest}
 	release.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(s.key, release.SignedBytes()))
 	return staged, release, nil
 }
@@ -135,8 +171,9 @@ func (s *Service) OpenCoreUpdate(ctx context.Context, device, token, release str
 	var digest string
 	err := s.store.QueryRowContext(ctx, `SELECT r.sha256 FROM agent_releases r
 		JOIN device_operations o ON o.release_id=r.id
-		WHERE r.id=? AND r.component=? AND o.device_id=? AND o.kind='agent.update' AND o.state='queued'`,
-		release, proto.CoreUpdateComponent, device).Scan(&digest)
+		WHERE r.id=? AND o.device_id=? AND o.state='queued' AND
+		((r.component=? AND o.kind='agent.update') OR (r.component=? AND o.kind='android.apk_update'))`,
+		release, device, proto.CoreUpdateComponent, proto.AndroidAPKUpdateComponent).Scan(&digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrMissing
 	}

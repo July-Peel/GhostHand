@@ -28,3 +28,8 @@ backend/data/
 # 系统残留文件
 .DS_Store
 Thumbs.db
+
+# Android build output and local SDK configuration
+frontend/android-app/.gradle/
+frontend/android-app/**/build/
+frontend/android-app/local.properties

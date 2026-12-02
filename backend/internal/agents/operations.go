@@ -55,7 +55,7 @@ func (s *Service) History(ctx context.Context, id string) (RealtimeDevice, error
 	if err != nil {
 		return result, err
 	}
-	result.CanUninstall = (platform == proto.Windows || platform == proto.Linux) && proto.SupportsUninstall(capsHash)
+	result.CanUninstall = (platform == proto.Windows || platform == proto.Linux || platform == proto.Android) && proto.SupportsUninstall(capsHash)
 	result.CanUpdate = proto.SupportsCoreUpdate(platform, capsHash)
 	rows, err := s.store.QueryContext(ctx, `SELECT id,kind,state,detail,created_at,finished_at,uploaded_at IS NOT NULL
 		FROM device_operations WHERE device_id=? ORDER BY created_at DESC,id DESC LIMIT 50`, id)
@@ -229,12 +229,20 @@ func (s *Service) Queue(ctx context.Context, user int64, id string, input Operat
 		if input.Hours < 1 || input.Hours > 168 {
 			return "", ErrInvalid
 		}
-	case proto.AgentRestart, proto.HelperRestart, proto.AgentRollback:
+	case proto.AgentRestart, proto.HelperRestart, proto.AgentRollback, proto.DeviceReboot, proto.DeviceWake, proto.DeviceScreenOff:
+		if input.Hours != 0 {
+			return "", ErrInvalid
+		}
 	case proto.AgentUpdate:
 		if input.Hours != 0 {
 			return "", ErrInvalid
 		}
 		return s.queueCoreUpdate(ctx, user, id)
+	case proto.AndroidAPKUpdate:
+		if input.Hours != 0 {
+			return "", ErrInvalid
+		}
+		return s.queueReleaseUpdate(ctx, user, id, proto.AndroidAPKUpdate)
 	case proto.AgentUninstall:
 		if input.Hours != 0 {
 			return "", ErrInvalid
@@ -254,10 +262,12 @@ func (s *Service) Queue(ctx context.Context, user int64, id string, input Operat
 		if err != nil {
 			return err
 		}
-		if (input.Kind == proto.HelperRestart || input.Kind == proto.AgentRollback) && platform != proto.Windows {
+		if (input.Kind == proto.HelperRestart && platform != proto.Windows && platform != proto.Android) ||
+			(input.Kind == proto.AgentRollback && platform != proto.Windows) ||
+			((input.Kind == proto.DeviceReboot || input.Kind == proto.DeviceWake || input.Kind == proto.DeviceScreenOff) && platform != proto.Android) {
 			return ErrInvalid
 		}
-		if input.Kind == proto.AgentUninstall && ((platform != proto.Windows && platform != proto.Linux) || !proto.SupportsUninstall(capsHash)) {
+		if input.Kind == proto.AgentUninstall && ((platform != proto.Windows && platform != proto.Linux && platform != proto.Android) || !proto.SupportsUninstall(capsHash)) {
 			return ErrUninstallUnsupported
 		}
 		operationID, err = queue(ctx, tx, user, id, input.Kind, input.Hours, nil)
@@ -270,7 +280,7 @@ func queue(ctx context.Context, tx *sql.Tx, user int64, device string, kind prot
 	var busy bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM device_operations WHERE device_id=? AND state='queued'
 		AND (kind IN (?, 'agent.uninstall') OR ?='agent.uninstall'
-		OR (kind IN ('agent.update','agent.rollback','agent.restart') AND ? IN ('agent.update','agent.rollback','agent.restart'))))`,
+		OR (kind IN ('agent.update','android.apk_update','agent.rollback','agent.restart','device.reboot') AND ? IN ('agent.update','android.apk_update','agent.rollback','agent.restart','device.reboot'))))`,
 		device, kind, kind, kind).Scan(&busy)
 	if err != nil {
 		return "", err

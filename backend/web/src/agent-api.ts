@@ -7,9 +7,13 @@ export type Pairing = {
 export const windowsInstallerNames = ['GhostHand.Helper.exe', 'ghosthand-core.exe', 'ghosthand-launcher.exe'] as const
 export type WindowsInstallerName = typeof windowsInstallerNames[number]
 export type WindowsInstallerFile = { name: WindowsInstallerName; size: number }
+export const androidInstallerNames = ['GhostHand.apk', 'ghosthand-module.zip', 'ghosthand-core'] as const
+export type AndroidInstallerName = typeof androidInstallerNames[number]
+export type AndroidInstallerFile = InstallerFile<AndroidInstallerName>
+export type InstallerFile<Name extends string> = { name: Name; size: number }
 export const linuxInstallerNames = ['ghosthand-core'] as const
 export type LinuxInstallerName = typeof linuxInstallerNames[number]
-export type LinuxInstallerFile = { name: LinuxInstallerName; size: number }
+export type LinuxInstallerFile = InstallerFile<LinuxInstallerName>
 export type SSHAuthKind = 'password' | 'private_key'
 export type SSHCreateInput = {
   name: string
@@ -50,7 +54,7 @@ export type SSHUpdateInput = {
   host_agent_id: string
   enabled?: boolean
 }
-export type OperationKind = 'log.collect' | 'agent.restart' | 'helper.restart' | 'agent.update' | 'agent.rollback' | 'agent.uninstall'
+export type OperationKind = 'log.collect' | 'agent.restart' | 'helper.restart' | 'agent.update' | 'agent.rollback' | 'agent.uninstall' | 'android.apk_update' | 'device.reboot' | 'device.wake' | 'device.screen_off'
 export type ConnectionHistory = {
   version: string
   revoked: boolean
@@ -148,6 +152,31 @@ type RDPConfig = { clear: true } | {
   keep_system_awake: boolean
 }
 
+const uploadInstallerFile = async <Name extends string>(platform: string, name: Name, file: File, csrf: string, onProgress: (percent: number) => void) => {
+  if (file.size > 256 * 1024 * 1024) throw new Error('单个二进制文件不能超过 256 MiB。')
+  const path = '/api/pairing/' + platform + '/files/' + encodeURIComponent(name)
+  return new Promise<InstallerFile<Name>>((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.upload.onprogress = ({ loaded }) => {
+      if (file.size > 0) onProgress(Math.min(100, Math.floor(loaded / file.size * 100)))
+    }
+    xhr.upload.onload = () => onProgress(100)
+    xhr.onload = () => {
+      const body = xhr.response as (Partial<InstallerFile<Name>> & { error?: string }) | null
+      if (xhr.status >= 200 && xhr.status < 300 && body?.name === name && typeof body.size === 'number') {
+        resolve({ name, size: body.size })
+      }
+      else reject(requestError(path, xhr.status, body))
+    }
+    xhr.onerror = () => reject(requestError(path, xhr.status, null))
+    xhr.open('POST', path)
+    xhr.responseType = 'json'
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.setRequestHeader('X-CSRF-Token', csrf)
+    xhr.send(file)
+  })
+}
+
 export const agentAPI = {
   getPairing: (signal: AbortSignal) => request<Pairing>('/api/pairing', { signal }),
   rotatePairingKey: (csrf: string) => request<Pairing>('/api/pairing/rotate', post({}, csrf)),
@@ -178,30 +207,12 @@ export const agentAPI = {
     })
   },
   linuxInstallerFiles: (signal: AbortSignal) => request<LinuxInstallerFile[]>('/api/pairing/linux/files', { signal }),
-  uploadLinuxInstallerFile: async (name: LinuxInstallerName, file: File, csrf: string, onProgress: (percent: number) => void) => {
-    if (file.size > 256 * 1024 * 1024) throw new Error('单个二进制文件不能超过 256 MiB。')
-    const path = '/api/pairing/linux/files/' + encodeURIComponent(name)
-    return new Promise<LinuxInstallerFile>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
-      xhr.upload.onprogress = ({ loaded }) => {
-        if (file.size > 0) onProgress(Math.min(100, Math.floor(loaded / file.size * 100)))
-      }
-      xhr.upload.onload = () => onProgress(100)
-      xhr.onload = () => {
-        const body = xhr.response as (Partial<LinuxInstallerFile> & { error?: string }) | null
-        if (xhr.status >= 200 && xhr.status < 300 && body?.name === name && typeof body.size === 'number') {
-          resolve({ name, size: body.size })
-        }
-        else reject(requestError(path, xhr.status, body))
-      }
-      xhr.onerror = () => reject(requestError(path, xhr.status, null))
-      xhr.open('POST', path)
-      xhr.responseType = 'json'
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
-      xhr.setRequestHeader('X-CSRF-Token', csrf)
-      xhr.send(file)
-    })
-  },
+  uploadLinuxInstallerFile: (name: LinuxInstallerName, file: File, csrf: string, progress: (percent: number) => void) =>
+    uploadInstallerFile('linux', name, file, csrf, progress),
+  androidInstallerFiles: (signal: AbortSignal) => request<AndroidInstallerFile[]>('/api/pairing/android/files', { signal }),
+  uploadAndroidInstallerFile: (name: AndroidInstallerName, file: File, csrf: string, progress: (percent: number) => void) =>
+    uploadInstallerFile('android', name, file, csrf, progress),
+  androidInstallerURL: (name: AndroidInstallerName) => '/api/pairing/android/download/' + encodeURIComponent(name),
   createSSH: (input: SSHCreateInput, csrf: string) =>
     request<SSHCreateResult>('/api/agents/ssh', post(input, csrf)),
   sshStatus: (id: string, signal: AbortSignal) =>

@@ -70,7 +70,7 @@ func (w *memLogWriter) Write(p []byte) (int, error) {
 func initMemoryLogger(service bool) *memLogBuffer {
 	buf := &memLogBuffer{}
 	var stderr io.Writer
-	if !service {
+	if !service || currentPlatform() == proto.Android {
 		stderr = os.Stderr
 	}
 	writer := &memLogWriter{buf: buf, stderr: stderr}
@@ -79,7 +79,7 @@ func initMemoryLogger(service bool) *memLogBuffer {
 }
 
 func (a *agent) collectThenUpload(ctx context.Context, op proto.Operation) error {
-	archive, err := a.collectLogs(op.Hours)
+	archive, err := a.collectLogs(ctx, op.Hours)
 	if err != nil {
 		return err
 	}
@@ -88,9 +88,9 @@ func (a *agent) collectThenUpload(ctx context.Context, op proto.Operation) error
 	})
 }
 
-func (a *agent) collectLogs(hours int) ([]byte, error) {
+func (a *agent) collectLogs(ctx context.Context, hours int) ([]byte, error) {
 	since := time.Now().Add(-time.Duration(hours) * time.Hour)
-	lines := a.logs.snapshot(since)
+	lines := append(a.logs.snapshot(since), platformLogs(ctx, since)...)
 	var out bytes.Buffer
 	archive := gzip.NewWriter(&out)
 	for _, line := range lines {

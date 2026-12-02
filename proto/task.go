@@ -52,7 +52,7 @@ func TaskCapabilities(platform Platform) []Capability {
 	caps := []Capability{
 		{ID: DeviceInfo, Version: 1, Lane: BackgroundLane, ParamsSchema: emptyParams},
 	}
-	if platform == Windows {
+	if platform == Windows || platform == Android {
 		caps = append(caps,
 			Capability{ID: DeviceBattery, Version: 1, Lane: BackgroundLane, ParamsSchema: emptyParams},
 			Capability{ID: ScreenCapture, Version: 1, Lane: UILane, ParamsSchema: emptyParams},
@@ -72,12 +72,16 @@ func TaskCapabilitiesHash(platform Platform) string {
 		return "m5-tasks-v2-windows-browser"
 	case Linux:
 		return "m5-tasks-v2-linux"
+	case Android:
+		return "m7-tasks-v1-android"
 	default:
 		return "m4-tasks-v1-" + string(platform)
 	}
 }
 
 const (
+	AndroidUninstallCapsHash         = "m7-tasks-v1-android-uninstall"
+	AndroidUpdateCapsHash            = "m7-tasks-v1-android-uninstall-update"
 	WindowsUninstallCapsHash         = "m5-tasks-v2-windows-browser-uninstall"
 	PreviousWindowsUninstallCapsHash = "m45-tasks-v2-windows-uninstall"
 	LegacyWindowsUninstallCapsHash   = "m4-tasks-v1-windows-uninstall"
@@ -88,18 +92,21 @@ const (
 
 func SupportsCoreUpdate(platform Platform, hash string) bool {
 	return (platform == Windows && hash == WindowsUpdateCapsHash) ||
-		(platform == Linux && hash == LinuxUpdateCapsHash)
+		(platform == Linux && hash == LinuxUpdateCapsHash) || (platform == Android && hash == AndroidUpdateCapsHash)
 }
 
 func SupportsUninstall(hash string) bool {
-	return hash == WindowsUninstallCapsHash || hash == PreviousWindowsUninstallCapsHash ||
+	return hash == AndroidUninstallCapsHash || hash == AndroidUpdateCapsHash || hash == WindowsUninstallCapsHash || hash == PreviousWindowsUninstallCapsHash ||
 		hash == "m45-tasks-v1-windows-uninstall" || hash == LegacyWindowsUninstallCapsHash ||
 		hash == LinuxUninstallCapsHash || hash == WindowsUpdateCapsHash || hash == LinuxUpdateCapsHash
 }
 
 func SupportsBrain(platform Platform, hash string) bool {
 	if platform == Windows {
-		return hash == TaskCapabilitiesHash(platform) || hash == "m45-tasks-v2-windows" || hash == "m45-tasks-v1-windows" || hash == "m4-tasks-v1-windows" || SupportsUninstall(hash)
+		return hash == TaskCapabilitiesHash(platform) || hash == "m45-tasks-v2-windows" || hash == "m45-tasks-v1-windows" || hash == "m4-tasks-v1-windows" || (SupportsUninstall(hash) && hash != AndroidUninstallCapsHash && hash != AndroidUpdateCapsHash)
+	}
+	if platform == Android {
+		return hash == TaskCapabilitiesHash(platform) || hash == AndroidUninstallCapsHash || hash == AndroidUpdateCapsHash
 	}
 	if platform == Linux {
 		return hash == TaskCapabilitiesHash(platform) || hash == LinuxUninstallCapsHash || hash == LinuxUpdateCapsHash

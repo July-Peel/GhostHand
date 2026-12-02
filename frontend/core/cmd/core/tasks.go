@@ -186,7 +186,11 @@ func (a *agent) executeTask(ctx, process context.Context, task localTask, wake <
 		}
 		err = checkpoint(1, "read", name)
 		if err == nil {
-			raw = a.platform.snapshot()
+			if task.Capability == proto.DeviceInfo {
+				raw = platformInfo(ctx, a.platform, proto.GUIArgs{})
+			} else {
+				raw = a.platform.snapshot()
+			}
 		}
 	}
 	if err == nil {

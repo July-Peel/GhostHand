@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"ghosthand/proto"
 	"unicode"
 	"unicode/utf8"
 )
@@ -93,6 +95,12 @@ func mentionInstructions(self, selfName string, mentioned []MCPDevice) string {
 		for _, device := range mentioned {
 			fmt.Fprintf(&prompt, "- 名称 %q | device_id %q | platform %q | os_version %q | conn_state %q | desktop_state %q | mcp_ready %t | ssh_managed %t\n",
 				device.Name, device.ID, device.Platform, device.OSVersion, device.ConnState, device.DesktopState, device.MCPReady, device.SSHManaged)
+		}
+		for _, device := range mentioned {
+			if device.Platform == proto.Android {
+				prompt.WriteString("Android 目标使用 app_launch 启动应用，先 ui_inspect 再按控件操作。screen_off 时用 device_power_screen 唤醒，安全锁屏时请用户解锁。发送外部消息、发布、支付、转账、卸载应用或遇到验证码时必须请求 human_confirm。\n")
+				break
+			}
 		}
 	}
 	if self != FreeChatDeviceID {

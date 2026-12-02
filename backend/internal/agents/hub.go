@@ -120,12 +120,18 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 		desktopOperations: hello.DesktopOperations && hello.Platform == proto.Windows,
 		desktopRequests:   make(chan desktopRequest), desktopDone: make(chan struct{}), desktopPolicyChanged: make(chan struct{}, 1),
 		sshFrames: make(chan proto.Envelope, 32), sshDone: make(chan struct{})}
-	if hello.TerminalOperations && (hello.Platform == proto.Windows || hello.Platform == proto.Linux) {
+	if hello.TerminalOperations && (hello.Platform == proto.Windows || hello.Platform == proto.Linux || hello.Platform == proto.Android) {
 		p.terminalFrames = make(chan proto.Envelope, 32)
 		p.terminalDone = make(chan struct{})
 		p.terminalSessions = make(map[string]*TerminalSession)
 	}
 	welcome := proto.WelcomePayload{HeartbeatSec: interval, ServerTime: now.UnixMilli(), TaskHeartbeat: hello.TaskInventory}
+	if hello.Platform == proto.Android {
+		welcome.HeartbeatMaxSec = 270
+		if s.cloudflare {
+			welcome.HeartbeatMaxSec = 90
+		}
+	}
 	err := s.store.Write(ctx, func(tx *sql.Tx) error {
 		c, hash, err := authenticate(ctx, tx, p.id, hello.Token)
 		if err != nil {
@@ -172,8 +178,9 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE device_operations
-				SET state=CASE WHEN kind='agent.restart' THEN 'succeeded' ELSE 'failed' END,
+				SET state=CASE WHEN kind IN ('agent.restart','device.reboot') THEN 'succeeded' ELSE 'failed' END,
 				    detail=CASE kind WHEN 'agent.restart' THEN '节点已重新启动'
+				        WHEN 'device.reboot' THEN '手机已重新连接'
 				        WHEN 'agent.update' THEN '节点已重新连接，但运行中的 Core 与目标文件不一致'
 				        ELSE '节点已重新连接' END,
 				    finished_at=?,ticket_hash=NULL,ticket_expiry=NULL
@@ -396,6 +403,18 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 					slog.Warn("device message rejected", "device", p.id, "error", err)
 				}
 				return "network_error"
+			}
+			if result.frame.Type == proto.Ping || result.frame.Type == proto.StateUpdate {
+				var state proto.DeviceState
+				if json.Unmarshal(result.frame.Payload, &state) == nil && state.HeartbeatSec != nil {
+					seconds := *state.HeartbeatSec
+					if seconds >= 15 && seconds <= 270 {
+						if s.cloudflare {
+							seconds = min(seconds, 90)
+						}
+						p.interval = time.Duration(seconds) * time.Second
+					}
+				}
 			}
 			unstable.Reset(p.interval * 3 / 2)
 			offline.Reset(p.interval * 5 / 2)

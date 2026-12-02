@@ -22,6 +22,7 @@ func (s *Server) agentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/pairing/rotate", s.require(s.rotatePairingKey))
 	s.windowsInstallerRoutes(mux)
 	s.linuxInstallerRoutes(mux)
+	s.androidInstallerRoutes(mux)
 	s.sshRoutes(mux)
 	mux.HandleFunc("POST /api/agent/pair", s.redeemPairing)
 	mux.HandleFunc("GET "+proto.AgentSocketPath, s.agents.Connect)
@@ -274,6 +275,8 @@ func agentError(w http.ResponseWriter, r *http.Request, err error) {
 		fail(w, http.StatusConflict, "此设备需先安装支持远程升级的 Core 服务。")
 	case errors.Is(err, agents.ErrCoreUpdateOffline):
 		fail(w, http.StatusConflict, "设备在线后才能下发升级命令。")
+	case errors.Is(err, agents.ErrAndroidAPKMissing):
+		fail(w, http.StatusConflict, "请先在接入设备页面上传 GhostHand.apk。")
 	case errors.Is(err, agents.ErrCoreUpdateMissing):
 		fail(w, http.StatusConflict, "请先在「接入设备」中上传对应平台的 Core 安装文件。")
 	case errors.Is(err, agents.ErrCoreUpdateArch):

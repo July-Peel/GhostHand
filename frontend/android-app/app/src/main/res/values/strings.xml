@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_description">启用后，已配对的 GhostHand 控制端可读取当前应用界面并执行点击、手势和文本输入。运行任务时，屏幕顶部和通知栏会显示暂停与终止按钮。</string>
+</resources>

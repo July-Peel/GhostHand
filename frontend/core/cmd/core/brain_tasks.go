@@ -116,6 +116,13 @@ func (a *agent) executeTool(ctx context.Context, call proto.MCPCall, wake <-chan
 		result.Error = err.Error()
 		return result
 	}
+	if currentPlatform() == proto.Android && (!proto.AndroidRootToolNames[call.Tool] || call.Tool == proto.ToolLaunch) {
+		a.platform.androidMaintenance.RLock()
+		defer a.platform.androidMaintenance.RUnlock()
+	}
+	if handled, reply := a.executePlatformTool(ctx, call, args, wake); handled {
+		return reply
+	}
 	if call.Tool == proto.ToolProcesses {
 		data, err := listProcesses(ctx, args)
 		if err != nil {
@@ -208,7 +215,7 @@ func (a *agent) executeTool(ctx context.Context, call proto.MCPCall, wake <-chan
 			CPUs       int             `json:"logical_cpu_count"`
 			Memory     *memoryStatus   `json:"memory,omitempty"`
 			Foreground json.RawMessage `json:"foreground,omitempty"`
-		}{snapshot, readSystemMetrics(ctx, args), runtime.GOOS, runtime.GOARCH, osVersion(), runtime.NumCPU(), deviceMemory(), foreground})
+		}{snapshot, readSystemMetrics(ctx, args), string(currentPlatform()), runtime.GOARCH, osVersion(), runtime.NumCPU(), deviceMemory(), foreground})
 		return result
 	}
 	timeout := 20 * time.Second

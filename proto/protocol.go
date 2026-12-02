@@ -41,6 +41,9 @@ const (
 	AgentRestart       MessageType = "agent.restart"
 	HelperRestart      MessageType = "helper.restart"
 	DeviceReboot       MessageType = "device.reboot"
+	DeviceWake         MessageType = "device.wake"
+	DeviceScreenOff    MessageType = "device.screen_off"
+	AndroidAPKUpdate   MessageType = "android.apk_update"
 	LogCollect         MessageType = "log.collect"
 	AgentUpdateResult  MessageType = "agent.update_result"
 	LogReady           MessageType = "log.ready"
@@ -142,15 +145,16 @@ type HelloPayload struct {
 }
 
 type WelcomePayload struct {
-	ConnGen       uint64         `json:"conn_gen"`
-	HeartbeatSec  int            `json:"heartbeat_sec"`
-	ServerTime    int64          `json:"server_time"`
-	LastAck       uint64         `json:"last_ack"`
-	NeedCaps      bool           `json:"need_caps"`
-	TokenRotate   string         `json:"token_rotate,omitempty"`
-	TaskHeartbeat bool           `json:"task_heartbeat,omitempty"`
-	CoreUpdateID  string         `json:"core_update_id,omitempty"`
-	DesktopPolicy *DesktopPolicy `json:"desktop_policy,omitempty"`
+	ConnGen         uint64         `json:"conn_gen"`
+	HeartbeatMaxSec int            `json:"heartbeat_max_sec,omitempty"`
+	HeartbeatSec    int            `json:"heartbeat_sec"`
+	ServerTime      int64          `json:"server_time"`
+	LastAck         uint64         `json:"last_ack"`
+	NeedCaps        bool           `json:"need_caps"`
+	TokenRotate     string         `json:"token_rotate,omitempty"`
+	TaskHeartbeat   bool           `json:"task_heartbeat,omitempty"`
+	CoreUpdateID    string         `json:"core_update_id,omitempty"`
+	DesktopPolicy   *DesktopPolicy `json:"desktop_policy,omitempty"`
 }
 
 type CapabilityID string

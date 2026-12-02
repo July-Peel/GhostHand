@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ type helperLink struct {
 	mu            sync.Mutex
 	next          int
 	waiting       map[int]chan captureReply
+	android       bool
 	mcp           bool
 	browserBridge bool
 	lockDesktop   bool
@@ -97,7 +99,7 @@ func (p *host) forceHelper() {
 	}
 }
 
-func (p *host) capture(ctx context.Context, task string) ([]byte, error) {
+func (p *host) captureWithHelper(ctx context.Context, task string) ([]byte, error) {
 	result, err := p.callHelper(ctx, task, "screen.capture", proto.TaskRef{TaskID: task})
 	if err != nil {
 		return nil, err
@@ -117,7 +119,7 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 		return captureReply{}, err
 	}
 	snapshot := p.snapshot()
-	if snapshot.DesktopState != "unlocked" {
+	if snapshot.DesktopState != "unlocked" && !strings.HasPrefix(method, "overlay.") {
 		return captureReply{}, taskFailure{proto.ErrDesktopLocked, errors.New("desktop is locked or unavailable")}
 	}
 	ipc := p.helperLink()
@@ -125,7 +127,7 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper unavailable")}
 	}
 	if method == "mcp.call" && !ipc.mcp {
-		return captureReply{}, taskFailure{proto.ErrCapUnsupported, errors.New("Windows Helper 需要升级以执行 AI 工具")}
+		return captureReply{}, taskFailure{proto.ErrCapUnsupported, errors.New("当前执行器不支持 AI 工具")}
 	}
 	if strings.HasPrefix(method, "browser.") && !ipc.browserBridge {
 		return captureReply{}, taskFailure{proto.ErrCapUnsupported, errors.New("Windows Helper 需要升级以管理浏览器扩展")}
@@ -198,5 +200,70 @@ func (l *helperLink) waitStopped() {
 	select {
 	case <-l.stopped:
 	case <-timeout.C:
+	}
+}
+
+func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.Scanner) error {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var frame struct {
+			Version string          `json:"jsonrpc"`
+			ID      int             `json:"id"`
+			Method  string          `json:"method"`
+			Params  json.RawMessage `json:"params"`
+			Result  json.RawMessage `json:"result"`
+		}
+		_ = link.conn.SetReadDeadline(deadline)
+		if !reader.Scan() {
+			if err := reader.Err(); err != nil {
+				return err
+			}
+			return errors.New("helper heartbeat stopped")
+		}
+		if json.Unmarshal(reader.Bytes(), &frame) != nil || frame.Version != "2.0" {
+			return errors.New("invalid Helper message")
+		}
+		switch {
+		case frame.Method == "helper.heartbeat" && frame.ID > 0:
+			deadline = time.Now().Add(30 * time.Second)
+			if link.android && len(frame.Params) > 0 {
+				var state proto.DeviceState
+				if json.Unmarshal(frame.Params, &state) == nil {
+					switch state.DesktopState {
+					case "screen_off", "locked", "unlocked":
+						p.set(state.DesktopState, "")
+					}
+				}
+			}
+			if err := link.send(frame.ID, "", nil, true); err != nil {
+				return err
+			}
+		case frame.Method == "task.control" && frame.ID == 0:
+			var control overlayControl
+			if json.Unmarshal(frame.Params, &control) != nil || !proto.TaskIDPattern.MatchString(control.TaskID) ||
+				(control.Action != "pause" && control.Action != "resume" && control.Action != "cancel") {
+				return errors.New("invalid Helper task control")
+			}
+			select {
+			case p.controls <- control:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		case frame.Method == "" && frame.ID > 0:
+			var reply captureReply
+			if json.Unmarshal(frame.Result, &reply) != nil {
+				return errors.New("invalid Helper capture response")
+			}
+			link.mu.Lock()
+			if pending := link.waiting[frame.ID]; pending != nil {
+				select {
+				case pending <- reply:
+				default:
+				}
+			}
+			link.mu.Unlock()
+		default:
+			return errors.New("unexpected Helper message")
+		}
 	}
 }
