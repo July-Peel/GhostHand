@@ -86,7 +86,7 @@ func (a *agent) applyCoreRelease(ctx context.Context, op proto.Operation) error 
 	}()
 	candidate := filepath.Join(stage, filepath.Base(a.corePath))
 	downloadCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	err = retry(downloadCtx, func() error {
+	err := retry(downloadCtx, func() error {
 		return a.downloadCoreUpdate(downloadCtx, *op.Release, candidate)
 	})
 	cancel()
