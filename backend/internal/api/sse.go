@@ -78,8 +78,11 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request, session auth.Ses
 			return
 		}
 		for _, event := range events {
-			payload, err := json.Marshal(event)
-			if err != nil || send(fmt.Sprintf("id: %d\nevent: device.changed\ndata: %s\n\n", event.ID, payload)) != nil {
+			payload := event.Payload
+			if event.Type == "device.changed" {
+				payload, _ = json.Marshal(event)
+			}
+			if send(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", event.ID, event.Type, payload)) != nil {
 				return
 			}
 			last = event.ID

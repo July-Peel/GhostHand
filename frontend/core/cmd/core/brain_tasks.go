@@ -108,6 +108,9 @@ func (a *agent) executeTool(ctx context.Context, call proto.MCPCall, wake <-chan
 		result.Error = string(proto.ErrCancelled)
 		return result
 	}
+	if proto.IsAudioTool(call.Tool) {
+		return a.executeAudio(ctx, call)
+	}
 	if proto.IsBrowserTool(call.Tool) {
 		return a.executeBrowserTool(ctx, call, wake)
 	}

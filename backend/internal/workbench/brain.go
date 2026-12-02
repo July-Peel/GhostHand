@@ -441,7 +441,7 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 		return "", err
 	}
 	defer session.Clear()
-	session.SetInstructions(brain.ResolveInstructionsForPlatform(platform, config.Instructions))
+	session.SetInstructions(brain.ResolveInstructionsForPlatform(platform, config.Instructions) + "\n" + proto.AudioPrompt)
 	if hasSSHTarget || strings.Contains(task.prompt, "@") {
 		instructions := mentionInstructions(task.device, selfName, mentioned)
 		if hasSSHTarget {
@@ -597,7 +597,8 @@ func nextToolWindow(before toolWindow, tool string, result proto.MCPResult) tool
 		return current
 	case proto.ToolStatus, proto.ToolProcesses, proto.ToolProcessManage, proto.ToolWindows, proto.ToolWait,
 		proto.ToolShellExec, proto.ToolScriptRun, proto.ToolFSList, proto.ToolFSRead, proto.ToolFSWrite,
-		proto.ToolClipboard, proto.ToolPowerScreen:
+		proto.ToolClipboard, proto.ToolPowerScreen, proto.ToolMusicSearch, proto.ToolMusicDownload, proto.ToolMusicPlay,
+		proto.ToolMusicControl, proto.ToolTTSSpeak, proto.ToolTTSControl, proto.ToolTTSVoices:
 		return before
 	default:
 		return toolWindow{}
@@ -702,6 +703,20 @@ func toolLabel(tool string) string {
 		return "读写剪贴板"
 	case proto.ToolPowerScreen:
 		return "控制电源或屏幕"
+	case proto.ToolMusicSearch:
+		return "搜索音乐"
+	case proto.ToolMusicDownload:
+		return "下载音乐"
+	case proto.ToolMusicPlay:
+		return "播放音乐"
+	case proto.ToolMusicControl:
+		return "控制音乐播放"
+	case proto.ToolTTSSpeak:
+		return "语音朗读/背诵"
+	case proto.ToolTTSControl:
+		return "控制语音朗读"
+	case proto.ToolTTSVoices:
+		return "查询朗读音色"
 	case proto.ToolBrowserManage:
 		return "管理浏览器扩展"
 	case proto.ToolBrowserTabs:

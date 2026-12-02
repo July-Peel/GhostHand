@@ -21,6 +21,8 @@ type standardHeartbeatTimer struct{ *time.Ticker }
 func (t standardHeartbeatTimer) Chan() <-chan time.Time { return t.C }
 
 type host struct {
+	audioEvents chan helperAudioEvent
+	audioDisconnected func(*helperLink)
 	captureMu          sync.Mutex
 	androidMaintenance sync.RWMutex
 	mu                 sync.Mutex

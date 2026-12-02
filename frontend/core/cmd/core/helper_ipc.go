@@ -32,10 +32,24 @@ type helperLink struct {
 	next          int
 	waiting       map[int]chan captureReply
 	android       bool
+	audio         bool
+	audioQueue    bool
 	mcp           bool
 	browserBridge bool
 	lockDesktop   bool
 	session       uint32
+}
+
+type helperAudioEvent struct {
+	link *helperLink
+	state proto.AudioState
+}
+
+func (p *host) audioLinkClosed(link *helperLink){
+	p.mu.Lock()
+	onDisconnect:=p.audioDisconnected
+	p.mu.Unlock()
+	if onDisconnect!=nil{onDisconnect(link)}
 }
 
 type captureReply struct {
@@ -118,13 +132,25 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 	if err := ctx.Err(); err != nil {
 		return captureReply{}, err
 	}
+	audio := strings.HasPrefix(method, "audio.")
 	snapshot := p.snapshot()
-	if snapshot.DesktopState != "unlocked" && !strings.HasPrefix(method, "overlay.") {
+	if snapshot.DesktopState != "unlocked" && !strings.HasPrefix(method, "overlay.") && !audio {
 		return captureReply{}, taskFailure{proto.ErrDesktopLocked, errors.New("desktop is locked or unavailable")}
 	}
 	ipc := p.helperLink()
 	if ipc == nil || (session != 0 && ipc.session != session) {
 		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper unavailable")}
+	}
+	return p.callHelperLink(ctx,ipc,task,method,params)
+}
+
+func (p *host) callHelperLink(ctx context.Context,ipc *helperLink,task,method string,params any)(captureReply,error){
+	if err:=ctx.Err();err!=nil{return captureReply{},err}
+	if ipc==nil{return captureReply{},taskFailure{proto.ErrHelperUnavailable,errors.New("Helper unavailable")}}
+	select{case <-ipc.done:return captureReply{},taskFailure{proto.ErrHelperUnavailable,errors.New("Helper disconnected")};default:}
+	audio:=strings.HasPrefix(method,"audio.")
+	if audio && !ipc.audio {
+		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper 需要升级以支持音频播放")}
 	}
 	if method == "mcp.call" && !ipc.mcp {
 		return captureReply{}, taskFailure{proto.ErrCapUnsupported, errors.New("当前执行器不支持 AI 工具")}
@@ -152,6 +178,9 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 	}
 	select {
 	case <-ctx.Done():
+		if audio {
+			return captureReply{}, ctx.Err()
+		}
 		_ = ipc.send(0, "screen.cancel", ref, nil)
 		timeout := time.NewTimer(10 * time.Second)
 		defer timeout.Stop()
@@ -165,7 +194,7 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 		ipc.waitStopped()
 		return captureReply{}, ctx.Err()
 	case <-ipc.done:
-		ipc.waitStopped()
+		if !audio {ipc.waitStopped()}
 		if err := ctx.Err(); err != nil {
 			return captureReply{}, err
 		}
@@ -237,6 +266,20 @@ func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.S
 			}
 			if err := link.send(frame.ID, "", nil, true); err != nil {
 				return err
+			}
+		case frame.Method == "audio.state_changed" && frame.ID == 0:
+			var event proto.AudioState
+			if json.Unmarshal(frame.Params, &event) == nil {
+				p.mu.Lock()
+				events:=p.audioEvents
+				p.mu.Unlock()
+				if events!=nil {
+					select {
+					case events<-helperAudioEvent{link,event}:
+					case <-ctx.Done():return ctx.Err()
+					default:return errors.New("audio state event queue full")
+					}
+				}
 			}
 		case frame.Method == "task.control" && frame.ID == 0:
 			var control overlayControl

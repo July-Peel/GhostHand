@@ -82,7 +82,7 @@ type MCPResult struct {
 	Error        string          `json:"error,omitempty"`
 }
 
-var DeviceTools = append([]MCPTool{
+var DeviceTools = append(append([]MCPTool{
 	{ToolStatus, "读取设备电量、桌面、Core/Helper 权限级别、CPU、内存、磁盘、网络和显示器状态。", toolSchema(`"include_disks":{"type":"boolean"},"include_network":{"type":"boolean"}`, ""), "read_only"},
 	{ToolInspect, "首选观察工具：通过 Microsoft UI Automation 提取前台窗口、指定 window_id、桌面(desktop)或任务栏(taskbar)的结构化控件树与文本，并赋予 element_id。", toolSchema(`"max_depth":{"type":"integer","minimum":1,"maximum":12},"interactive_only":{"type":"boolean"},"window_id":{"type":"string","maxLength":24},"filter_text":{"type":"string","maxLength":120}`, ""), "read_only"},
 	{ToolObserve, "视觉兜底截图工具：仅在 ui_inspect 无法识别自绘界面或用户明确要求截图时调用，截取屏幕或窗口画面；annotate 可绘制 SoM 编号框。", toolSchema(`"annotate":{"type":"boolean"},"window_only":{"type":"boolean"},"window_id":{"type":"string","maxLength":24},"monitor":{"type":"integer","minimum":0,"maximum":31}`, ""), "read_only"},
@@ -104,9 +104,10 @@ var DeviceTools = append([]MCPTool{
 	{ToolFSWrite, "在节点任意磁盘路径下写入、追加文本或脚本文件（自动创建父目录），锁屏可用。", toolSchema(`"path":{"type":"string","maxLength":512},"content":{"type":"string","maxLength":100000},"mode":{"type":"string","enum":["overwrite","append"]}`, `"path","content"`), "system"},
 	{ToolClipboard, "读取、设置或清空 Windows 系统剪贴板文本内容。", toolSchema(`"action":{"type":"string","enum":["get","set","clear"]},"text":{"type":"string","maxLength":100000}`, `"action"`), "interactive"},
 	{ToolPowerScreen, "控制节点屏幕唤醒、防睡眠保持、息屏或锁屏。", toolSchema(`"action":{"type":"string","enum":["wake","keep_awake","screen_off","lock_workstation"]},"duration_sec":{"type":"integer","minimum":1,"maximum":86400}`, `"action"`), "system"},
-}, browserTools...)
+}, browserTools...), AudioTools...)
 
 var DeviceResources = []MCPResource{
+	AudioResource,
 	{URI: "ghosthand://device/status", Name: "设备状态", MIMEType: "application/json"},
 	{URI: "ghosthand://device/desktop", Name: "屏幕画面", MIMEType: "image/jpeg"},
 	{URI: "ghosthand://device/windows", Name: "当前窗口", MIMEType: "application/json"},
@@ -141,6 +142,8 @@ var LinuxResources = []MCPResource{
 }
 
 var AndroidRootToolNames = map[string]bool{
+	ToolMusicSearch: true, ToolMusicDownload: true, ToolMusicPlay: true, ToolMusicControl: true,
+	ToolTTSSpeak: true, ToolTTSControl: true, ToolTTSVoices: true,
 	ToolStatus: true, ToolShellExec: true, ToolScriptRun: true, ToolFSList: true,
 	ToolFSRead: true, ToolFSWrite: true, ToolProcesses: true, ToolProcessManage: true,
 	ToolPowerScreen: true, ToolLaunch: true,
@@ -171,11 +174,13 @@ var AndroidRootTools = androidTools(AndroidRootToolNames)
 var AndroidTools = androidTools(AndroidToolNames)
 
 var AndroidRootResources = []MCPResource{
+	AudioResource,
 	{URI: "ghosthand://device/status", Name: "设备状态", MIMEType: "application/json"},
 	{URI: "ghosthand://device/processes", Name: "当前进程", MIMEType: "application/json"},
 }
 
 var AndroidResources = []MCPResource{
+	AudioResource,
 	{URI: "ghosthand://device/status", Name: "设备状态", MIMEType: "application/json"},
 	{URI: "ghosthand://device/desktop", Name: "屏幕画面", MIMEType: "image/jpeg"},
 	{URI: "ghosthand://device/processes", Name: "当前进程", MIMEType: "application/json"},
@@ -287,6 +292,10 @@ var keysFor = map[string]string{
 
 func ValidateTool(name string, data json.RawMessage) (GUIArgs, error) {
 	var args GUIArgs
+	if IsAudioTool(name) {
+		_, err := ValidateAudio(name, data)
+		return args, err
+	}
 	if IsBrowserTool(name) {
 		_, err := ValidateBrowserTool(name, data)
 		return args, err

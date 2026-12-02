@@ -45,8 +45,6 @@ class GhostHandAccessibilityService : AccessibilityService() {
         tools.inspector.clear()
         overlay.finishCapture()
         overlay.remove()
-        if (!KeepAliveForegroundService.accessibilityEnabled(this)) {
-            stopService(Intent(this, KeepAliveForegroundService::class.java))
-        }
+
     }
 }

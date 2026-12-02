@@ -1,0 +1,486 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"ghosthand/proto"
+	"ghosthand/proto/musicsource"
+)
+
+type cachedTrack struct {
+	track         musicsource.Track
+	used, expires time.Time
+}
+type musicSession struct {
+	link *helperLink
+	id     string
+	stream *audioStream
+	track  musicsource.Track
+	args   proto.AudioArgs
+	source string
+	tried  []string
+}
+
+func (a *agent) executeAudio(ctx context.Context, call proto.MCPCall) proto.MCPResult {
+	result := proto.MCPResult{TaskID: call.TaskID, CallID: call.CallID}
+	if a.audio == nil {
+		result.Error = string(proto.ErrCapUnsupported)
+		return result
+	}
+	args, err := proto.ValidateAudio(call.Tool, call.Arguments)
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	var value any
+	switch call.Tool {
+	case proto.ToolMusicSearch:
+		value, err = a.audio.searchMusic(ctx, args)
+	case proto.ToolMusicDownload:
+		value, err = a.downloadMusic(ctx, args)
+	case proto.ToolMusicPlay:
+		value, err = a.playMusic(ctx, args, nil)
+	case proto.ToolMusicControl:
+		value, err = a.controlAudio(ctx, "music", args)
+	case proto.ToolTTSSpeak:
+		value, err = a.speak(ctx, args)
+	case proto.ToolTTSControl:
+		value, err = a.controlSpeech(ctx, args)
+	case proto.ToolTTSVoices:
+		value = a.audio.voices(args.Locale)
+	}
+	if err != nil {
+		result.Error = err.Error()
+	} else {
+		result.Data, err = json.Marshal(value)
+		if err != nil || len(result.Data) > proto.MaxToolDataSize {
+			result.Data = nil
+			result.Error = string(proto.ErrInternal)
+		}
+	}
+	return result
+}
+func (r *audioRuntime) remember(tracks []musicsource.Track) {
+	now := time.Now()
+	r.tracksMu.Lock()
+	defer r.tracksMu.Unlock()
+	for key, item := range r.tracks {
+		if now.After(item.expires) {
+			delete(r.tracks, key)
+		}
+	}
+	for _, track := range tracks {
+		r.tracks[track.ID] = cachedTrack{track, now, now.Add(30 * time.Minute)}
+	}
+	for len(r.tracks) > 200 {
+		var oldest time.Time
+		id := ""
+		for key, item := range r.tracks {
+			if id == "" || item.used.Before(oldest) {
+				oldest, id = item.used, key
+			}
+		}
+		delete(r.tracks, id)
+	}
+}
+func (r *audioRuntime) searchMusic(ctx context.Context, args proto.AudioArgs) (any, error) {
+	registry, release := r.manager.Acquire()
+	defer release()
+	result := registry.Search(ctx, strings.TrimSpace(args.Keyword), args.Platform, args.Page, args.Limit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	r.remember(result.Tracks)
+	if len(result.Tracks) == 0 {
+		return nil, errors.New(string(proto.ErrMusicNotFound))
+	}
+	return map[string]any{"keyword": args.Keyword, "active_sources": registry.Names(), "tracks": result.Tracks, "total": result.Total}, nil
+}
+
+func (r *audioRuntime) track(ctx context.Context, registry *musicsource.Registry, args proto.AudioArgs) (musicsource.Track, error) {
+	if args.TrackID != "" {
+		r.tracksMu.Lock()
+		cached, ok := r.tracks[args.TrackID]
+		now := time.Now()
+		if ok && now.Before(cached.expires) {
+			cached.used = now
+			r.tracks[args.TrackID] = cached
+			r.tracksMu.Unlock()
+			return cached.track, nil
+		}
+		r.tracksMu.Unlock()
+		if args.Keyword == "" {
+			return musicsource.Track{}, errors.New(string(proto.ErrMusicNotFound))
+		}
+	}
+	if args.SongID != "" {
+		fields := map[string]any{"id": args.SongID, "hash": args.SongID, "rid": args.SongID, "copyrightId": args.SongID, "name": args.Title, "singer": args.Artist}
+		if track, ok := musicsource.NewTrack(args.Platform, fields); ok {
+			return track, nil
+		}
+	}
+	result := registry.Search(ctx, args.Keyword, "all", 1, 15)
+	if len(result.Tracks) == 0 {
+		return musicsource.Track{}, errors.New(string(proto.ErrMusicNotFound))
+	}
+	r.remember(result.Tracks)
+	return result.Tracks[0], nil
+}
+func cleanFilename(raw string) string {
+	name := strings.Map(func(r rune) rune {
+		if r < 32 || strings.ContainsRune(`\/:*?"<>|`, r) {
+			return '_'
+		}
+		return r
+	}, raw)
+	name = strings.Trim(name, ". ")
+	stem, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	if slices.Contains([]string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}, stem) {
+		name = "_" + name
+	}
+	chars := []rune(name)
+	return string(chars[:min(len(chars), 120)])
+}
+func (a *agent) audioFolder(ctx context.Context, dir string) (string, error) {
+	if dir != "" {
+		if !filepath.IsAbs(dir) {
+			return "", errors.New("save_dir must be absolute")
+		}
+		return filepath.Clean(dir), nil
+	}
+	if currentPlatform() == proto.Android {
+		return "/sdcard/Music/GhostHand", nil
+	}
+	reply, err := a.platform.callHelper(ctx, "", "audio.folder", nil)
+	if err == nil {
+		var path string
+		if json.Unmarshal(reply.Data, &path) == nil && filepath.IsAbs(path) {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("%s: user Music directory is unavailable", proto.ErrPlayerUnavailable)
+}
+
+func atomicAudioFile(path string, overwrite bool, write func(io.Writer) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".ghosthand-audio-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := write(f); err != nil {
+		f.Close()
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if overwrite {
+		return replaceAudioFile(f.Name(), path)
+	}
+	return installAudioFile(f.Name(), path)
+}
+func trackFile(dir, name string, track musicsource.Track, format string) string {
+	if name == "" {
+		name = strings.Trim(strings.Join([]string{track.Artist, track.Title}, " - "), " -")
+	}
+	name = cleanFilename(name)
+	if name == "" {
+		name = "GhostHand"
+	}
+	suffix := "." + format
+	if !strings.HasSuffix(strings.ToLower(name), suffix) {
+		name += suffix
+	}
+	return filepath.Join(dir, name)
+}
+func (a *agent) notifyMedia(ctx context.Context, path string) {
+	if currentPlatform() == proto.Android {
+		scan, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_, _ = a.platform.callHelper(scan, "", "audio.scan", map[string]string{"path": path})
+	}
+}
+func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, error) {
+	r := a.audio
+	registry, release := r.manager.Acquire()
+	defer release()
+	track, err := r.track(ctx, registry, args)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := registry.Resolve(ctx, track, args.Quality)
+	if err != nil {
+		return nil, err
+	}
+	defer resolved.Audio.Body.Close()
+	dir, err := a.audioFolder(ctx, args.SaveDir)
+	if err != nil {
+		return nil, err
+	}
+	if resolved.Audio.Size > maxAudioBytes {
+		return nil, errors.New(string(proto.ErrMusicDownloadFailed))
+	}
+	path := trackFile(dir, args.Filename, resolved.Track, resolved.Audio.Format)
+	err = atomicAudioFile(path, args.Overwrite, func(w io.Writer) error {
+		_, err := io.CopyN(w, resolved.Audio.Body, resolved.Audio.Size)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", proto.ErrMusicDownloadFailed, err)
+	}
+	a.notifyMedia(ctx, path)
+	lyricPath := ""
+	if args.IncludeLyric {
+		lyricCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		text := resolved.Lyrics(lyricCtx)
+		cancel()
+		if text != "" {
+			candidate := strings.TrimSuffix(path, filepath.Ext(path)) + ".lrc"
+			err = atomicAudioFile(candidate, args.Overwrite, func(w io.Writer) error { _, err := io.WriteString(w, text); return err })
+			if err == nil {
+				lyricPath = candidate
+			}
+		}
+	}
+	return map[string]any{"status": "ok", "track_id": track.ID, "title": track.Title, "artist": track.Artist, "platform": resolved.Track.Platform, "resolved_by_source": resolved.Source,
+		"requested_quality": args.Quality, "actual_quality": resolved.Quality, "format": resolved.Audio.Format, "file_path": path, "lyric_path": lyricPath, "size_bytes": resolved.Audio.Size, "duration_ms": resolved.Track.DurationMS}, nil
+}
+
+var lyricTag = regexp.MustCompile(`\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]`)
+
+func lyricCues(text string) []proto.AudioSubtitle {
+	var cues []proto.AudioSubtitle
+	for _, line := range strings.Split(text, "\n") {
+		tags := lyricTag.FindAllStringSubmatchIndex(line, 12)
+		if len(tags) == 0 {
+			continue
+		}
+		label := strings.TrimSpace(line[tags[len(tags)-1][1]:])
+		if label == "" {
+			continue
+		}
+		for _, tag := range tags {
+			m, _ := strconv.ParseInt(line[tag[2]:tag[3]], 10, 64)
+			sec, _ := strconv.ParseFloat(line[tag[4]:tag[5]], 64)
+			cues = append(cues, proto.AudioSubtitle{StartMS: m*60000 + int64(sec*1000), Text: label})
+			if len(cues) >= 1500 {
+				break
+			}
+		}
+		if len(cues) >= 1500 {
+			break
+		}
+	}
+	slices.SortStableFunc(cues, func(a, b proto.AudioSubtitle) int {
+		if a.StartMS < b.StartMS {
+			return -1
+		}
+		if a.StartMS > b.StartMS {
+			return 1
+		}
+		return 0
+	})
+	for i := range cues {
+		cues[i].EndMS = cues[i].StartMS + 10000
+		if i+1 < len(cues) {
+			cues[i].EndMS = cues[i+1].StartMS
+		}
+	}
+	return cues
+}
+func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry *musicSession) (any, error) {
+	r := a.audio
+	link:=a.platform.helperLink()
+	if link==nil||!link.audio {
+		return nil, errors.New(string(proto.ErrPlayerUnavailable))
+	}
+	id, err := proto.NewID()
+	if err != nil {
+		return nil, err
+	}
+	session := &musicSession{link:link,id: id, args: args}
+	var streamURL, mimeType, quality, savedPath, lyric, picture string
+	track := musicsource.Track{}
+	if args.Path != "" {
+		if !filepath.IsAbs(args.Path) {
+			return nil, errors.New("path must be absolute")
+		}
+		file, err := os.Open(args.Path)
+		if err != nil {
+			return nil, err
+		}
+		var magic [64]byte
+		n, _ := file.Read(magic[:])
+		info, statErr := file.Stat()
+		file.Close()
+		if statErr != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("audio path is not a regular file")
+		}
+		_, mimeType = musicsource.AudioFormat(magic[:n])
+		if mimeType == "" {
+			return nil, errors.New(string(proto.ErrPlaybackDecodeFailed))
+		}
+		track.Title = strings.TrimSuffix(filepath.Base(args.Path), filepath.Ext(args.Path))
+		session.stream, streamURL, err = r.proxy.file(args.Path, mimeType, info.Size())
+		if err != nil {
+			return nil, err
+		}
+		if args.ShowLyric == nil || *args.ShowLyric {
+			if f, err := os.Open(strings.TrimSuffix(args.Path, filepath.Ext(args.Path)) + ".lrc"); err == nil {
+				raw, _ := io.ReadAll(io.LimitReader(f, 128<<10))
+				f.Close()
+				lyric = string(raw)
+			}
+		}
+	} else {
+		registry, release := r.manager.Acquire()
+		defer release()
+		if retry != nil {
+			track = retry.track
+			session.tried = append(slices.Clone(retry.tried), retry.source)
+		} else {
+			track, err = r.track(ctx, registry, args)
+			if err != nil {
+				return nil, err
+			}
+		}
+		resolveCtx, cancel := context.WithTimeout(r.ctx, 3*time.Minute)
+		detach := context.AfterFunc(ctx, cancel)
+		resolved, err := registry.Resolve(resolveCtx, track, args.Quality, session.tried...)
+		detach()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		var archive func(string)
+		if args.SaveLocal {
+			dir, err := a.audioFolder(ctx, "")
+			if err != nil {
+				cancel()
+				resolved.Audio.Body.Close()
+				return nil, err
+			}
+			savedPath = trackFile(dir, "", resolved.Track, resolved.Audio.Format)
+			archive = func(cached string) {
+				err := atomicAudioFile(savedPath, false, func(w io.Writer) error {
+					f, err := os.Open(cached)
+					if err != nil {
+						return err
+					}
+					defer f.Close()
+					_, err = io.Copy(w, f)
+					return err
+				})
+				if err == nil {
+					a.notifyMedia(r.ctx, savedPath)
+				} else {
+					slog.Warn("archive played music failed", "path", savedPath, "error", err)
+				}
+			}
+		}
+		session.source, quality, mimeType = resolved.Source, resolved.Quality, resolved.Audio.MIME
+		session.stream, streamURL, err = r.proxy.stage(resolveCtx, cancel, resolved.Audio.Body, resolved.Audio.Size, mimeType, archive)
+		if err != nil {
+			return nil, err
+		}
+		if args.ShowLyric == nil || *args.ShowLyric {
+			limit, end := context.WithTimeout(ctx, 1200*time.Millisecond)
+			lyric = resolved.Lyrics(limit)
+			end()
+		}
+		coverCtx, done := context.WithTimeout(ctx, 600*time.Millisecond)
+		picture = resolved.Picture(coverCtx)
+		done()
+		track = resolved.Track
+	}
+	session.track = track
+	volume := 80
+	if args.Volume != nil {
+		volume = *args.Volume
+	}
+	cues := lyricCues(lyric)
+	var subtitleParts []string
+	if track.Artist != "" {
+		subtitleParts = append(subtitleParts, track.Artist)
+	}
+	if quality != "" {
+		subtitleParts = append(subtitleParts, strings.ToUpper(quality))
+	}
+	play := proto.AudioPlay{Channel: "music", SessionID: id, StreamURL: streamURL, MIMEType: mimeType, Title: track.Title, Artist: track.Artist, Subtitle: strings.Join(subtitleParts, " · "), BadgeLabel: "♪ 正在播放", VolumePct: volume, DurationMS: track.DurationMS, MarqueeMode: args.Marquee, Subtitles: cues}
+	r.playerMu.Lock()
+	if retry != nil && retry.stream != nil && r.music != retry {
+		r.playerMu.Unlock()
+		r.proxy.release(session.stream, false)
+		return nil, context.Canceled
+	}
+	if _, err := a.audioRPCOn(ctx, link, "audio.play", play); err != nil {
+		r.playerMu.Unlock()
+		r.proxy.release(session.stream, false)
+		session.stream = nil
+		if (retry == nil || retry.stream == nil) && session.source != "" && strings.Contains(err.Error(), string(proto.ErrPlaybackDecodeFailed)) {
+			return a.playMusic(ctx, args, session)
+		}
+		return nil, err
+	}
+	if r.music != nil {
+		r.proxy.release(r.music.stream, true)
+	}
+	r.music = session
+	r.playerMu.Unlock()
+	engine := "winrt_mediaplayer"
+	if currentPlatform() == proto.Android {
+		engine = "media3_exoplayer"
+	}
+	return map[string]any{"status": "playing", "engine": engine, "marquee_mode": args.Marquee, "track_id": track.ID, "title": track.Title, "artist": track.Artist, "album": track.Album, "platform": track.Platform,
+		"resolved_by_source": session.source, "actual_quality": quality, "duration_ms": track.DurationMS, "volume_pct": volume, "has_lyric": len(cues) > 0, "pic": picture, "saved_path": savedPath}, nil
+}
+func (a *agent) audioRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return a.audioRPCOn(ctx,a.platform.helperLink(),method,params)
+}
+func (a *agent) audioRPCOn(ctx context.Context,link *helperLink,method string,params any)(json.RawMessage,error){
+	reply, err := a.platform.callHelperLink(ctx,link,"",method,params)
+	if err != nil {
+		if strings.Contains(err.Error(), string(proto.ErrPlaybackDecodeFailed)) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: %w", proto.ErrPlayerUnavailable, err)
+	}
+	return reply.Data, nil
+}
+func (a *agent) controlAudio(ctx context.Context, channel string, args proto.AudioArgs) (any, error) {
+	r := a.audio
+	if channel == "music" && args.Action != "status" {
+		r.playerMu.Lock()
+		defer r.playerMu.Unlock()
+	}
+	if link := a.platform.helperLink(); args.Action == "status" && (link == nil || !link.audio) {
+		return map[string]string{"state": "idle"}, nil
+	}
+	method := "audio.control"
+	if args.Action == "marquee" {
+		method = "audio.overlay"
+	}
+	data, err := a.audioRPC(ctx, method, map[string]any{"channel": channel, "action": args.Action, "position_ms": args.Position, "volume_pct": args.Volume, "marquee_mode": args.Marquee})
+	if err == nil && args.Action == "stop" && channel == "music" {
+		if r.music != nil {
+			r.proxy.release(r.music.stream, true)
+			r.music = nil
+		}
+	}
+	return data, err
+}

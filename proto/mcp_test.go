@@ -7,11 +7,11 @@ import (
 )
 
 func TestDeviceToolsCountAndValidation(t *testing.T) {
-	if len(DeviceTools) != 26 {
-		t.Fatalf("DeviceTools count = %d, want 26", len(DeviceTools))
+	if len(DeviceTools) != 33 {
+		t.Fatalf("DeviceTools count = %d, want 33", len(DeviceTools))
 	}
-	if len(DeviceResources) != 5 {
-		t.Fatalf("DeviceResources count = %d, want 5", len(DeviceResources))
+	if len(DeviceResources) != 6 {
+		t.Fatalf("DeviceResources count = %d, want 6", len(DeviceResources))
 	}
 
 	cases := []struct {
@@ -39,6 +39,24 @@ func TestDeviceToolsCountAndValidation(t *testing.T) {
 		{name: "ui.input_text long paste", tool: ToolInput, args: `{"text":"` + strings.Repeat("a", 5000) + `","mode":"paste","submit":true}`},
 		{name: "ui.press_key repeat", tool: ToolKey, args: `{"keys":["Win","R"],"repeat":1}`},
 		{name: "window.control by title", tool: ToolWindowControl, args: `{"title_contains":"任务管理器","action":"focus"}`},
+		{name: "music.search valid", tool: ToolMusicSearch, args: `{"keyword":"周杰伦 晴天","platform":"wy","page":1,"limit":10}`},
+		{name: "music.search blank keyword", tool: ToolMusicSearch, args: `{"keyword":"   "}`, wantErr: true},
+		{name: "music.download by track_id", tool: ToolMusicDownload, args: `{"track_id":"trk_wy_186016","quality":"flac","include_lyric":true}`},
+		{name: "music.download missing selector", tool: ToolMusicDownload, args: `{"quality":"320k"}`, wantErr: true},
+		{name: "music.download traversal filename", tool: ToolMusicDownload, args: `{"keyword":"晴天","filename":"../evil.mp3"}`, wantErr: true},
+		{name: "music.download reserved filename", tool: ToolMusicDownload, args: `{"keyword":"晴天","filename":"CON.mp3"}`, wantErr: true},
+		{name: "music.download control char filename", tool: ToolMusicDownload, args: `{"keyword":"晴天","filename":"song\u0000.mp3"}`, wantErr: true},
+		{name: "music.play by keyword", tool: ToolMusicPlay, args: `{"keyword":"周杰伦 晴天","quality":"hires","volume_pct":80,"marquee_mode":"flash_then_banner"}`},
+		{name: "music.play blank path", tool: ToolMusicPlay, args: `{"path":"   "}`, wantErr: true},
+		{name: "music.control seek valid", tool: ToolMusicControl, args: `{"action":"seek","position_ms":12000}`},
+		{name: "music.control seek missing position", tool: ToolMusicControl, args: `{"action":"seek"}`, wantErr: true},
+		{name: "tts.speak valid text", tool: ToolTTSSpeak, args: `{"text":"君不见，黄河之水天上来","voice":"云健","style_preset":"poetry","music_policy":"duck"}`},
+		{name: "tts.speak 50k chinese chars", tool: ToolTTSSpeak, args: `{"text":"` + strings.Repeat("诗", 50000) + `"}`},
+		{name: "tts.speak conflict text and file_path", tool: ToolTTSSpeak, args: `{"text":"hello","file_path":"/tmp/a.md"}`, wantErr: true},
+		{name: "tts.speak empty", tool: ToolTTSSpeak, args: `{}`, wantErr: true},
+		{name: "tts.control volume valid", tool: ToolTTSControl, args: `{"action":"volume","volume_pct":75}`},
+		{name: "tts.control volume missing pct", tool: ToolTTSControl, args: `{"action":"volume"}`, wantErr: true},
+		{name: "tts.voices default", tool: ToolTTSVoices, args: `{}`},
 	}
 
 	for _, tc := range cases {

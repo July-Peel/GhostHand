@@ -13,6 +13,9 @@ import android.content.IntentFilter
 import android.os.IBinder
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.app.ServiceCompat
+import android.content.pm.ServiceInfo
+import com.ghosthand.agent.tools.MediaBadge
 import com.ghosthand.agent.MainActivity
 import com.ghosthand.agent.ipc.HelperSession
 import com.ghosthand.agent.ipc.string
@@ -20,6 +23,9 @@ import kotlinx.serialization.json.JsonObject
 
 class KeepAliveForegroundService : Service() {
     private var session: HelperSession? = null
+    private var taskBadge: JsonObject? = null
+    private var mediaBadge: MediaBadge? = null
+    private var mediaForeground = false
     private val screenChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             session?.reportScreenChange()
@@ -30,10 +36,14 @@ class KeepAliveForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "GhostHand 执行器", NotificationManager.IMPORTANCE_LOW))
-        startForeground(NOTIFICATION, notification(null))
-        session = HelperSession(this) { task ->
-            manager.notify(NOTIFICATION, notification(task))
-        }
+        updateForeground()
+        session = HelperSession(this, { task ->
+            taskBadge = task
+            updateForeground()
+        }, { media ->
+            mediaBadge = media
+            updateForeground()
+        })
         ContextCompat.registerReceiver(this, screenChanges, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -46,13 +56,37 @@ class KeepAliveForegroundService : Service() {
             "pause" -> session?.control("pause")
             "resume" -> session?.control("resume")
             "cancel" -> session?.control("cancel")
-        }
-        if (!accessibilityEnabled(this)) {
-            stopSelf(startId)
-            return START_NOT_STICKY
+            "audio.toggle" -> session?.audioControl("toggle")
+            "audio.stop" -> session?.audioControl("stop")
         }
         return START_STICKY
     }
+
+    private fun updateForeground() {
+        val media = mediaBadge
+        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+            (if (media != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        val display = if (media == null) notification(taskBadge) else mediaNotification(media)
+        if (session == null || mediaForeground != (media != null)) {
+            ServiceCompat.startForeground(this, NOTIFICATION, display, type)
+            mediaForeground = media != null
+        } else manager.notify(NOTIFICATION, display)
+        val task = taskBadge
+        if (media != null && task != null) manager.notify(TASK_NOTIFICATION, notification(task))
+        else manager.cancel(TASK_NOTIFICATION)
+    }
+
+    private fun mediaNotification(media: MediaBadge): Notification = Notification.Builder(this, CHANNEL)
+        .setContentTitle(media.title)
+        .setContentText(media.subtitle)
+        .setSmallIcon(android.R.drawable.ic_media_play)
+        .setVisibility(Notification.VISIBILITY_PUBLIC)
+        .setOngoing(!media.paused)
+        .setOnlyAlertOnce(true)
+        .setStyle(Notification.MediaStyle().setMediaSession(media.token).setShowActionsInCompactView(0, 1))
+        .addAction(action("audio.toggle", if (media.paused) "继续" else "暂停", 11))
+        .addAction(action("audio.stop", "停止", 12))
+        .build()
 
     private fun notification(task: JsonObject?): Notification {
         val content = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
@@ -85,6 +119,7 @@ class KeepAliveForegroundService : Service() {
         unregisterReceiver(screenChanges)
         session?.close()
         session = null
+        manager.cancel(TASK_NOTIFICATION)
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
@@ -94,6 +129,7 @@ class KeepAliveForegroundService : Service() {
     companion object {
         private const val CHANNEL = "ghosthand-executor"
         private const val NOTIFICATION = 100
+        private const val TASK_NOTIFICATION = 101
 
         internal fun accessibilityEnabled(context: Context): Boolean {
             if (Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) return false
@@ -103,7 +139,6 @@ class KeepAliveForegroundService : Service() {
         }
 
         fun start(context: Context) {
-            if (!accessibilityEnabled(context)) return
             runCatching {
                 ContextCompat.startForegroundService(context, Intent(context, KeepAliveForegroundService::class.java))
             }

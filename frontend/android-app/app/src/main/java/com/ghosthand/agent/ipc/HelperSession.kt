@@ -4,14 +4,18 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.os.PowerManager
 import com.ghosthand.agent.ghostHand
+import com.ghosthand.agent.tools.MusicPlayerTool
+import com.ghosthand.agent.tools.MediaBadge
 import java.io.Closeable
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collect
 import kotlinx.serialization.json.*
 
 internal class HelperSession(
     private val context: Context,
     private val updateNotification: (JsonObject?) -> Unit,
+    updateMedia: (MediaBadge?) -> Unit,
 ) : Closeable {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val calls = mutableMapOf<Int, Pending>()
@@ -19,6 +23,8 @@ internal class HelperSession(
     private var closed = false
     private val heartbeatID = java.util.concurrent.atomic.AtomicInteger(100)
     @Volatile private var client: CoreIpcClient? = null
+    private val audioEvents = Channel<Pair<CoreIpcClient, JsonObject>>(64)
+    private val audio = MusicPlayerTool(context, scope, ::audioEvent, updateMedia)
     private data class Pending(val task: String, val job: Job)
 
     init {
@@ -27,9 +33,17 @@ internal class HelperSession(
             context.ghostHand.accessibility.collect { active ->
                 if (previous !== active) {
                     previous?.overlay?.remove()
+                    audio.refreshOverlay()
                     previous = active
                     client?.closeSafely()
                 }
+            }
+        }
+        scope.launch(Dispatchers.IO) {
+            for ((connection, frame) in audioEvents) {
+                if (client !== connection) continue
+                runCatching { connection.send(rpc(method = "audio.state_changed", params = frame)) }
+                    .onFailure { connection.closeSafely() }
             }
         }
         scope.launch(Dispatchers.IO) { maintainConnection() }
@@ -78,6 +92,10 @@ internal class HelperSession(
                     calls.clear()
                     showTask(null)
                     context.ghostHand.accessibility.value?.overlay?.finishCapture()
+                    if (!closed) {
+                        audio.disconnect()
+                        audio.finishCapture()
+                    }
                 }
             }
             delay(1_000)
@@ -85,6 +103,7 @@ internal class HelperSession(
     }
 
     fun reportScreenChange() {
+        audio.refreshOverlay()
         val connection = client ?: return
         scope.launch(Dispatchers.IO) {
             runCatching { sendHeartbeat(connection) }.onFailure { connection.closeSafely() }
@@ -112,8 +131,11 @@ internal class HelperSession(
                 else if (currentTask?.string("task_id") == params.string("task_id")) showTask(null)
             }
             "screen.cancel" -> cancelCalls(params.string("task_id"))
-            "overlay.finish_capture" -> context.ghostHand.accessibility.value?.overlay?.finishCapture()
-            "overlay.prepare_capture", "mcp.call" -> {
+            "overlay.finish_capture" -> {
+                context.ghostHand.accessibility.value?.overlay?.finishCapture()
+                audio.finishCapture()
+            }
+            "overlay.prepare_capture", "mcp.call", "audio.play", "audio.enqueue", "audio.dequeue", "audio.control", "audio.overlay", "audio.clipboard", "audio.folder", "audio.scan" -> {
                 if (id <= 0) return
                 val task = params.string("task_id")
                 val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -122,10 +144,12 @@ internal class HelperSession(
                         val service = context.ghostHand.accessibility.value
                         val data = when (method) {
                             "mcp.call" -> service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
-                            else -> {
+                            "overlay.prepare_capture" -> {
+                                audio.prepareCapture()
                                 service?.overlay?.prepareCapture()
                                 buildJsonObject { put("ok", true) }
                             }
+                            else -> audio.execute(method, params)
                         }
                         response = buildJsonObject { put("data", data) }
                     } catch (_: CancellationException) {
@@ -158,6 +182,7 @@ internal class HelperSession(
 
     private fun showTask(task: JsonObject?) {
         currentTask = task
+        audio.taskVisible(task != null)
         if (!closed) updateNotification(task)
         context.ghostHand.accessibility.value?.overlay?.show(task, ::control)
     }
@@ -186,11 +211,19 @@ internal class HelperSession(
         if (action != "resume") cancelCalls(taskId)
     }
 
+    private fun audioEvent(event: JsonObject) {
+        val connection = client ?: return
+        if (audioEvents.trySend(connection to event).isFailure) connection.closeSafely()
+    }
+
+    fun audioControl(action: String) = audio.local(action)
+
     private fun CoreIpcClient.closeSafely() { runCatching { close() } }
 
     override fun close() {
         closed = true
         scope.cancel()
+        audio.close()
         client?.closeSafely()
     }
 }

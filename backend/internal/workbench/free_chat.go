@@ -145,7 +145,7 @@ func (s *Service) runFreeChat(ctx context.Context, task brainTask) (string, erro
 		return "", err
 	}
 	defer session.Clear()
-	session.SetInstructions(config.Instructions)
+	session.SetInstructions(config.Instructions + "\n" + proto.AudioPrompt)
 	if instructions := mentionInstructions(task.device, "", mentioned); instructions != "" {
 		history = append(history, brain.Message{Role: "developer", Text: instructions})
 	}

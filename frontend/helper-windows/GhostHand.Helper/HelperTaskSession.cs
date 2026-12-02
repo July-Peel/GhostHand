@@ -18,10 +18,13 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
     private Task? capture;
     private string? captureTask;
     private readonly WindowsTools tools = new();
+    private MusicPlayer? audio;
 
     public async Task RunAsync()
     {
         using var marquee = new TaskMarquee(SendControlAsync);
+        using var player = new MusicPlayer(marquee, value => SendAsync(new { jsonrpc = "2.0", method = "audio.state_changed", @params = value }, lifetime.Token));
+        audio = player;
         var read = ReadAsync(marquee);
         var heartbeat = HeartbeatAsync();
         try
@@ -56,7 +59,18 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
             }
             if (frame.TryGetProperty("method", out var method))
             {
-                var data = frame.GetProperty("params");
+                var methodName = method.GetString() ?? "";
+                frame.TryGetProperty("params", out var data);
+                if (methodName.StartsWith("audio.", StringComparison.Ordinal))
+                {
+                    var audioId = frame.GetProperty("id").GetInt32();
+                    object result;
+                    try { result = new { data = audio!.Execute(methodName, data) }; }
+                    catch (CaptureException error) { result = new { error = error.Message }; }
+                    catch (Exception) { result = new { error = "E_PLAYER_UNAVAILABLE" }; }
+                    await SendAsync(new { jsonrpc = "2.0", id = audioId, result }, lifetime.Token);
+                    continue;
+                }
                 var task = data.GetProperty("task_id").GetString() ?? throw new IOException("Missing task ID.");
                 switch (method.GetString())
                 {
@@ -85,7 +99,6 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                             break;
                         }
                         captureTask = task;
-                        var methodName = method.GetString()!;
                         capture = ExecuteAsync(marquee, id, task, methodName == "screen.capture" ? null : data.Clone(), methodName);
                         break;
                     case "screen.cancel":
@@ -137,6 +150,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
         {
             if (screenshot)
             {
+                await audio!.PrepareCaptureAsync(timeout.Token);
                 await marquee.PrepareCaptureAsync(task, timeout.Token);
             }
             if (tool is JsonElement call && toolName is not null)
@@ -175,6 +189,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
             if (screenshot)
             {
                 marquee.FinishCapture(task);
+                audio?.FinishCapture();
             }
             captureCancel = null;
         }

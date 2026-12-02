@@ -204,6 +204,9 @@ func start(cfg configuration, helper string, service bool) error {
 	})
 	defer a.ssh.Close()
 	a.cfg.Store(&cfg)
+	if err := a.initAudio(ctx); err != nil {
+		slog.Warn("initialize audio", "error", err)
+	}
 
 	if err := a.enrollWithRetry(ctx); err != nil {
 		if ctx.Err() != nil {

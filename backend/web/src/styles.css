@@ -567,3 +567,17 @@ dialog::backdrop { background: var(--scrim); }
 @media (prefers-reduced-motion: reduce) {
   .spin, .details-panel[open] { animation: none; }
 }
+
+.audio-list-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.audio-list-row > span { flex: 1 1 12rem; }
+.audio-list-row > details { flex-basis: 100%; }
+.audio-button-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.audio-settings textarea, .audio-settings select { max-width: 100%; }
+.audio-settings input[type="checkbox"] { width: auto; }
+.audio-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14rem; overflow: auto; }
+.audio-settings audio { max-width: 100%; }

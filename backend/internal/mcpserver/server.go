@@ -57,9 +57,9 @@ func New(desk *workbench.Service) Gateway {
 		return server
 	}
 	streamable := mcp.NewStreamableHTTPHandler(factory, &mcp.StreamableHTTPOptions{
-		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: proto.MaxToolArgsSize + (64 << 10),
+		Stateless: true, JSONResponse: true, MaxRequestBodyBytes: proto.MaxSpeechToolArgsSize + (64 << 10),
 	})
-	legacy := mcp.NewSSEHandler(factory, &mcp.SSEOptions{MaxRequestBodyBytes: proto.MaxToolArgsSize + (64 << 10)})
+	legacy := mcp.NewSSEHandler(factory, &mcp.SSEOptions{MaxRequestBodyBytes: proto.MaxSpeechToolArgsSize + (64 << 10)})
 	return Gateway{HTTP: streamable, SSE: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Accel-Buffering", "no")
 		if r.Method == http.MethodGet {
@@ -126,7 +126,7 @@ func addResource(server *mcp.Server, desk *workbench.Service, user int64, device
 	tool := map[string]string{
 		"status": proto.ToolStatus, "desktop": proto.ToolObserve,
 		"windows": proto.ToolWindows, "processes": proto.ToolProcesses,
-		"clipboard": proto.ToolClipboard,
+		"clipboard": proto.ToolClipboard, "audio": proto.ToolMusicControl,
 	}[suffix]
 	if tool == "" {
 		return
@@ -153,6 +153,24 @@ func addResource(server *mcp.Server, desk *workbench.Service, user int64, device
 		callArgs := json.RawMessage(`{}`)
 		if tool == proto.ToolClipboard {
 			callArgs = json.RawMessage(`{"action":"get"}`)
+		}
+		if suffix == "audio" {
+			status := json.RawMessage(`{"action":"status"}`)
+			music, _, err := read(ctx, desk, user, target, proto.ToolMusicControl, status)
+			if err != nil {
+				return nil, err
+			}
+			tts, _, err := read(ctx, desk, user, target, proto.ToolTTSControl, status)
+			if err != nil {
+				return nil, err
+			}
+			if len(music)==0 {music=json.RawMessage("{}")}
+			if len(tts)==0 {tts=json.RawMessage("{}")}
+			payload, err := json.Marshal(map[string]json.RawMessage{"music": music, "tts": tts})
+			if err != nil {
+				return nil, err
+			}
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: resource.MIMEType, Text: string(payload)}}}, nil
 		}
 		data, image, err := read(ctx, desk, user, target, tool, callArgs)
 		if err != nil {

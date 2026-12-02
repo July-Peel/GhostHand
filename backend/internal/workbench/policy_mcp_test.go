@@ -79,7 +79,8 @@ func TestAutoApproveAndFullMCPTools(t *testing.T) {
 		t.Fatalf("decision=%q taskState=%q; want approved and running", decision, taskState)
 	}
 
-	for _, tool := range []string{proto.ToolShellExec, proto.ToolScriptRun, proto.ToolFSWrite, proto.ToolClipboard, proto.ToolClick, proto.ToolProcessManage} {
+	for _, tool := range []string{proto.ToolShellExec, proto.ToolScriptRun, proto.ToolFSWrite, proto.ToolClipboard, proto.ToolClick, proto.ToolProcessManage,
+		proto.ToolMusicSearch, proto.ToolMusicDownload, proto.ToolMusicPlay, proto.ToolMusicControl, proto.ToolTTSSpeak, proto.ToolTTSControl, proto.ToolTTSVoices} {
 		if !IsMCPToolAllowed(tool) {
 			t.Fatalf("IsMCPToolAllowed(%q) = false, want true", tool)
 		}

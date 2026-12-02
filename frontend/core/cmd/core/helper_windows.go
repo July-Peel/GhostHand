@@ -322,6 +322,8 @@ type rpcRequest struct {
 		Nonce         string `json:"nonce"`
 		Tasks         bool   `json:"tasks"`
 		MCP           bool   `json:"mcp"`
+		Audio         bool   `json:"audio"`
+		AudioQueue    bool   `json:"audio_queue"`
 		BrowserBridge bool   `json:"browser_bridge"`
 		LockDesktop   bool   `json:"lock_desktop"`
 	} `json:"params"`
@@ -353,7 +355,7 @@ func (h *helperProcess) serve(ctx context.Context, p *host, registered chan stru
 			return err
 		}
 		link := &helperLink{conn: conn, done: make(chan struct{}), stopped: stopped,
-			waiting: make(map[int]chan captureReply), mcp: request.Params.MCP, browserBridge: request.Params.BrowserBridge,
+			waiting: make(map[int]chan captureReply), mcp: request.Params.MCP, audio: request.Params.Audio, audioQueue: request.Params.AudioQueue, browserBridge: request.Params.BrowserBridge,
 			lockDesktop: request.Params.LockDesktop, session: h.session}
 		if request.Params.Tasks {
 			p.overlayMu.Lock()
@@ -375,6 +377,7 @@ func (h *helperProcess) serve(ctx context.Context, p *host, registered chan stru
 		close(link.done)
 		stop()
 		conn.Close()
+		p.audioLinkClosed(link)
 		return err
 	}
 	return ctx.Err()

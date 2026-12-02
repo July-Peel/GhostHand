@@ -135,12 +135,14 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 		return
 	}
 	var registration struct {
-		Challenge string
-		Proof     string
-		Android   bool
-		Tasks     bool
-		MCP       bool
-		Ready     bool `json:"accessibility_ready"`
+		Challenge  string
+		Proof      string
+		Android    bool
+		Tasks      bool
+		MCP        bool
+		Audio      bool
+		AudioQueue bool `json:"audio_queue"`
+		Ready      bool `json:"accessibility_ready"`
 	}
 	if json.Unmarshal(frame.Params, &registration) != nil || !registration.Android || !registration.Tasks {
 		return
@@ -150,8 +152,8 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	}
 	_ = conn.SetDeadline(time.Time{})
 	done := make(chan struct{})
-	link := &helperLink{conn: conn, done: done, stopped: done, waiting: make(map[int]chan captureReply), android: true, mcp: registration.MCP && registration.Ready}
-	defer close(done)
+	link := &helperLink{conn: conn, done: done, stopped: done, waiting: make(map[int]chan captureReply), android: true, audio: registration.Audio, audioQueue: registration.AudioQueue, mcp: registration.MCP && registration.Ready}
+	defer func(){close(done);p.audioLinkClosed(link)}()
 	proof := androidProof(nonce, "core", registration.Challenge)
 	if err := link.send(frame.ID, "", nil, map[string]any{"ok": true, "proof": proof}); err != nil {
 		return
@@ -184,7 +186,7 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	if disconnected {
 		signal(p.changed)
 		var timeout net.Error
-		if errors.As(readErr, &timeout) && timeout.Timeout() && androidHelperEnabled(ctx) {
+		if errors.As(readErr, &timeout) && timeout.Timeout() && (link.audio || androidHelperEnabled(ctx)) {
 			_ = stopAndroidHelperProcess(ctx)
 		}
 		signal(p.sessionEvents)
@@ -209,9 +211,6 @@ func androidHelperEnabled(ctx context.Context) bool {
 }
 
 func startAndroidForeground(ctx context.Context) error {
-	if !androidHelperEnabled(ctx) {
-		return errors.New("请在 Android 无障碍设置中启用 GhostHand 执行器")
-	}
 	output, err := androidCommand(ctx, "am", "start-foreground-service", "--user", "0", "-n", androidForeground)
 	if err != nil || strings.Contains(output, "Error:") {
 		return fmt.Errorf("启动 Android 执行器: %s", output)
@@ -261,9 +260,6 @@ func stopAndroidHelperProcess(ctx context.Context) error {
 }
 
 func restartAndroidHelper(ctx context.Context, p *host) error {
-	if !androidHelperEnabled(ctx) {
-		return errors.New("请在 Android 无障碍设置中启用 GhostHand 执行器")
-	}
 	if err := stopAndroidHelperProcess(ctx); err != nil {
 		return err
 	}
@@ -339,7 +335,7 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 			}
 			provisioned = uid
 		}
-		if link := p.helperLink(); link != nil && link.mcp {
+		if link := p.helperLink(); link != nil {
 			unavailableSince = time.Time{}
 			return
 		}
@@ -348,11 +344,6 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 		}
 		if unavailableSince.IsZero() {
 			unavailableSince = time.Now()
-		}
-		if !androidHelperEnabled(ctx) {
-			p.set("", "unavailable")
-			nextLaunch = time.Now().Add(10 * time.Second)
-			return
 		}
 		state := "restarting"
 		delay := 3 * time.Second

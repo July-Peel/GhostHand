@@ -181,6 +181,10 @@ internal sealed class TaskMarquee : IDisposable
         flashTimer.Tick += (_, _) => StepFlash();
     }
 
+    public double? VisibleBottom => task != null && banner.IsVisible
+        ? Math.Max(banner.Top + banner.ActualHeight, actions.Top + actions.ActualHeight)
+        : null;
+
     public void Update(string id, bool visible, string state, string title, int step, int total, string stepName)
     {
         if (!visible)
@@ -226,7 +230,7 @@ internal sealed class TaskMarquee : IDisposable
             detailLabel.Visibility = Visibility.Collapsed;
         }
 
-        if (hiddenForCapture != id)
+        if (hiddenForCapture is null)
         {
             Show();
         }
@@ -234,12 +238,7 @@ internal sealed class TaskMarquee : IDisposable
 
     public async Task PrepareCaptureAsync(string id, CancellationToken token)
     {
-        if (task != id || (!banner.IsVisible && !actions.IsVisible && !edgeFrame.IsVisible))
-        {
-            return;
-        }
-        // Some display drivers reject affinity on layered WPF windows.
-        if (Exclude(edgeFrame) && Exclude(banner) && Exclude(actions))
+        if (!banner.IsVisible && !actions.IsVisible && !edgeFrame.IsVisible)
         {
             return;
         }
@@ -254,7 +253,7 @@ internal sealed class TaskMarquee : IDisposable
         if (hiddenForCapture == id)
         {
             hiddenForCapture = null;
-            if (task == id)
+            if (task is not null)
             {
                 Show();
             }

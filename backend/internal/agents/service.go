@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"ghosthand/backend/internal/db"
+	"ghosthand/backend/internal/music"
 	"ghosthand/backend/internal/settings"
 	"ghosthand/backend/internal/workbench"
 	"ghosthand/proto"
@@ -38,11 +39,13 @@ var (
 )
 
 type Service struct {
-	store      *db.Store
-	dir        string
-	key        ed25519.PrivateKey
-	ctx        context.Context
-	cloudflare bool
+	store              *db.Store
+	dir                string
+	key                ed25519.PrivateKey
+	ctx                context.Context
+	cloudflare         bool
+	audio              *music.Service
+	audioScriptTickets sync.Map
 
 	keyMu        sync.RWMutex
 	nodeKey      string
@@ -81,7 +84,7 @@ func New(ctx context.Context, store *db.Store, dataDir string, cloudflare bool) 
 		return nil, err
 	}
 	s := &Service{
-		store: store, dir: dir, key: key, ctx: ctx, cloudflare: cloudflare,
+		store: store, dir: dir, key: key, ctx: ctx, cloudflare: cloudflare, audio: music.New(ctx, store),
 		nodeKey: nodeKey, nodeKeyFixed: nodeKeyFixed, connections: make(map[string]*peer),
 		sshAttempts:  make(map[string]*sshAttempt),
 		sshLocalSess: make(map[string]*TerminalSession),
@@ -103,6 +106,9 @@ func New(ctx context.Context, store *db.Store, dataDir string, cloudflare bool) 
 		}
 		return nil
 	})
+	if err == nil {
+		s.audio.ResumeValidation()
+	}
 	return s, err
 }
 

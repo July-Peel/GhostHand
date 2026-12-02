@@ -118,10 +118,119 @@ func TestMCPGatewayExposesAllToolsAndResources(t *testing.T) {
 		t.Fatalf("exposed MCP tools = %d, want %d including devices_list and SSH connection tools", len(toolsList), wantTools)
 	}
 
+	exposed := make(map[string]bool, len(toolsList))
+	for _, value := range toolsList {
+		tool := value.(map[string]any)
+		name, _ := tool["name"].(string)
+		exposed[name] = true
+	}
+	for _, name := range []string{"music_search", "music_download", "music_play", "music_control", "tts_speak", "tts_control", "tts_voices"} {
+		if !exposed[name] {
+			t.Errorf("missing audio tool %s", name)
+		}
+	}
+
 	resResp := callMCP("/api/mcp?device=win1", "resources/list", nil)
 	resList := resResp["result"].(map[string]any)["resources"].([]any)
 	if len(resList) != len(proto.DeviceResources) {
 		t.Fatalf("exposed MCP resources = %d, want %d", len(resList), len(proto.DeviceResources))
+	}
+	foundAudioRes := false
+	for _, value := range resList {
+		if uri, _ := value.(map[string]any)["uri"].(string); uri == proto.AudioResource.URI {
+			foundAudioRes = true
+		}
+	}
+	if !foundAudioRes {
+		t.Fatalf("resources/list missing %s: %v", proto.AudioResource.URI, resList)
+	}
+
+	// Spin up a lightweight task responder to test end-to-end audio tool routing & ghosthand://device/audio read.
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	defer stopWorker()
+	var routedCalls []struct {
+		Device string
+		Tool   string
+		Args   string
+	}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		for workerCtx.Err() == nil {
+			changed := store.Changed()
+			var id, device, prompt string
+			err := store.QueryRowContext(workerCtx, `SELECT id,device_id,prompt FROM tasks WHERE source='mcp' AND state='queued' ORDER BY created_at LIMIT 1`).Scan(&id, &device, &prompt)
+			if err == nil {
+				var cmd struct {
+					Tool string          `json:"tool"`
+					Args json.RawMessage `json:"arguments"`
+				}
+				_ = json.Unmarshal([]byte(prompt), &cmd)
+				routedCalls = append(routedCalls, struct {
+					Device string
+					Tool   string
+					Args   string
+				}{device, cmd.Tool, string(cmd.Args)})
+				var res proto.MCPResult
+				switch cmd.Tool {
+				case proto.ToolMusicControl:
+					res.Data = json.RawMessage(`{"state":"playing","title":"晴天"}`)
+				case proto.ToolTTSControl:
+					// Leave Data empty to verify server.go's empty-RawMessage fallback to "{}".
+				default:
+					res.Data = json.RawMessage(`{"status":"ok","tool":"` + cmd.Tool + `"}`)
+				}
+				resJSON, _ := json.Marshal(res)
+				err = store.Write(workerCtx, func(tx *sql.Tx) error {
+					if _, err := tx.ExecContext(workerCtx, `INSERT INTO brain_calls(id,task_id,tool,result_json,created_at) VALUES (?,?,?,?,1)`,
+						"call_"+id, id, cmd.Tool, string(resJSON)); err != nil {
+						return err
+					}
+					_, err := tx.ExecContext(workerCtx, `UPDATE tasks SET state='succeeded',finished_at=2 WHERE id=?`, id)
+					return err
+				})
+				if err != nil {
+					return
+				}
+				continue
+			}
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-changed:
+			}
+		}
+	}()
+
+	audioRead := callMCP("/api/mcp?device=win1", "resources/read", map[string]any{"uri": proto.AudioResource.URI})
+	contents := audioRead["result"].(map[string]any)["contents"].([]any)
+	audioText, _ := contents[0].(map[string]any)["text"].(string)
+	var agg map[string]map[string]any
+	if err := json.Unmarshal([]byte(audioText), &agg); err != nil {
+		t.Fatalf("audio resource JSON invalid: %v (%s)", err, audioText)
+	}
+	if agg["music"]["title"] != "晴天" || agg["tts"] == nil {
+		t.Fatalf("unexpected audio resource aggregation: %+v", agg)
+	}
+
+	playResp := callMCP("/api/mcp", "tools/call", map[string]any{
+		"name":      "music_play",
+		"arguments": map[string]any{"device_id": "WinNode", "keyword": "周杰伦 晴天", "quality": "flac"},
+	})
+	if res := playResp["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("music_play failed: %+v", res)
+	}
+	ttsResp := callMCP("/api/mcp?device=win1", "tools/call", map[string]any{
+		"name":      "tts_speak",
+		"arguments": map[string]any{"text": "君不见黄河之水天上来", "style_preset": "poetry"},
+	})
+	if res := ttsResp["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("tts_speak failed: %+v", res)
+	}
+	stopWorker()
+	<-workerDone
+	if len(routedCalls) != 4 || routedCalls[2].Device != "win1" || routedCalls[2].Tool != proto.ToolMusicPlay || routedCalls[3].Tool != proto.ToolTTSSpeak {
+		t.Fatalf("unexpected routed audio calls: %+v", routedCalls)
 	}
 
 	callSSH := func(path, tool string, args map[string]string) map[string]any {

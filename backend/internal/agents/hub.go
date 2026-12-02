@@ -16,29 +16,32 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"ghosthand/backend/internal/music"
 	"ghosthand/backend/internal/workbench"
 	"ghosthand/proto"
 )
 
 type peer struct {
-	secureTransport      bool
-	desktopOperations    bool
-	desktopRequests      chan desktopRequest
-	desktopDone          chan struct{}
-	desktopPending       sync.Map
-	desktopPolicyChanged chan struct{}
-	terminalFrames       chan proto.Envelope
-	terminalDone         chan struct{}
-	terminalMu           sync.Mutex
-	terminalSessions     map[string]*TerminalSession
-	sshFrames            chan proto.Envelope
-	sshDone              chan struct{}
-	conn                 *websocket.Conn
-	id                   string
-	coreSHA256           string
-	gen                  uint64
-	interval             time.Duration
-	asleep               bool
+	audioWake, ttsWake                 chan struct{}
+	musicHash, musicOperation, ttsHash string
+	secureTransport                    bool
+	desktopOperations                  bool
+	desktopRequests                    chan desktopRequest
+	desktopDone                        chan struct{}
+	desktopPending                     sync.Map
+	desktopPolicyChanged               chan struct{}
+	terminalFrames                     chan proto.Envelope
+	terminalDone                       chan struct{}
+	terminalMu                         sync.Mutex
+	terminalSessions                   map[string]*TerminalSession
+	sshFrames                          chan proto.Envelope
+	sshDone                            chan struct{}
+	conn                               *websocket.Conn
+	id                                 string
+	coreSHA256                         string
+	gen                                uint64
+	interval                           time.Duration
+	asleep                             bool
 }
 
 var errStale = errors.New("stale device connection")
@@ -120,6 +123,10 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 		desktopOperations: hello.DesktopOperations && hello.Platform == proto.Windows,
 		desktopRequests:   make(chan desktopRequest), desktopDone: make(chan struct{}), desktopPolicyChanged: make(chan struct{}, 1),
 		sshFrames: make(chan proto.Envelope, 32), sshDone: make(chan struct{})}
+	if hello.MusicEngineReady && (hello.Platform == proto.Windows || hello.Platform == proto.Android) {
+		p.audioWake, p.ttsWake = make(chan struct{}, 1), make(chan struct{}, 1)
+		p.musicHash, p.ttsHash = hello.MusicSourcesHash, hello.TTSConfigHash
+	}
 	if hello.TerminalOperations && (hello.Platform == proto.Windows || hello.Platform == proto.Linux || hello.Platform == proto.Android) {
 		p.terminalFrames = make(chan proto.Envelope, 32)
 		p.terminalDone = make(chan struct{})
@@ -201,7 +208,7 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 		}
 		p.gen++
 		welcome.ConnGen = p.gen
-		welcome.NeedCaps = capsHash != hello.CapsHash || hello.Fresh
+		welcome.NeedCaps = capsHash != hello.CapsHash || hello.Fresh || hello.MusicEngineReady
 		if _, err := tx.ExecContext(ctx, `INSERT INTO device_sessions(device_id,conn_gen,connected_at,remote_ip,agent_ver)
 			VALUES (?,?,?,?,?)`, p.id, p.gen, now.UnixMilli(), ip, hello.AgentVersion); err != nil {
 			return err
@@ -346,6 +353,9 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 	if err := s.store.QueryRowContext(ctx, "SELECT agent_ack FROM devices WHERE id=?", p.id).Scan(&ack); err != nil {
 		return "network_error"
 	}
+	if p.audioWake != nil && (s.sendMusic(ctx, p, ack, false) != nil || s.sendTTS(ctx, p, ack, false) != nil) {
+		return "network_error"
+	}
 	unstable := time.NewTimer(p.interval * 3 / 2)
 	offline := time.NewTimer(p.interval * 5 / 2)
 	defer unstable.Stop()
@@ -359,6 +369,14 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 		case <-ctx.Done():
 			return "server_restart"
 		case <-changed:
+		case <-p.audioWake:
+			if s.sendMusic(ctx, p, ack, true) != nil {
+				return "network_error"
+			}
+		case <-p.ttsWake:
+			if s.sendTTS(ctx, p, ack, true) != nil {
+				return "network_error"
+			}
 		case <-p.desktopPolicyChanged:
 			policy, err := readDesktopPolicy(ctx, s.store, p.id)
 			if err != nil || sendFrame(ctx, p.conn, proto.ConfigUpdate, policy, ack) != nil {
@@ -471,7 +489,8 @@ func (s *Service) receive(ctx context.Context, p *peer, frame proto.Envelope) (a
 		return 0, ErrInvalid
 	}
 	if frame.Seq == 0 && frame.Type != proto.Ping && frame.Type != proto.StateUpdate && frame.Type != proto.StateSleeping &&
-		frame.Type != proto.TaskHeartbeat && frame.Type != proto.BrowserExtensionStatusResult && frame.Type != proto.RDPResult {
+		frame.Type != proto.TaskHeartbeat && frame.Type != proto.BrowserExtensionStatusResult && frame.Type != proto.RDPResult &&
+		frame.Type != proto.MusicSourceSyncResult && frame.Type != proto.TTSConfigSyncResult {
 		return 0, ErrInvalid
 	}
 	if frame.Seq != 0 && frame.Type != proto.CapsReport && frame.Type != proto.OperationResult &&
@@ -501,6 +520,20 @@ func (s *Service) receive(ctx context.Context, p *peer, frame proto.Envelope) (a
 			}
 		}
 		if frame.Seq == 0 {
+			if frame.Type == proto.MusicSourceSyncResult {
+				var result proto.MusicSourceSyncResultPayload
+				if p.audioWake == nil || json.Unmarshal(frame.Payload, &result) != nil {
+					return ErrInvalid
+				}
+				return music.ApplyMusicResult(ctx, tx, p.id, result)
+			}
+			if frame.Type == proto.TTSConfigSyncResult {
+				var result proto.TTSSyncResult
+				if p.ttsWake == nil || json.Unmarshal(frame.Payload, &result) != nil {
+					return ErrInvalid
+				}
+				return music.ApplyTTSResult(ctx, tx, p.id, result)
+			}
 			if frame.Type == proto.BrowserExtensionStatusResult || frame.Type == proto.RDPResult {
 				var result proto.DesktopResult
 				if !p.desktopOperations || len(frame.Payload) > 8192 || json.Unmarshal(frame.Payload, &result) != nil {
@@ -643,6 +676,15 @@ func (s *Service) detach(p *peer, reason string) {
 		count, err := result.RowsAffected()
 		if err != nil || count == 0 {
 			return err
+		}
+		var operation, desired string
+		err=tx.QueryRowContext(ctx,`UPDATE device_music_sync_state SET sync_state='pending_offline',updated_at=?
+			WHERE device_id=? AND sync_state='pushing' RETURNING last_operation_id,desired_bundle_hash`,time.Now().UnixMilli(),p.id).Scan(&operation,&desired)
+		if err!=nil&&!errors.Is(err,sql.ErrNoRows){return err}
+		if err==nil{
+			if err:=music.RecordEvent(ctx,tx,p.id,"music.device.sync",map[string]string{
+				"device_id":p.id,"operation_id":operation,"desired_bundle_hash":desired,"sync_state":"pending_offline",
+			});err!=nil{return err}
 		}
 		if err := workbench.RequeueUnacknowledged(ctx, tx, p.id); err != nil {
 			return err

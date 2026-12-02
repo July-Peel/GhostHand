@@ -105,7 +105,7 @@ func MCPArguments(raw json.RawMessage, defaultDevice string) (string, json.RawMe
 		raw = json.RawMessage(`{}`)
 	}
 	var args map[string]json.RawMessage
-	if len(raw) > proto.MaxToolArgsSize+1024 || json.Unmarshal(raw, &args) != nil || args == nil {
+	if len(raw) > proto.MaxSpeechToolArgsSize+1024 || json.Unmarshal(raw, &args) != nil || args == nil {
 		return "", nil, proto.ErrToolArguments
 	}
 	device := defaultDevice

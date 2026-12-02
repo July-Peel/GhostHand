@@ -1,0 +1,278 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { errorText, post, request, requestError } from './api'
+
+type Source = {
+  id: string; name: string; version: string; author: string; homepage: string; import_url: string
+  priority: number; enabled: boolean; script_content?: string; verify_status: string; verify_summary: string
+  verify_detail?: { update_alert?: { log: string; update_url?: string }; platforms?: Record<string, { ok: boolean; elapsed_ms: number; format?: string; quality?: string; error?: string }>; console?: string[] }
+  bound_devices: number
+}
+type Node = {
+  device_id: string; device_name: string; platform: string; conn_state: string; sync_state: string
+  desired_bundle_hash: string; applied_bundle_hash: string; detail: string
+  loaded_sources: { id: string; name: string; state: string; error?: string; sources?: Record<string, { actions: string[]; qualitys: string[] }> }[]
+}
+type Voice = { id: string; short_name: string; locale: string }
+type Config = {
+  provider: string; voice: string; rate: string; pitch: string; volume_pct: number; music_policy: string
+  marquee_mode: string; edge_endpoint: string; edge_client_token: string; edge_chromium_ver: string
+  edge_sec_gec_ver: string; proxy_url?: string; config_sha256: string
+}
+type VoiceSettings = { global: Config; devices: { device_id: string; device_name: string; config: Config; inherit_global: boolean; synced: boolean; error?: string }[] }
+const ttsFields = ['provider', 'voice', 'rate', 'pitch', 'volume_pct', 'music_policy', 'marquee_mode',
+  'edge_endpoint', 'edge_client_token', 'edge_chromium_ver', 'edge_sec_gec_ver', 'proxy_url'] as const
+const keys = { sources: ['audio-sources'], devices: ['audio-devices'], config: ['tts-config'], voices: ['tts-voices'] } as const
+const labels: Record<string, string> = {
+  pending: '待验证', running: '验证中', verified: '可用', partial: '部分可用', deprecated: '需更新',
+  failed: '失败', idle: '未配置', pushing: '正在同步', pending_offline: '上线后同步', synced: '已生效', skipped_offline: '跳过离线设备',
+}
+
+export function AudioSettings({ csrf }: { csrf: string }) {
+  const client = useQueryClient()
+  const sources = useQuery({ queryKey: keys.sources, queryFn: () => request<Source[]>('/api/music/sources') })
+  const nodes = useQuery({ queryKey: keys.devices, queryFn: () => request<Node[]>('/api/music/devices') })
+  const [detailID, setDetailID] = useState('')
+  const detail = useQuery({
+    queryKey: [...keys.sources, detailID], queryFn: () => request<Source>('/api/music/sources/' + encodeURIComponent(detailID)),
+    enabled: !!detailID,
+  })
+  const [importMode, setImportMode] = useState('inline')
+  const [selectedSources, setSelectedSources] = useState<string[]>([])
+  const [selectedDevices, setSelectedDevices] = useState<string[]>([])
+  const [all, setAll] = useState(false)
+  const [pushMode, setPushMode] = useState('replace')
+  const [offline, setOffline] = useState(true)
+  const [force, setForce] = useState(false)
+  const [removeSync, setRemoveSync] = useState(false)
+  const [notice, setNotice] = useState('')
+  const enabledSelection = selectedSources.filter(id => sources.data?.some(s => s.id === id && s.enabled))
+  const refresh = () => Promise.all([client.invalidateQueries({ queryKey: keys.sources }), client.invalidateQueries({ queryKey: keys.devices })])
+  const mutate = useMutation({
+    mutationFn: ({ path, body }: { path: string; body: object | FormData }) => request<{ affected_devices?: string[] }>(path,
+      body instanceof FormData ? { method: 'POST', headers: { 'X-CSRF-Token': csrf }, body } : post(body, csrf)),
+    onSuccess: async (result, { path }) => {
+      const bound = path.endsWith('/update') ? result?.affected_devices : undefined
+      setNotice(bound?.length
+        ? '已保存。下列节点需重新推送才能应用变更：' + bound.map(id => nodes.data?.find(node => node.device_id === id)?.device_name ?? id).join('、')
+        : '已提交')
+      await refresh()
+    },
+  })
+  useEffect(() => {
+    const events = new EventSource('/api/events')
+    for (const [event, key] of [
+      ['music.source.verified', keys.sources], ['music.device.sync', keys.devices], ['device.changed', keys.devices], ['tts.device.sync', keys.config],
+    ] as const) {
+      events.addEventListener(event, () => { void client.invalidateQueries({ queryKey: key }) })
+    }
+    events.addEventListener('refresh', () => {
+      for (const key of [keys.sources, keys.devices, keys.config]) void client.invalidateQueries({ queryKey: key })
+    })
+    return () => events.close()
+  }, [client])
+  const toggle = (id: string, values: string[], set: (value: string[]) => void) =>
+    set(values.includes(id) ? values.filter(value => value !== id) : [...values, id])
+  const submitImport = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const data = new FormData(form)
+    const name = String(data.get('name') ?? '').trim()
+    const body = importMode === 'file' ? data : {
+      mode: importMode, ...(name ? { name } : {}), priority: Number(data.get('priority')),
+      ...(importMode === 'url' ? { import_url: data.get('import_url') } : { script: data.get('script') }),
+    }
+    mutate.mutate({ path: '/api/music/sources', body }, { onSuccess: () => form.reset() })
+  }
+  const action = (suffix: string, body: object) => {
+    mutate.mutate({ path: '/api/music/sources/' + encodeURIComponent(detailID) + suffix, body })
+  }
+  const push = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    mutate.mutate({ path: '/api/music/push', body: {
+      mode: pushMode, all_devices: all, device_ids: selectedDevices,
+      source_ids: enabledSelection, sync_offline: offline, force,
+    } })
+  }
+
+  return <section className="settings-form audio-settings" aria-label="音频设置">
+    <h3>导入音乐音源</h3>
+    <form className="settings-form" onSubmit={submitImport}>
+      <label>导入方式<select value={importMode} onChange={event => setImportMode(event.target.value)}>
+        <option value="inline">粘贴脚本</option><option value="file">上传 .js</option><option value="url">从 URL 导入</option>
+      </select></label>
+      <label>显示名称<input name="name" maxLength={150} placeholder="使用脚本名称" /></label>
+      <label>优先级<input name="priority" type="number" defaultValue={100} min={-100000} max={100000} /></label>
+      {importMode === 'inline' && <label>源码<textarea name="script" rows={5} required /></label>}
+      {importMode === 'url' && <label>音源 URL<input name="import_url" type="url" required /></label>}
+      {importMode === 'file' && <label>音源文件<input name="file" type="file" accept=".js" required /></label>}
+      <button className="primary-button" disabled={mutate.isPending}>导入并验证</button>
+    </form>
+
+    <h3>音源库</h3>
+    {sources.isPending && <p role="status">正在读取音源…</p>}
+    {sources.isError && <p role="alert" className="inline-error">{errorText(sources.error)}</p>}
+    {sources.data?.length === 0 && <p className="settings-hint">暂无音源。</p>}
+    {sources.data?.map(source => <div className="audio-list-row" key={source.id}>
+      <label><input type="checkbox" checked={selectedSources.includes(source.id)} disabled={!source.enabled}
+        onChange={() => toggle(source.id, selectedSources, setSelectedSources)} /> {source.name}</label>
+      <span>{labels[source.verify_status] ?? source.verify_status} · {source.bound_devices} 台 · {source.verify_summary}</span>
+      <button type="button" className="text-button" onClick={() => setDetailID(detailID === source.id ? '' : source.id)}>详情</button>
+    </div>)}
+    {detail.isError && <p className="inline-error" role="alert">{errorText(detail.error)}</p>}
+    {detail.data && <form className="settings-form" key={detail.data.id + (detail.data.script_content ?? '')} onSubmit={event => {
+      event.preventDefault()
+      const values = new FormData(event.currentTarget)
+      const script = String(values.get('script') ?? '')
+      const original = (detail.data?.script_content ?? '').replace(/\r\n?/g, '\n')
+      action('/update', { name: values.get('name'), priority: Number(values.get('priority')),
+        enabled: values.get('enabled') === 'on', ...(script.replace(/\r\n?/g, '\n') === original ? {} : { script }) })
+    }}>
+      <label>名称<input name="name" defaultValue={detail.data.name} required /></label>
+      <label>优先级<input name="priority" type="number" defaultValue={detail.data.priority} min={-100000} max={100000} /></label>
+      <label><input name="enabled" type="checkbox" defaultChecked={detail.data.enabled} /> 启用</label>
+      <label>源码<textarea name="script" rows={5} defaultValue={detail.data.script_content} required /></label>
+      {detail.data.verify_detail?.update_alert && <p className="settings-hint">{detail.data.verify_detail.update_alert.log} {detail.data.verify_detail.update_alert.update_url}</p>}
+      {Object.entries(detail.data.verify_detail?.platforms ?? {}).map(([platform, result]) => <p className="settings-hint" key={platform}>
+        {platform} · {result.ok ? [result.format, result.quality, result.elapsed_ms + ' ms'].join(' · ') : result.error}
+      </p>)}
+      {!!detail.data.verify_detail?.console?.length && <details><summary>脚本日志</summary><pre>{detail.data.verify_detail.console.join('\n')}</pre></details>}
+      <div className="audio-button-row">
+        <button className="primary-button" disabled={mutate.isPending}>保存</button>
+        <button type="button" className="secondary-button" disabled={mutate.isPending} onClick={() => action('/verify', { check_lossless: true })}>重新验证</button>
+        {detail.data.import_url && <button type="button" className="secondary-button" disabled={mutate.isPending} onClick={() => action('/update', { refetch_url: true })}>从 URL 更新</button>}
+        <button type="button" className="secondary-button" disabled={mutate.isPending} onClick={() => {
+          if (!window.confirm('删除这个音源？')) return
+          mutate.mutate({ path: '/api/music/sources/' + encodeURIComponent(detailID) + '/delete', body: { sync_affected_devices: removeSync } },
+            { onSuccess: () => { setDetailID(''); setSelectedSources(selectedSources.filter(id => id !== detailID)) } })
+        }}>删除</button>
+      </div>
+      <label><input type="checkbox" checked={removeSync} onChange={event => setRemoveSync(event.target.checked)} /> 删除时同步到已绑定节点</label>
+    </form>}
+
+    <h3>节点推送</h3>
+    {nodes.isError && <p className="inline-error" role="alert">{errorText(nodes.error)}</p>}
+    <form className="settings-form" onSubmit={push}>
+      <label><input type="checkbox" checked={all} onChange={event => setAll(event.target.checked)} /> 所有 Windows 和 Android 节点</label>
+      {nodes.data?.map(node => <div className="audio-list-row" key={node.device_id}>
+        <label><input type="checkbox" checked={all || selectedDevices.includes(node.device_id)} disabled={all}
+          onChange={() => toggle(node.device_id, selectedDevices, setSelectedDevices)} /> {node.device_name}</label>
+        <span>{node.platform} · {node.conn_state === 'online' ? '在线' : '离线'} · {labels[node.sync_state] ?? node.sync_state}{node.detail ? ' · ' + node.detail : ''}</span>
+        <button type="button" className="text-button" disabled={mutate.isPending} onClick={() => mutate.mutate({
+          path: '/api/devices/' + encodeURIComponent(node.device_id) + '/music/resync', body: {},
+        })}>重同步</button>
+        {!!node.loaded_sources?.length && <details><summary>已加载音源</summary>
+          {node.loaded_sources.map(source => <p className="settings-hint" key={source.id}>
+            {source.name} · {source.error ?? (Object.entries(source.sources ?? {}).map(([platform, caps]) => platform + ' ' + caps.qualitys.join('/')).join(' · ') || source.state)}
+          </p>)}
+        </details>}
+      </div>)}
+      <label>推送方式<select value={pushMode} onChange={event => setPushMode(event.target.value)}>
+        <option value="replace">替换</option><option value="merge">追加或更新</option><option value="clear">清空</option>
+      </select></label>
+      <label><input type="checkbox" checked={offline} onChange={event => setOffline(event.target.checked)} /> 离线节点上线后同步</label>
+      <label><input type="checkbox" checked={force} onChange={event => setForce(event.target.checked)} /> 允许推送未通过验证的音源</label>
+      <button className="primary-button" disabled={mutate.isPending || (!all && !selectedDevices.length) || (pushMode !== 'clear' && !enabledSelection.length)}>推送到节点</button>
+    </form>
+    {mutate.isError ? <p className="inline-error" role="alert">{errorText(mutate.error)}</p> : notice && <p role="status">{notice}</p>}
+    <TTSSettings csrf={csrf} />
+  </section>
+}
+
+function TTSSettings({ csrf }: { csrf: string }) {
+  const client = useQueryClient()
+  const config = useQuery({ queryKey: keys.config, queryFn: () => request<VoiceSettings>('/api/tts/config') })
+  const voices = useQuery({ queryKey: keys.voices, queryFn: () => request<Voice[]>('/api/tts/voices?locale=zh') })
+  const [scope, setScope] = useState('')
+  const [audioURL, setAudioURL] = useState('')
+  const [previewText, setPreviewText] = useState('君不见，黄河之水天上来。')
+  const [status, setStatus] = useState('')
+  const url = useRef('')
+  useEffect(() => () => { if (url.current) URL.revokeObjectURL(url.current) }, [])
+  const device = config.data?.devices.find(node => node.device_id === scope)
+  const selected = device?.config ?? config.data?.global
+  const save = useMutation({
+    mutationFn: (body: object) => request<Config>(
+      scope ? '/api/devices/' + encodeURIComponent(scope) + '/tts/config' : '/api/tts/config', post(body, csrf)),
+    onSuccess: async () => { setStatus('配置已保存'); await client.invalidateQueries({ queryKey: keys.config }) },
+  })
+  const preview = useMutation({
+    mutationFn: async (body: object) => {
+      const path = '/api/tts/preview'
+      const result = await fetch(path, post(body, csrf))
+      if (!result.ok) throw requestError(path, result.status, await result.json().catch(() => null))
+      return result.blob()
+    },
+    onSuccess: audio => {
+      if (url.current) URL.revokeObjectURL(url.current)
+      url.current = URL.createObjectURL(audio)
+      setAudioURL(url.current)
+    },
+  })
+  const online = useMutation({
+    mutationFn: () => request<Voice[]>('/api/tts/voices?refresh=1&locale=zh'),
+    onSuccess: result => client.setQueryData(keys.voices, result),
+  })
+  const values = (form: HTMLFormElement): Record<string, FormDataEntryValue | number | boolean> => {
+    const body = Object.fromEntries(new FormData(form).entries())
+    return { ...body, volume_pct: Number(body.volume_pct), push_online_devices: body.push_online_devices === 'on' }
+  }
+  return <section className="settings-form" aria-label="语音朗读音色">
+    <h3>语音朗读</h3>
+    {config.isError && <p role="alert" className="inline-error">{errorText(config.error)}</p>}
+    <label>应用范围<select value={scope} onChange={event => { setScope(event.target.value); setStatus('') }}>
+      <option value="">全局默认</option>
+      {config.data?.devices.map(node => <option key={node.device_id} value={node.device_id}>{node.device_name}</option>)}
+    </select></label>
+    {device && <p className="settings-hint">{device.inherit_global ? '跟随全局' : '设备独立配置'} · {device.synced ? '已同步' : (device.error || '待同步')}</p>}
+    {selected && <form className="settings-form" key={scope + selected.config_sha256} onSubmit={event => {
+      event.preventDefault()
+      const data = values(event.currentTarget)
+      if (device) {
+        const changes = Object.fromEntries(ttsFields.filter(key => data[key] !== (selected[key] ?? '')).map(key => [key, data[key]]))
+        save.mutate(changes)
+      } else save.mutate(data)
+    }}>
+      <label>音色<input name="voice" list="ghosthand-tts-voices" defaultValue={selected.voice} required /></label>
+      <datalist id="ghosthand-tts-voices">{voices.data?.map(voice => <option key={voice.id} value={voice.id}>{voice.short_name}</option>)}</datalist>
+      <label>语速<input name="rate" defaultValue={selected.rate} required /></label>
+      <label>音调<input name="pitch" defaultValue={selected.pitch} required /></label>
+      <label>音量<input name="volume_pct" type="number" min={0} max={100} defaultValue={selected.volume_pct} required /></label>
+      <label>朗读时的音乐<select name="music_policy" defaultValue={selected.music_policy}>
+        <option value="pause">暂停音乐</option><option value="duck">压低至 15%</option><option value="keep">保持播放</option>
+      </select></label>
+      <label>屏幕提示<select name="marquee_mode" defaultValue={selected.marquee_mode}>
+        <option value="flash_then_banner">闪烁后保留提示</option><option value="full">持续边框</option><option value="banner_only">仅提示框</option><option value="silent">关闭悬浮提示</option>
+      </select></label>
+      <details>
+        <summary>合成服务与协议参数</summary>
+        <label>合成方式<select name="provider" defaultValue={selected.provider}>
+          <option value="edge_tts">Edge-TTS</option><option value="server_proxy">服务端代理</option><option value="openai_compatible">OpenAI 兼容接口</option>
+        </select></label>
+        <label>合成地址<input name="edge_endpoint" defaultValue={selected.edge_endpoint} required /></label>
+        <label>客户端令牌<input name="edge_client_token" type="password" autoComplete="off" defaultValue={selected.edge_client_token} /></label>
+        <label>Chromium 版本<input name="edge_chromium_ver" defaultValue={selected.edge_chromium_ver} /></label>
+        <label>Sec-MS-GEC-Version<input name="edge_sec_gec_ver" defaultValue={selected.edge_sec_gec_ver} /></label>
+        <label>HTTP 代理<input name="proxy_url" type="url" defaultValue={selected.proxy_url} /></label>
+      </details>
+      {!device && <label><input name="push_online_devices" type="checkbox" defaultChecked /> 立即同步在线节点</label>}
+      <div className="audio-button-row">
+        <button className="primary-button" disabled={save.isPending}>保存音色</button>
+        {device && !device.inherit_global && <button type="button" className="secondary-button" onClick={() => save.mutate({ inherit_global: true })} disabled={save.isPending}>恢复跟随全局</button>}
+        <button type="button" className="secondary-button" disabled={preview.isPending} onClick={event => {
+          const form = event.currentTarget.form
+          if (!form) return
+          const data = new FormData(form)
+          preview.mutate({ voice: data.get('voice'), rate: data.get('rate'), text: previewText })
+        }}>试听</button>
+        <button type="button" className="text-button" disabled={online.isPending} onClick={() => online.mutate()}>刷新在线音色</button>
+      </div>
+    </form>}
+    <label>试听文本<input value={previewText} maxLength={300} onChange={event => setPreviewText(event.target.value)} /></label>
+    {audioURL && <audio src={audioURL} controls autoPlay />}
+    {(save.isError || preview.isError || online.isError) && <p className="inline-error" role="alert">{errorText(save.error ?? preview.error ?? online.error)}</p>}
+    {status && <p role="status">{status}</p>}
+  </section>
+}
+

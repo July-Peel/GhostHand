@@ -1,16 +1,18 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bot, HardDrive, KeyRound, Plug } from 'lucide-react'
+import { Bot, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from './api'
 import type { Session, SystemSettings } from './api'
 import { Panel } from './device-ui'
+import { AudioSettings } from './audio-settings'
 
 const sections = [
   { id: 'account', title: '账号', Icon: KeyRound },
   { id: 'webdav', title: 'WebDAV', Icon: HardDrive },
   { id: 'llm', title: '模型接口', Icon: Bot },
   { id: 'mcp', title: 'MCP', Icon: Plug },
+  { id: 'audio', title: '音频', Icon: Music2 },
 ] as const
 
 type Section = typeof sections[number]['id']
@@ -49,6 +51,7 @@ export function SettingsPanel({ session, close, onPasswordChanged }: {
             : <p className="inline-error" role="alert">{errorText(query.error)} <button type="button" className="text-button" onClick={() => void query.refetch()}>重试</button></p>
         )}
         {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
+        {section === 'audio' && <AudioSettings csrf={session.csrf_token} />}
         {query.data && (
           <>
             <div hidden={section !== 'webdav'}>

@@ -26,6 +26,7 @@ type sshOutbound struct {
 }
 
 type agent struct {
+	audio                   *audioRuntime
 	cfg                     atomic.Pointer[configuration]
 	client                  *http.Client
 	local                   *journal
@@ -126,7 +127,7 @@ func (a *agent) session(ctx context.Context) error {
 		return err
 	}
 	defer conn.CloseNow()
-	conn.SetReadLimit(proto.MaxToolArgsSize + (64 << 10))
+	conn.SetReadLimit(proto.MaxMusicFrame)
 	fresh := a.local.isFresh()
 	lastAck, running, pendingResults, err := a.local.taskInventory()
 	if err != nil {
@@ -146,6 +147,12 @@ func (a *agent) session(ctx context.Context) error {
 		TerminalOperations: platform == proto.Windows || platform == proto.Linux || platform == proto.Android,
 		LastAck:            lastAck, Fresh: fresh, CapsHash: proto.TaskCapabilitiesHash(platform), RunningTasks: running, State: snapshot,
 		TaskInventory: true, PendingTaskResults: pendingResults,
+	}
+	if a.audio != nil {
+		a.audio.syncMu.Lock()
+		hello.MusicEngineReady, hello.MusicSourcesHash = true, a.audio.snapshot.AppliedBundleHash
+		a.audio.syncMu.Unlock()
+		hello.TTSConfigHash = a.audio.tts.Load().ConfigSHA256
 	}
 	if a.canUninstall {
 		if platform == proto.Android {
@@ -177,6 +184,9 @@ func (a *agent) session(ctx context.Context) error {
 	if frame.Version != proto.Version || frame.Type != proto.Welcome || frame.Seq != 0 ||
 		json.Unmarshal(frame.Payload, &welcome) != nil || welcome.HeartbeatSec < 15 || welcome.HeartbeatSec > 270 {
 		return errors.New("invalid controller welcome")
+	}
+	if a.audio != nil && welcome.ServerTime > 0 {
+		a.audio.clock.Store((welcome.ServerTime - time.Now().UnixMilli()) * int64(time.Millisecond))
 	}
 	if err := a.local.acceptWelcome(welcome.LastAck); err != nil {
 		return err
@@ -279,6 +289,26 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 	if a.ssh != nil {
 		defer a.ssh.DisconnectManual()
 		go a.ssh.EmitStates()
+	}
+	bundles:=make(chan proto.MusicSourceSyncPayload,1)
+	if a.audio!=nil{
+		musicDone:=make(chan struct{})
+		defer func(){cancel();<-musicDone}()
+		go func(){
+			defer close(musicDone)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case bundle := <-bundles:
+					result := a.syncMusic(ctx, bundle)
+					if ctx.Err() == nil && write(ctx, conn, proto.MusicSourceSyncResult, result, 0) != nil {
+						_ = conn.CloseNow()
+						return
+					}
+				}
+			}
+		}()
 	}
 	received := make(chan readResult, 1)
 	go func() {
@@ -478,10 +508,11 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			isDesktop := frame.Seq == 0 && (frame.Type == proto.BrowserExtensionStatusRequest ||
 				frame.Type == proto.RDPPreflight || frame.Type == proto.RDPUnlock || frame.Type == proto.RDPLock)
 			isPolicy := frame.Seq == 0 && frame.Type == proto.ConfigUpdate
+			isAudio := frame.Seq == 0 && (frame.Type == proto.MusicSourceSync || frame.Type == proto.TTSConfigSync)
 			isSSH := frame.Seq == 0 && (frame.Type == proto.SSHConnectMessage ||
 				frame.Type == proto.SSHDisconnectMessage || frame.Type == proto.SSHCallMessage)
 			if frame.Version != proto.Version || !state.IDPattern.MatchString(frame.ID) ||
-				(frame.Seq == 0 && frame.Type != proto.Pong && !isDesktop && !isPolicy && !isSSH) ||
+				(frame.Seq == 0 && frame.Type != proto.Pong && !isDesktop && !isPolicy && !isSSH && !isAudio) ||
 				(frame.Seq > 0 && !validTaskFrame(frame) && !validOperation(frame)) {
 				return errors.New("invalid controller message")
 			}
@@ -489,7 +520,34 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			if err != nil {
 				return err
 			}
-			if isSSH {
+			if isAudio {
+				if a.audio==nil{continue}
+				if frame.Type == proto.MusicSourceSync {
+					var bundle proto.MusicSourceSyncPayload
+					if json.Unmarshal(frame.Payload, &bundle) != nil {
+						return errors.New("invalid music bundle")
+					}
+					select {
+					case bundles <- bundle:
+					default:
+						// Only the newest pending snapshot matters. This loop is the sole writer.
+						select{case <-bundles:default:}
+						bundles<-bundle
+					}
+				} else {
+					var cfg proto.TTSConfigSyncPayload
+					if json.Unmarshal(frame.Payload, &cfg) != nil {
+						return errors.New("invalid TTS config")
+					}
+					result := a.audio.syncTTS(cfg)
+					if result.Error == "" {
+						go a.refreshSpeechQueue()
+					}
+					if err := write(ctx, conn, proto.TTSConfigSyncResult, result, inbound); err != nil {
+						return err
+					}
+				}
+			} else if isSSH {
 				if err := a.handleSSHFrame(ctx, frame, sshCallSlots); err != nil {
 					return err
 				}

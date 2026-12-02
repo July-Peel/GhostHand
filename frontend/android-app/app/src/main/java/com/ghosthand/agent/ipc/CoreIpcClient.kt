@@ -56,6 +56,8 @@ internal class CoreIpcClient private constructor(
             put("android", true)
             put("tasks", true)
             put("mcp", true)
+            put("audio", true)
+            put("audio_queue", true)
             put("accessibility_ready", ready)
             put("version", BuildConfig.VERSION_NAME)
         }))
