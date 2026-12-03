@@ -30,17 +30,15 @@ func xmlText(text string) string {
 }
 func SSML(text, voice, rate, pitch, style string) string {
 	var content strings.Builder
-	lines:=strings.Split(strings.ReplaceAll(text,"\r\n","\n"),"\n")
-	if style=="document" {
-		lines=slices.DeleteFunc(lines,func(line string)bool{return strings.TrimSpace(line)==""})
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if style == "document" {
+		lines = slices.DeleteFunc(lines, func(line string) bool { return strings.TrimSpace(line) == "" })
 	}
 	for i, line := range lines {
 		if i > 0 {
 			switch style {
-			case "poetry":
-				content.WriteString(`<break time="450ms"/>`)
-			case "document":
-				content.WriteString(`<break time="600ms"/>`)
+			case "poetry", "document":
+				content.WriteByte('\n')
 			default:
 				content.WriteByte(' ')
 			}

@@ -97,6 +97,7 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 		}
 		script := string(raw)
 		input.Script = &script
+		input.VerifyDevice = r.FormValue("verify_device_id")
 		if name := r.FormValue("name"); name != "" {
 			input.Name = &name
 		}
@@ -116,6 +117,10 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 	} else if !readJSONLimited(w, r, &input, 4<<20) {
 		return
 	}
+	if input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
+		fail(w, 409, "所选节点已离线或需要升级 Core。")
+		return
+	}
 	source, err := s.agents.AudioService().Create(r.Context(), session.UserID, input)
 	if err != nil {
 		audioError(w, r, err)
@@ -126,6 +131,10 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 func (s *Server) updateMusicSource(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
 	var input music.SourceInput
 	if !readJSONLimited(w, r, &input, 4<<20) {
+		return
+	}
+	if (input.Script != nil || input.Refetch) && input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
+		fail(w, 409, "所选节点已离线或需要升级 Core。")
 		return
 	}
 	source, devices, err := s.agents.AudioService().Update(r.Context(), r.PathValue("id"), input)
@@ -152,6 +161,10 @@ func readOptionalMusicJSON(w http.ResponseWriter,r *http.Request,target any)bool
 func (s *Server) verifyMusicSource(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
 	var input music.VerifyInput
 	if !readOptionalMusicJSON(w,r,&input) {
+		return
+	}
+	if input.DeviceID != "" && !s.agents.CanVerifyMusic(input.DeviceID) {
+		fail(w, 409, "所选节点已离线或需要升级 Core。")
 		return
 	}
 	done, err := s.agents.AudioService().Verify(r.Context(), r.PathValue("id"), input)
@@ -199,6 +212,9 @@ func (s *Server) musicDevices(w http.ResponseWriter, r *http.Request, _ auth.Ses
 	if err != nil {
 		audioError(w, r, err)
 		return
+	}
+	for i := range devices {
+		devices[i].VerifyReady = s.agents.CanVerifyMusic(devices[i].ID)
 	}
 	writeJSON(w, 200, devices)
 }
@@ -381,21 +397,38 @@ func (s *Server) relayTTS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) previewTTS(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
-	var input struct{ Voice, Text, Rate string }
+	var input struct {
+		music.TTSInput
+		DeviceID string `json:"device_id"`
+		Text     string `json:"text"`
+	}
 	if !readJSON(w, r, &input) {
 		return
 	}
-	config, _, err := music.EffectiveTTS(r.Context(), s.store, "")
+	if input.DeviceID != "" {
+		var exists bool
+		err := s.store.QueryRowContext(r.Context(), `SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND is_demo=0 AND platform IN('windows','android'))`, input.DeviceID).Scan(&exists)
+		if err != nil {
+			audioError(w, r, err)
+			return
+		}
+		if !exists {
+			audioError(w, r, sql.ErrNoRows)
+			return
+		}
+	}
+	config, _, err := music.EffectiveTTS(r.Context(), s.store, input.DeviceID)
 	if err != nil {
 		audioError(w, r, err)
 		return
 	}
-	if input.Voice != "" {
-		config.Voice = edgetts.VoiceID(input.Voice)
+	if input.Voice != nil && *input.Voice == "" {
+		input.Voice = nil
 	}
-	if input.Rate != "" {
-		config.Rate = input.Rate
+	if input.Rate != nil && *input.Rate == "" {
+		input.Rate = nil
 	}
+	input.Apply(&config)
 	if input.Text == "" {
 		input.Text = "君不见，黄河之水天上来。"
 	}

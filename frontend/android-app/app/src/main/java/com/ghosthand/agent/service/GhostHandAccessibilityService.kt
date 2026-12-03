@@ -4,7 +4,6 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import com.ghosthand.agent.ghostHand
-import com.ghosthand.agent.overlay.TaskMarqueeOverlay
 import com.ghosthand.agent.tools.AndroidToolsDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -12,7 +11,6 @@ import kotlinx.coroutines.flow.update
 class GhostHandAccessibilityService : AccessibilityService() {
     internal val windowEvents = MutableStateFlow(0L)
     internal val tools by lazy { AndroidToolsDispatcher(this) }
-    internal val overlay by lazy { TaskMarqueeOverlay(this) }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -43,8 +41,5 @@ class GhostHandAccessibilityService : AccessibilityService() {
     private fun disconnect() {
         if (ghostHand.accessibility.value === this) ghostHand.accessibility.value = null
         tools.inspector.clear()
-        overlay.finishCapture()
-        overlay.remove()
-
     }
 }

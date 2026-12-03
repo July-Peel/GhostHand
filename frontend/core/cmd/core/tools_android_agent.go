@@ -38,6 +38,12 @@ func (a *agent) executePlatformTool(ctx context.Context, call proto.MCPCall, arg
 		jpeg, result.Data, err = a.platform.captureAndroid(capture, call.TaskID, args, 1440, false)
 		cancel()
 		if err == nil {
+			display := call.Display
+			display.StepName = "上传观察截图"
+			if args.Annotate {
+				display.StepName = "上传标注截图"
+			}
+			a.platform.overlay(taskOverlay{TaskDisplay: display, Visible: true})
 			upload, cancel := context.WithTimeout(ctx, 55*time.Second)
 			defer cancel()
 			var attachment proto.ScreenshotResult

@@ -1,5 +1,8 @@
 package musicsource
 
+// Search for recordings of Beethoven's public-domain composition when the fixed recording is unavailable.
+const publicProbeQuery = "贝多芬 致爱丽丝"
+
 // The studio recording of 晴天 on each built-in catalog. A local fixture keeps
 // source validation independent of catalog search availability and ranking.
 var probeIDs = map[string]map[string]any{

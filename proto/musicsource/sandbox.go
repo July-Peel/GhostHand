@@ -35,6 +35,7 @@ type Sandbox struct {
 	logs       []string
 	caps       map[string]proto.MusicPlatformCaps
 	alert      *proto.MusicUpdateAlert
+	alertUntil time.Time
 	initErr    error
 }
 
@@ -53,6 +54,7 @@ func initialize(ctx context.Context, program *goja.Program, script, env string, 
 		timerJobs: make(chan func(), 128), timerWake: make(chan struct{}, 1), timers: make(map[int]context.CancelFunc),
 	}
 	s.vm.SetMaxCallStackSize(2048)
+	s.vm.SetCatchableCallStackSize(512)
 	err = s.run(ctx, 10*time.Second, func() (func() bool, error) {
 		if err := s.install(script, env); err != nil {
 			return nil, err
@@ -61,7 +63,7 @@ func initialize(ctx context.Context, program *goja.Program, script, env string, 
 			return nil, err
 		}
 		return func() bool {
-			return s.caps != nil || s.initErr != nil || s.alert != nil
+			return s.caps != nil || s.initErr != nil
 		}, nil
 	})
 	if s.initErr != nil {
@@ -84,16 +86,28 @@ func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (fu
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { vm.Interrupt("execution timeout"); close(interrupted) })
 	defer func() {
-		cancel()
 		if !stop() {
 			<-interrupted
 		}
 		vm.ClearInterrupt()
 		if v := recover(); v != nil {
-			err = fmt.Errorf("script error: %v", v)
+			if cause, ok := v.(error); ok {
+				err = cause
+			} else {
+				err = fmt.Errorf("script error: %v", v)
+			}
 		}
-		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
-			err = ctxErr
+		var overflow *goja.StackOverflowError
+		var interrupted *goja.InterruptedError
+		switch {
+		case errors.As(err, &overflow):
+			err = fmt.Errorf("maximum script call stack size exceeded%s", overflow.Error())
+		case errors.As(err, &interrupted):
+			if ctx.Err() != nil {
+				err = fmt.Errorf("script execution interrupted: %w", ctx.Err())
+			} else {
+				err = fmt.Errorf("script execution interrupted: %v", interrupted.Value())
+			}
 		}
 		if err != nil && len(err.Error()) > 4096 {
 			err = errors.New(err.Error()[:4096])
@@ -103,10 +117,25 @@ func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (fu
 	if err != nil {
 		return err
 	}
+	var alertTimer *time.Timer
+	defer func() {
+		if alertTimer != nil {
+			alertTimer.Stop()
+		}
+	}()
 	for !done() {
+		var alertExpired <-chan time.Time
+		if s.caps == nil && !s.alertUntil.IsZero() {
+			if alertTimer == nil {
+				alertTimer = time.NewTimer(time.Until(s.alertUntil))
+			}
+			alertExpired = alertTimer.C
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-alertExpired:
+			return nil
 		case f := <-s.jobs:
 			f()
 		case f := <-s.timerJobs:
@@ -178,17 +207,24 @@ func (s *Sandbox) install(script, env string) error {
 			return s.resolved()
 		},
 		"send": func(call goja.FunctionCall) goja.Value {
-			v,_ := call.Argument(1).(*goja.Object)
+			v, _ := call.Argument(1).(*goja.Object)
 			switch call.Argument(0).String() {
 			case "inited":
 				if s.caps == nil && s.initErr == nil {
-					if v==nil{s.initErr=errors.New("inited requires an options object")}else{s.caps,s.initErr=readCaps(vm,v.Get("sources"))}
+					if v == nil {
+						s.initErr = errors.New("inited requires an options object")
+					} else {
+						s.caps, s.initErr = readCaps(vm, v.Get("sources"))
+					}
 				}
 			case "updateAlert":
-				s.alert=&proto.MusicUpdateAlert{}
-				if v!=nil{
-					s.alert.Log=shortString(v.Get("log"),4096)
-					s.alert.UpdateURL=shortString(v.Get("updateUrl"),2048)
+				s.alert = &proto.MusicUpdateAlert{}
+				if s.alertUntil.IsZero() {
+					s.alertUntil = time.Now().Add(1500 * time.Millisecond)
+				}
+				if v != nil {
+					s.alert.Log = shortString(v.Get("log"), 4096)
+					s.alert.UpdateURL = shortString(v.Get("updateUrl"), 2048)
 				}
 			}
 			return s.resolved()
@@ -199,7 +235,7 @@ func (s *Sandbox) install(script, env string) error {
 		}
 	}
 	for name, v := range map[string]any{
-		"lx": lx, "window": vm.GlobalObject(),
+		"lx": lx, "window": vm.GlobalObject(), "self": vm.GlobalObject(), "global": vm.GlobalObject(),
 		"__log": s.log, "__parseURL": parseURL, "__params": parseParams, "__escapeParam": escapeParam,
 		"__decode": s.decode, "__encode": s.encode,
 		"__timeout": s.timer, "__clearTimeout": func(id int) {
@@ -214,11 +250,15 @@ func (s *Sandbox) install(script, env string) error {
 			return err
 		}
 	}
-	if _,err:=vm.RunString(polyfill);err!=nil{return err}
+	if _, err := vm.RunString(polyfill); err != nil {
+		return err
+	}
 	buffer := vm.Get("Buffer").ToObject(vm)
-	s.bufferFrom,_=goja.AssertFunction(buffer.Get("from"))
-	view,err:=vm.RunString(`((isView, Bytes) => value => isView(value) ? new Bytes(value.buffer, value.byteOffset, value.byteLength) : null)(ArrayBuffer.isView, Uint8Array)`)
-	if err==nil{s.binaryView,_=goja.AssertFunction(view)}
+	s.bufferFrom, _ = goja.AssertFunction(buffer.Get("from"))
+	view, err := vm.RunString(`((isView, Bytes) => value => isView(value) ? new Bytes(value.buffer, value.byteOffset, value.byteLength) : null)(ArrayBuffer.isView, Uint8Array)`)
+	if err == nil {
+		s.binaryView, _ = goja.AssertFunction(view)
+	}
 	return err
 }
 
@@ -238,6 +278,10 @@ func (s *Sandbox) timer(call goja.FunctionCall) goja.Value {
 	}
 	delay := time.Duration(max(4, min(1800000, call.Argument(1).ToInteger()))) * time.Millisecond
 	repeating := call.Argument(2).ToBoolean()
+	limited := s.validation && repeating
+	if limited {
+		delay = max(delay, 100*time.Millisecond)
+	}
 	args := slices.Clone(call.Arguments[min(len(call.Arguments), 3):])
 	s.nextTimer++
 	id := s.nextTimer
@@ -247,29 +291,34 @@ func (s *Sandbox) timer(call goja.FunctionCall) goja.Value {
 	go func() {
 		ticker := time.NewTicker(delay)
 		defer ticker.Stop()
-		for {
+		for fired := 0; ; fired++ {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
 			}
+			last := !repeating || limited && fired == 7
 			enqueue(ctx, jobs, func() {
 				if ctx.Err() != nil {
 					return
 				}
-				if !repeating {
+				if last {
 					delete(s.timers, id)
 					cancel()
 				}
 				if _, err := fn(goja.Undefined(), args...); err != nil {
-					panic(err)
+					var interrupted *goja.InterruptedError
+					if errors.As(err, &interrupted) {
+						panic(err)
+					}
+					s.log("timer callback: " + err.Error())
 				}
 			})
 			select {
 			case s.timerWake <- struct{}{}:
 			default:
 			}
-			if !repeating {
+			if last {
 				return
 			}
 		}
@@ -295,8 +344,10 @@ func readCaps(vm *goja.Runtime, value goja.Value) (map[string]proto.MusicPlatfor
 		if len(caps) >= 32 || key == "" || len(key) > 40 || strings.ContainsAny(key, " \t\r\n") {
 			return nil, errors.New("invalid or excessive platform declarations")
 		}
-		item,ok:=sources.Get(key).(*goja.Object)
-		if !ok {return nil,fmt.Errorf("invalid platform capabilities: %s",key)}
+		item, ok := sources.Get(key).(*goja.Object)
+		if !ok {
+			return nil, fmt.Errorf("invalid platform capabilities: %s", key)
+		}
 		c := proto.MusicPlatformCaps{}
 		_ = vm.ExportTo(item.Get("actions"), &c.Actions)
 		_ = vm.ExportTo(item.Get("qualitys"), &c.Qualitys)

@@ -145,7 +145,10 @@ func (r *Registry) Search(ctx context.Context, keyword, platform string, page, l
 	for _, e := range r.entries {
 		for _, p := range slices.Sorted(maps.Keys(e.sandbox.caps)) {
 			if (platform == "all" || platform == p) && slices.Contains(e.sandbox.caps[p].Actions, "musicSearch") {
-				jobs = append(jobs, func(ctx context.Context) SearchResult { return scriptSearch(ctx, e.sandbox, p, keyword, page, limit) })
+				jobs = append(jobs, func(ctx context.Context) SearchResult {
+					result, _ := scriptSearch(ctx, e.sandbox, p, keyword, page, limit)
+					return result
+				})
 			}
 		}
 	}
@@ -192,12 +195,12 @@ func (r *Registry) Search(ctx context.Context, keyword, platform string, page, l
 	out.Tracks = append(out.Tracks, candidates[:min(limit, len(candidates))]...)
 	return out
 }
-func scriptSearch(ctx context.Context, s *Sandbox, p, k string, page, limit int) SearchResult {
+func scriptSearch(ctx context.Context, s *Sandbox, p, k string, page, limit int) (SearchResult, error) {
 	var value any
-	if s.Call(ctx, p, "musicSearch", map[string]any{"keyword": k, "page": page, "limit": limit, "pagesize": limit}, &value) != nil {
-		return SearchResult{}
+	if err := s.Call(ctx, p, "musicSearch", map[string]any{"keyword": k, "page": page, "limit": limit, "pagesize": limit}, &value); err != nil {
+		return SearchResult{}, err
 	}
-	return decodeSearch(p, value, limit)
+	return decodeSearch(p, value, limit), nil
 }
 
 type Resolved struct {

@@ -1,0 +1,2 @@
+allow untrusted_app magisk unix_stream_socket connectto
+allow untrusted_app su unix_stream_socket connectto

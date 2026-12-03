@@ -102,8 +102,9 @@ internal sealed class MusicPlayer : IDisposable
         else if (method == "audio.control" && Text(args, "channel") == "all")
         {
             var action = Text(args, "action");
-            Act(speech, action, args, "mcp_call");
-            Act(music, action, args, "mcp_call");
+            var (first, second) = action == "pause" ? (music, speech) : (speech, music);
+            Act(first, action, args, "mcp_call");
+            Act(second, action, args, "mcp_call");
             return new { music = Snapshot(music), tts = Snapshot(speech) };
         }
         else if (method == "audio.control")
@@ -340,6 +341,7 @@ internal sealed class MusicPlayer : IDisposable
                 c.UserPaused = true;
                 player.Pause();
                 Publish(c, "paused", reason);
+                if (c == speech) ApplyFocus();
                 break;
             case "resume":
                 c.UserPaused = false;
@@ -367,7 +369,7 @@ internal sealed class MusicPlayer : IDisposable
         Render();
     }
 
-    private bool Blocked(Channel c) => c.UserPaused || (c == music && speech.Player != null && speech.Policy == "pause");
+    private bool Blocked(Channel c) => c.UserPaused || (c == music && speech.Player != null && !speech.UserPaused && speech.Policy == "pause");
     private void ApplyFocus()
     {
         if (music.Player is MediaPlayer player)
@@ -389,7 +391,7 @@ internal sealed class MusicPlayer : IDisposable
     {
         if (closed) return;
         var now = DateTime.UtcNow;
-        var target = speech.Player != null && speech.Policy == "duck" ? 0.15 : 1;
+        var target = speech.Player != null && !speech.UserPaused && speech.Policy == "duck" ? 0.15 : 1;
         var increment = Math.Clamp((now - gainAt).TotalMilliseconds / 500, 0, 1) * 0.85;
         duckGain += Math.Clamp(target - duckGain, -increment, increment);
         gainAt = now;

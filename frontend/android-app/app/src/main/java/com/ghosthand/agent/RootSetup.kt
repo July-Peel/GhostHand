@@ -110,6 +110,10 @@ internal class RootSetup(private val context: Context) {
         """.trimIndent())
     }
 
+    suspend fun enableAccessibility() = withContext(Dispatchers.IO) {
+        runRoot("$base/bin/ghosthand-core --enable-android-accessibility")
+    }
+
     private fun requireRoot() {
         check(Shell.getShell().isRoot) { "请在 Root 管理器中授权 GhostHand" }
     }

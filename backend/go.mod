@@ -37,3 +37,4 @@ require (
 )
 
 replace ghosthand/proto => ../proto
+replace github.com/dop251/goja => ../proto/third_party/goja

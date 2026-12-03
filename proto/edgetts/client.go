@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -35,15 +37,41 @@ type Client struct {
 	ClockOffset time.Duration
 }
 
+// Clock corrections are shared by all chunks for the same endpoint.
+var clockOffsets sync.Map
+
+func (c Client) offset() time.Duration {
+	if stored, ok := clockOffsets.Load(c.Config.EdgeEndpoint); ok {
+		return time.Duration(stored.(*atomic.Int64).Load())
+	}
+	return c.ClockOffset
+}
+
+func (c Client) correctClock(serverTime time.Time) Client {
+	c.ClockOffset = time.Until(serverTime)
+	stored, _ := clockOffsets.LoadOrStore(c.Config.EdgeEndpoint, &atomic.Int64{})
+	stored.(*atomic.Int64).Store(int64(c.ClockOffset))
+	return c
+}
+
 func (c Client) signature(at time.Time) string {
-	seconds := at.Add(c.ClockOffset).Unix() + 11644473600
+	seconds := at.Add(c.offset()).Unix() + 11644473600
 	ticks := (seconds - seconds%300) * 10000000
-	return strings.ToUpper(proto.SHA256([]byte(strconv.FormatInt(ticks, 10) + c.Config.EdgeClientToken)))
+	data := []byte(strconv.FormatInt(ticks, 10) + c.Config.EdgeClientToken)
+	if strings.HasPrefix(c.Config.EdgeSecGECVer, "1-") {
+		return strings.ToUpper(proto.SHA256(data))
+	}
+	if len(data) < 7 {
+		return ""
+	}
+	return signatureV2(data)
 }
 func randomID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
-	return strings.ToUpper(hex.EncodeToString(b[:]))
+	b[6] = (b[6] & 15) | 0x40
+	b[8] = (b[8] & 63) | 0x80
+	return hex.EncodeToString(b[:])
 }
 func (c Client) headers() http.Header {
 	major, _, _ := strings.Cut(c.Config.EdgeChromiumVer, ".")
@@ -52,7 +80,8 @@ func (c Client) headers() http.Header {
 	h.Set("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
 	h.Set("Accept-Language", "en-US,en;q=0.9")
 	h.Set("Cache-Control", "no-cache")
-	h.Set("Cookie", "muid="+randomID()+";")
+	h.Set("Pragma", "no-cache")
+	h.Set("Cookie", "muid="+strings.ToUpper(randomID())+";")
 	return h
 }
 func (c Client) httpClient() *http.Client {
@@ -78,7 +107,7 @@ func (c Client) Synthesize(ctx context.Context, text, style string) (Chunk, erro
 	}
 	chunk, serverTime, status, err := c.edge(ctx, text, style)
 	if err != nil && status == 403 && !serverTime.IsZero() {
-		c.ClockOffset = time.Until(serverTime)
+		c = c.correctClock(serverTime)
 		chunk, _, status, err = c.edge(ctx, text, style)
 	}
 	if err != nil && status != 403 && ctx.Err() == nil && strings.Contains(text, "\n") && (style == "poetry" || style == "document") {
@@ -116,7 +145,7 @@ func (c Client) edge(ctx context.Context, text, style string) (chunk Chunk, serv
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
 	write := func(path, headers, body string) error {
-		timestamp := time.Now().Add(c.ClockOffset).UTC().Format("Mon Jan 02 2006 15:04:05 GMT+0000 (Coordinated Universal Time)")
+		timestamp := time.Now().Add(c.offset()).UTC().Format("Mon Jan 02 2006 15:04:05 GMT+0000 (Coordinated Universal Time)")
 		return conn.Write(ctx, websocket.MessageText, []byte("X-Timestamp:"+timestamp+"\r\n"+headers+"Path:"+path+"\r\n\r\n"+body))
 	}
 	const config = `{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"true","wordBoundaryEnabled":"true"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`
@@ -203,9 +232,11 @@ func wordCues(words []proto.AudioSubtitle) []proto.AudioSubtitle {
 	for group := range slices.Chunk(words, 12) {
 		var phrase strings.Builder
 		for _, word := range group {
-			head,_:=utf8.DecodeRuneInString(word.Text)
-			if word.Text==""{continue}
-			if phrase.Len()>0&&head<utf8.RuneSelf&&!unicode.IsPunct(head)&&!unicode.IsSpace(head) {
+			head, _ := utf8.DecodeRuneInString(word.Text)
+			if word.Text == "" {
+				continue
+			}
+			if phrase.Len() > 0 && head < utf8.RuneSelf && !unicode.IsPunct(head) && !unicode.IsSpace(head) {
 				phrase.WriteByte(' ')
 			}
 			phrase.WriteString(word.Text)

@@ -3,6 +3,7 @@ package musicsource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -10,7 +11,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"ghosthand/proto"
@@ -39,7 +39,10 @@ type Report struct {
 	UpdateAlert  *proto.MusicUpdateAlert            `json:"update_alert,omitempty"`
 	Logs         []string                           `json:"console,omitempty"`
 }
-type Validator struct{ Network Network }
+type Validator struct {
+	Network     Network
+	Environment string
+}
 
 func (v Validator) Verify(ctx context.Context, script string, platforms []string, lossless bool) Report {
 	report := Report{Status: "failed", Stage: 1}
@@ -50,7 +53,11 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 	}
 	report.Stage = 2
 	started := time.Now()
-	box, err := initialize(ctx, program, script, "desktop", v.Network, true)
+	env := v.Environment
+	if env == "" {
+		env = "desktop"
+	}
+	box, err := initialize(ctx, program, script, env, v.Network, true)
 	report.InitMS = time.Since(started).Milliseconds()
 	defer box.Close()
 	report.Logs = box.Logs()
@@ -74,54 +81,22 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 			selected = append(selected, p)
 		}
 	}
-	results := make([]PlatformReport, len(selected))
-	probeLogs:=make([][]string,len(selected))
-	slots := make(chan struct{}, 5)
-	var wg sync.WaitGroup
-	for i, p := range selected {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				results[i].Error = ctx.Err().Error()
-				return
-			case slots <- struct{}{}:
-			}
-			defer func() { <-slots }()
-			// Reuse the initial VM for one platform. Other probes need independent VMs
-			// because a script handler can block awaiting its own asynchronous request.
-			probe:=box
-			before:=len(report.Logs)
-			if i!=0 {
-				var err error
-				probe,err=initialize(ctx,program,script,"desktop",v.Network,true)
-				defer probe.Close()
-				if err!=nil{
-					results[i].Error=err.Error()
-					probeLogs[i]=probe.Logs()
-					return
-				}
-				before=0
-			}
-			results[i]=v.probe(ctx,probe,p,lossless)
-			logs:=probe.Logs()
-			if before>0{
-				// The production log ring can overwrite initialization entries.
-				overlap:=min(before,len(logs))
-				for overlap>0&&!slices.Equal(report.Logs[before-overlap:],logs[:overlap]){overlap--}
-				logs=logs[overlap:]
-			}
-			probeLogs[i]=logs
-		}()
-	}
-	wg.Wait()
 	var ok []string
-	for i, p := range selected {
-		report.Platforms[p] = results[i]
-		for _,entry:=range probeLogs[i]{report.Logs=append(report.Logs,"["+p+"] "+entry)}
-		if results[i].OK {
-			ok = append(ok, p)
+	for _, platform := range selected {
+		before := box.Logs()
+		result := v.probe(ctx, box, platform, lossless)
+		report.Platforms[platform] = result
+		if result.OK {
+			ok = append(ok, platform)
+		}
+		logs := box.Logs()
+		// The production log ring can overwrite initialization entries.
+		overlap := min(len(before), len(logs))
+		for overlap > 0 && !slices.Equal(before[len(before)-overlap:], logs[:overlap]) {
+			overlap--
+		}
+		for _, entry := range logs[overlap:] {
+			report.Logs = append(report.Logs, "["+platform+"] "+entry)
 		}
 	}
 	if len(ok) > 0 {
@@ -158,6 +133,22 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		result.Error = "没有可用音质"
 		return
 	}
+	playback := slices.Clone(candidates)
+	slices.Reverse(playback)
+	// Try the declared 320k and 128k variants first, then one other representative format.
+	slices.SortStableFunc(playback, func(a, b string) int {
+		rank := func(q string) int {
+			switch Quality(q) {
+			case "320k":
+				return 0
+			case "128k":
+				return 1
+			}
+			return 2
+		}
+		return rank(a) - rank(b)
+	})
+	playback = playback[:min(len(playback), 3)]
 	try := func(ctx context.Context, track Track, q string) (Audio, error) {
 		raw, err := musicURL(ctx, box, track, q)
 		if err != nil {
@@ -172,60 +163,105 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		return audio, err
 	}
 	var passing Track
+	var firstErr error
+	recordError := func(err error, status int) {
+		if firstErr == nil || (errors.Is(firstErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded)) {
+			firstErr, result.Error, result.HTTPStatus = err, err.Error(), status
+		}
+	}
 	check := func(ctx context.Context, t Track, origin string) bool {
 		result.ProbeTrack, result.ProbeOrigin = t.ID, origin
-		for i := len(candidates) - 1; i >= 0 && ctx.Err() == nil; i-- {
-			q := candidates[i]
-			audio, err := try(ctx, t, q)
-			result.HTTPStatus = audio.Status
+		for _, q := range playback {
+			if ctx.Err() != nil {
+				break
+			}
+			attempt, stop := context.WithTimeout(ctx, 5*time.Second)
+			audio, err := try(attempt, t, q)
+			stop()
 			if err != nil {
-				result.Error = err.Error()
+				recordError(err, audio.Status)
 				continue
 			}
 			passing = t
+			result.HTTPStatus = audio.Status
 			result.OK, result.Error, result.Format, result.Size, result.Quality = true, "", audio.Format, audio.Size, Quality(q)
 			return true
 		}
 		return false
 	}
+	fallbackQuery := publicProbeQuery
 	if t, ok := referenceTrack(p); ok {
-		// Reserve part of the platform deadline for a catalog fallback.
-		fixed, stop := context.WithTimeout(ctx, 7*time.Second)
+		fixed, stop := context.WithTimeout(ctx, 5*time.Second)
 		check(fixed, t, "fixed")
 		stop()
+	} else {
+		fallbackQuery = "周杰伦 晴天"
 	}
-	if !result.OK && ctx.Err() == nil && slices.Contains(caps.Actions, "musicSearch") {
-		tracks := scriptSearch(ctx, box, p, "周杰伦 晴天", 1, 3).Tracks
-		for _, t := range tracks {
-			if check(ctx, t, "source_search") {
+	if !result.OK && ctx.Err() == nil {
+		queries := []string{fallbackQuery}
+		if fallbackQuery != publicProbeQuery {
+			queries = append(queries, publicProbeQuery)
+		}
+		for _, query := range queries {
+			if result.OK || ctx.Err() != nil {
 				break
 			}
-		}
-	}
-	if !result.OK && ctx.Err() == nil && slices.Contains(Platforms, p) {
-		matches, err := v.Network.Search(ctx, p, "周杰伦 晴天", 1, 3)
-		if err == nil {
-			for _, t := range matches.Tracks {
-				if check(ctx, t, "catalog_search") {
-					break
+			var tracks []Track
+			origin := "source_search"
+			if slices.Contains(caps.Actions, "musicSearch") {
+				search, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
+				matches, err := scriptSearch(search, box, p, query, 1, 1)
+				stop()
+				if err != nil {
+					recordError(err, 0)
 				}
+				tracks = matches.Tracks
 			}
-		} else if result.Error == "" {
-			result.Error = err.Error()
+			if len(tracks) == 0 && slices.Contains(Platforms, p) {
+				origin = "catalog_search"
+				search, stop := context.WithTimeout(ctx, 2*time.Second)
+				matches, err := v.Network.Search(search, p, query, 1, 1)
+				stop()
+				if err != nil {
+					recordError(err, 0)
+				}
+				tracks = matches.Tracks
+			}
+			if len(tracks) > 0 {
+				check(ctx, tracks[0], origin)
+			}
 		}
 	}
 	if !result.OK && result.Error == "" {
-		result.Error = "没有可用探活曲目"
+		if err := ctx.Err(); err != nil {
+			recordError(err, 0)
+		} else {
+			result.Error = "没有可用探活曲目"
+		}
 	}
 	if lossless && result.OK {
+		checked := 0
 		for _, q := range candidates {
 			if Quality(q) != "flac" && Quality(q) != "hires" {
 				continue
 			}
+			if checked == 2 || ctx.Err() != nil {
+				break
+			}
+			checked++
 			audio, err := try(ctx, passing, q)
-			result.Lossless=err==nil&&audio.Format=="flac"
-			if result.Lossless{result.LosslessError="";break}
-			if err!=nil{result.LosslessError=err.Error()}else{result.LosslessError="未返回 FLAC 音频"}
+			result.Lossless = err == nil && audio.Format == "flac"
+			if result.Lossless {
+				result.LosslessError = ""
+				break
+			}
+			if result.LosslessError == "" {
+				if err != nil {
+					result.LosslessError = err.Error()
+				} else {
+					result.LosslessError = "未返回 FLAC 音频"
+				}
+			}
 		}
 	}
 	return result

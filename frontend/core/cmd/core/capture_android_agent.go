@@ -75,7 +75,7 @@ func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIAr
 		if link := p.helperLink(); link != nil {
 			defer link.send(0, "overlay.finish_capture", proto.TaskRef{TaskID: task}, nil)
 			prepare, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, err := p.callHelper(prepare, task, "overlay.prepare_capture", proto.TaskRef{TaskID: task})
+			_, err := p.callHelperLink(prepare, link, task, "overlay.prepare_capture", proto.TaskRef{TaskID: task})
 			cancel()
 			if err != nil {
 				return nil, err

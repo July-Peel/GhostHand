@@ -31,7 +31,8 @@ type diskStatus struct {
 func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTask, wake <-chan struct{}) error {
 	release := keepAwake()
 	defer release()
-	defer a.platform.overlay(taskOverlay{TaskDisplay: proto.TaskDisplay{TaskID: assigned.TaskID}})
+	hide := taskOverlay{TaskDisplay: proto.TaskDisplay{TaskID: assigned.TaskID}}
+	defer func() { a.platform.overlay(hide) }()
 	var shown proto.TaskDisplay
 	for ctx.Err() == nil {
 		var record localTask
@@ -57,7 +58,11 @@ func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTas
 			return err
 		}
 		if record.Finish != nil {
-			return a.local.finishTask(assigned.TaskID, *record.Finish)
+			err := a.local.finishTask(assigned.TaskID, *record.Finish)
+			if err == nil {
+				hide.State = record.Finish.State
+			}
+			return err
 		}
 		display := record.Display
 		if display.TaskID == "" {

@@ -1,6 +1,7 @@
 package com.ghosthand.agent.service
 
 import android.app.Notification
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,13 +11,16 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.os.IBinder
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.app.ServiceCompat
 import android.content.pm.ServiceInfo
 import com.ghosthand.agent.tools.MediaBadge
 import com.ghosthand.agent.MainActivity
+import com.ghosthand.agent.RateLimitedLog
 import com.ghosthand.agent.ipc.HelperSession
 import com.ghosthand.agent.ipc.string
 import kotlinx.serialization.json.JsonObject
@@ -25,7 +29,8 @@ class KeepAliveForegroundService : Service() {
     private var session: HelperSession? = null
     private var taskBadge: JsonObject? = null
     private var mediaBadge: MediaBadge? = null
-    private var mediaForeground = false
+    private var foregroundType = 0
+    private var mediaPromotionDenied = false
     private val screenChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             session?.reportScreenChange()
@@ -58,18 +63,34 @@ class KeepAliveForegroundService : Service() {
             "cancel" -> session?.control("cancel")
             "audio.toggle" -> session?.audioControl("toggle")
             "audio.stop" -> session?.audioControl("stop")
+            else -> session?.reportScreenChange()
         }
         return START_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        session?.windowConfigurationChanged()
+    }
+
     private fun updateForeground() {
         val media = mediaBadge
-        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-            (if (media != null) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        if (media == null) mediaPromotionDenied = false
+        val specialUse = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        val type = specialUse or
+            (if (media != null && !mediaPromotionDenied) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
         val display = if (media == null) notification(taskBadge) else mediaNotification(media)
-        if (session == null || mediaForeground != (media != null)) {
-            ServiceCompat.startForeground(this, NOTIFICATION, display, type)
-            mediaForeground = media != null
+        if (foregroundType != type) {
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION, display, type)
+                foregroundType = type
+            } catch (failure: RuntimeException) {
+                if (Build.VERSION.SDK_INT < 31 || failure !is ForegroundServiceStartNotAllowedException ||
+                    foregroundType != specialUse || type == specialUse) throw failure
+                mediaPromotionDenied = true
+                log.warn("系统拒绝升级媒体播放前台服务类型", failure)
+                manager.notify(NOTIFICATION, display)
+            }
         } else manager.notify(NOTIFICATION, display)
         val task = taskBadge
         if (media != null && task != null) manager.notify(TASK_NOTIFICATION, notification(task))
@@ -130,6 +151,7 @@ class KeepAliveForegroundService : Service() {
         private const val CHANNEL = "ghosthand-executor"
         private const val NOTIFICATION = 100
         private const val TASK_NOTIFICATION = 101
+        private val log = RateLimitedLog("GhostHandForeground")
 
         internal fun accessibilityEnabled(context: Context): Boolean {
             if (Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) != 1) return false
@@ -139,8 +161,10 @@ class KeepAliveForegroundService : Service() {
         }
 
         fun start(context: Context) {
-            runCatching {
+            try {
                 ContextCompat.startForegroundService(context, Intent(context, KeepAliveForegroundService::class.java))
+            } catch (failure: RuntimeException) {
+                log.warn("无法启动执行器前台服务", failure)
             }
         }
     }

@@ -28,6 +28,13 @@ func main() {
 		fmt.Println(proto.CoreUpdateComponent)
 		return
 	}
+	if handled, err := runAndroidHelperCommand(os.Args[1:]); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if handled, err := runBrowserProcess(os.Args[1:]); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)

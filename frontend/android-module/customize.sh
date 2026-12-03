@@ -17,10 +17,8 @@ for script in service.sh action.sh uninstall.sh module_common.sh; do
         mv -f "$GH_DIR/module/$script.new" "$GH_DIR/module/$script" ||
         abort "Cannot stage $script."
 done
-if [ ! -x "$GH_DIR/bin/ghosthand-core" ]; then
-    cp "$MODPATH/bin/ghosthand-core" "$GH_DIR/bin/ghosthand-core.new" &&
-        chmod 0700 "$GH_DIR/bin/ghosthand-core.new" &&
-        mv -f "$GH_DIR/bin/ghosthand-core.new" "$GH_DIR/bin/ghosthand-core" ||
-        abort "Cannot install GhostHand Core."
-fi
+cp "$MODPATH/bin/ghosthand-core" "$GH_DIR/bin/ghosthand-core.new" &&
+    chmod 0700 "$GH_DIR/bin/ghosthand-core.new" &&
+    mv -f "$GH_DIR/bin/ghosthand-core.new" "$GH_DIR/bin/ghosthand-core" ||
+    abort "Cannot install GhostHand Core."
 ui_print "- GhostHand Core installed. Pair the device in the APK."

@@ -24,13 +24,38 @@ type cachedTrack struct {
 	used, expires time.Time
 }
 type musicSession struct {
-	link *helperLink
-	id     string
-	stream *audioStream
-	track  musicsource.Track
-	args   proto.AudioArgs
-	source string
-	tried  []string
+	link       *helperLink
+	id         string
+	stream     *audioStream
+	track      musicsource.Track
+	args       proto.AudioArgs
+	source     string
+	tried      []string
+	retrying   bool
+	startEvent *proto.AudioState
+}
+
+type musicRetry struct {
+	// A synchronous failure updates the fallback history while the original
+	// session remains the playback ownership check.
+	failed *musicSession
+	active *musicSession
+}
+
+func verifyMusicSource(ctx context.Context, req proto.MusicSourceVerifyPayload) proto.MusicSourceVerifyReply {
+	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	defer cancel()
+	validator := musicsource.Validator{Network: musicsource.NetworkFromEnvironment(), Environment: musicScriptEnvironment()}
+	report := validator.Verify(ctx, req.Script, req.Platforms, req.CheckLossless)
+	raw, err := json.Marshal(report)
+	if len(raw) > proto.MaxMusicVerifyReport {
+		report.Logs = nil
+		raw, err = json.Marshal(report)
+	}
+	if err != nil || len(raw) > proto.MaxMusicVerifyReport {
+		return proto.MusicSourceVerifyReply{ID: req.ID, Error: "无法编码节点验证报告"}
+	}
+	return proto.MusicSourceVerifyReply{ID: req.ID, Report: raw}
 }
 
 func (a *agent) executeAudio(ctx context.Context, call proto.MCPCall) proto.MCPResult {
@@ -51,7 +76,7 @@ func (a *agent) executeAudio(ctx context.Context, call proto.MCPCall) proto.MCPR
 	case proto.ToolMusicDownload:
 		value, err = a.downloadMusic(ctx, args)
 	case proto.ToolMusicPlay:
-		value, err = a.playMusic(ctx, args, nil)
+		value, err = a.playMusic(ctx, args, musicRetry{})
 	case proto.ToolMusicControl:
 		value, err = a.controlAudio(ctx, "music", args)
 	case proto.ToolTTSSpeak:
@@ -236,8 +261,18 @@ func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, e
 		return nil, errors.New(string(proto.ErrMusicDownloadFailed))
 	}
 	path := trackFile(dir, args.Filename, resolved.Track, resolved.Audio.Format)
+	var size int64
 	err = atomicAudioFile(path, args.Overwrite, func(w io.Writer) error {
-		_, err := io.CopyN(w, resolved.Audio.Body, resolved.Audio.Size)
+		if resolved.Audio.Size >= 0 {
+			var err error
+			size, err = io.CopyN(w, resolved.Audio.Body, resolved.Audio.Size)
+			return err
+		}
+		var err error
+		size, err = io.Copy(w, io.LimitReader(resolved.Audio.Body, maxAudioBytes+1))
+		if size > maxAudioBytes {
+			return errors.New("audio exceeds download size limit")
+		}
 		return err
 	})
 	if err != nil {
@@ -258,7 +293,7 @@ func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, e
 		}
 	}
 	return map[string]any{"status": "ok", "track_id": track.ID, "title": track.Title, "artist": track.Artist, "platform": resolved.Track.Platform, "resolved_by_source": resolved.Source,
-		"requested_quality": args.Quality, "actual_quality": resolved.Quality, "format": resolved.Audio.Format, "file_path": path, "lyric_path": lyricPath, "size_bytes": resolved.Audio.Size, "duration_ms": resolved.Track.DurationMS}, nil
+		"requested_quality": args.Quality, "actual_quality": resolved.Quality, "format": resolved.Audio.Format, "file_path": path, "lyric_path": lyricPath, "size_bytes": size, "duration_ms": resolved.Track.DurationMS}, nil
 }
 
 var lyricTag = regexp.MustCompile(`\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]`)
@@ -303,17 +338,20 @@ func lyricCues(text string) []proto.AudioSubtitle {
 	}
 	return cues
 }
-func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry *musicSession) (any, error) {
+func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry musicRetry) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r := a.audio
-	link:=a.platform.helperLink()
-	if link==nil||!link.audio {
+	link := a.platform.helperLink()
+	if link == nil || !link.audio {
 		return nil, errors.New(string(proto.ErrPlayerUnavailable))
 	}
 	id, err := proto.NewID()
 	if err != nil {
 		return nil, err
 	}
-	session := &musicSession{link:link,id: id, args: args}
+	session := &musicSession{link: link, id: id, args: args}
 	var streamURL, mimeType, quality, savedPath, lyric, picture string
 	track := musicsource.Track{}
 	if args.Path != "" {
@@ -350,9 +388,9 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry *musi
 	} else {
 		registry, release := r.manager.Acquire()
 		defer release()
-		if retry != nil {
-			track = retry.track
-			session.tried = append(slices.Clone(retry.tried), retry.source)
+		if failed := retry.failed; failed != nil {
+			track = failed.track
+			session.tried = append(slices.Clone(failed.tried), failed.source)
 		} else {
 			track, err = r.track(ctx, registry, args)
 			if err != nil {
@@ -422,26 +460,42 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry *musi
 		subtitleParts = append(subtitleParts, strings.ToUpper(quality))
 	}
 	play := proto.AudioPlay{Channel: "music", SessionID: id, StreamURL: streamURL, MIMEType: mimeType, Title: track.Title, Artist: track.Artist, Subtitle: strings.Join(subtitleParts, " · "), BadgeLabel: "♪ 正在播放", VolumePct: volume, DurationMS: track.DurationMS, MarqueeMode: args.Marquee, Subtitles: cues}
+	r.musicCommandMu.Lock()
 	r.playerMu.Lock()
-	if retry != nil && retry.stream != nil && r.music != retry {
+	if link != a.platform.helperLink() || ctx.Err() != nil || (retry.active != nil && (r.music != retry.active || retry.active.link != link)) {
 		r.playerMu.Unlock()
+		r.musicCommandMu.Unlock()
 		r.proxy.release(session.stream, false)
 		return nil, context.Canceled
 	}
-	if _, err := a.audioRPCOn(ctx, link, "audio.play", play); err != nil {
-		r.playerMu.Unlock()
-		r.proxy.release(session.stream, false)
-		session.stream = nil
-		if (retry == nil || retry.stream == nil) && session.source != "" && strings.Contains(err.Error(), string(proto.ErrPlaybackDecodeFailed)) {
-			return a.playMusic(ctx, args, session)
-		}
-		return nil, err
-	}
-	if r.music != nil {
-		r.proxy.release(r.music.stream, true)
-	}
-	r.music = session
+	r.musicStarting = session
 	r.playerMu.Unlock()
+	_, playErr := a.audioRPCOn(ctx, link, "audio.play", play)
+	r.playerMu.Lock()
+	r.musicStarting = nil
+	if playErr == nil && link != a.platform.helperLink() {
+		playErr = context.Canceled
+	}
+	if playErr == nil {
+		if r.music != nil {
+			r.proxy.release(r.music.stream, true)
+		}
+		r.music = session
+		if event := session.startEvent; event != nil {
+			a.applyMusicStateLocked(session, *event)
+			session.startEvent = nil
+		}
+	}
+	r.playerMu.Unlock()
+	r.musicCommandMu.Unlock()
+	if playErr != nil {
+		r.proxy.release(session.stream, false)
+		if session.source != "" && strings.Contains(playErr.Error(), string(proto.ErrPlaybackDecodeFailed)) {
+			retry.failed = session
+			return a.playMusic(ctx, args, retry)
+		}
+		return nil, playErr
+	}
 	engine := "winrt_mediaplayer"
 	if currentPlatform() == proto.Android {
 		engine = "media3_exoplayer"
@@ -450,10 +504,10 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry *musi
 		"resolved_by_source": session.source, "actual_quality": quality, "duration_ms": track.DurationMS, "volume_pct": volume, "has_lyric": len(cues) > 0, "pic": picture, "saved_path": savedPath}, nil
 }
 func (a *agent) audioRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	return a.audioRPCOn(ctx,a.platform.helperLink(),method,params)
+	return a.audioRPCOn(ctx, a.platform.helperLink(), method, params)
 }
-func (a *agent) audioRPCOn(ctx context.Context,link *helperLink,method string,params any)(json.RawMessage,error){
-	reply, err := a.platform.callHelperLink(ctx,link,"",method,params)
+func (a *agent) audioRPCOn(ctx context.Context, link *helperLink, method string, params any) (json.RawMessage, error) {
+	reply, err := a.platform.callHelperLink(ctx, link, "", method, params)
 	if err != nil {
 		if strings.Contains(err.Error(), string(proto.ErrPlaybackDecodeFailed)) {
 			return nil, err
@@ -465,8 +519,8 @@ func (a *agent) audioRPCOn(ctx context.Context,link *helperLink,method string,pa
 func (a *agent) controlAudio(ctx context.Context, channel string, args proto.AudioArgs) (any, error) {
 	r := a.audio
 	if channel == "music" && args.Action != "status" {
-		r.playerMu.Lock()
-		defer r.playerMu.Unlock()
+		r.musicCommandMu.Lock()
+		defer r.musicCommandMu.Unlock()
 	}
 	if link := a.platform.helperLink(); args.Action == "status" && (link == nil || !link.audio) {
 		return map[string]string{"state": "idle"}, nil
@@ -477,10 +531,12 @@ func (a *agent) controlAudio(ctx context.Context, channel string, args proto.Aud
 	}
 	data, err := a.audioRPC(ctx, method, map[string]any{"channel": channel, "action": args.Action, "position_ms": args.Position, "volume_pct": args.Volume, "marquee_mode": args.Marquee})
 	if err == nil && args.Action == "stop" && channel == "music" {
+		r.playerMu.Lock()
 		if r.music != nil {
 			r.proxy.release(r.music.stream, true)
 			r.music = nil
 		}
+		r.playerMu.Unlock()
 	}
 	return data, err
 }

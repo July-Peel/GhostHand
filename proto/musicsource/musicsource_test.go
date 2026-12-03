@@ -2,6 +2,7 @@ package musicsource
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +54,136 @@ func TestReferenceTrackAndMatcher(t *testing.T) {
 	c := Track{Title: "晴天", Artist: "周杰伦", DurationMS: 200000}
 	if Matches(a, c) {
 		t.Fatalf("expected duration/artist mismatch not to match")
+	}
+}
+
+func TestStackRangeErrorAndUpdateAlertGrace(t *testing.T) {
+	const script = `
+		function recurse() { recurse() }
+		try {
+			recurse()
+			throw new Error('expected a stack limit')
+		} catch (error) {
+			if (!(error instanceof RangeError) || error.message !== 'Maximum call stack size exceeded') throw error
+		}
+		if (self !== window || global !== globalThis) throw new Error('invalid global aliases')
+		lx.send('updateAlert', {log: 'Update available'})
+		setTimeout(() => lx.send('inited', {
+			sources: { wy: {type: 'music', actions: ['musicUrl'], qualitys: ['128k']} }
+		}), 20)
+	`
+	box, err := NewSandbox(context.Background(), script, "desktop", Network{})
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	defer box.Close()
+	if !slices.Equal(box.caps["wy"].Qualitys, []string{"128k"}) || box.alert == nil || box.alert.Log != "Update available" {
+		t.Fatalf("unexpected initialization: %+v, %+v", box.caps, box.alert)
+	}
+}
+
+func TestAudioStreamingAndRequestCompatibility(t *testing.T) {
+	payload := append([]byte("ID3"), bytes.Repeat([]byte{0x55}, 80<<10)...)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/short-range", "/unknown-short-range":
+			total := "5000000"
+			if r.URL.Path == "/unknown-short-range" {
+				total = "*"
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("Content-Range", "bytes 0-16383/"+total)
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:16<<10])
+		case "/stream", "/unknown-range":
+			if r.Header.Get("Referer") != "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "audio/mpeg")
+			if r.URL.Path == "/unknown-range" {
+				w.Header().Set("Content-Range", "bytes 0-65535/*")
+				w.WriteHeader(http.StatusPartialContent)
+				payloadPrefix := payload[:64<<10]
+				w.(http.Flusher).Flush()
+				_, _ = w.Write(payloadPrefix)
+				return
+			}
+			w.(http.Flusher).Flush()
+			_, _ = w.Write(payload)
+		case "/redirect":
+			w.Header().Set("Location", "/gzip")
+			w.WriteHeader(http.StatusFound)
+		case "/gzip":
+			if r.Header.Get("Accept-Encoding") != "gzip" || r.UserAgent() != browserUserAgent {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+			gz := gzip.NewWriter(w)
+			_, _ = io.WriteString(gz, `{"ok":true}`)
+			_ = gz.Close()
+		}
+	}))
+	defer server.Close()
+	u, _ := url.Parse(server.URL)
+	network := Network{AllowedHosts: []string{u.Hostname()}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	short, err := network.OpenAudio(ctx, server.URL+"/short-range", "wy", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortBody, err := io.ReadAll(short.Body)
+	short.Body.Close()
+	if err != nil || len(shortBody) != 16<<10 || short.Status != http.StatusPartialContent || short.Size != 5000000 {
+		t.Fatalf("unexpected known-length range: %+v, length %d, %v", short, len(shortBody), err)
+	}
+	if audio, err := network.OpenAudio(ctx, server.URL+"/unknown-short-range", "wy", true); err == nil {
+		audio.Body.Close()
+		t.Fatal("expected an unknown-length response with a short audio prefix to fail")
+	}
+	for _, path := range []string{"/stream", "/unknown-range"} {
+		audio, err := network.OpenAudio(ctx, server.URL+path, "wy", true)
+		if err != nil {
+			t.Fatalf("OpenAudio(%q): %v", path, err)
+		}
+		body, err := io.ReadAll(audio.Body)
+		audio.Body.Close()
+		if err != nil || len(body) < 64<<10 || audio.Format != "mp3" || audio.Size != -1 {
+			t.Fatalf("unexpected streaming audio on %s: %+v, length %d, %v", path, audio, len(body), err)
+		}
+	}
+	box := Sandbox{network: network}
+	options := map[string]any{"follow_max": int64(0), "headers": map[string]any{"Accept-Encoding": "br"}}
+	req, err := buildRequest(server.URL+"/redirect", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual, _, err := box.doRequest(req.WithContext(ctx), requestRedirects(options))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual["statusCode"] != http.StatusFound || manual["headers"].(map[string]string)["location"] != "/gzip" {
+		t.Fatalf("unexpected manual redirect: %+v", manual)
+	}
+	_, raw, err := box.doRequest(req.WithContext(ctx), requestRedirects(nil))
+	if err != nil || string(raw) != `{"ok":true}` {
+		t.Fatalf("unexpected decompressed body: %q, %v", raw, err)
+	}
+}
+
+func TestFakeIPOptIn(t *testing.T) {
+	ctx := context.Background()
+	if _, err := (Network{}).addresses(ctx, "198.18.0.40"); err == nil {
+		t.Fatal("expected fake-IP addresses to require opt-in")
+	}
+	network := Network{AllowFakeIP: true}
+	if addresses, err := network.addresses(ctx, "198.18.0.40"); err != nil || len(addresses) != 1 {
+		t.Fatalf("fake-IP opt-in: %v, %v", addresses, err)
+	}
+	if _, err := network.addresses(ctx, "10.0.0.1"); err == nil {
+		t.Fatal("fake-IP opt-in must keep private addresses blocked")
 	}
 }
 

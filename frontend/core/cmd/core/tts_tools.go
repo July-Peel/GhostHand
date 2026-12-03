@@ -383,41 +383,57 @@ func (a *agent) advanceSpeech(ctx context.Context, s *speechSession, revision, i
 	a.queueSpeechLocked(s)
 	return nil
 }
+func (a *agent) retryMusic(session *musicSession) {
+	r := a.audio
+	ctx, cancel := context.WithTimeout(r.ctx, 75*time.Second)
+	defer cancel()
+	if _, err := a.playMusic(ctx, session.args, musicRetry{failed: session, active: session}); err != nil {
+		r.playerMu.Lock()
+		if r.music == session {
+			r.music = nil
+			r.proxy.release(session.stream, false)
+		}
+		r.playerMu.Unlock()
+	}
+}
+
+func (a *agent) applyMusicStateLocked(session *musicSession, st proto.AudioState) {
+	r := a.audio
+	switch st.State {
+	case "ended", "stopped":
+		r.music = nil
+		r.proxy.release(session.stream, true)
+	case "error":
+		isDecode := st.Reason == "decode_error" || strings.Contains(st.Error, string(proto.ErrPlaybackDecodeFailed))
+		if session.source == "" || !isDecode {
+			r.music = nil
+			r.proxy.release(session.stream, false)
+			return
+		}
+		if !session.retrying {
+			session.retrying = true
+			go a.retryMusic(session)
+		}
+	}
+}
+
 func (a *agent) audioEvent(link *helperLink,st proto.AudioState) {
 	r := a.audio
 	if st.Channel == "music" {
 		r.playerMu.Lock()
+		defer r.playerMu.Unlock()
+		if starting := r.musicStarting; starting != nil && starting.link == link && starting.id == st.SessionID {
+			switch st.State {
+			case "ended", "stopped", "error":
+				starting.startEvent = &st
+			}
+			return
+		}
 		session := r.music
 		if session == nil || session.link!=link || session.id != st.SessionID {
-			r.playerMu.Unlock()
 			return
 		}
-		switch st.State {
-		case "ended", "stopped":
-			r.music = nil
-			r.proxy.release(session.stream, true)
-		case "error":
-			isDecode := st.Reason == "decode_error" || strings.Contains(st.Error, string(proto.ErrPlaybackDecodeFailed))
-			if session.source == "" || !isDecode {
-				r.music = nil
-				r.proxy.release(session.stream, false)
-				r.playerMu.Unlock()
-				return
-			}
-			r.playerMu.Unlock()
-			retry, cancel := context.WithTimeout(r.ctx, 75*time.Second)
-			defer cancel()
-			if _, err := a.playMusic(retry, session.args, session); err != nil {
-				r.playerMu.Lock()
-				if r.music == session {
-					r.music = nil
-					r.proxy.release(session.stream, false)
-				}
-				r.playerMu.Unlock()
-			}
-			return
-		}
-		r.playerMu.Unlock()
+		a.applyMusicStateLocked(session, st)
 		return
 	}
 	if st.Channel != "tts" {

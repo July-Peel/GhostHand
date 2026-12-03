@@ -13,11 +13,14 @@ import (
 const (
 	MusicSourceSync         MessageType = "music.source_sync"
 	MusicSourceSyncResult   MessageType = "music.source_sync_result"
+	MusicSourceVerify       MessageType = "music.source_verify"
+	MusicSourceVerifyResult MessageType = "music.source_verify_result"
 	TTSConfigSync           MessageType = "tts.config_sync"
 	TTSConfigSyncResult     MessageType = "tts.config_sync_result"
 	MaxMusicScript                      = 512 << 10
 	MaxMusicSources                     = 16
 	MaxMusicFrame                       = 7 << 20 // JSON escaping can expand an inline script bundle.
+	MaxMusicVerifyReport                = 256 << 10
 	ErrMusicNoSource        ErrorCode   = "E_MUSIC_NO_SOURCE"
 	ErrMusicNotFound        ErrorCode   = "E_MUSIC_NOT_FOUND"
 	ErrMusicResolveFailed   ErrorCode   = "E_MUSIC_RESOLVE_FAILED"
@@ -52,6 +55,17 @@ type MusicSourceSyncPayload struct {
 	Sources      []MusicSourceItem `json:"sources"`
 	ProxyURL     string            `json:"proxy_url,omitempty"`
 	AllowedHosts []string          `json:"allowed_hosts,omitempty"`
+}
+type MusicSourceVerifyPayload struct {
+	ID            string   `json:"id"`
+	Script        string   `json:"script"`
+	Platforms     []string `json:"platforms,omitempty"`
+	CheckLossless bool     `json:"check_lossless"`
+}
+type MusicSourceVerifyReply struct {
+	ID     string          `json:"id"`
+	Report json.RawMessage `json:"report,omitempty"`
+	Error  string          `json:"error,omitempty"`
 }
 type LoadedMusicSourceStatus struct {
 	ID          string                       `json:"id"`

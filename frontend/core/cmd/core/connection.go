@@ -151,6 +151,7 @@ func (a *agent) session(ctx context.Context) error {
 	if a.audio != nil {
 		a.audio.syncMu.Lock()
 		hello.MusicEngineReady, hello.MusicSourcesHash = true, a.audio.snapshot.AppliedBundleHash
+		hello.MusicVerifyReady = true
 		a.audio.syncMu.Unlock()
 		hello.TTSConfigHash = a.audio.tts.Load().ConfigSHA256
 	}
@@ -291,6 +292,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 		go a.ssh.EmitStates()
 	}
 	bundles:=make(chan proto.MusicSourceSyncPayload,1)
+	musicVerify := make(chan struct{}, 1)
 	if a.audio!=nil{
 		musicDone:=make(chan struct{})
 		defer func(){cancel();<-musicDone}()
@@ -508,7 +510,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			isDesktop := frame.Seq == 0 && (frame.Type == proto.BrowserExtensionStatusRequest ||
 				frame.Type == proto.RDPPreflight || frame.Type == proto.RDPUnlock || frame.Type == proto.RDPLock)
 			isPolicy := frame.Seq == 0 && frame.Type == proto.ConfigUpdate
-			isAudio := frame.Seq == 0 && (frame.Type == proto.MusicSourceSync || frame.Type == proto.TTSConfigSync)
+			isAudio := frame.Seq == 0 && (frame.Type == proto.MusicSourceSync || frame.Type == proto.TTSConfigSync || frame.Type == proto.MusicSourceVerify)
 			isSSH := frame.Seq == 0 && (frame.Type == proto.SSHConnectMessage ||
 				frame.Type == proto.SSHDisconnectMessage || frame.Type == proto.SSHCallMessage)
 			if frame.Version != proto.Version || !state.IDPattern.MatchString(frame.ID) ||
@@ -522,7 +524,27 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			}
 			if isAudio {
 				if a.audio==nil{continue}
-				if frame.Type == proto.MusicSourceSync {
+				if frame.Type == proto.MusicSourceVerify {
+					var req proto.MusicSourceVerifyPayload
+					if json.Unmarshal(frame.Payload, &req) != nil || !state.IDPattern.MatchString(req.ID) || len(req.Script) > proto.MaxMusicScript {
+						return errors.New("invalid music validation request")
+					}
+					select {
+					case musicVerify <- struct{}{}:
+						go func(ack uint64) {
+							defer func() { <-musicVerify }()
+							reply := verifyMusicSource(ctx, req)
+							if ctx.Err() == nil && write(ctx, conn, proto.MusicSourceVerifyResult, reply, ack) != nil {
+								_ = conn.CloseNow()
+							}
+						}(inbound)
+					default:
+						reply := proto.MusicSourceVerifyReply{ID: req.ID, Error: "节点正在验证另一条音源"}
+						if err := write(ctx, conn, proto.MusicSourceVerifyResult, reply, inbound); err != nil {
+							return err
+						}
+					}
+				} else if frame.Type == proto.MusicSourceSync {
 					var bundle proto.MusicSourceSyncPayload
 					if json.Unmarshal(frame.Payload, &bundle) != nil {
 						return errors.New("invalid music bundle")

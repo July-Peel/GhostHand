@@ -89,6 +89,7 @@ func New(ctx context.Context, store *db.Store, dataDir string, cloudflare bool) 
 		sshAttempts:  make(map[string]*sshAttempt),
 		sshLocalSess: make(map[string]*TerminalSession),
 	}
+	s.audio.VerifyOnDevice = s.verifyMusicOnDevice
 	err = store.Write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM device_sessions"); err != nil {
 			return err

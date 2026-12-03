@@ -33,7 +33,9 @@ type audioRuntime struct {
 	tracks   map[string]cachedTrack
 	proxy    *audioProxy
 	playerMu sync.Mutex
+	musicCommandMu sync.Mutex
 	music    *musicSession
+	musicStarting *musicSession
 	speech   *speechSession
 }
 
@@ -177,12 +179,16 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 	}
 	return r.buildAndSwap(ctx, b, true)
 }
-func (r *audioRuntime) buildAndSwap(ctx context.Context, b proto.MusicSourceSyncPayload, persist bool) proto.MusicSourceSyncResultPayload {
-	env := "desktop"
+func musicScriptEnvironment() string {
 	if currentPlatform() == proto.Android {
-		env = "mobile"
+		return "mobile"
 	}
-	registry, loaded := musicsource.Build(ctx, b.Sources, env, musicsource.Network{AllowedHosts: b.AllowedHosts, ProxyURL: b.ProxyURL})
+	return "desktop"
+}
+
+func (r *audioRuntime) buildAndSwap(ctx context.Context, b proto.MusicSourceSyncPayload, persist bool) proto.MusicSourceSyncResultPayload {
+	b.ProxyURL, b.AllowedHosts = "", nil
+	registry, loaded := musicsource.Build(ctx, b.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
 	fail := func(err error) proto.MusicSourceSyncResultPayload {
 		registry.Close()
 		result := r.snapshot

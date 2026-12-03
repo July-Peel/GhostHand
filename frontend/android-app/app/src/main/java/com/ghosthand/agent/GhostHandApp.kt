@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class GhostHandApp : Application() {
     val accessibility = MutableStateFlow<GhostHandAccessibilityService?>(null)
     val connected = MutableStateFlow(false)
+    val lastIpcIssue = MutableStateFlow<String?>(null)
 
     override fun onCreate() {
         super.onCreate()

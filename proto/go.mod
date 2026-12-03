@@ -1,5 +1,8 @@
 module ghosthand/proto
 
+// The pinned Goja source adds an opt-in JavaScript RangeError for the music sandbox.
+replace github.com/dop251/goja => ./third_party/goja
+
 go 1.23.0
 
 require (

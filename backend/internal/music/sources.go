@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
-	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,54 +20,63 @@ import (
 )
 
 type Service struct {
-	Store   *db.Store
-	Context context.Context
-	Network musicsource.Network
-	slots   chan struct{}
+	Store          *db.Store
+	Context        context.Context
+	Network        musicsource.Network
+	slots          chan struct{}
+	VerifyOnDevice func(context.Context, string, string, VerifyInput) (musicsource.Report, error)
 }
 
 var ErrInput = errors.New("invalid audio request")
 var ErrConflict = errors.New("audio configuration changed or script already exists")
 
 func New(ctx context.Context, store *db.Store) *Service {
-	return &Service{Store: store, Context: ctx, slots: make(chan struct{}, 2), Network: musicsource.Network{
-		AllowedHosts: strings.FieldsFunc(os.Getenv("GH_MUSIC_ALLOWED_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
-		ProxyURL:     os.Getenv("GH_MUSIC_PROXY_URL"),
-	}}
+	return &Service{Store: store, Context: ctx, slots: make(chan struct{}, 2), Network: musicsource.NetworkFromEnvironment()}
 }
 
 type Source struct {
 	ID string `json:"id"`
 	musicsource.Metadata
-	ImportURL  string          `json:"import_url"`
-	Script     string          `json:"script_content,omitempty"`
-	SHA        string          `json:"script_sha256"`
-	Size       int             `json:"script_size"`
-	Priority   int             `json:"priority"`
-	Enabled    bool            `json:"enabled"`
-	Status     string          `json:"verify_status"`
-	Summary    string          `json:"verify_summary"`
-	Detail     json.RawMessage `json:"verify_detail,omitempty"`
-	Caps       json.RawMessage `json:"declared_caps"`
-	VerifiedAt *int64          `json:"verified_at"`
-	CreatedBy  int64           `json:"created_by"`
-	CreatedAt  int64           `json:"created_at"`
-	UpdatedAt  int64           `json:"updated_at"`
-	Bound      int             `json:"bound_devices"`
+	ImportURL   string          `json:"import_url"`
+	Script      string          `json:"script_content,omitempty"`
+	SHA         string          `json:"script_sha256"`
+	Size        int             `json:"script_size"`
+	Priority    int             `json:"priority"`
+	Enabled     bool            `json:"enabled"`
+	Status      string          `json:"verify_status"`
+	VerifyError string          `json:"verify_error,omitempty"`
+	Summary     string          `json:"verify_summary"`
+	Detail      json.RawMessage `json:"verify_detail,omitempty"`
+	Caps        json.RawMessage `json:"declared_caps"`
+	VerifiedAt  *int64          `json:"verified_at"`
+	CreatedBy   int64           `json:"created_by"`
+	CreatedAt   int64           `json:"created_at"`
+	UpdatedAt   int64           `json:"updated_at"`
+	Bound       int             `json:"bound_devices"`
 }
 type SourceInput struct {
-	Mode       string  `json:"mode"`
-	Script     *string `json:"script"`
-	ImportURL  string  `json:"import_url"`
-	Name       *string `json:"name"`
-	Priority   *int    `json:"priority"`
-	Enabled    *bool   `json:"enabled"`
-	Refetch    bool    `json:"refetch_url"`
-	AutoVerify *bool   `json:"auto_verify"`
+	Mode         string  `json:"mode"`
+	Script       *string `json:"script"`
+	ImportURL    string  `json:"import_url"`
+	Name         *string `json:"name"`
+	Priority     *int    `json:"priority"`
+	Enabled      *bool   `json:"enabled"`
+	Refetch      bool    `json:"refetch_url"`
+	AutoVerify   *bool   `json:"auto_verify"`
+	VerifyDevice string  `json:"verify_device_id,omitempty"`
 }
 type VerifyInput struct {
 	Platforms     []string `json:"platforms"`
 	CheckLossless bool     `json:"check_lossless"`
+	DeviceID      string   `json:"device_id,omitempty"`
+}
+type verificationRequest struct {
+	Options VerifyInput `json:"request"`
+}
+
+func validationDetail(options VerifyInput) string {
+	data, _ := json.Marshal(verificationRequest{Options: options})
+	return string(data)
 }
 
 const columns = `s.id,s.name,s.description,s.version,s.author,s.homepage,s.repository,s.update_url,s.import_url,s.script_sha256,s.script_size,
@@ -77,17 +88,45 @@ func scanSource(row interface{ Scan(...any) error }, full bool) (Source, error) 
 	var caps, detail string
 	args := []any{&s.ID, &s.Name, &s.Description, &s.Version, &s.Author, &s.Homepage, &s.Repository, &s.UpdateURL, &s.ImportURL, &s.SHA, &s.Size, &s.Priority, &s.Enabled, &s.Status, &s.Summary, &caps, &s.VerifiedAt, &s.CreatedBy, &s.CreatedAt, &s.UpdatedAt, &s.Bound}
 	if full {
-		args = append(args, &s.Script, &detail)
+		args = append(args, &s.Script)
 	}
+	args = append(args, &detail)
 	err := row.Scan(args...)
-	s.Caps, s.Detail = json.RawMessage(caps), json.RawMessage(detail)
+	s.Caps = json.RawMessage(caps)
+	if full {
+		s.Detail = json.RawMessage(detail)
+	}
+	if s.Status == "failed" || s.Status == "partial" || s.Status == "deprecated" {
+		var report musicsource.Report
+		if json.Unmarshal([]byte(detail), &report) == nil {
+			s.VerifyError = verificationError(report)
+		}
+		if s.VerifyError == "" && s.Status == "failed" {
+			s.VerifyError = s.Summary
+		}
+	}
 	return s, err
+}
+
+func verificationError(report musicsource.Report) string {
+	for _, platform := range slices.Sorted(maps.Keys(report.Platforms)) {
+		if p := report.Platforms[platform]; !p.OK && p.Error != "" {
+			return p.Error
+		}
+	}
+	if report.Status == "deprecated" && report.UpdateAlert != nil {
+		return report.UpdateAlert.Log
+	}
+	if report.Status == "failed" {
+		return report.Summary
+	}
+	return ""
 }
 func (s *Service) List(ctx context.Context, enabled, status string) ([]Source, error) {
 	if enabled != "" && enabled != "0" && enabled != "1" {
 		return nil, ErrInput
 	}
-	rows, err := s.Store.QueryContext(ctx, `SELECT `+columns+` FROM music_sources s WHERE (?='' OR CAST(s.enabled AS TEXT)=?)
+	rows, err := s.Store.QueryContext(ctx, `SELECT `+columns+`,CASE WHEN s.verify_status IN ('failed','partial','deprecated') THEN s.verify_detail_json ELSE '{}' END FROM music_sources s WHERE (?='' OR CAST(s.enabled AS TEXT)=?)
  AND (?='' OR s.verify_status=?) ORDER BY s.priority,s.updated_at DESC,s.id`, enabled, enabled, status, status)
 	if err != nil {
 		return nil, err
@@ -191,15 +230,16 @@ func (s *Service) Create(ctx context.Context, user int64, in SourceInput) (Sourc
 		source.Status, generation = "running", id
 	}
 	now := time.Now().UnixMilli()
+	options := VerifyInput{DeviceID: in.VerifyDevice}
 	source.CreatedAt, source.UpdatedAt, source.CreatedBy = now, now, user
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `INSERT INTO music_sources
-   (id,name,description,version,author,homepage,repository,update_url,import_url,script_content,script_sha256,script_size,priority,enabled,verify_status,verify_generation,created_by,created_at,updated_at)
-   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(script_sha256) DO NOTHING`, source.ID, source.Name, source.Description, source.Version, source.Author, source.Homepage, source.Repository, source.UpdateURL, source.ImportURL, source.Script, source.SHA, source.Size, source.Priority, source.Enabled, source.Status, generation, user, now, now)
+   (id,name,description,version,author,homepage,repository,update_url,import_url,script_content,script_sha256,script_size,priority,enabled,verify_status,verify_generation,verify_detail_json,created_by,created_at,updated_at)
+   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(script_sha256) DO NOTHING`, source.ID, source.Name, source.Description, source.Version, source.Author, source.Homepage, source.Repository, source.UpdateURL, source.ImportURL, source.Script, source.SHA, source.Size, source.Priority, source.Enabled, source.Status, generation, validationDetail(options), user, now, now)
 		return checkChanged(result, err)
 	})
 	if err == nil && generation != "" {
-		s.validate(source, generation, VerifyInput{})
+		s.validate(source, generation, options)
 	}
 	source.Script = ""
 	return source, err
@@ -242,6 +282,7 @@ func (s *Service) Update(ctx context.Context, id string, in SourceInput) (Source
 	}
 	now := max(time.Now().UnixMilli(), previousUpdated+1)
 	generation := ""
+	options := VerifyInput{DeviceID: in.VerifyDevice}
 	if changed {
 		source.Status, source.Summary, source.Detail, source.Caps, source.VerifiedAt = "pending", "", json.RawMessage("{}"), json.RawMessage("{}"), nil
 		if in.AutoVerify == nil || *in.AutoVerify {
@@ -264,10 +305,10 @@ func (s *Service) Update(ctx context.Context, id string, in SourceInput) (Source
 		result, err := tx.ExecContext(ctx, `UPDATE music_sources SET name=?,description=?,version=?,author=?,homepage=?,repository=?,update_url=?,script_content=?,script_sha256=?,script_size=?,
   priority=?,enabled=?,updated_at=?, verify_status=CASE WHEN ? THEN ? ELSE verify_status END,
   verify_generation=CASE WHEN ? THEN ? ELSE verify_generation END, verify_summary=CASE WHEN ? THEN '' ELSE verify_summary END,
-  verify_detail_json=CASE WHEN ? THEN '{}' ELSE verify_detail_json END, declared_caps_json=CASE WHEN ? THEN '{}' ELSE declared_caps_json END,
+  verify_detail_json=CASE WHEN ? THEN ? ELSE verify_detail_json END, declared_caps_json=CASE WHEN ? THEN '{}' ELSE declared_caps_json END,
   verified_at=CASE WHEN ? THEN NULL ELSE verified_at END WHERE id=? AND script_sha256=? AND updated_at=?`,
 			source.Name, source.Description, source.Version, source.Author, source.Homepage, source.Repository, source.UpdateURL, source.Script, source.SHA, source.Size, source.Priority, source.Enabled, now,
-			changed, source.Status, changed, generation, changed, changed, changed, changed, id, previousSHA, previousUpdated)
+			changed, source.Status, changed, generation, changed, changed, validationDetail(options), changed, changed, id, previousSHA, previousUpdated)
 		if err := checkChanged(result, err); err != nil {
 			return err
 		}
@@ -275,7 +316,7 @@ func (s *Service) Update(ctx context.Context, id string, in SourceInput) (Source
 		return err
 	})
 	if err == nil && generation != "" {
-		s.validate(source, generation, VerifyInput{})
+		s.validate(source, generation, options)
 	}
 	source.UpdatedAt = now
 	source.Script = ""
@@ -343,7 +384,7 @@ func (s *Service) Verify(ctx context.Context, id string, options VerifyInput) (<
 		return nil, err
 	}
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(ctx, `UPDATE music_sources SET verify_status='running',verify_generation=? WHERE id=? AND script_sha256=?`, generation, id, source.SHA)
+		result, err := tx.ExecContext(ctx, `UPDATE music_sources SET verify_status='running',verify_generation=?,verify_detail_json=? WHERE id=? AND script_sha256=?`, generation, validationDetail(options), id, source.SHA)
 		return checkChanged(result, err)
 	})
 	if err != nil {
@@ -352,16 +393,18 @@ func (s *Service) Verify(ctx context.Context, id string, options VerifyInput) (<
 	return s.validate(source, generation, options), nil
 }
 func (s *Service) ResumeValidation() {
-	rows, err := s.Store.QueryContext(s.Context, "SELECT id,script_content,script_sha256,verify_generation FROM music_sources WHERE verify_status='running'")
+	rows, err := s.Store.QueryContext(s.Context, "SELECT id,script_content,script_sha256,verify_generation,verify_detail_json FROM music_sources WHERE verify_status='running'")
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var source Source
-		var generation string
-		if rows.Scan(&source.ID, &source.Script, &source.SHA, &generation) == nil {
-			s.validate(source, generation, VerifyInput{})
+		var generation, detail string
+		if rows.Scan(&source.ID, &source.Script, &source.SHA, &generation, &detail) == nil {
+			var request verificationRequest
+			_ = json.Unmarshal([]byte(detail), &request)
+			s.validate(source, generation, request.Options)
 		}
 	}
 }
@@ -376,9 +419,35 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		case s.slots <- struct{}{}:
 		}
 		defer func() { <-s.slots }()
-		ctx, cancel := context.WithTimeout(s.Context, 35*time.Second)
-		report := (musicsource.Validator{Network: s.Network}).Verify(ctx, source.Script, options.Platforms, options.CheckLossless)
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(s.Context, 80*time.Second)
+		var report musicsource.Report
+		if options.DeviceID == "" {
+			report = (musicsource.Validator{Network: s.Network}).Verify(ctx, source.Script, options.Platforms, options.CheckLossless)
+		} else {
+			var err error
+			if s.VerifyOnDevice == nil {
+				err = errors.New("当前服务不支持节点验证")
+			} else {
+				report, err = s.VerifyOnDevice(ctx, options.DeviceID, source.Script, options)
+			}
+			if err != nil {
+				report = musicsource.Report{Status: "failed", Summary: err.Error()}
+			}
+		}
 		cancel()
+		platformErrors := make(map[string]string)
+		for platform, result := range report.Platforms {
+			if !result.OK || result.LosslessError != "" {
+				platformErrors[platform] = strings.TrimSpace(result.Error + " " + result.LosslessError)
+			}
+		}
+		level := slog.LevelInfo
+		if report.Status != "verified" {
+			level = slog.LevelWarn
+		}
+		slog.Log(s.Context, level, "music source validation", "source_id", source.ID, "device_id", options.DeviceID,
+			"elapsed_ms", time.Since(started).Milliseconds(), "stage", report.Stage, "status", report.Status, "summary", report.Summary, "platform_errors", platformErrors)
 		now := time.Now().UnixMilli()
 		detail, _ := json.Marshal(report)
 		caps, _ := json.Marshal(report.Capabilities)

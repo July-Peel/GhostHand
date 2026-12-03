@@ -1,5 +1,7 @@
 go 1.25.0
 
+replace github.com/dop251/goja => ./proto/third_party/goja
+
 use (
 	./backend
 	./frontend/core

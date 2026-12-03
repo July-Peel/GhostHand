@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -13,7 +15,59 @@ import (
 
 	"ghosthand/backend/internal/music"
 	"ghosthand/proto"
+	"ghosthand/proto/musicsource"
 )
+
+func (s *Service) CanVerifyMusic(device string) bool {
+	s.connectionMu.Lock()
+	defer s.connectionMu.Unlock()
+	p := s.connections[device]
+	return p != nil && p.musicVerifyRequests != nil
+}
+
+func (s *Service) verifyMusicOnDevice(ctx context.Context, device, script string, options music.VerifyInput) (musicsource.Report, error) {
+	s.connectionMu.Lock()
+	p := s.connections[device]
+	s.connectionMu.Unlock()
+	if p == nil || p.musicVerifyRequests == nil {
+		return musicsource.Report{}, errors.New("所选节点已离线或需要升级 Core")
+	}
+	id, err := proto.NewID()
+	if err != nil {
+		return musicsource.Report{}, err
+	}
+	reply := make(chan proto.MusicSourceVerifyReply, 1)
+	p.musicVerifyPending.Store(id, reply)
+	defer p.musicVerifyPending.Delete(id)
+	req := proto.MusicSourceVerifyPayload{ID: id, Script: script, Platforms: options.Platforms, CheckLossless: options.CheckLossless}
+	select {
+	case p.musicVerifyRequests <- req:
+	case <-p.desktopDone:
+		return musicsource.Report{}, errors.New("验证节点已断开")
+	case <-ctx.Done():
+		return musicsource.Report{}, ctx.Err()
+	}
+	select {
+	case result := <-reply:
+		if result.Error != "" {
+			return musicsource.Report{}, errors.New(result.Error)
+		}
+		var report musicsource.Report
+		if err := json.Unmarshal(result.Report, &report); err != nil {
+			return musicsource.Report{}, errors.New("节点返回的验证报告无效")
+		}
+		switch report.Status {
+		case "verified", "partial", "deprecated", "failed":
+			return report, nil
+		default:
+			return musicsource.Report{}, errors.New("节点返回的验证状态无效")
+		}
+	case <-p.desktopDone:
+		return musicsource.Report{}, errors.New("验证节点已断开")
+	case <-ctx.Done():
+		return musicsource.Report{}, ctx.Err()
+	}
+}
 
 func (s *Service) AudioService() *music.Service { return s.audio }
 func (s *Service) AudioOnline(device string) bool {
@@ -87,8 +141,6 @@ func (s *Service) sendMusic(ctx context.Context, p *peer, ack uint64, force bool
 	if desired.OperationID != "" && desired.OperationID == p.musicOperation {
 		return nil
 	}
-	desired.ProxyURL = s.audio.Network.ProxyURL
-	desired.AllowedHosts = s.audio.Network.AllowedHosts
 	size := 0
 	for _, item := range desired.Sources {
 		size += len(item.Script)

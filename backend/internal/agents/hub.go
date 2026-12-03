@@ -24,6 +24,8 @@ import (
 type peer struct {
 	audioWake, ttsWake                 chan struct{}
 	musicHash, musicOperation, ttsHash string
+	musicVerifyRequests                chan proto.MusicSourceVerifyPayload
+	musicVerifyPending                 sync.Map
 	secureTransport                    bool
 	desktopOperations                  bool
 	desktopRequests                    chan desktopRequest
@@ -126,6 +128,9 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 	if hello.MusicEngineReady && (hello.Platform == proto.Windows || hello.Platform == proto.Android) {
 		p.audioWake, p.ttsWake = make(chan struct{}, 1), make(chan struct{}, 1)
 		p.musicHash, p.ttsHash = hello.MusicSourcesHash, hello.TTSConfigHash
+		if hello.MusicVerifyReady {
+			p.musicVerifyRequests = make(chan proto.MusicSourceVerifyPayload)
+		}
 	}
 	if hello.TerminalOperations && (hello.Platform == proto.Windows || hello.Platform == proto.Linux || hello.Platform == proto.Android) {
 		p.terminalFrames = make(chan proto.Envelope, 32)
@@ -373,6 +378,10 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 			if s.sendMusic(ctx, p, ack, true) != nil {
 				return "network_error"
 			}
+		case req := <-p.musicVerifyRequests:
+			if err := sendFrame(ctx, p.conn, proto.MusicSourceVerify, req, ack); err != nil {
+				return "network_error"
+			}
 		case <-p.ttsWake:
 			if s.sendTTS(ctx, p, ack, true) != nil {
 				return "network_error"
@@ -490,7 +499,7 @@ func (s *Service) receive(ctx context.Context, p *peer, frame proto.Envelope) (a
 	}
 	if frame.Seq == 0 && frame.Type != proto.Ping && frame.Type != proto.StateUpdate && frame.Type != proto.StateSleeping &&
 		frame.Type != proto.TaskHeartbeat && frame.Type != proto.BrowserExtensionStatusResult && frame.Type != proto.RDPResult &&
-		frame.Type != proto.MusicSourceSyncResult && frame.Type != proto.TTSConfigSyncResult {
+		frame.Type != proto.MusicSourceSyncResult && frame.Type != proto.TTSConfigSyncResult && frame.Type != proto.MusicSourceVerifyResult {
 		return 0, ErrInvalid
 	}
 	if frame.Seq != 0 && frame.Type != proto.CapsReport && frame.Type != proto.OperationResult &&
@@ -520,6 +529,16 @@ func (s *Service) receive(ctx context.Context, p *peer, frame proto.Envelope) (a
 			}
 		}
 		if frame.Seq == 0 {
+			if frame.Type == proto.MusicSourceVerifyResult {
+				var reply proto.MusicSourceVerifyReply
+				if p.musicVerifyRequests == nil || len(frame.Payload) > proto.MaxMusicVerifyReport+1024 || json.Unmarshal(frame.Payload, &reply) != nil {
+					return ErrInvalid
+				}
+				if pending, ok := p.musicVerifyPending.LoadAndDelete(reply.ID); ok {
+					pending.(chan proto.MusicSourceVerifyReply) <- reply
+				}
+				return nil
+			}
 			if frame.Type == proto.MusicSourceSyncResult {
 				var result proto.MusicSourceSyncResultPayload
 				if p.audioWake == nil || json.Unmarshal(frame.Payload, &result) != nil {

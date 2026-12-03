@@ -32,27 +32,37 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 	}
 	var opts map[string]any
 	var bindErr error
-	if object,ok:=call.Argument(1).(*goja.Object);ok {
-		_ = vm.ExportTo(object,&opts)
-		if body:=object.Get("body");body!=nil&&!goja.IsUndefined(body)&&!goja.IsNull(body){
-			view,err:=s.binaryView(goja.Undefined(),body)
-			if err!=nil{bindErr=err}else if !goja.IsNull(view){
-				if opts==nil{opts=map[string]any{}}
-				opts["body"]=bytes.Clone(s.asBytes(view))
+	if object, ok := call.Argument(1).(*goja.Object); ok {
+		_ = vm.ExportTo(object, &opts)
+		if body := object.Get("body"); body != nil && !goja.IsUndefined(body) && !goja.IsNull(body) {
+			view, err := s.binaryView(goja.Undefined(), body)
+			if err != nil {
+				bindErr = err
+			} else if !goja.IsNull(view) {
+				if opts == nil {
+					opts = map[string]any{}
+				}
+				opts["body"] = bytes.Clone(s.asBytes(view))
 			}
 		}
 	}
 	req, err := buildRequest(raw, opts)
-	if bindErr!=nil{err=bindErr}
+	if bindErr != nil {
+		err = bindErr
+	}
 	maxTimeout := int64(30000)
 	if s.validation {
 		maxTimeout = 15000
 	}
-	switch ms:=opts["timeout"].(type){
+	switch ms := opts["timeout"].(type) {
 	case int64:
-		if ms>0{maxTimeout=min(ms,maxTimeout)}
+		if ms > 0 {
+			maxTimeout = min(ms, maxTimeout)
+		}
 	case float64:
-		if ms>0&&!math.IsInf(ms,0){maxTimeout=int64(max(1,min(ms,float64(maxTimeout))))}
+		if ms > 0 && !math.IsInf(ms, 0) {
+			maxTimeout = int64(max(1, min(ms, float64(maxTimeout))))
+		}
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(maxTimeout)*time.Millisecond)
 	jobs, operation := s.jobs, s.ctx
@@ -62,7 +72,7 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 		var response map[string]any
 		var rawBody []byte
 		if err == nil {
-			response, rawBody, err = s.doRequest(req.WithContext(ctx))
+			response, rawBody, err = s.doRequest(req.WithContext(ctx), requestRedirects(opts))
 		}
 		enqueue(operation, jobs, func() {
 			s.pending--
@@ -74,9 +84,11 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 				for key, value := range response {
 					_ = obj.Set(key, value)
 				}
-				buffer,err:=s.bufferFrom(goja.Undefined(), s.uint8(rawBody))
-				if err!=nil{panic(err)}
-				_ = obj.Set("raw",buffer)
+				buffer, err := s.bufferFrom(goja.Undefined(), s.uint8(rawBody))
+				if err != nil {
+					panic(err)
+				}
+				_ = obj.Set("raw", buffer)
 				responseValue, body = obj, obj.Get("body")
 			}
 			if _, err := cb(goja.Undefined(), errValue, responseValue, body); err != nil {
@@ -148,27 +160,48 @@ func buildRequest(raw string, opt map[string]any) (*http.Request, error) {
 	}
 	if headers, ok := opt["headers"].(map[string]any); ok {
 		for k, v := range headers {
-			if strings.EqualFold(k, "host") || strings.HasPrefix(strings.ToLower(k), "proxy-") {
+			if strings.EqualFold(k, "host") || strings.EqualFold(k, "accept-encoding") || strings.HasPrefix(strings.ToLower(k), "proxy-") {
 				continue
 			}
 			req.Header.Set(k, fmt.Sprint(v))
 		}
 	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", browserUserAgent)
+	}
 	return req, nil
 }
 
-func (s *Sandbox) doRequest(req *http.Request) (map[string]any, []byte, error) {
-	res, err := s.network.Client().Do(req)
+func requestRedirects(options map[string]any) int {
+	if options["redirect"] == "manual" {
+		return 0
+	}
+	switch limit := options["follow_max"].(type) {
+	case int64:
+		return int(max(0, min(8, limit)))
+	case float64:
+		if limit >= 0 && limit <= 8 {
+			return int(limit)
+		}
+	}
+	return 8
+}
+
+func (s *Sandbox) doRequest(req *http.Request, redirects int) (map[string]any, []byte, error) {
+	res, err := s.network.client(redirects).Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, requestFailure(err)
 	}
 	defer res.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(res.Body, MaxResponse+1))
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(raw) > MaxResponse {
-		return nil, nil, errors.New("HTTP response exceeds 2 MiB")
+	var raw []byte
+	if redirects != 0 || res.StatusCode < 300 || res.StatusCode >= 400 {
+		raw, err = io.ReadAll(io.LimitReader(res.Body, MaxResponse+1))
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(raw) > MaxResponse {
+			return nil, nil, errors.New("HTTP response exceeds 2 MiB")
+		}
 	}
 	headers := make(map[string]string, len(res.Header))
 	for k, v := range res.Header {

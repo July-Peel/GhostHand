@@ -150,13 +150,16 @@ func zipModule(path, source, core, apk, version string, versionCode int, updateJ
 		return err
 	}
 	content := func() error {
-		for _, name := range []string{"module.prop", "customize.sh", "service.sh", "action.sh", "uninstall.sh", "module_common.sh"} {
+		for _, name := range []string{"module.prop", "sepolicy.rule", "customize.sh", "service.sh", "action.sh", "uninstall.sh", "module_common.sh"} {
 			data, err := os.ReadFile(filepath.Join(source, name))
 			if err != nil {
 				return err
 			}
 			data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 			mode := os.FileMode(0755)
+			if name == "sepolicy.rule" {
+				mode = 0644
+			}
 			if name == "module.prop" {
 				mode = 0644
 				lines := strings.Split(string(data), "\n")

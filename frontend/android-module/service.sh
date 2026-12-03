@@ -65,6 +65,9 @@ trap 'exit 0' INT TERM
     if [ -f "$MODDIR/apk/GhostHand.apk" ] && ! pm path --user 0 "$GH_PACKAGE" | grep -q '^package:'; then
         pm install --user 0 -r --pkg "$GH_PACKAGE" "$MODDIR/apk/GhostHand.apk" >> "$GH_LOG" 2>&1
     fi
+    if pm path --user 0 "$GH_PACKAGE" | grep -q '^package:'; then
+        "$GH_CORE" --prepare-android-helper >> "$GH_LOG" 2>&1
+    fi
 ) &
 apk_child=$!
 
@@ -90,9 +93,14 @@ while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
             if [ -f "$stage/ready" ]; then
                 log_line "Core update accepted"
             elif [ -f "$previous" ]; then
-                log_line "Core update timed out, rolling back"
-                mv -f "$previous" "$GH_CORE" || exit 1
-                rollback=1
+                actual=$(sha256sum "$GH_CORE") || exit 1
+                if [ "${actual%% *}" = "$(cat "$stage/expected")" ]; then
+                    log_line "Core update timed out, rolling back"
+                    mv -f "$previous" "$GH_CORE" || exit 1
+                    rollback=1
+                else
+                    log_line "Core trial superseded by a different installation"
+                fi
             fi
             rm -f "$trial_file"
             rm -rf "$stage"

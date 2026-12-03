@@ -28,7 +28,7 @@ type TTSInput struct {
 	Proxy    *string `json:"proxy_url,omitempty"`
 }
 
-func (in TTSInput) apply(c *proto.TTSConfigSyncPayload) {
+func (in TTSInput) Apply(c *proto.TTSConfigSyncPayload) {
 	for _, pair := range [][2]*string{{in.Provider, &c.Provider}, {in.Voice, &c.Voice}, {in.Rate, &c.Rate}, {in.Pitch, &c.Pitch}, {in.Policy, &c.MusicPolicy}, {in.Marquee, &c.MarqueeMode}, {in.Endpoint, &c.EdgeEndpoint}, {in.Token, &c.EdgeClientToken}, {in.Chromium, &c.EdgeChromiumVer}, {in.GEC, &c.EdgeSecGECVer}, {in.Proxy, &c.ProxyURL}} {
 		if pair[0] != nil {
 			*pair[1] = *pair[0]
@@ -58,13 +58,13 @@ func EffectiveTTS(ctx context.Context, q query, device string) (proto.TTSConfigS
 	if err != nil {
 		return c, false, err
 	}
-	in.apply(&c)
+	in.Apply(&c)
 	if device == "" {
 		return c, false, nil
 	}
 	in, overridden, err := readOverride(ctx, q, "device:"+device)
 	if err == nil && overridden {
-		in.apply(&c)
+		in.Apply(&c)
 	}
 	return c, overridden, err
 }
@@ -89,6 +89,13 @@ func (s *Service) SetTTS(ctx context.Context, device string, user int64, in TTSI
 				cfg, _, err = EffectiveTTS(ctx, tx, device)
 				return err
 			}
+			fields := in
+			fields.Push = nil
+			if fields == (TTSInput{}) {
+				var err error
+				cfg, _, err = EffectiveTTS(ctx, tx, device)
+				return err
+			}
 		}
 		current, _, err := readOverride(ctx, tx, scope)
 		if err != nil {
@@ -106,7 +113,7 @@ func (s *Service) SetTTS(ctx context.Context, device string, user int64, in TTSI
 		if device == "" {
 			cfg = edgetts.Defaults()
 		}
-		current.apply(&cfg)
+		current.Apply(&cfg)
 		if err := edgetts.ValidateConfig(cfg); err != nil {
 			return fmt.Errorf("%w: %v", ErrInput, err)
 		}

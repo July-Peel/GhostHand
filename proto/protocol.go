@@ -131,6 +131,7 @@ type HelloPayload struct {
 	MusicSourcesHash   string        `json:"music_sources_hash,omitempty"`
 	TTSConfigHash      string        `json:"tts_config_hash,omitempty"`
 	MusicEngineReady   bool          `json:"music_engine_ready,omitempty"`
+	MusicVerifyReady   bool          `json:"music_verify_ready,omitempty"`
 	DeviceID           string        `json:"device_id"`
 	Token              string        `json:"token"`
 	AgentVersion       string        `json:"agent_ver"`

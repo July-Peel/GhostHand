@@ -122,19 +122,25 @@ func ValidateConfig(c proto.TTSConfigSyncPayload) error {
 }
 
 func (c Client) OnlineVoices(ctx context.Context, locale string) ([]Voice, error) {
-	if err:=ValidateConfig(c.Config);err!=nil{return nil,err}
-	if c.Config.Provider != "edge_tts" {return Voices(locale),nil}
-	result,serverTime,err:=c.onlineVoices(ctx,locale)
-	if err!=nil&&!serverTime.IsZero(){
-		c.ClockOffset=time.Until(serverTime)
-		result,_,err=c.onlineVoices(ctx,locale)
+	if err := ValidateConfig(c.Config); err != nil {
+		return nil, err
 	}
-	return result,err
+	if c.Config.Provider != "edge_tts" {
+		return Voices(locale), nil
+	}
+	result, serverTime, err := c.onlineVoices(ctx, locale)
+	if err != nil && !serverTime.IsZero() {
+		c = c.correctClock(serverTime)
+		result, _, err = c.onlineVoices(ctx, locale)
+	}
+	return result, err
 }
 
-func (c Client) onlineVoices(ctx context.Context,locale string)([]Voice,time.Time,error){
+func (c Client) onlineVoices(ctx context.Context, locale string) ([]Voice, time.Time, error) {
 	u, err := url.Parse(c.Config.EdgeEndpoint)
-	if err != nil {return nil,time.Time{},err}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	u.Scheme = "https"
 	u.Path = strings.TrimSuffix(u.Path, "/edge/v1") + "/voices/list"
 	q := u.Query()
@@ -143,20 +149,33 @@ func (c Client) onlineVoices(ctx context.Context,locale string)([]Voice,time.Tim
 	q.Set("Sec-MS-GEC-Version", c.Config.EdgeSecGECVer)
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
-	if err != nil {return nil,time.Time{},err}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	req.Header = c.headers()
 	req.Header.Del("Origin")
+	major, _, _ := strings.Cut(c.Config.EdgeChromiumVer, ".")
+	req.Header.Set("Sec-CH-UA", fmt.Sprintf(`" Not;A Brand";v="99", "Microsoft Edge";v="%s", "Chromium";v="%s"`, major, major))
+	req.Header.Set("Sec-CH-UA-Mobile", "?0")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
 	res, err := c.httpClient().Do(req)
-	if err != nil {return nil,time.Time{},err}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	defer res.Body.Close()
-	if res.StatusCode!=http.StatusOK{
+	if res.StatusCode != http.StatusOK {
 		var serverTime time.Time
-		if res.StatusCode==http.StatusForbidden{serverTime,_=http.ParseTime(res.Header.Get("Date"))}
-		return nil,serverTime,fmt.Errorf("Edge voices HTTP %d",res.StatusCode)
+		if res.StatusCode == http.StatusForbidden {
+			serverTime, _ = http.ParseTime(res.Header.Get("Date"))
+		}
+		return nil, serverTime, fmt.Errorf("Edge voices HTTP %d", res.StatusCode)
 	}
 	var rows []struct{ ShortName, Gender, Locale, FriendlyName string }
 	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&rows); err != nil {
-		return nil,time.Time{},err
+		return nil, time.Time{}, err
 	}
 	result := []Voice{}
 	for _, r := range rows {
@@ -172,5 +191,5 @@ func (c Client) onlineVoices(ctx context.Context,locale string)([]Voice,time.Tim
 		}
 		result = append(result, v)
 	}
-	return result,time.Time{},nil
+	return result, time.Time{}, nil
 }

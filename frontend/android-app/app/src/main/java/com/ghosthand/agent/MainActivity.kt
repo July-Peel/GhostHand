@@ -3,6 +3,7 @@ package com.ghosthand.agent
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         val access by ghostHand.accessibility.collectAsState()
         val connected by ghostHand.connected.collectAsState()
+        val lastIpcIssue by ghostHand.lastIpcIssue.collectAsState()
         var pairing by remember { mutableStateOf(Pairing()) }
         var status by remember { mutableStateOf<RootStatus?>(null) }
         var busy by remember { mutableStateOf(false) }
@@ -93,7 +95,16 @@ class MainActivity : ComponentActivity() {
             Text("Root $rootLabel · 核心模块${if (status?.installed == true) "已安装" else "待安装"}")
             Text("Core ${if (snapshot?.boolean("online") == true) "在线" else "待连接"}" +
                 (snapshot?.string("version")?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
-            Text("无障碍${if (access != null) "已启用" else "待启用"} · 本地 IPC ${if (connected) "已连接" else "待连接"}")
+            val accessEnabled = KeepAliveForegroundService.accessibilityEnabled(this@MainActivity)
+            val overlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+            val accessState = when {
+                access != null -> "已连接"
+                accessEnabled -> "等待系统绑定"
+                else -> "未启用"
+            }
+            Text("无障碍 $accessState · 本地 IPC ${if (connected) "已连接" else "待连接"}")
+            Text("应用悬浮窗 ${if (overlayAllowed) "已授权" else "未授权"}")
+            lastIpcIssue?.let { Text("最近 IPC 异常：$it", style = MaterialTheme.typography.bodySmall) }
             if (snapshot != null && "battery_pct" in snapshot) {
                 val charging = if (snapshot.boolean("charging")) " · 充电中" else ""
                 Text("电量 ${snapshot.number("battery_pct")}%$charging")
@@ -109,6 +120,16 @@ class MainActivity : ComponentActivity() {
             }
             OutlinedButton(onClick = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) {
                 Text("打开无障碍设置")
+            }
+            if (status?.installed == true && !accessEnabled) {
+                OutlinedButton(enabled = !busy, onClick = {
+                    action("已启用执行器，等待系统绑定") { setup.enableAccessibility() }
+                }) { Text("用 Root 启用执行器") }
+            }
+            if (!overlayAllowed) {
+                OutlinedButton(onClick = {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                }) { Text("允许显示悬浮窗") }
             }
             if (Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

@@ -21,6 +21,7 @@ type Device struct {
 	Name        string          `json:"device_name"`
 	Platform    string          `json:"platform"`
 	Connection  string          `json:"conn_state"`
+	VerifyReady bool            `json:"verify_ready,omitempty"`
 	DesiredHash string          `json:"desired_bundle_hash"`
 	AppliedHash string          `json:"applied_bundle_hash"`
 	State       string          `json:"sync_state"`

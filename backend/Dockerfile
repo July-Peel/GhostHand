@@ -22,6 +22,6 @@ RUN go build -mod=mod -trimpath -ldflags="-s -w" -o /out/ghosthand ./cmd/server 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=server /out/ghosthand /ghosthand
 COPY --from=server --chown=65532:65532 /out/rootfs/ /
-ENV GH_DATA_DIR=/data GOMEMLIMIT=32MiB
+ENV GH_DATA_DIR=/data GOMEMLIMIT=256MiB
 EXPOSE 8080
 ENTRYPOINT ["/ghosthand"]

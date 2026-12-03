@@ -4,8 +4,6 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.SystemClock
-import android.os.Handler
-import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -16,12 +14,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
-import com.ghosthand.agent.ghostHand
 import com.ghosthand.agent.ipc.ToolError
 import com.ghosthand.agent.ipc.array
 import com.ghosthand.agent.ipc.number
 import com.ghosthand.agent.ipc.string
 import com.ghosthand.agent.overlay.MusicMarqueeOverlay
+import com.ghosthand.agent.overlay.OverlayWindowHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -59,11 +57,9 @@ internal class MusicPlayerTool(
     private var decorated: Channel? = null
     private var session: MediaSession? = null
     private var overlay: MusicMarqueeOverlay? = null
-    private var target: com.ghosthand.agent.service.GhostHandAccessibilityService? = null
+    private var target: Context? = null
     private var taskVisible = false
     private var capturing = false
-    private val captureHandler = Handler(Looper.getMainLooper())
-    private val restoreOverlay = Runnable { finishCapture() }
     private var gain = 1f
     private var adjustedAt = SystemClock.elapsedRealtime()
     private var badge: MediaBadge? = null
@@ -333,20 +329,20 @@ internal class MusicPlayerTool(
 
     fun taskVisible(visible: Boolean) { taskVisible = visible; render() }
 
-    suspend fun prepareCapture() {
-        capturing = true
-        captureHandler.removeCallbacks(restoreOverlay)
-        captureHandler.postDelayed(restoreOverlay, 3000)
+    fun setCaptureHidden(hidden: Boolean): Boolean {
+        val hadWindows = overlay?.hasWindows == true
+        capturing = hidden
         render()
-        delay(40)
-    }
-
-    fun finishCapture() {
-        captureHandler.removeCallbacks(restoreOverlay)
-        capturing = false
-        render()
+        return hadWindows
     }
     fun refreshOverlay() = render()
+
+    fun windowConfigurationChanged() {
+        overlay?.remove()
+        overlay = null
+        target = null
+        render()
+    }
 
     private fun updateMediaSession() {
         val active = selected.takeIf { it.info != null }
@@ -421,11 +417,11 @@ internal class MusicPlayerTool(
         tts.player.volume = tts.volume / 100f
         val active = selected
         val info = active.info
-        val accessible = context.ghostHand.accessibility.value
+        val accessible = OverlayWindowHost.contextFor(context)
         if (accessible !== target) {
             overlay?.remove()
             target = accessible
-            overlay = accessible?.let { MusicMarqueeOverlay(it, ::local) }
+            overlay = accessible?.let { MusicMarqueeOverlay(OverlayWindowHost(it), ::local) }
         }
         val mediaInfo = if (info == null) null else session?.let { activeSession ->
             MediaBadge(info.string("title"), info.string("subtitle"), active.state == "paused", activeSession.platformToken)
@@ -451,7 +447,6 @@ internal class MusicPlayerTool(
     }
 
     override fun close() {
-        captureHandler.removeCallbacks(restoreOverlay)
         overlay?.remove()
         session?.release()
         tts.player.release()

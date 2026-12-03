@@ -30,7 +30,7 @@ internal class CoreIpcClient private constructor(
         val frame = ByteArrayOutputStream()
         while (true) {
             val value = reader.read()
-            if (value == -1) throw EOFException()
+            if (value == -1) throw EOFException("Core 关闭了 IPC 连接")
             if (value == 10) break
             if (frame.size() >= 320 * 1024) throw IllegalStateException("IPC frame exceeds limit")
             frame.write(value)
@@ -64,7 +64,9 @@ internal class CoreIpcClient private constructor(
         val reply = read()
         val result = reply.obj("result")
         check(reply.number("id") == 1 && result.boolean("ok") &&
-            MessageDigest.isEqual(result.string("proof").toByteArray(), proof(nonce, "core", challenge).toByteArray()))
+            MessageDigest.isEqual(result.string("proof").toByteArray(), proof(nonce, "core", challenge).toByteArray())) {
+            "Core IPC 认证失败"
+        }
     }
 
     companion object {
@@ -79,29 +81,52 @@ internal class CoreIpcClient private constructor(
         fun connect(context: Context, ready: Boolean): CoreIpcClient {
             val storage = context.createDeviceProtectedStorageContext()
             val endpoint = File(storage.dataDir, "ghosthand-ipc.json")
-            check(endpoint.length() in 1L..1024L)
-            val config = Json.parseToJsonElement(endpoint.readText()).jsonObject
+            val raw = endpoint.inputStream().use { input ->
+                val bytes = ByteArray(1025)
+                var used = 0
+                while (used < bytes.size) {
+                    val count = input.read(bytes, used, bytes.size - used)
+                    if (count < 0) break
+                    used += count
+                }
+                check(used in 1..1024) { "IPC 配置文件大小无效" }
+                String(bytes, 0, used, Charsets.UTF_8)
+            }
+            val config = try {
+                Json.parseToJsonElement(raw).jsonObject
+            } catch (_: IllegalArgumentException) {
+                throw IllegalStateException("IPC 配置文件格式无效")
+            }
             val nonce = config.string("nonce")
-            check(nonce.length >= 32)
+            check(nonce.length >= 32) { "IPC 配置缺少认证信息" }
             val local = LocalSocket()
+            val localFailure: Exception
             try {
                 local.connect(LocalSocketAddress("ghosthand-core", LocalSocketAddress.Namespace.ABSTRACT))
-                check(local.peerCredentials.uid == 0)
-                local.soTimeout = 35_000
-                return CoreIpcClient(local, local.inputStream, local.outputStream).also { it.register(nonce, ready) }
-            } catch (_: Exception) {
+                check(local.peerCredentials.uid == 0) { "Unix IPC 对端不是 Root Core" }
+                local.soTimeout = 3_000
+                return CoreIpcClient(local, local.inputStream, local.outputStream).also {
+                    it.register(nonce, ready)
+                    local.soTimeout = 35_000
+                }
+            } catch (failure: Exception) {
+                localFailure = failure
                 runCatching { local.close() }
             }
             val port = config.number("port")
-            check(port in 1..65535)
+            if (port !in 1..65535) throw IllegalStateException("Unix IPC 连接失败，TCP 备用通道不可用", localFailure)
             val tcp = Socket()
             try {
                 tcp.connect(InetSocketAddress("127.0.0.1", port), 2_000)
-                tcp.soTimeout = 35_000
+                tcp.soTimeout = 3_000
                 tcp.tcpNoDelay = true
-                return CoreIpcClient(tcp, tcp.getInputStream(), tcp.getOutputStream()).also { it.register(nonce, ready) }
+                return CoreIpcClient(tcp, tcp.getInputStream(), tcp.getOutputStream()).also {
+                    it.register(nonce, ready)
+                    tcp.soTimeout = 35_000
+                }
             } catch (failure: Exception) {
                 runCatching { tcp.close() }
+                failure.addSuppressed(localFailure)
                 throw failure
             }
         }

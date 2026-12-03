@@ -213,7 +213,7 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 	}
 	resp, err := n.Client().Do(req)
 	if err != nil {
-		return SearchResult{}, err
+		return SearchResult{}, requestFailure(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {

@@ -8,20 +8,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const MaxResponse = 2 << 20
+const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
 type Network struct {
 	AllowedHosts []string
 	ProxyURL     string
+	SystemProxy  bool
+	AllowFakeIP  bool
+}
+
+func NetworkFromEnvironment() Network {
+	fakeIP, _ := strconv.ParseBool(os.Getenv("GH_MUSIC_ALLOW_FAKE_IP"))
+	systemProxy, _ := strconv.ParseBool(os.Getenv("GH_MUSIC_USE_SYSTEM_PROXY"))
+	return Network{
+		AllowedHosts: strings.FieldsFunc(os.Getenv("GH_MUSIC_ALLOWED_HOSTS"), func(r rune) bool { return r == ',' || r == ' ' }),
+		ProxyURL:     os.Getenv("GH_MUSIC_PROXY_URL"),
+		AllowFakeIP:  fakeIP,
+		SystemProxy:  systemProxy,
+	}
 }
 
 func (n Network) allowed(host string) bool {
@@ -33,9 +50,10 @@ func (n Network) allowed(host string) bool {
 	return false
 }
 
+var fakeIP = netip.MustParsePrefix("198.18.0.0/15")
 var blocked = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("::/96"),
+	fakeIP, netip.MustParsePrefix("::/96"),
 	netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("2002::/16"),
 }
 
@@ -60,6 +78,14 @@ func HTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
+func requestFailure(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return fmt.Errorf("%s: %w", requestErr.Op, requestErr.Err)
+	}
+	return err
+}
+
 func (n Network) addresses(ctx context.Context, host string) ([]netip.Addr, error) {
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -68,15 +94,31 @@ func (n Network) addresses(ctx context.Context, host string) ([]netip.Addr, erro
 	if len(addresses) == 0 {
 		return nil, errors.New("host has no addresses")
 	}
-	for _, addr := range addresses {
-		if !n.allowed(host) && !public(addr) {
-			return nil, errors.New("network destination is blocked")
-		}
+	if !n.allowed(host) {
+		addresses = slices.DeleteFunc(addresses, func(addr netip.Addr) bool {
+			return !public(addr) && !(n.AllowFakeIP && fakeIP.Contains(addr.Unmap()))
+		})
 	}
+	if len(addresses) == 0 {
+		return nil, errors.New("network destination is blocked")
+	}
+	slices.SortStableFunc(addresses, func(a, b netip.Addr) int {
+		if a.Unmap().Is4() == b.Unmap().Is4() {
+			return 0
+		}
+		if a.Unmap().Is4() {
+			return -1
+		}
+		return 1
+	})
 	return addresses, nil
 }
 
 func (n Network) Client() *http.Client {
+	return n.client(8)
+}
+
+func (n Network) client(redirects int) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.DisableKeepAlives = true
@@ -84,36 +126,64 @@ func (n Network) Client() *http.Client {
 	var proxy *url.URL
 	var proxyErr error
 	if n.ProxyURL != "" {
-		proxy,proxyErr=parseProxyURL(n.ProxyURL)
+		proxy, proxyErr = parseProxyURL(n.ProxyURL)
 	}
-	dialer := net.Dialer{Timeout: 8 * time.Second}
+	dialer := net.Dialer{Timeout: 3 * time.Second}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if proxyErr!=nil{return nil,proxyErr}
+		if proxyErr != nil {
+			return nil, proxyErr
+		}
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
+		}
+		if proxy != nil {
+			if !n.allowed(host) && !publicProxyHost(host) {
+				return nil, errors.New("network destination is blocked")
+			}
+			return dialProxy(ctx, dialer, proxy, address)
 		}
 		addresses, err := n.addresses(ctx, host)
 		if err != nil {
 			return nil, err
 		}
+		var firstErr error
 		for _, ip := range addresses {
 			target := net.JoinHostPort(ip.String(), port)
-			var conn net.Conn
-			var err error
-			if proxy != nil {
-				conn, err = dialProxy(ctx, dialer, proxy, target)
-			} else {
-				conn, err = dialer.DialContext(ctx, network, target)
-			}
+			conn, err := dialer.DialContext(ctx, network, target)
 			if err == nil {
 				return conn, nil
 			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
 		}
-		return nil, fmt.Errorf("could not connect to %s", host)
+		return nil, fmt.Errorf("could not connect to %s: %w", host, firstErr)
 	}
-	return &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, previous []*http.Request) error {
-		if len(previous) > 3 {
+	var roundTripper http.RoundTripper = transport
+	if n.ProxyURL == "" && n.SystemProxy {
+		direct := transport
+		roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			proxy, err := http.ProxyFromEnvironment(req)
+			if err != nil {
+				return nil, err
+			}
+			if proxy == nil {
+				return direct.RoundTrip(req)
+			}
+			config := n
+			config.ProxyURL = proxy.String()
+			return config.client(redirects).Transport.RoundTrip(req)
+		})
+	}
+	return &http.Client{Transport: roundTripper, CheckRedirect: func(req *http.Request, previous []*http.Request) error {
+		if redirects == 0 {
+			return http.ErrUseLastResponse
+		}
+		if len(previous) > redirects {
 			return errors.New("too many redirects")
 		}
 		_, err := HTTPURL(req.URL.String())
@@ -124,16 +194,49 @@ func (n Network) Client() *http.Client {
 	}}
 }
 
-func parseProxyURL(raw string)(*url.URL,error){
-	u,err:=url.Parse(raw)
-	if err!=nil||len(raw)>2048||u.Hostname()==""||(u.Scheme!="http"&&u.Scheme!="https")||
-		(u.Path!=""&&u.Path!="/")||u.RawQuery!=""||u.ForceQuery||u.Fragment!=""{
-		return nil,errors.New("invalid music proxy URL")
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// DNS and destination filtering after resolution belong to the configured proxy.
+// Reject local names and non-public literals before issuing a CONNECT.
+func publicProxyHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return public(ip)
 	}
-	return u,nil
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 || len(host) > 253 {
+		return false
+	}
+	switch labels[len(labels)-1] {
+	case "localhost", "local", "internal", "lan", "home", "arpa", "corp", "onion":
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	return tld[0] >= 'a' && tld[0] <= 'z'
 }
 
-// A configured proxy receives the vetted IP. The request keeps the original host and TLS SNI.
+func parseProxyURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || len(raw) > 2048 || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("invalid music proxy URL")
+	}
+	return u, nil
+}
+
+// Keep the original authority for remote DNS, HTTP Host and TLS SNI.
 func dialProxy(ctx context.Context, dialer net.Dialer, proxy *url.URL, target string) (net.Conn, error) {
 	port := proxy.Port()
 	if port == "" {
@@ -159,11 +262,11 @@ func dialProxy(ctx context.Context, dialer net.Dialer, proxy *url.URL, target st
 		}
 		conn = secure
 	}
-	authorization:=""
-	if proxy.User!=nil{
-		password,_:=proxy.User.Password()
-		credentials:=base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+password))
-		authorization="Proxy-Authorization: Basic "+credentials+"\r\n"
+	authorization := ""
+	if proxy.User != nil {
+		password, _ := proxy.User.Password()
+		credentials := base64.StdEncoding.EncodeToString([]byte(proxy.User.Username() + ":" + password))
+		authorization = "Proxy-Authorization: Basic " + credentials + "\r\n"
 	}
 	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, target, authorization); err != nil {
 		conn.Close()
@@ -234,16 +337,26 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 		return Audio{}, err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", browserUserAgent)
 	if origin := map[string]string{"wy": "https://music.163.com/", "tx": "https://y.qq.com/", "kw": "https://www.kuwo.cn/", "kg": "https://www.kugou.com/", "mg": "https://music.migu.cn/"}[platform]; origin != "" {
 		req.Header.Set("Referer", origin)
 	}
 	if probe {
 		req.Header.Set("Range", "bytes=0-65535")
 	}
-	res, err := n.Client().Do(req)
+	client := n.Client()
+	res, err := client.Do(req)
 	if err != nil {
-		return Audio{}, err
+		return Audio{}, requestFailure(err)
+	}
+	if res.StatusCode == http.StatusForbidden && req.Header.Get("Referer") != "" {
+		res.Body.Close()
+		req = req.Clone(ctx)
+		req.Header.Del("Referer")
+		res, err = client.Do(req)
+		if err != nil {
+			return Audio{Status: http.StatusForbidden}, requestFailure(err)
+		}
 	}
 	result := Audio{Status: res.StatusCode}
 	fail := func(err error) (Audio, error) { res.Body.Close(); return result, err }
@@ -254,28 +367,51 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	if strings.HasPrefix(ct, "text/") || strings.Contains(ct, "json") {
 		return fail(errors.New("upstream returned text"))
 	}
-	size := res.ContentLength
+	bodySize := res.ContentLength
+	size := bodySize
 	if res.StatusCode == 206 {
 		rangeValue, units := strings.CutPrefix(res.Header.Get("Content-Range"), "bytes ")
 		start, tail, ok := strings.Cut(rangeValue, "-")
 		end, total, hasTotal := strings.Cut(tail, "/")
-		size, _ = strconv.ParseInt(total, 10, 64)
-		last, _ := strconv.ParseInt(end, 10, 64)
-		if !units || !ok || !hasTotal || start != "0" || last < 0 || last >= size || (!probe && last+1 != size) {
+		last, endErr := strconv.ParseInt(end, 10, 64)
+		var sizeErr error
+		rejectRange := last < 0 || last == math.MaxInt64 || bodySize >= 0 && last+1 != bodySize
+		if total == "*" {
+			size = -1
+		} else {
+			size, sizeErr = strconv.ParseInt(total, 10, 64)
+			rejectRange = rejectRange || sizeErr != nil || last >= size || (!probe && last+1 != size)
+		}
+		if !units || !ok || !hasTotal || start != "0" || endErr != nil || rejectRange {
 			return fail(errors.New("invalid or incomplete upstream range"))
 		}
+		bodySize = last + 1
+		if !probe && size < 0 {
+			size = bodySize
+		}
 	}
-	if size <= 32<<10 || size == 181521 {
+	const minAudio = 32 << 10
+	const probeBytes = 64 << 10
+	if size >= 0 && (size <= minAudio || size == 181521) {
 		return fail(fmt.Errorf("invalid audio length %d", size))
 	}
-	prefix := bufio.NewReaderSize(res.Body, 64<<10)
-	count := int(min(size, 64<<10))
-	if res.ContentLength > 0 {
-		count = min(count, int(res.ContentLength))
+	prefix := bufio.NewReaderSize(res.Body, probeBytes)
+	count := int64(probeBytes)
+	if size >= 0 {
+		count = min(count, size)
 	}
-	b, err := prefix.Peek(count)
-	if err != nil {
+	if bodySize >= 0 {
+		count = min(count, bodySize)
+	}
+	b, err := prefix.Peek(int(count))
+	if err != nil && (bodySize >= 0 || !errors.Is(err, io.EOF)) {
 		return fail(err)
+	}
+	if size < 0 && len(b) <= minAudio {
+		return fail(fmt.Errorf("invalid audio length %d", len(b)))
+	}
+	if size < 0 && errors.Is(err, io.EOF) {
+		size = int64(len(b))
 	}
 	result.Format, result.MIME = AudioFormat(b)
 	if result.Format == "" {

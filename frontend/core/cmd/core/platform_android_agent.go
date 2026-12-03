@@ -318,7 +318,7 @@ func monitorAndroidNetlink(ctx context.Context, protocol int, groups uint32, onE
 	}
 }
 
-func startPlatform(ctx context.Context, _ context.CancelFunc, _ string, service bool) (*host, <-chan struct{}) {
+func startPlatform(ctx context.Context, _ context.CancelFunc, _ string, _ bool) (*host, <-chan struct{}) {
 	p := newHost(androidDesktop(ctx), "unavailable")
 	done := make(chan struct{})
 	go monitorAndroidNetlink(ctx, unix.NETLINK_ROUTE, unix.RTMGRP_LINK|unix.RTMGRP_IPV4_IFADDR|unix.RTMGRP_IPV6_IFADDR, func(_ []byte) {
@@ -332,7 +332,7 @@ func startPlatform(ctx context.Context, _ context.CancelFunc, _ string, service 
 	})
 	go func() {
 		defer close(done)
-		if service {
+		if os.Geteuid() == 0 {
 			p.superviseAndroidHelper(ctx)
 		}
 	}()
