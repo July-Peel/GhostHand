@@ -3,6 +3,9 @@
 示范文件/
 .vscode/
 
+# 本地构建脚本
+/scripts/
+
 # 各个构建输出与依赖目录
 **/dist/
 **/node_modules/
