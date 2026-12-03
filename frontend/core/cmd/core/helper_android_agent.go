@@ -367,8 +367,14 @@ func configureAccessibility(ctx context.Context, forceRebind, explicitEnable boo
 		return err
 	}
 	defer lock.Close()
+	lockCtx := ctx
+	if explicitEnable {
+		var cancel context.CancelFunc
+		lockCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := lockCtx.Err(); err != nil {
 			return err
 		}
 		err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB)
@@ -382,8 +388,8 @@ func configureAccessibility(ctx context.Context, forceRebind, explicitEnable boo
 			return nil
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-lockCtx.Done():
+			return lockCtx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}

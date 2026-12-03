@@ -115,7 +115,7 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless bool) (result PlatformReport) {
 	started := time.Now()
 	defer func() { result.ElapsedMS = time.Since(started).Milliseconds() }()
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	caps := box.caps[p]
 	candidates := make([]string, 0, len(caps.Qualitys))
@@ -164,8 +164,12 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 	}
 	var passing Track
 	var firstErr error
+	isTimeout := func(err error) bool {
+		var timeout interface{ Timeout() bool }
+		return errors.As(err, &timeout) && timeout.Timeout()
+	}
 	recordError := func(err error, status int) {
-		if firstErr == nil || (errors.Is(firstErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded)) {
+		if firstErr == nil || (isTimeout(firstErr) && !isTimeout(err)) {
 			firstErr, result.Error, result.HTTPStatus = err, err.Error(), status
 		}
 	}
@@ -175,7 +179,7 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 			if ctx.Err() != nil {
 				break
 			}
-			attempt, stop := context.WithTimeout(ctx, 5*time.Second)
+			attempt, stop := context.WithTimeout(ctx, 6*time.Second)
 			audio, err := try(attempt, t, q)
 			stop()
 			if err != nil {
@@ -191,7 +195,7 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 	}
 	fallbackQuery := publicProbeQuery
 	if t, ok := referenceTrack(p); ok {
-		fixed, stop := context.WithTimeout(ctx, 5*time.Second)
+		fixed, stop := context.WithTimeout(ctx, 7*time.Second)
 		check(fixed, t, "fixed")
 		stop()
 	} else {

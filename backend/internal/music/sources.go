@@ -111,7 +111,7 @@ func scanSource(row interface{ Scan(...any) error }, full bool) (Source, error) 
 func verificationError(report musicsource.Report) string {
 	for _, platform := range slices.Sorted(maps.Keys(report.Platforms)) {
 		if p := report.Platforms[platform]; !p.OK && p.Error != "" {
-			return p.Error
+			return platform + ": " + p.Error
 		}
 	}
 	if report.Status == "deprecated" && report.UpdateAlert != nil {
@@ -420,7 +420,7 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		}
 		defer func() { <-s.slots }()
 		started := time.Now()
-		ctx, cancel := context.WithTimeout(s.Context, 80*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context, 90*time.Second)
 		var report musicsource.Report
 		if options.DeviceID == "" {
 			report = (musicsource.Validator{Network: s.Network}).Verify(ctx, source.Script, options.Platforms, options.CheckLossless)

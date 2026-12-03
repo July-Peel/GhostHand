@@ -180,8 +180,8 @@ func requestRedirects(options map[string]any) int {
 	case int64:
 		return int(max(0, min(8, limit)))
 	case float64:
-		if limit >= 0 && limit <= 8 {
-			return int(limit)
+		if !math.IsNaN(limit) {
+			return int(max(0, min(8, limit)))
 		}
 	}
 	return 8

@@ -50,13 +50,22 @@ export function AudioSettings({ csrf }: { csrf: string }) {
   const [force, setForce] = useState(false)
   const [removeSync, setRemoveSync] = useState(false)
   const [notice, setNotice] = useState('')
-  const verifyNodes = nodes.data?.filter(node => node.verify_ready && node.conn_state === 'online') ?? []
+  const onlineNodes = nodes.data?.filter(node => node.conn_state === 'online') ?? []
+  const verifyNodes = onlineNodes.filter(node => node.verify_ready)
   const verifierUnavailable = verifyDevice !== '' && !verifyNodes.some(node => node.device_id === verifyDevice)
-  const verificationPicker = <label>验证方式<select value={verifyDevice} onChange={event => setVerifyDevice(event.target.value)}>
-    <option value="">服务端验证</option>
-    {verifyNodes.map(node => <option key={node.device_id} value={node.device_id}>节点验证 · {node.device_name}</option>)}
-    {verifierUnavailable && <option value={verifyDevice} disabled>所选验证节点已离线</option>}
-  </select></label>
+  const verificationPicker = (hintID: string) => <div>
+    <label>验证方式<select value={verifyDevice} aria-describedby={hintID} onChange={event => setVerifyDevice(event.target.value)}>
+      <option value="">服务端验证</option>
+      {verifyNodes.map(node => <option key={node.device_id} value={node.device_id}>节点验证 · {node.device_name}</option>)}
+      {verifierUnavailable && <option value={verifyDevice} disabled>所选验证节点暂不可用</option>}
+    </select></label>
+    <div id={hintID}>
+      <p className="settings-hint">若服务端部署在海外或受限网络，建议选择国内在线节点验证。</p>
+      {onlineNodes.length > 0 && verifyNodes.length === 0 && <p className="settings-hint">
+        当前在线节点尚未支持音源验证，请升级 Windows/Android 节点至新版 Core 后即可选择节点验证。
+      </p>}
+    </div>
+  </div>
   const enabledSelection = selectedSources.filter(id => sources.data?.some(s => s.id === id && s.enabled))
   const refresh = () => Promise.all([client.invalidateQueries({ queryKey: keys.sources }), client.invalidateQueries({ queryKey: keys.devices })])
   const mutate = useMutation({
@@ -117,7 +126,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       {importMode === 'inline' && <label>源码<textarea name="script" rows={5} required /></label>}
       {importMode === 'url' && <label>音源 URL<input name="import_url" type="url" required /></label>}
       {importMode === 'file' && <label>音源文件<input name="file" type="file" accept=".js" required /></label>}
-      {verificationPicker}
+      {verificationPicker('music-import-verification-hint')}
       <button className="primary-button" disabled={mutate.isPending || verifierUnavailable}>导入并验证</button>
     </form>
 
@@ -129,7 +138,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       <label><input type="checkbox" checked={selectedSources.includes(source.id)} disabled={!source.enabled}
         onChange={() => toggle(source.id, selectedSources, setSelectedSources)} /> {source.name}</label>
       <span>{labels[source.verify_status] ?? source.verify_status} · 已推送 {source.bound_devices} 台 · {source.verify_summary}</span>
-      {source.verify_error && <small className="audio-verify-error">原因：{source.verify_error}</small>}
+      {source.verify_error && source.verify_error !== source.verify_summary && <small className="audio-verify-error">原因：{source.verify_error}</small>}
       <button type="button" className="text-button" onClick={() => setDetailID(detailID === source.id ? '' : source.id)}>详情</button>
     </div>)}
     {detail.isError && <p className="inline-error" role="alert">{errorText(detail.error)}</p>}
@@ -150,7 +159,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
         {platform} · {result.ok ? [result.format, result.quality, result.elapsed_ms + ' ms'].join(' · ') : result.error}
       </p>)}
       {!!detail.data.verify_detail?.console?.length && <details><summary>脚本日志</summary><pre>{detail.data.verify_detail.console.join('\n')}</pre></details>}
-      {verificationPicker}
+      {verificationPicker('music-detail-verification-hint')}
       <div className="audio-button-row">
         <button className="primary-button" disabled={mutate.isPending}>保存</button>
         <button type="button" className="secondary-button" disabled={mutate.isPending || verifierUnavailable} onClick={() => action('/verify', { check_lossless: true, device_id: verifyDevice })}>重新验证</button>

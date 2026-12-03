@@ -36,14 +36,14 @@ type musicSession struct {
 }
 
 type musicRetry struct {
-	// A synchronous failure updates the fallback history while the original
-	// session remains the playback ownership check.
-	failed *musicSession
-	active *musicSession
+	// An asynchronous retry can replace only the session that failed to decode.
+	expectedSession *musicSession
+	track           musicsource.Track
+	tried           []string
 }
 
 func verifyMusicSource(ctx context.Context, req proto.MusicSourceVerifyPayload) proto.MusicSourceVerifyReply {
-	ctx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 80*time.Second)
 	defer cancel()
 	validator := musicsource.Validator{Network: musicsource.NetworkFromEnvironment(), Environment: musicScriptEnvironment()}
 	report := validator.Verify(ctx, req.Script, req.Platforms, req.CheckLossless)
@@ -344,6 +344,9 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	}
 	r := a.audio
 	link := a.platform.helperLink()
+	if retry.expectedSession != nil && link != retry.expectedSession.link {
+		return nil, context.Canceled
+	}
 	if link == nil || !link.audio {
 		return nil, errors.New(string(proto.ErrPlayerUnavailable))
 	}
@@ -388,9 +391,8 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	} else {
 		registry, release := r.manager.Acquire()
 		defer release()
-		if failed := retry.failed; failed != nil {
-			track = failed.track
-			session.tried = append(slices.Clone(failed.tried), failed.source)
+		if len(retry.tried) > 0 {
+			track = retry.track
 		} else {
 			track, err = r.track(ctx, registry, args)
 			if err != nil {
@@ -399,7 +401,7 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 		}
 		resolveCtx, cancel := context.WithTimeout(r.ctx, 3*time.Minute)
 		detach := context.AfterFunc(ctx, cancel)
-		resolved, err := registry.Resolve(resolveCtx, track, args.Quality, session.tried...)
+		resolved, err := registry.Resolve(resolveCtx, track, args.Quality, retry.tried...)
 		detach()
 		if err != nil {
 			cancel()
@@ -432,6 +434,7 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 			}
 		}
 		session.source, quality, mimeType = resolved.Source, resolved.Quality, resolved.Audio.MIME
+		session.tried = append(slices.Clone(retry.tried), resolved.Source)
 		session.stream, streamURL, err = r.proxy.stage(resolveCtx, cancel, resolved.Audio.Body, resolved.Audio.Size, mimeType, archive)
 		if err != nil {
 			return nil, err
@@ -462,7 +465,7 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	play := proto.AudioPlay{Channel: "music", SessionID: id, StreamURL: streamURL, MIMEType: mimeType, Title: track.Title, Artist: track.Artist, Subtitle: strings.Join(subtitleParts, " · "), BadgeLabel: "♪ 正在播放", VolumePct: volume, DurationMS: track.DurationMS, MarqueeMode: args.Marquee, Subtitles: cues}
 	r.musicCommandMu.Lock()
 	r.playerMu.Lock()
-	if link != a.platform.helperLink() || ctx.Err() != nil || (retry.active != nil && (r.music != retry.active || retry.active.link != link)) {
+	if link != a.platform.helperLink() || ctx.Err() != nil || (retry.expectedSession != nil && r.music != retry.expectedSession) {
 		r.playerMu.Unlock()
 		r.musicCommandMu.Unlock()
 		r.proxy.release(session.stream, false)
@@ -491,7 +494,7 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	if playErr != nil {
 		r.proxy.release(session.stream, false)
 		if session.source != "" && strings.Contains(playErr.Error(), string(proto.ErrPlaybackDecodeFailed)) {
-			retry.failed = session
+			retry.track, retry.tried = session.track, session.tried
 			return a.playMusic(ctx, args, retry)
 		}
 		return nil, playErr

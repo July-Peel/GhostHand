@@ -117,7 +117,7 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 	} else if !readJSONLimited(w, r, &input, 4<<20) {
 		return
 	}
-	if input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
+	if (input.AutoVerify == nil || *input.AutoVerify) && input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
 		fail(w, 409, "所选节点已离线或需要升级 Core。")
 		return
 	}
@@ -133,7 +133,8 @@ func (s *Server) updateMusicSource(w http.ResponseWriter, r *http.Request, _ aut
 	if !readJSONLimited(w, r, &input, 4<<20) {
 		return
 	}
-	if (input.Script != nil || input.Refetch) && input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
+	if (input.Script != nil || input.Refetch) && (input.AutoVerify == nil || *input.AutoVerify) &&
+		input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
 		fail(w, 409, "所选节点已离线或需要升级 Core。")
 		return
 	}

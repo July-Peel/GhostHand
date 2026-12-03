@@ -387,7 +387,15 @@ func (a *agent) retryMusic(session *musicSession) {
 	r := a.audio
 	ctx, cancel := context.WithTimeout(r.ctx, 75*time.Second)
 	defer cancel()
-	if _, err := a.playMusic(ctx, session.args, musicRetry{failed: session, active: session}); err != nil {
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-session.link.done:
+			cancel()
+		}
+	}()
+	retry := musicRetry{expectedSession: session, track: session.track, tried: session.tried}
+	if _, err := a.playMusic(ctx, session.args, retry); err != nil {
 		r.playerMu.Lock()
 		if r.music == session {
 			r.music = nil

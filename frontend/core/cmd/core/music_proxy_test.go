@@ -51,3 +51,51 @@ func TestAudioProxyCachesUnknownLength(t *testing.T) {
 		t.Fatalf("cached range response: %d %q", partial.Code, partial.Body.Bytes())
 	}
 }
+
+func TestAudioProxyServesWhileCachingDownload(t *testing.T) {
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	transfer, cancel := context.WithCancel(ctx)
+	proxy := &audioProxy{addr: "http://127.0.0.1", dir: t.TempDir(), streams: make(map[string]*audioStream)}
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	chunk := bytes.Repeat([]byte("ID3 audio"), 4096)
+	cached := make(chan struct{})
+	stream, address, err := proxy.stage(transfer, cancel, reader, int64(2*len(chunk)), "audio/mpeg", func(string) {
+		close(cached)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.release(stream, false)
+
+	result := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		proxy.serve(result, httptest.NewRequest(http.MethodGet, address, nil).WithContext(ctx))
+	}()
+	if _, err := writer.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	proxy.release(stream, true)
+	if _, err := writer.Write(chunk); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-served:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if result.Code != http.StatusOK || !bytes.Equal(result.Body.Bytes(), bytes.Repeat(chunk, 2)) {
+		t.Fatalf("streaming response: status %d, received %d bytes", result.Code, result.Body.Len())
+	}
+	select {
+	case <-cached:
+	case <-ctx.Done():
+		t.Fatalf("waiting for cached download: %v", ctx.Err())
+	}
+}

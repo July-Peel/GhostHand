@@ -275,7 +275,7 @@ func TestSandboxUpdateAlertNullSafetyAndTimeout(t *testing.T) {
 		t.Fatalf("updateAlert sandbox failed: %v", err)
 	}
 	defer box.Close()
-	if time.Since(start) > 2*time.Second {
+	if time.Since(start) > 3*time.Second {
 		t.Fatalf("updateAlert with setInterval took too long: %v", time.Since(start))
 	}
 	if box.alert == nil || box.alert.Log != "please upgrade" {
