@@ -31,7 +31,8 @@ func (a *agent) executePlatformTool(ctx context.Context, call proto.MCPCall, arg
 	var err error
 	switch call.Tool {
 	case proto.ToolStatus:
-		result.Data, err = json.Marshal(platformInfo(ctx, a.platform, args))
+		stats := a.runtimeStatus()
+		result.Data, err = json.Marshal(androidPlatformInfo(ctx, a.platform, args, &stats))
 	case proto.ToolObserve:
 		var jpeg []byte
 		capture, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -92,7 +93,12 @@ func (a *agent) executePlatformTool(ctx context.Context, call proto.MCPCall, arg
 		}
 	case proto.ToolPowerScreen:
 		result.Data, _, err = corePowerScreen(ctx, args)
-		refreshPlatformState(ctx, a.platform)
+		if err == nil {
+			var state proto.DeviceState
+			if json.Unmarshal(result.Data, &state) == nil {
+				a.platform.set(state.DesktopState, "")
+			}
+		}
 	default:
 		return false, result
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"runtime"
+	"sync"
 	"time"
 
 	"ghosthand/proto"
@@ -28,9 +29,47 @@ type diskStatus struct {
 	Free  uint64 `json:"free_bytes"`
 }
 
-func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTask, wake <-chan struct{}) error {
-	release := keepAwake()
-	defer release()
+// A running tool owns the wake lock. The task worker can release it when
+// control changes while the tool is still unwinding.
+type brainWake struct {
+	mu                 sync.Mutex
+	allowed, operating bool
+	release            func()
+}
+
+func (w *brainWake) setAllowed(allowed bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.allowed = allowed
+	w.update()
+}
+
+func (w *brainWake) setOperating(operating bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.operating = operating
+	w.update()
+}
+
+func (w *brainWake) update() {
+	if w.allowed && w.operating {
+		if w.release == nil {
+			w.release = keepAwake()
+		}
+	} else if w.release != nil {
+		w.release()
+		w.release = nil
+	}
+}
+
+func (t localTask) brainCanStayAwake() bool {
+	return t.State == proto.Running && t.Display.State != proto.WaitingUser &&
+		t.Desired != "pause" && t.Desired != "cancel" && t.Desired != "force" && t.Finish == nil
+}
+
+func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTask, wake <-chan struct{}, awake *brainWake) error {
+	stopAwake := context.AfterFunc(ctx, func() { awake.setAllowed(false) })
+	defer stopAwake()
 	hide := taskOverlay{TaskDisplay: proto.TaskDisplay{TaskID: assigned.TaskID}}
 	defer func() { a.platform.overlay(hide) }()
 	var shown proto.TaskDisplay
@@ -47,6 +86,7 @@ func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTas
 				t.CallStarted = true
 				t.Step = t.Call.Display.StepIndex
 				call = t.Call
+				awake.setAllowed(t.brainCanStayAwake() && ctx.Err() == nil)
 			}
 			record = *t
 			return nil
@@ -76,7 +116,12 @@ func (a *agent) executeBrainTask(ctx, process context.Context, assigned localTas
 			shown = display
 		}
 		if call != nil {
-			result := a.executeTool(ctx, *call, wake)
+			result := func() proto.MCPResult {
+				defer a.power.AcquireWork("task tool")()
+				awake.setOperating(true)
+				defer awake.setOperating(false)
+				return a.executeTool(ctx, *call, wake)
+			}()
 			if ctx.Err() != nil {
 				break
 			}
@@ -195,7 +240,10 @@ func (a *agent) executeTool(ctx context.Context, call proto.MCPCall, wake <-chan
 		return result
 	}
 	if call.Tool == proto.ToolPowerScreen {
-		if data, handled, err := corePowerScreen(ctx, args); handled {
+		if currentPlatform() == proto.Windows && args.Action == "screen_off" && call.Approved {
+			a.platform.stopManualKeepAwake()
+		}
+		if data, handled, err := a.platform.powerScreen(ctx, args); handled {
 			if err != nil {
 				result.Error = err.Error()
 			} else {
@@ -217,13 +265,14 @@ func (a *agent) executeTool(ctx context.Context, call proto.MCPCall, wake <-chan
 		result.Data, _ = json.Marshal(struct {
 			proto.DeviceState
 			systemMetrics
+			coreRuntimeStatus
 			Platform   string          `json:"platform"`
 			Arch       string          `json:"arch"`
 			OS         string          `json:"os_version"`
 			CPUs       int             `json:"logical_cpu_count"`
 			Memory     *memoryStatus   `json:"memory,omitempty"`
 			Foreground json.RawMessage `json:"foreground,omitempty"`
-		}{snapshot, readSystemMetrics(ctx, args), string(currentPlatform()), runtime.GOARCH, osVersion(), runtime.NumCPU(), deviceMemory(), foreground})
+		}{snapshot, readSystemMetrics(ctx, args), a.runtimeStatus(), string(currentPlatform()), runtime.GOARCH, osVersion(), runtime.NumCPU(), deviceMemory(), foreground})
 		return result
 	}
 	timeout := 20 * time.Second

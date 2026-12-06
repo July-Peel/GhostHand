@@ -25,7 +25,12 @@ func NewPipeline(ctx context.Context, texts []string, synth func(context.Context
 	ctx, cancel := context.WithCancel(ctx)
 	return &Pipeline{ctx: ctx, cancel: cancel, texts: texts, synth: synth, slots: make(chan struct{}, 2), pending: make(map[int]*pendingChunk)}
 }
-func (p *Pipeline) Close() { p.cancel() }
+func (p *Pipeline) Close() {
+	p.cancel()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	clear(p.pending)
+}
 
 func (p *Pipeline) Invalidate(index int) {
 	p.mu.Lock()
@@ -64,6 +69,10 @@ func (p *Pipeline) Read(ctx context.Context, index int) (Chunk, error) {
 		return Chunk{}, context.Canceled
 	}
 	p.mu.Lock()
+	if err := p.ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return Chunk{}, err
+	}
 	for n := range p.pending {
 		if n < index-1 || n > index+1 {
 			p.pending[n].cancel()

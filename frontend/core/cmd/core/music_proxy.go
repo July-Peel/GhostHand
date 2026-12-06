@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,9 @@ type audioProxy struct {
 	mu      sync.Mutex
 	streams map[string]*audioStream
 	old     []*audioStream
+	cleanup *time.Timer
+	closed  bool
+	power   *powerGovernor
 }
 type audioStream struct {
 	id, token, mime, path string
@@ -36,6 +40,9 @@ type audioStream struct {
 	cancel                context.CancelFunc
 	mu                    sync.Mutex
 	ready                 chan struct{}
+	finished              chan struct{}
+	notifyAt              int64
+	expires               time.Time
 	written               int64
 	done                  bool
 	err                   error
@@ -63,9 +70,16 @@ func newAudioProxy(ctx context.Context, dir string) (*audioProxy, error) {
 		_ = server.Close()
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		p.closed = true
+		if p.cleanup != nil {
+			p.cleanup.Stop()
+			p.cleanup = nil
+		}
 		for _, stream := range p.streams {
 			stream.close()
 		}
+		clear(p.streams)
+		p.old = nil
 	}()
 	return p, nil
 }
@@ -105,8 +119,11 @@ func (p *audioProxy) register(s *audioStream) (string, error) {
 	}
 	s.id, s.token = hex.EncodeToString(secret[:16]), hex.EncodeToString(secret[16:])
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return "", context.Canceled
+	}
 	p.streams[s.id] = s
-	p.mu.Unlock()
 	return p.addr + "/stream/" + s.id + "?token=" + s.token, nil
 }
 func (p *audioProxy) bytes(data []byte, mime string) (*audioStream, string, error) {
@@ -131,7 +148,7 @@ func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body 
 		cancel()
 		return nil, "", err
 	}
-	s := &audioStream{path: file.Name(), size: size, mime: mime, ready: make(chan struct{}), cancel: cancel, refs: 1}
+	s := &audioStream{path: file.Name(), size: size, mime: mime, finished: make(chan struct{}), cancel: cancel, refs: 1}
 	path, err := p.register(s)
 	if err != nil {
 		file.Close()
@@ -140,9 +157,14 @@ func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body 
 		s.put()
 		return nil, "", err
 	}
+	releaseWork := p.power.AcquireWork("audio download")
 	go func() {
+		defer releaseWork()
 		defer s.put()
-		defer body.Close()
+		closeBody := sync.OnceFunc(func() { _ = body.Close() })
+		stopClose := context.AfterFunc(ctx, closeBody)
+		defer closeBody()
+		defer stopClose()
 		defer cancel()
 		buf := make([]byte, 64<<10)
 		var written int64
@@ -160,19 +182,20 @@ func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body 
 		if err == nil && ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		if err == nil {
-			err = file.Sync()
-		}
 		closeErr := file.Close()
 		if err == nil {
 			err = closeErr
 		}
 		s.mu.Lock()
+		if err == nil && (s.retired || ctx.Err() != nil) {
+			err = context.Canceled
+		}
 		if size < 0 && err == nil {
 			s.size = written
 		}
 		s.err, s.done = err, true
-		close(s.ready)
+		s.notifyReaders()
+		close(s.finished)
 		s.mu.Unlock()
 		if err == nil && archive != nil {
 			archive(s.path)
@@ -192,11 +215,39 @@ func (w progressWriter) Write(b []byte) (int, error) {
 	*w.written += int64(n)
 	w.s.mu.Lock()
 	w.s.written = *w.written
-	close(w.s.ready)
-	w.s.ready = make(chan struct{})
+	if w.s.written >= w.s.notifyAt {
+		w.s.notifyReaders()
+	}
 	w.s.mu.Unlock()
 	return n, err
 }
+
+// The stream lock serializes registration and wakeups. A notification
+// channel exists only while a reader is waiting for more data.
+func (s *audioStream) waitForProgress(position int64) <-chan struct{} {
+	next := position + (32 << 10)
+	if position == 0 {
+		next = 1 // Start playback as soon as the first bytes are available.
+	}
+	if s.size >= 0 {
+		next = min(next, s.size)
+	}
+	if s.ready == nil {
+		s.ready = make(chan struct{})
+		s.notifyAt = next
+	} else {
+		s.notifyAt = min(s.notifyAt, next)
+	}
+	return s.ready
+}
+
+func (s *audioStream) notifyReaders() {
+	if s.ready != nil {
+		close(s.ready)
+		s.ready = nil
+	}
+}
+
 func (s *audioStream) acquire() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -222,6 +273,7 @@ func (s *audioStream) close() {
 		return
 	}
 	s.retired = true
+	s.notifyReaders()
 	remove := s.refs == 0 && s.cancel != nil
 	s.mu.Unlock()
 	if s.cancel != nil {
@@ -242,17 +294,64 @@ func (p *audioProxy) release(s *audioStream, cache bool) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if cache && s.cancel != nil {
-		p.old = append(p.old, s)
-		if len(p.old) <= 10 {
-			return
+	s.mu.Lock()
+	completed := s.cancel != nil && s.done && s.err == nil && !s.retired
+	s.mu.Unlock()
+	if cache && completed && !p.closed {
+		if !slices.Contains(p.old, s) {
+			s.expires = time.Now().Add(2 * time.Minute)
+			p.old = append(p.old, s)
 		}
-		s = p.old[0]
-		p.old = p.old[1:]
+		if len(p.old) > 3 {
+			p.retire(p.old[0])
+			p.old = slices.Delete(p.old, 0, 1)
+		}
+		p.scheduleCleanup()
+		return
 	}
+	p.old = slices.DeleteFunc(p.old, func(old *audioStream) bool { return old == s })
+	p.retire(s)
+	p.scheduleCleanup()
+}
+
+func (p *audioProxy) retire(s *audioStream) {
 	delete(p.streams, s.id)
 	s.close()
 }
+
+func (p *audioProxy) scheduleCleanup() {
+	if p.cleanup != nil {
+		p.cleanup.Stop()
+		p.cleanup = nil
+	}
+	if len(p.old) == 0 || p.closed {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(p.old[0].expires), func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.cleanup == timer {
+			p.pruneLocked(time.Now())
+		}
+	})
+	p.cleanup = timer
+}
+
+func (p *audioProxy) pruneExpired(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneLocked(now)
+}
+
+func (p *audioProxy) pruneLocked(now time.Time) {
+	for len(p.old) > 0 && !now.Before(p.old[0].expires) {
+		p.retire(p.old[0])
+		p.old = slices.Delete(p.old, 0, 1)
+	}
+	p.scheduleCleanup()
+}
+
 func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 	id, ok := strings.CutPrefix(r.URL.Path, "/stream/")
 	if !ok {
@@ -290,16 +389,16 @@ func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	rangeHeader := r.Header.Get("Range")
 	s.mu.Lock()
-	size, done, streamErr, ready := s.size, s.done, s.err, s.ready
+	size, done, streamErr := s.size, s.done, s.err
 	s.mu.Unlock()
-	for size < 0 && !done && rangeHeader != "" && rangeHeader != "bytes=0-" && r.Method != "HEAD" {
+	if size < 0 && !done && rangeHeader != "" && rangeHeader != "bytes=0-" && r.Method != "HEAD" {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-ready:
+		case <-s.finished:
 		}
 		s.mu.Lock()
-		size, done, streamErr, ready = s.size, s.done, s.err, s.ready
+		size, done, streamErr = s.size, s.done, s.err
 		s.mu.Unlock()
 	}
 	if done && streamErr != nil {
@@ -329,14 +428,23 @@ func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 	buf := make([]byte, 64<<10)
 	for begin <= end {
 		s.mu.Lock()
-		available, done, err, ready := s.written, s.done, s.err, s.ready
-		s.mu.Unlock()
+		available, done, streamErr := s.written, s.done, s.err
+		if s.retired {
+			s.mu.Unlock()
+			panic(http.ErrAbortHandler)
+		}
 		if available <= begin {
 			if done {
-				if size < 0 && err == nil {
+				s.mu.Unlock()
+				if size < 0 && streamErr == nil {
 					return
 				}
 				panic(http.ErrAbortHandler)
+			}
+			ready := s.waitForProgress(begin)
+			s.mu.Unlock()
+			if flush, ok := w.(http.Flusher); ok && begin > 0 {
+				flush.Flush()
 			}
 			select {
 			case <-r.Context().Done():
@@ -345,6 +453,7 @@ func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		s.mu.Unlock()
 		count := min(int64(len(buf)), end-begin+1, available-begin)
 		n, err := f.ReadAt(buf[:count], begin)
 		if n == 0 || err != nil && err != io.EOF {
@@ -352,9 +461,6 @@ func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := w.Write(buf[:n]); err != nil {
 			return
-		}
-		if flush, ok := w.(http.Flusher); ok {
-			flush.Flush()
 		}
 		begin += int64(n)
 	}

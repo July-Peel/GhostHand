@@ -28,6 +28,8 @@ type PlatformReport struct {
 	LosslessError string `json:"lossless_error,omitempty"`
 	ProbeTrack    string `json:"probe_track,omitempty"`
 	ProbeOrigin   string `json:"probe_origin,omitempty"`
+	CatalogOK     *bool  `json:"catalog_ok,omitempty"`
+	CatalogError  string `json:"catalog_error,omitempty"`
 }
 type Report struct {
 	Status       string                             `json:"status"`
@@ -82,12 +84,16 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 		}
 	}
 	var ok []string
+	directOnly := 0
 	for _, platform := range selected {
 		before := box.Logs()
 		result := v.probe(ctx, box, platform, lossless)
 		report.Platforms[platform] = result
-		if result.OK {
+		switch {
+		case result.OK && (result.CatalogOK == nil || *result.CatalogOK):
 			ok = append(ok, platform)
+		case result.OK:
+			directOnly++
 		}
 		logs := box.Logs()
 		// The production log ring can overwrite initialization entries.
@@ -99,7 +105,7 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 			report.Logs = append(report.Logs, "["+platform+"] "+entry)
 		}
 	}
-	if len(ok) > 0 {
+	if len(ok)+directOnly > 0 {
 		report.Status = "partial"
 		if len(ok) == len(keys) {
 			report.Status = "verified"
@@ -108,6 +114,9 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 	report.Summary = fmt.Sprintf("%d/%d 平台可用", len(ok), len(selected))
 	if len(ok) > 0 {
 		report.Summary += " (" + strings.Join(ok, ", ") + ")"
+	}
+	if directOnly > 0 {
+		report.Summary += fmt.Sprintf(" · %d 个平台仅通过解析", directOnly)
 	}
 	return report
 }
@@ -118,6 +127,10 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	caps := box.caps[p]
+	if !slices.Contains(caps.Actions, "musicUrl") {
+		result.Error = "音源未提供 musicUrl"
+		return
+	}
 	candidates := make([]string, 0, len(caps.Qualitys))
 	for i := len(qualities) - 1; i >= 0; i-- {
 		for _, declared := range caps.Qualitys {
@@ -175,6 +188,7 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 	}
 	check := func(ctx context.Context, t Track, origin string) bool {
 		result.ProbeTrack, result.ProbeOrigin = t.ID, origin
+		empty := 0
 		for _, q := range playback {
 			if ctx.Err() != nil {
 				break
@@ -184,6 +198,14 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 			stop()
 			if err != nil {
 				recordError(err, audio.Status)
+				if errors.Is(err, errNoResult) {
+					empty++
+				} else {
+					empty = 0
+				}
+				if empty >= 2 || platformFailure(err) {
+					break
+				}
 				continue
 			}
 			passing = t
@@ -194,12 +216,13 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		return false
 	}
 	fallbackQuery := publicProbeQuery
-	if t, ok := referenceTrack(p); ok {
+	reference, hasReference := referenceTrack(p)
+	if hasReference {
 		fixed, stop := context.WithTimeout(ctx, 7*time.Second)
-		check(fixed, t, "fixed")
+		check(fixed, reference, "fixed")
 		stop()
 	} else {
-		fallbackQuery = "周杰伦 晴天"
+		fallbackQuery = referenceProbeQuery
 	}
 	if !result.OK && ctx.Err() == nil {
 		queries := []string{fallbackQuery}
@@ -243,6 +266,18 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 			result.Error = "没有可用探活曲目"
 		}
 	}
+	var catalog <-chan error
+	if result.OK && hasReference {
+		done := make(chan error, 1)
+		catalog = done
+		go func() {
+			matches, err := v.Network.Search(ctx, p, referenceProbeQuery, 1, resolveCatalogLimit)
+			if err == nil && !slices.ContainsFunc(matches.Tracks, func(t Track) bool { return t.ID == reference.ID }) {
+				err = fmt.Errorf("前 %d 条目录结果未找到探活曲目 %s", resolveCatalogLimit, reference.ID)
+			}
+			done <- err
+		}()
+	}
 	if lossless && result.OK {
 		checked := 0
 		for _, q := range candidates {
@@ -266,6 +301,14 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 					result.LosslessError = "未返回 FLAC 音频"
 				}
 			}
+		}
+	}
+	if catalog != nil {
+		err := <-catalog
+		ok := err == nil
+		result.CatalogOK = &ok
+		if err != nil {
+			result.CatalogError = err.Error()
 		}
 	}
 	return result

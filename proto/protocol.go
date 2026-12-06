@@ -149,16 +149,17 @@ type HelloPayload struct {
 }
 
 type WelcomePayload struct {
-	ConnGen         uint64         `json:"conn_gen"`
-	HeartbeatMaxSec int            `json:"heartbeat_max_sec,omitempty"`
-	HeartbeatSec    int            `json:"heartbeat_sec"`
-	ServerTime      int64          `json:"server_time"`
-	LastAck         uint64         `json:"last_ack"`
-	NeedCaps        bool           `json:"need_caps"`
-	TokenRotate     string         `json:"token_rotate,omitempty"`
-	TaskHeartbeat   bool           `json:"task_heartbeat,omitempty"`
-	CoreUpdateID    string         `json:"core_update_id,omitempty"`
-	DesktopPolicy   *DesktopPolicy `json:"desktop_policy,omitempty"`
+	ConnGen             uint64         `json:"conn_gen"`
+	HeartbeatMaxSec     int            `json:"heartbeat_max_sec,omitempty"`
+	HeartbeatSec        int            `json:"heartbeat_sec"`
+	ServerTime          int64          `json:"server_time"`
+	LastAck             uint64         `json:"last_ack"`
+	NeedCaps            bool           `json:"need_caps"`
+	TokenRotate         string         `json:"token_rotate,omitempty"`
+	ActiveTaskHeartbeat bool           `json:"active_task_heartbeat,omitempty"`
+	TaskHeartbeat       bool           `json:"task_heartbeat,omitempty"`
+	CoreUpdateID        string         `json:"core_update_id,omitempty"`
+	DesktopPolicy       *DesktopPolicy `json:"desktop_policy,omitempty"`
 }
 
 type CapabilityID string

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ type sshOutbound struct {
 
 type agent struct {
 	audio                   *audioRuntime
+	power                   *powerGovernor
 	cfg                     atomic.Pointer[configuration]
 	client                  *http.Client
 	local                   *journal
@@ -219,7 +221,7 @@ func (a *agent) session(ctx context.Context) error {
 			return err
 		}
 	}
-	return a.exchange(ctx, conn, time.Duration(welcome.HeartbeatSec)*time.Second, lastAck, welcome.LastAck, welcome.TaskHeartbeat, welcome.HeartbeatMaxSec, hello.CapsHash, helperReady)
+	return a.exchange(ctx, conn, time.Duration(welcome.HeartbeatSec)*time.Second, lastAck, welcome.LastAck, welcome.TaskHeartbeat, welcome.ActiveTaskHeartbeat, welcome.HeartbeatMaxSec, hello.CapsHash, helperReady)
 }
 
 func capabilitiesReport(platform proto.Platform, hash string, helperReady bool) proto.CapabilitiesReport {
@@ -264,9 +266,9 @@ type readResult struct {
 	err   error
 }
 
-func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval time.Duration, inbound, sent uint64, taskHeartbeat bool, maxHeartbeatSec int, capsHash string, helperReady bool) error {
+func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval time.Duration, inbound, sent uint64, taskHeartbeat, activeTaskHeartbeat bool, maxHeartbeatSec int, capsHash string, helperReady bool) error {
 	ctx, cancel := context.WithCancel(ctx)
-	terminals := newTerminalManager(ctx, a.ssh)
+	terminals := newTerminalManager(ctx, a.ssh, a.power)
 	terminalWriterDone := make(chan struct{})
 	go func() {
 		defer close(terminalWriterDone)
@@ -291,12 +293,12 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 		defer a.ssh.DisconnectManual()
 		go a.ssh.EmitStates()
 	}
-	bundles:=make(chan proto.MusicSourceSyncPayload,1)
+	bundles := make(chan proto.MusicSourceSyncPayload, 1)
 	musicVerify := make(chan struct{}, 1)
-	if a.audio!=nil{
-		musicDone:=make(chan struct{})
-		defer func(){cancel();<-musicDone}()
-		go func(){
+	if a.audio != nil {
+		musicDone := make(chan struct{})
+		defer func() { cancel(); <-musicDone }()
+		go func() {
 			defer close(musicDone)
 			for {
 				select {
@@ -373,6 +375,8 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			ticker.Reset(interval)
 		}
 	}
+	var lastReported proto.DeviceState
+	lastAckSent := inbound
 	sendState := func(kind proto.MessageType) error {
 		snapshot := a.platform.snapshot()
 		if android && helperReady != (snapshot.HelperState == "ready") {
@@ -389,6 +393,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 		if err := write(ctx, conn, kind, snapshot, inbound); err != nil {
 			return err
 		}
+		lastReported, lastAckSent = snapshot, inbound
 		a.platform.reportedPower(snapshot)
 		platformStatus(snapshot, true)
 		return nil
@@ -439,12 +444,24 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			if err := writeEnvelope(ctx, conn, frame); err != nil {
 				return err
 			}
-			sent = frame.Seq
+			sent, lastAckSent = frame.Seq, inbound
+		}
+		if inbound > lastAckSent {
+			// Older controllers treat nil battery fields as an explicit reset.
+			// Reuse the last state payload instead of sampling or writing it again.
+			if err := write(ctx, conn, proto.Ping, lastReported, inbound); err != nil {
+				return err
+			}
+			lastAckSent = inbound
 		}
 		tasks, err := a.local.tasks()
 		if err != nil {
 			return err
 		}
+		tasks = slices.DeleteFunc(tasks, func(task localTask) bool {
+			return task.State == proto.Queued || (activeTaskHeartbeat &&
+				(task.State == proto.Paused || task.State == proto.WaitingUser || task.Display.State == proto.WaitingUser))
+		})
 		if taskHeartbeat && len(tasks) > 0 && taskTicker == nil {
 			taskTicker = time.NewTicker(10 * time.Second)
 			taskTick = taskTicker.C
@@ -481,9 +498,6 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 			}
 		case <-taskTick:
 			for _, task := range tasks {
-				if task.State == proto.Queued {
-					continue
-				}
 				if err := write(ctx, conn, proto.TaskHeartbeat, proto.TaskStatus{
 					TaskID: task.TaskID, State: task.State, StepIndex: task.Step, HeartbeatOnly: true,
 				}, inbound); err != nil {
@@ -523,7 +537,9 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 				return err
 			}
 			if isAudio {
-				if a.audio==nil{continue}
+				if a.audio == nil {
+					continue
+				}
 				if frame.Type == proto.MusicSourceVerify {
 					var req proto.MusicSourceVerifyPayload
 					if json.Unmarshal(frame.Payload, &req) != nil || !state.IDPattern.MatchString(req.ID) || len(req.Script) > proto.MaxMusicScript {
@@ -533,6 +549,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 					case musicVerify <- struct{}{}:
 						go func(ack uint64) {
 							defer func() { <-musicVerify }()
+							defer a.power.AcquireWork("music verification")()
 							reply := verifyMusicSource(ctx, req)
 							if ctx.Err() == nil && write(ctx, conn, proto.MusicSourceVerifyResult, reply, ack) != nil {
 								_ = conn.CloseNow()
@@ -553,8 +570,11 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 					case bundles <- bundle:
 					default:
 						// Only the newest pending snapshot matters. This loop is the sole writer.
-						select{case <-bundles:default:}
-						bundles<-bundle
+						select {
+						case <-bundles:
+						default:
+						}
+						bundles <- bundle
 					}
 				} else {
 					var cfg proto.TTSConfigSyncPayload
@@ -588,6 +608,7 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 				case desktopSlots <- struct{}{}:
 					go func() {
 						defer func() { <-desktopSlots }()
+						defer a.power.AcquireWork("desktop")()
 						progress := func(stage string) {
 							select {
 							case desktopResults <- proto.DesktopResult{OperationID: request.OperationID, Kind: frame.Type, Stage: stage}:
@@ -629,9 +650,6 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 				} else {
 					signal(a.operations)
 				}
-				if err := sendState(proto.Ping); err != nil {
-					return err
-				}
 			}
 		}
 	}
@@ -664,6 +682,7 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
+				defer a.power.AcquireWork("ssh tool")()
 				res := a.ssh.ExecuteTool(ctx, payload.TargetDeviceID, proto.MCPCall{
 					CallID:    payload.CallID,
 					TaskID:    payload.TaskID,

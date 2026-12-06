@@ -12,10 +12,11 @@ import (
 )
 
 type taskWorker struct {
-	cancel   context.CancelFunc
-	wake     chan struct{}
-	stopping bool
-	lane     proto.Lane
+	cancel     context.CancelFunc
+	wake       chan struct{}
+	stopping   bool
+	lane       proto.Lane
+	brainAwake *brainWake
 }
 
 type taskCompletion struct {
@@ -56,6 +57,9 @@ func (a *agent) runTasks(ctx context.Context) {
 		}
 		for _, task := range tasks {
 			if worker := active[task.TaskID]; worker != nil {
+				if worker.brainAwake != nil {
+					worker.brainAwake.setAllowed(task.brainCanStayAwake())
+				}
 				stopping := task.Desired == "cancel" || task.Desired == "force"
 				if stopping || (task.Finish != nil && task.CallStarted) {
 					worker.cancel()
@@ -80,12 +84,15 @@ func (a *agent) runTasks(ctx context.Context) {
 			}
 			taskCtx, cancel := context.WithCancel(ctx)
 			worker := &taskWorker{cancel: cancel, wake: make(chan struct{}, 1), lane: task.Lane}
+			if task.Capability == proto.BrainTask {
+				worker.brainAwake = &brainWake{}
+			}
 			active[task.TaskID] = worker
 			group.Add(1)
 			go func() {
 				defer group.Done()
 				defer cancel()
-				err := a.executeTask(taskCtx, ctx, task, worker.wake)
+				err := a.executeTask(taskCtx, ctx, task, worker.wake, worker.brainAwake)
 				select {
 				case done <- taskCompletion{task.TaskID, err}:
 				case <-ctx.Done():
@@ -126,7 +133,7 @@ func (a *agent) runTasks(ctx context.Context) {
 	}
 }
 
-func (a *agent) executeTask(ctx, process context.Context, task localTask, wake <-chan struct{}) error {
+func (a *agent) executeTask(ctx, process context.Context, task localTask, wake <-chan struct{}, awake *brainWake) error {
 	result := proto.TaskResultPayload{State: proto.Succeeded}
 	if task.Lane == proto.BackgroundLane {
 		release, err := a.occupyBackground(ctx)
@@ -164,9 +171,10 @@ func (a *agent) executeTask(ctx, process context.Context, task localTask, wake <
 		return err
 	}
 	if task.Capability == proto.BrainTask {
-		return a.executeBrainTask(ctx, process, task, wake)
+		return a.executeBrainTask(ctx, process, task, wake, awake)
 	}
 
+	defer a.power.AcquireWork("task")()
 	started := time.Now()
 	checkpoint := func(step int, key, name string) error {
 		return a.taskCheckpoint(ctx, task, wake, step, key, name, started)

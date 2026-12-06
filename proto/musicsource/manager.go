@@ -3,9 +3,10 @@ package musicsource
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +22,9 @@ type entry struct {
 type Registry struct {
 	network Network
 	entries []entry
+	mu      sync.Mutex
+	health  map[sourcePlatform]platformHealth
+	catalog map[catalogKey]cachedCatalog
 }
 type Manager struct {
 	mu     sync.Mutex
@@ -42,7 +46,7 @@ func (m *Manager) Acquire() (*Registry, func()) {
 	if g == nil {
 		return &Registry{}, func() {}
 	}
-	return g.registry, func() {
+	return g.registry, sync.OnceFunc(func() {
 		m.mu.Lock()
 		g.readers--
 		closeNow := g.readers == 0 && g.retired
@@ -50,12 +54,15 @@ func (m *Manager) Acquire() (*Registry, func()) {
 		if closeNow {
 			g.registry.Close()
 		}
-	}
+	})
 }
 func (m *Manager) Swap(r *Registry) {
 	m.mu.Lock()
 	old := m.active
-	m.active = &generation{registry: r}
+	m.active = nil
+	if r != nil {
+		m.active = &generation{registry: r}
+	}
 	closeNow := false
 	if old != nil {
 		old.retired = true
@@ -67,13 +74,24 @@ func (m *Manager) Swap(r *Registry) {
 	}
 }
 
+func (m *Manager) Evict() { m.Swap(nil) }
+
+func (m *Manager) Loaded() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.active == nil {
+		return 0
+	}
+	return len(m.active.registry.entries)
+}
+
 func Build(ctx context.Context, items []proto.MusicSourceItem, env string, network Network) (*Registry, []proto.LoadedMusicSourceStatus) {
-	if len(items)>proto.MaxMusicSources{
-		statuses:=make([]proto.LoadedMusicSourceStatus,len(items))
-		for i,item:=range items{
-			statuses[i]=proto.LoadedMusicSourceStatus{ID:item.ID,Name:item.Name,SHA256:item.SHA256,State:"failed",Error:fmt.Sprintf("source bundle exceeds %d items",proto.MaxMusicSources)}
+	if len(items) > proto.MaxMusicSources {
+		statuses := make([]proto.LoadedMusicSourceStatus, len(items))
+		for i, item := range items {
+			statuses[i] = proto.LoadedMusicSourceStatus{ID: item.ID, Name: item.Name, SHA256: item.SHA256, State: "failed", Error: fmt.Sprintf("source bundle exceeds %d items", proto.MaxMusicSources)}
 		}
-		return &Registry{network:network},statuses
+		return &Registry{network: network}, statuses
 	}
 	ordered := slices.Clone(items)
 	slices.SortFunc(ordered, func(a, b proto.MusicSourceItem) int {
@@ -83,38 +101,49 @@ func Build(ctx context.Context, items []proto.MusicSourceItem, env string, netwo
 	results := make([]proto.LoadedMusicSourceStatus, len(ordered))
 	boxes := make([]*Sandbox, len(ordered))
 	var wg sync.WaitGroup
-	for i, item := range ordered {
+	workers := min(2, runtime.NumCPU(), len(ordered))
+	for worker := 0; worker < workers; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			start := time.Now()
-			s, err := NewSandbox(ctx, item.Script, env, network)
-			status := proto.LoadedMusicSourceStatus{ID: item.ID, Name: item.Name, SHA256: item.SHA256, State: "failed", InitMs: time.Since(start).Milliseconds()}
-			switch {
-			case err != nil:
-				status.Error = err.Error()
-			case s.caps == nil:
-				status.State = "deprecated"
-				status.UpdateAlert = s.alert
-			case s.handler == nil:
-				status.Error = "script did not register a request handler"
-			default:
-				status.State = "loaded"
-				status.Sources = s.caps
-				status.UpdateAlert = s.alert
-				boxes[i] = s
+			for i := worker; i < len(ordered); i += workers {
+				item := ordered[i]
+				start := time.Now()
+				s, err := NewSandbox(ctx, item.Script, env, network)
+				status := proto.LoadedMusicSourceStatus{ID: item.ID, Name: item.Name, SHA256: item.SHA256, State: "failed", InitMs: time.Since(start).Milliseconds()}
+				switch {
+				case err != nil:
+					status.Error = err.Error()
+				case s.caps == nil:
+					status.State = "deprecated"
+					status.UpdateAlert = s.alert
+				case s.handler == nil:
+					status.Error = "script did not register a request handler"
+				default:
+					status.State = "loaded"
+					status.Sources = s.caps
+					status.UpdateAlert = s.alert
+					boxes[i] = s
+				}
+				if boxes[i] == nil && s != nil {
+					s.Close()
+				}
+				results[i] = status
 			}
-			if boxes[i] == nil && s != nil {
-				s.Close()
-			}
-			results[i] = status
 		}()
 	}
 	wg.Wait()
 	for i, s := range boxes {
 		if s != nil {
-			registry.entries = append(registry.entries, entry{ordered[i], s})
-			go s.keepTimers()
+			item := ordered[i]
+			item.Script = ""
+			registry.entries = append(registry.entries, entry{item, s})
+			for _, platform := range ordered[i].VerifiedPlatforms {
+				registry.recordHealth(sourcePlatform{s, platform}, healthy)
+			}
+			for _, platform := range ordered[i].FailedPlatforms {
+				registry.recordHealth(sourcePlatform{s, platform}, cooling)
+			}
 		}
 	}
 	return registry, results
@@ -133,11 +162,30 @@ func (r *Registry) Names() []string {
 }
 
 func (r *Registry) Search(ctx context.Context, keyword, platform string, page, limit int) SearchResult {
+	return r.search(ctx, keyword, platform, page, limit, "")
+}
+
+// FindTrack uses the same relevance ranking as Search and breaks ties using the
+// sources which can serve the requested quality or one of its fallbacks.
+func (r *Registry) FindTrack(ctx context.Context, keyword, quality string) (Track, bool) {
+	result := r.search(ctx, keyword, "all", 1, resolveCatalogLimit, quality)
+	if len(result.Tracks) == 0 {
+		return Track{}, false
+	}
+	return result.Tracks[0], true
+}
+
+func (r *Registry) search(ctx context.Context, keyword, platform string, page, limit int, quality string) SearchResult {
+	started := time.Now()
+	out := SearchResult{Tracks: []Track{}}
+	if limit <= 0 {
+		return out
+	}
 	var jobs []func(context.Context) SearchResult
 	for _, p := range Platforms {
 		if platform == "all" || platform == p {
 			jobs = append(jobs, func(ctx context.Context) SearchResult {
-				res, _ := r.network.Search(ctx, p, keyword, page, limit)
+				res, _ := r.searchCatalog(ctx, nil, p, keyword, page, limit)
 				return res
 			})
 		}
@@ -146,17 +194,21 @@ func (r *Registry) Search(ctx context.Context, keyword, platform string, page, l
 		for _, p := range slices.Sorted(maps.Keys(e.sandbox.caps)) {
 			if (platform == "all" || platform == p) && slices.Contains(e.sandbox.caps[p].Actions, "musicSearch") {
 				jobs = append(jobs, func(ctx context.Context) SearchResult {
-					result, _ := scriptSearch(ctx, e.sandbox, p, keyword, page, limit)
+					result, _ := r.searchCatalog(ctx, e.sandbox, p, keyword, page, limit)
 					return result
 				})
 			}
 		}
 	}
-	groups := searchConcurrent(ctx, jobs)
-	out := SearchResult{Tracks: []Track{}}
+	search, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	groups := searchConcurrent(search, jobs)
 	seen := map[string]bool{}
 	normalized := identity(keyword)
-	var candidates []Track
+	ranks := map[string]healthRank{}
+	available := map[string][]string{}
+	health := r.healthSnapshot()
+	candidates := []Track{}
 	for _, group := range groups {
 		out.Total += group.Total
 		for _, t := range group.Tracks {
@@ -164,17 +216,11 @@ func (r *Registry) Search(ctx context.Context, keyword, platform string, page, l
 				continue
 			}
 			seen[t.ID] = true
-			for _, q := range qualities {
-				for _, e := range r.entries {
-					if c := e.sandbox.caps[t.Platform]; slices.Contains(c.Actions, "musicUrl") && (len(c.Qualitys) == 0 || slices.ContainsFunc(c.Qualitys, func(k string) bool { return Quality(k) == q })) {
-						t.AvailableQualities = append(t.AvailableQualities, q)
-						break
-					}
-				}
+			if _, ok := ranks[t.Platform]; !ok {
+				ranks[t.Platform], available[t.Platform] = r.platformAvailability(t.Platform, quality, health)
 			}
-			if t.AvailableQualities == nil {
-				t.AvailableQualities = []string{}
-			}
+			t.AvailableQualities = available[t.Platform]
+			t.catalogQuery = keyword
 			candidates = append(candidates, t)
 		}
 	}
@@ -191,10 +237,43 @@ func (r *Registry) Search(ctx context.Context, keyword, platform string, page, l
 		}
 		return 3
 	}
-	slices.SortStableFunc(candidates, func(a, b Track) int { return cmp.Compare(score(a), score(b)) })
-	out.Tracks = append(out.Tracks, candidates[:min(limit, len(candidates))]...)
+	slices.SortStableFunc(candidates, func(a, b Track) int {
+		return cmp.Or(cmp.Compare(score(a), score(b)), cmp.Compare(ranks[a.Platform], ranks[b.Platform]))
+	})
+	out.Tracks = reservePlatforms(candidates, limit)
+	slog.Debug("music search completed", "platform", platform, "elapsed_ms", time.Since(started).Milliseconds(), "tracks", len(out.Tracks))
 	return out
 }
+
+func reservePlatforms(tracks []Track, limit int) []Track {
+	if len(tracks) <= limit {
+		return tracks
+	}
+	platforms := map[string]bool{}
+	selected := make([]bool, len(tracks))
+	remaining := limit
+	for i, track := range tracks {
+		if !platforms[track.Platform] {
+			platforms[track.Platform] = true
+			selected[i] = true
+			remaining--
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+	out := make([]Track, 0, limit)
+	for i, track := range tracks {
+		if selected[i] || remaining > 0 {
+			out = append(out, track)
+			if !selected[i] {
+				remaining--
+			}
+		}
+	}
+	return out
+}
+
 func scriptSearch(ctx context.Context, s *Sandbox, p, k string, page, limit int) (SearchResult, error) {
 	var value any
 	if err := s.Call(ctx, p, "musicSearch", map[string]any{"keyword": k, "page": page, "limit": limit, "pagesize": limit}, &value); err != nil {
@@ -215,7 +294,7 @@ type Resolved struct {
 func (resolved Resolved) Lyrics(ctx context.Context) string {
 	if resolved.sandbox != nil {
 		var v any
-		if resolved.sandbox.Call(ctx, resolved.Track.Platform, "lyric", map[string]any{"musicInfo": resolved.Track.Info}, &v) == nil {
+		if resolved.sandbox.Call(ctx, resolved.Track.Platform, "lyric", map[string]any{"musicInfo": cloneMusicInfo(resolved.Track.Info)}, &v) == nil {
 			text := scalar(v)
 			if m, ok := v.(map[string]any); ok {
 				text = field(m, "lyric", "lrc")
@@ -234,7 +313,7 @@ func (resolved Resolved) Picture(ctx context.Context) string {
 	raw := resolved.Track.Picture
 	if resolved.sandbox != nil && slices.Contains(resolved.sandbox.caps[resolved.Track.Platform].Actions, "pic") {
 		var link string
-		if resolved.sandbox.Call(ctx, resolved.Track.Platform, "pic", map[string]any{"musicInfo": resolved.Track.Info}, &link) == nil {
+		if resolved.sandbox.Call(ctx, resolved.Track.Platform, "pic", map[string]any{"musicInfo": cloneMusicInfo(resolved.Track.Info)}, &link) == nil {
 			if _, err := HTTPURL(link); err == nil {
 				return link
 			}
@@ -246,66 +325,34 @@ func (resolved Resolved) Picture(ctx context.Context) string {
 	return ""
 }
 
-func (r *Registry) Resolve(ctx context.Context, track Track, quality string, skipSources ...string) (Resolved, error) {
-	if len(r.entries) == 0 {
-		return Resolved{}, errors.New(string(proto.ErrMusicNoSource))
-	}
-	var latest error
-	resolve := func(t Track) (Resolved, bool) {
-		for _, e := range r.entries {
-			if slices.Contains(skipSources, e.item.Name) {
-				continue
-			}
-			c := e.sandbox.caps[t.Platform]
-			if !slices.Contains(c.Actions, "musicUrl") {
-				continue
-			}
-			for _, q := range QualityFallback(quality, c.Qualitys) {
-				if ctx.Err() != nil {
-					return Resolved{}, false
-				}
-				raw, err := musicURL(ctx, e.sandbox, t, q)
-				if err != nil {
-					latest = err
-					continue
-				}
-				audio, err := r.network.OpenAudio(ctx, raw, t.Platform, false)
-				if err != nil {
-					latest = err
-					continue
-				}
-				actual := Quality(q)
-				if (actual == "hires" || actual == "flac") && audio.Format == "mp3" {
-					audio.Body.Close()
-					latest = errors.New("source returned MP3 for lossless request")
-					continue
-				}
-				return Resolved{Track: t, Source: e.item.Name, Quality: actual, Audio: audio, network: r.network, sandbox: e.sandbox}, true
-			}
-		}
-		return Resolved{}, false
-	}
-	if result, ok := resolve(track); ok {
-		return result, nil
-	}
-	search := r.Search(ctx, track.Artist+" "+track.Title, "all", 1, 30)
-	for _, alt := range search.Tracks {
-		if alt.Platform != track.Platform && Matches(track, alt) {
-			if result, ok := resolve(alt); ok {
-				return result, nil
-			}
-		}
-	}
-	if latest == nil {
-		latest = errors.New("no compatible platform or quality")
-	}
-	return Resolved{}, fmt.Errorf("%s: %w", proto.ErrMusicResolveFailed, latest)
-}
 func musicURL(ctx context.Context, s *Sandbox, t Track, quality string) (string, error) {
 	var raw string
-	err := s.Call(ctx, t.Platform, "musicUrl", map[string]any{"type": quality, "musicInfo": t.Info}, &raw)
+	err := s.Call(ctx, t.Platform, "musicUrl", map[string]any{"type": quality, "musicInfo": cloneMusicInfo(t.Info)}, &raw)
 	if err == nil {
+		if strings.TrimSpace(raw) == "" {
+			return "", errNoResult
+		}
 		_, err = HTTPURL(raw)
 	}
 	return raw, err
+}
+
+// Keep cached catalog metadata separate from objects that scripts can mutate.
+func cloneMusicInfo(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		cloned := make(map[string]any, len(value))
+		for key, field := range value {
+			cloned[key] = cloneMusicInfo(field)
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(value))
+		for i, field := range value {
+			cloned[i] = cloneMusicInfo(field)
+		}
+		return cloned
+	default:
+		return value
+	}
 }

@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace GhostHand.Helper;
 
-internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer)
+internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer, int idleHeartbeatSeconds)
 {
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -14,6 +14,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
     private readonly CancellationTokenSource lifetime = new();
     private TaskCompletionSource? heartbeatReply;
     private int heartbeatId = 1;
+    private bool taskActive;
     private CancellationTokenSource? captureCancel;
     private Task? capture;
     private string? captureTask;
@@ -75,8 +76,10 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                 switch (method.GetString())
                 {
                     case "task.overlay":
-                        marquee.Update(task, data.GetProperty("visible").GetBoolean(),
-                            data.TryGetProperty("state", out var state) ? state.GetString() ?? "" : "",
+                        var visible = data.GetProperty("visible").GetBoolean();
+                        var taskState = data.TryGetProperty("state", out var state) ? state.GetString() ?? "" : "";
+                        taskActive = visible && (taskState is "running" or "cancelling");
+                        marquee.Update(task, visible, taskState,
                             data.TryGetProperty("title", out var title) ? title.GetString() ?? "" : "设备任务",
                             data.TryGetProperty("step_index", out var step) || data.TryGetProperty("step", out step) ? step.GetInt32() : 0,
                             data.TryGetProperty("step_total", out var total) ? total.GetInt32() : 0,
@@ -124,9 +127,10 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
 
     private async Task HeartbeatAsync()
     {
-        using var ticker = new PeriodicTimer(TimeSpan.FromSeconds(10));
-        while (await ticker.WaitForNextTickAsync(lifetime.Token))
+        while (!lifetime.IsCancellationRequested)
         {
+            var active = taskActive || capture is { IsCompleted: false } || audio?.HasPlayback == true;
+            await Task.Delay(TimeSpan.FromSeconds(active ? 10 : idleHeartbeatSeconds), lifetime.Token);
             heartbeatReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var id = ++heartbeatId;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);

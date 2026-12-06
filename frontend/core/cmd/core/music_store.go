@@ -22,21 +22,28 @@ import (
 )
 
 type audioRuntime struct {
-	ctx      context.Context
-	dir      string
-	manager  musicsource.Manager
-	tts      atomic.Pointer[proto.TTSConfigSyncPayload]
-	clock    atomic.Int64
-	syncMu   sync.Mutex
-	snapshot proto.MusicSourceSyncResultPayload
-	tracksMu sync.Mutex
-	tracks   map[string]cachedTrack
-	proxy    *audioProxy
-	playerMu sync.Mutex
+	ctx            context.Context
+	power          *powerGovernor
+	loadGate       chan struct{}
+	loaded         bool
+	useMu          sync.Mutex
+	musicUsers     int
+	lastMusicUseAt time.Time
+	eviction       *time.Timer
+	dir            string
+	manager        musicsource.Manager
+	tts            atomic.Pointer[proto.TTSConfigSyncPayload]
+	clock          atomic.Int64
+	syncMu         sync.Mutex
+	snapshot       proto.MusicSourceSyncResultPayload
+	tracksMu       sync.Mutex
+	tracks         map[string]cachedTrack
+	proxy          *audioProxy
+	playerMu       sync.Mutex
 	musicCommandMu sync.Mutex
-	music    *musicSession
-	musicStarting *musicSession
-	speech   *speechSession
+	music          *musicSession
+	musicStarting  *musicSession
+	speech         *speechSession
 }
 
 func (a *agent) initAudio(ctx context.Context) error {
@@ -55,43 +62,52 @@ func (a *agent) initAudio(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r := &audioRuntime{ctx: ctx, dir: dir, tracks: make(map[string]cachedTrack), proxy: proxy}
+	r := &audioRuntime{ctx: ctx, power: a.power, dir: dir, loadGate: make(chan struct{}, 1), tracks: make(map[string]cachedTrack), proxy: proxy}
+	proxy.power = a.power
 	r.tts.Store(configFromDisk(dir))
-	r.manager.Swap(&musicsource.Registry{})
 	r.snapshot.LoadedSources = []proto.LoadedMusicSourceStatus{}
-	if raw, err := os.ReadFile(filepath.Join(dir, "music_sources.json")); err == nil {
-		var bundle proto.MusicSourceSyncPayload
-		if json.Unmarshal(raw, &bundle) == nil && validBundle(bundle) == nil {
-			r.snapshot = r.buildAndSwap(ctx, bundle, false)
+	if bundle, err := r.readMusicBundle(); err == nil {
+		r.snapshot.AppliedBundleHash = bundle.BundleHash
+		for _, item := range bundle.Sources {
+			platforms := make(map[string]proto.MusicPlatformCaps)
+			for _, name := range item.VerifiedPlatforms {
+				platforms[name] = proto.MusicPlatformCaps{}
+			}
+			r.snapshot.LoadedSources = append(r.snapshot.LoadedSources, proto.LoadedMusicSourceStatus{
+				ID: item.ID, Name: item.Name, SHA256: item.SHA256, State: "pending", Sources: platforms,
+			})
 		}
 	}
-	context.AfterFunc(ctx, func() { r.manager.Swap(&musicsource.Registry{}) })
+	context.AfterFunc(ctx, r.closeMusicSources)
 	a.audio = r
 	a.platform.mu.Lock()
-	events:=make(chan helperAudioEvent,64)
-	a.platform.audioEvents=events
-	a.platform.audioDisconnected=r.onHelperDisconnected
+	events := make(chan helperAudioEvent, 64)
+	a.platform.audioEvents = events
+	a.platform.audioDisconnected = r.onHelperDisconnected
 	a.platform.mu.Unlock()
-	go func(){
+	go func() {
 		for {
 			select {
-			case <-ctx.Done():return
-			case event:=<-events:
-				if event.link==a.platform.helperLink(){a.audioEvent(event.link,event.state)}
+			case <-ctx.Done():
+				return
+			case event := <-events:
+				if event.link == a.platform.helperLink() {
+					a.audioEvent(event.link, event.state)
+				}
 			}
 		}
 	}()
 	return nil
 }
-func (r *audioRuntime) onHelperDisconnected(link *helperLink){
+func (r *audioRuntime) onHelperDisconnected(link *helperLink) {
 	r.playerMu.Lock()
 	defer r.playerMu.Unlock()
-	if s:=r.music;s!=nil&&s.link==link{
-		r.music=nil
-		r.proxy.release(s.stream,false)
+	if s := r.music; s != nil && s.link == link {
+		r.music = nil
+		r.closeMusic(s, false)
 	}
-	if s:=r.speech;s!=nil&&s.link==link{
-		r.speech=nil
+	if s := r.speech; s != nil && s.link == link {
+		r.speech = nil
 		r.endSpeech(s)
 	}
 }
@@ -140,13 +156,15 @@ func validBundle(b proto.MusicSourceSyncPayload) error {
 	return nil
 }
 func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) proto.MusicSourceSyncResultPayload {
+	defer a.power.AcquireWork("music sync")()
 	r := a.audio
-	r.syncMu.Lock()
-	defer r.syncMu.Unlock()
+	if err := r.lockMusicLoad(ctx); err != nil {
+		return r.musicSyncFailure(b.OperationID, err)
+	}
+	defer r.unlockMusicLoad()
+	defer r.beginMusicUse()()
 	fail := func(err error) proto.MusicSourceSyncResultPayload {
-		result := r.snapshot
-		result.OperationID, result.State, result.Detail = b.OperationID, "failed", err.Error()
-		return result
+		return r.musicSyncFailure(b.OperationID, err)
 	}
 	if err := validBundle(b); err != nil {
 		return fail(err)
@@ -177,8 +195,56 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 			return fail(fmt.Errorf("music script checksum mismatch: %s", item.ID))
 		}
 	}
-	return r.buildAndSwap(ctx, b, true)
+	b.ProxyURL, b.AllowedHosts = "", nil
+	path := filepath.Join(r.dir, "music_sources.json")
+	pending := path + ".pending"
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return fail(err)
+	}
+	if err := state.WriteFile(pending, raw); err != nil {
+		return fail(err)
+	}
+	defer os.Remove(pending)
+
+	registry, statuses := musicsource.Build(ctx, b.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
+	if err := ctx.Err(); err != nil {
+		registry.Close()
+		return fail(err)
+	}
+	count := len(registry.Names())
+	if count == 0 && len(statuses) != 0 {
+		registry.Close()
+		failed := fail(errors.New("没有音源完成初始化"))
+		failed.LoadedSources = statuses
+		return failed
+	}
+	if err := replaceAudioFile(pending, path); err != nil {
+		registry.Close()
+		return fail(err)
+	}
+	stateName := "synced"
+	if count < len(statuses) {
+		stateName = "partial"
+	}
+	result := proto.MusicSourceSyncResultPayload{OperationID: b.OperationID, AppliedBundleHash: b.BundleHash,
+		State: stateName, Detail: fmt.Sprintf("%d/%d 音源已加载", count, len(statuses)), LoadedSources: statuses, AppliedAt: time.Now().UnixMilli()}
+	r.manager.Swap(registry)
+	r.loaded = true
+	r.syncMu.Lock()
+	r.snapshot = result
+	r.syncMu.Unlock()
+	return result
 }
+
+func (r *audioRuntime) musicSyncFailure(operationID string, err error) proto.MusicSourceSyncResultPayload {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	result := r.snapshot
+	result.OperationID, result.State, result.Detail = operationID, "failed", err.Error()
+	return result
+}
+
 func musicScriptEnvironment() string {
 	if currentPlatform() == proto.Android {
 		return "mobile"
@@ -186,45 +252,133 @@ func musicScriptEnvironment() string {
 	return "desktop"
 }
 
-func (r *audioRuntime) buildAndSwap(ctx context.Context, b proto.MusicSourceSyncPayload, persist bool) proto.MusicSourceSyncResultPayload {
-	b.ProxyURL, b.AllowedHosts = "", nil
-	registry, loaded := musicsource.Build(ctx, b.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
-	fail := func(err error) proto.MusicSourceSyncResultPayload {
-		registry.Close()
-		result := r.snapshot
-		result.OperationID, result.State, result.Detail = b.OperationID, "failed", err.Error()
-		return result
+func (r *audioRuntime) readMusicBundle() (proto.MusicSourceSyncPayload, error) {
+	var bundle proto.MusicSourceSyncPayload
+	raw, err := os.ReadFile(filepath.Join(r.dir, "music_sources.json"))
+	if err != nil {
+		return bundle, err
 	}
-	if ctx.Err() != nil {
-		return fail(ctx.Err())
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		return bundle, err
 	}
-	count := 0
-	for _, item := range loaded {
-		if item.State == "loaded" {
-			count++
+	if err := validBundle(bundle); err != nil {
+		return bundle, err
+	}
+	for _, source := range bundle.Sources {
+		if source.Script == "" {
+			return bundle, errors.New("music source script missing from disk")
 		}
 	}
-	stateName := "synced"
-	if count < len(loaded) {
-		stateName = "partial"
-	}
-	if count == 0 && len(loaded) > 0 {
-		registry.Close()
-		return proto.MusicSourceSyncResultPayload{OperationID: b.OperationID, AppliedBundleHash: r.snapshot.AppliedBundleHash, State: "failed", Detail: "没有音源完成初始化", LoadedSources: loaded}
-	}
-	if persist {
-		raw, err := json.Marshal(b)
-		if err != nil {
-			return fail(err)
-		}
-		if err := state.WriteFile(filepath.Join(r.dir, "music_sources.json"), raw); err != nil {
-			return fail(err)
-		}
-	}
-	r.manager.Swap(registry)
-	r.snapshot = proto.MusicSourceSyncResultPayload{OperationID: b.OperationID, AppliedBundleHash: b.BundleHash, State: stateName, Detail: fmt.Sprintf("%d/%d 音源已加载", count, len(loaded)), LoadedSources: loaded, AppliedAt: time.Now().UnixMilli()}
-	return r.snapshot
+	return bundle, nil
 }
+
+func (r *audioRuntime) lockMusicLoad(ctx context.Context) error {
+	select {
+	case r.loadGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			r.unlockMusicLoad()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *audioRuntime) unlockMusicLoad() { <-r.loadGate }
+
+func (r *audioRuntime) acquireMusic(ctx context.Context) (*musicsource.Registry, func(), error) {
+	end := r.beginMusicUse()
+	if err := r.lockMusicLoad(ctx); err != nil {
+		end()
+		return nil, nil, err
+	}
+	defer r.unlockMusicLoad()
+	if !r.loaded {
+		bundle, err := r.readMusicBundle()
+		if err != nil {
+			bundle.Sources = nil
+		}
+		registry, _ := musicsource.Build(ctx, bundle.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
+		if err := ctx.Err(); err != nil {
+			registry.Close()
+			end()
+			return nil, nil, err
+		}
+		r.manager.Swap(registry)
+		r.loaded = true
+	}
+	registry, release := r.manager.Acquire()
+	return registry, func() { release(); end() }, nil
+}
+
+func (r *audioRuntime) beginMusicUse() func() {
+	r.useMu.Lock()
+	r.musicUsers++
+	if r.eviction != nil {
+		r.eviction.Stop()
+		r.eviction = nil
+	}
+	r.useMu.Unlock()
+	return func() {
+		r.useMu.Lock()
+		defer r.useMu.Unlock()
+		r.musicUsers--
+		r.lastMusicUseAt = time.Now()
+		if r.musicUsers != 0 || r.ctx.Err() != nil {
+			return
+		}
+		deadline := r.lastMusicUseAt.Add(3 * time.Minute)
+		var timer *time.Timer
+		timer = time.AfterFunc(time.Until(deadline), func() {
+			if err := r.lockMusicLoad(r.ctx); err != nil {
+				return
+			}
+			r.useMu.Lock()
+			evict := r.eviction == timer && r.musicUsers == 0
+			if evict {
+				r.eviction = nil
+				r.manager.Evict()
+				r.loaded = false
+			}
+			r.useMu.Unlock()
+			r.unlockMusicLoad()
+			if evict {
+				r.power.reclaimMemory()
+			}
+		})
+		r.eviction = timer
+	}
+}
+
+func (r *audioRuntime) closeMusicSources() {
+	r.loadGate <- struct{}{}
+	defer r.unlockMusicLoad()
+	r.useMu.Lock()
+	defer r.useMu.Unlock()
+	if r.eviction != nil {
+		r.eviction.Stop()
+		r.eviction = nil
+	}
+	r.manager.Evict()
+	r.loaded = false
+}
+
+func (r *audioRuntime) pruneIdle() {
+	now := time.Now()
+	r.tracksMu.Lock()
+	for key, item := range r.tracks {
+		if !now.Before(item.expires) {
+			delete(r.tracks, key)
+		}
+	}
+	r.tracksMu.Unlock()
+	registry, release := r.manager.Acquire()
+	registry.PruneCatalog(now)
+	release()
+	r.proxy.pruneExpired(now)
+}
+
 func (a *agent) fetchMusic(ctx context.Context, path string) (string, error) {
 	cfg := a.cfg.Load()
 	parsed, err := url.Parse(path)

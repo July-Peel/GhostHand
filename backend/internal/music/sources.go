@@ -110,8 +110,12 @@ func scanSource(row interface{ Scan(...any) error }, full bool) (Source, error) 
 
 func verificationError(report musicsource.Report) string {
 	for _, platform := range slices.Sorted(maps.Keys(report.Platforms)) {
-		if p := report.Platforms[platform]; !p.OK && p.Error != "" {
+		p := report.Platforms[platform]
+		if !p.OK && p.Error != "" {
 			return platform + ": " + p.Error
+		}
+		if p.CatalogError != "" {
+			return platform + " 目录搜索: " + p.CatalogError
 		}
 	}
 	if report.Status == "deprecated" && report.UpdateAlert != nil {
@@ -438,8 +442,8 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		cancel()
 		platformErrors := make(map[string]string)
 		for platform, result := range report.Platforms {
-			if !result.OK || result.LosslessError != "" {
-				platformErrors[platform] = strings.TrimSpace(result.Error + " " + result.LosslessError)
+			if !result.OK || result.LosslessError != "" || result.CatalogError != "" {
+				platformErrors[platform] = strings.TrimSpace(result.Error + " " + result.LosslessError + " " + result.CatalogError)
 			}
 		}
 		level := slog.LevelInfo

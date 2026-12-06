@@ -24,6 +24,7 @@ type terminalSession struct {
 type terminalManager struct {
 	ctx      context.Context
 	ssh      *sshrunner.Manager
+	power    *powerGovernor
 	events   chan terminalEvent
 	mu       sync.Mutex
 	sessions map[string]*terminalSession
@@ -32,8 +33,8 @@ type terminalManager struct {
 
 var errTerminalBacklog = errors.New("终端输入积压过多，会话已结束。")
 
-func newTerminalManager(ctx context.Context, sshMgr *sshrunner.Manager) *terminalManager {
-	return &terminalManager{ctx: ctx, ssh: sshMgr, events: make(chan terminalEvent, 32), sessions: make(map[string]*terminalSession)}
+func newTerminalManager(ctx context.Context, sshMgr *sshrunner.Manager, power *powerGovernor) *terminalManager {
+	return &terminalManager{ctx: ctx, ssh: sshMgr, power: power, events: make(chan terminalEvent, 32), sessions: make(map[string]*terminalSession)}
 }
 
 func isTerminalCommand(kind proto.MessageType) bool {
@@ -94,6 +95,7 @@ func (m *terminalManager) open(request proto.TerminalFrame) {
 	m.mu.Unlock()
 	go func() {
 		defer m.workers.Done()
+		defer m.power.AcquireWork("terminal")()
 		defer cancel(context.Canceled)
 		defer func() {
 			m.mu.Lock()

@@ -10,6 +10,7 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -30,6 +31,8 @@ type helperProcess struct {
 
 func (p *host) superviseHelper(ctx context.Context, path string, events <-chan struct{}) {
 	var failuresAt time.Time
+	delays := [...]time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+	attempt := 0
 	var requested chan error
 	defer func() {
 		if requested != nil {
@@ -47,17 +50,26 @@ func (p *host) superviseHelper(ctx context.Context, path string, events <-chan s
 		} else {
 			session, token, hasSession = interactiveSession()
 		}
-		if !hasSession {
-			p.set("no_session", "unavailable")
+		desktop := "no_session"
+		if hasSession {
+			desktop = desktopState(session)
+		}
+		if desktop != "unlocked" {
+			if token != 0 {
+				token.Close()
+			}
+			p.set(desktop, "unavailable")
 			if requested != nil {
-				requested <- errors.New("no interactive desktop session")
+				requested <- errors.New("interactive desktop session is unavailable or locked")
 				requested = nil
 			}
 			select {
 			case <-ctx.Done():
 			case <-events:
+				attempt = 0
+				failuresAt = time.Time{}
 			case request := <-p.restart:
-				request <- errors.New("no interactive desktop session")
+				request <- errors.New("interactive desktop session is unavailable or locked")
 			}
 			continue
 		}
@@ -65,7 +77,7 @@ func (p *host) superviseHelper(ctx context.Context, path string, events <-chan s
 		if !failuresAt.IsZero() && time.Since(failuresAt) >= 10*time.Minute {
 			health = "unavailable"
 		}
-		p.set(desktopState(session), health)
+		p.set(desktop, health)
 		var helper *helperProcess
 		var err error
 		if inDesktopSession {
@@ -75,11 +87,13 @@ func (p *host) superviseHelper(ctx context.Context, path string, events <-chan s
 			token.Close()
 		}
 		if err == nil {
+			started := time.Now()
 			ready, request, runErr := p.watchHelper(ctx, helper, events, requested, inDesktopSession)
 			requested = request
 			err = runErr
-			if ready {
+			if ready && time.Since(started) >= 2*time.Minute {
 				failuresAt = time.Time{}
+				attempt = 0
 			}
 		}
 		if err == nil || ctx.Err() != nil {
@@ -94,16 +108,17 @@ func (p *host) superviseHelper(ctx context.Context, path string, events <-chan s
 			requested = nil
 		}
 		p.set("", "restarting")
-		delay := 2 * time.Second
+		delay := delays[attempt]
+		attempt = min(attempt+1, len(delays)-1)
 		if time.Since(failuresAt) >= 10*time.Minute {
 			p.set("", "unavailable")
-			delay = 15 * time.Second
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 		case <-events:
 		case requested = <-p.restart:
+			attempt = 0
 		case <-timer.C:
 		}
 		timer.Stop()
@@ -167,6 +182,7 @@ func launchHelperInCurrentSession(session uint32, path string) (*helperProcess, 
 	}
 	cmd := exec.Command(path, "--service", "--pipe", state.PipeName, "--nonce", nonce)
 	cmd.Dir = filepath.Dir(path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.NORMAL_PRIORITY_CLASS}
 	if err := cmd.Start(); err != nil {
 		listener.Close()
 		return nil, err
@@ -222,7 +238,8 @@ func startInSession(token windows.Token, path, nonce string) (windows.Handle, er
 	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
 	info := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Desktop: desktop}
 	var process windows.ProcessInformation
-	err = windows.CreateProcessAsUser(token, exe, args, nil, nil, false, windows.CREATE_UNICODE_ENVIRONMENT|windows.CREATE_BREAKAWAY_FROM_JOB,
+	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_BREAKAWAY_FROM_JOB | windows.NORMAL_PRIORITY_CLASS)
+	err = windows.CreateProcessAsUser(token, exe, args, nil, nil, false, flags,
 		environment, cwd, &info, &process)
 	if err != nil {
 		return 0, err
@@ -349,7 +366,7 @@ func (h *helperProcess) serve(ctx context.Context, p *host, registered chan stru
 			continue
 		}
 		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if err := json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": true}); err != nil {
+		if err := json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": true, "idle_heartbeat_sec": 45}); err != nil {
 			stop()
 			conn.Close()
 			return err

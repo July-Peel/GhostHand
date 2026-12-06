@@ -48,8 +48,9 @@ internal sealed class MusicPlayer : IDisposable
         SystemEvents.SessionSwitch += OnSessionSwitch;
         timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(125) };
         timer.Tick += (_, _) => Render();
-        timer.Start();
     }
+
+    public bool HasPlayback => music.Player != null || speech.Player != null;
 
     private Channel Selected => speech.Player != null ? speech : music;
     public async Task PrepareCaptureAsync(CancellationToken token)
@@ -132,6 +133,7 @@ internal sealed class MusicPlayer : IDisposable
         var continuing = c.Session == Text(args, "session_id");
         DisposePlayer(c);
         c.Player = player;
+        if (!timer.IsEnabled) timer.Start();
         c.Session = Text(args, "session_id");
         c.Revision = (int)Number(args, "revision");
         c.AwaitingChunk = false;
@@ -384,6 +386,7 @@ internal sealed class MusicPlayer : IDisposable
     {
         DisposePlayer(c);
         c.State = "idle";
+        if (!HasPlayback) timer.Stop();
         if (c == speech) ApplyFocus();
         Render();
     }

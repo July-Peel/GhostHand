@@ -231,7 +231,7 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	link := &helperLink{conn: conn, done: done, stopped: done, waiting: make(map[int]chan captureReply), android: true, audio: registration.Audio, audioQueue: registration.AudioQueue, mcp: registration.MCP && registration.Ready}
 	defer func() { close(done); p.audioLinkClosed(link) }()
 	proof := androidProof(nonce, "core", registration.Challenge)
-	if err := link.send(frame.ID, "", nil, map[string]any{"ok": true, "proof": proof}); err != nil {
+	if err := link.send(frame.ID, "", nil, map[string]any{"ok": true, "proof": proof, "idle_heartbeat_sec": 45, "screen_off_heartbeat_sec": 90}); err != nil {
 		reject("registration reply failed", err)
 		return
 	}
@@ -245,6 +245,7 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	}
 	p.mu.Unlock()
 	signal(p.changed)
+	signal(p.sessionEvents)
 	if p.taskOverlay.Visible {
 		_ = link.send(0, "task.overlay", p.taskOverlay, nil)
 	}
@@ -591,24 +592,46 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 	var nextPermission time.Time
 	var nextRebind time.Time
 	var unboundSince time.Time
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	delays := [...]time.Duration{3 * time.Second, 6 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 5 * time.Minute}
+	attempt := 0
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	var retry <-chan time.Time
+	schedule := func() {
+		timer.Stop()
+		retry = nil
+		if link := p.helperLink(); link != nil && link.mcp {
+			unavailableSince, unboundSince, nextLaunch = time.Time{}, time.Time{}, time.Time{}
+			attempt = 0
+			return
+		}
+		delay := delays[min(attempt, len(delays)-1)]
+		if p.desktopState() == "screen_off" && attempt >= 4 {
+			delay = delays[len(delays)-1]
+		}
+		attempt = min(attempt+1, len(delays)-1)
+		timer.Reset(delay)
+		retry = timer.C
+	}
 	tick := func() {
+		link := p.helperLink()
+		if link != nil && link.mcp {
+			unavailableSince, unboundSince, nextLaunch = time.Time{}, time.Time{}, time.Time{}
+			return
+		}
 		uid, err := androidHelperUID()
 		if err != nil {
 			unboundSince = time.Time{}
 			p.set("", "unavailable")
 			return
 		}
-		link := p.helperLink()
 		now := time.Now()
-		if link == nil || !link.mcp {
-			if !now.Before(nextPermission) {
-				nextPermission = now.Add(45 * time.Second)
-				ensureAndroidHelperPermissions(ctx)
-				if err := ensureAccessibilityEnabled(ctx, false); err != nil {
-					slog.Warn("enable Android accessibility", "error", err)
-				}
+		if !now.Before(nextPermission) {
+			nextPermission = now.Add(45 * time.Second)
+			ensureAndroidHelperPermissions(ctx)
+			if err := ensureAccessibilityEnabled(ctx, false); err != nil {
+				slog.Warn("enable Android accessibility", "error", err)
 			}
 		}
 		if link == nil && !validAndroidIPC(uid, port, nonce) {
@@ -618,10 +641,6 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 		}
 		if link != nil {
 			unavailableSince = time.Time{}
-			if link.mcp {
-				unboundSince = time.Time{}
-				return
-			}
 			if unboundSince.IsZero() {
 				unboundSince = now
 			}
@@ -656,17 +675,20 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 		nextLaunch = time.Now().Add(delay)
 	}
 	tick()
+	schedule()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-retry:
 			tick()
 		case <-p.sessionEvents:
-			nextLaunch = time.Time{}
 			tick()
 		case reply := <-p.restart:
+			attempt = 0
+			nextLaunch = time.Time{}
 			reply <- restartAndroidHelper(ctx, p)
 		}
+		schedule()
 	}
 }

@@ -161,8 +161,11 @@ func run() error {
 
 func start(cfg configuration, helper string, service bool) error {
 	logBuf := initMemoryLogger(service)
+	power := newPowerGovernor(currentPlatform())
+	defer power.close()
 	ctx, stop := osSignal.NotifyContext(context.Background(), append([]os.Signal{os.Interrupt, syscall.SIGTERM}, platformSignals()...)...)
 	defer stop()
+	startProfiler(ctx)
 
 	if currentPlatform() == proto.Android {
 		if err := coreUpdateOrigin(cfg.Server); err != nil {
@@ -185,6 +188,7 @@ func start(cfg configuration, helper string, service bool) error {
 	}
 	a := &agent{
 		client:       client,
+		power:        power,
 		local:        openMemoryJournal(),
 		logs:         logBuf,
 		platform:     p,
@@ -198,6 +202,8 @@ func start(cfg configuration, helper string, service bool) error {
 		sshEvents:    make(chan sshOutbound, 64),
 		canUninstall: service && (currentPlatform() == proto.Windows || currentPlatform() == proto.Linux || currentPlatform() == proto.Android),
 	}
+	finishStartup := power.AcquireWork("startup")
+	defer finishStartup()
 	if service && supportsCoreUpdate(exe) {
 		digest, err := coreBinarySHA256(exe)
 		if err != nil {
@@ -215,6 +221,8 @@ func start(cfg configuration, helper string, service bool) error {
 		slog.Warn("initialize audio", "error", err)
 	}
 
+	power.onIdle = a.releaseIdleResources
+	finishStartup()
 	if err := a.enrollWithRetry(ctx); err != nil {
 		if ctx.Err() != nil {
 			return nil

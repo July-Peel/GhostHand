@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"slices"
+	"time"
 
 	"ghosthand/launcher/state"
 	"ghosthand/proto"
@@ -94,9 +96,23 @@ func (j *journal) receiveTaskLocked(frame proto.Envelope) error {
 		if exists {
 			return nil
 		}
+		j.pruneResultsLocked(time.Now())
 		if result, ok := j.taskResults[ref.TaskID]; ok {
-			_, err := j.enqueueLocked(proto.TaskResult, result)
+			if result.seq > j.outboundAck {
+				// The original result is already queued for reliable delivery.
+				return nil
+			}
+			_, err := j.enqueueLocked(proto.TaskResult, result.summary)
 			return err
+		}
+		// A result can outlive the deduplication cache while offline.
+		for _, queued := range j.outbox {
+			if queued.Type == proto.TaskResult {
+				var pending proto.TaskRef
+				if json.Unmarshal(queued.Payload, &pending) == nil && pending.TaskID == ref.TaskID {
+					return nil
+				}
+			}
 		}
 		var assigned localTask
 		if err := json.Unmarshal(frame.Payload, &assigned.TaskAssignment); err != nil {
@@ -223,23 +239,44 @@ func (j *journal) finishTask(id string, result proto.TaskResultPayload) error {
 		result.State, result.ErrorCode, result.Result = proto.Cancelled, proto.ErrCancelled, nil
 	}
 	result.TaskID = id
-	if _, err := j.enqueueLocked(proto.TaskResult, result); err != nil {
-		return err
-	}
-	raw, err := json.Marshal(result)
+	seq, err := j.enqueueLocked(proto.TaskResult, result)
 	if err != nil {
 		return err
 	}
-	j.taskResults[id] = raw
+	now := time.Now()
+	// Keep only enough state for deduplication. The reliable outbox owns the full result until ACK.
+	result.Result = nil
+	j.taskResults[id] = cachedTaskResult{summary: result, seq: seq, expires: now.Add(10 * time.Minute)}
 	j.resultOrder = append(j.resultOrder, id)
-	for len(j.resultOrder) > 100 {
-		oldest := j.resultOrder[0]
-		j.resultOrder = j.resultOrder[1:]
-		delete(j.taskResults, oldest)
-	}
+	j.pruneResultsLocked(now)
 	delete(j.tasksMap, id)
 	signal(j.changed)
 	return nil
+}
+
+type cachedTaskResult struct {
+	summary proto.TaskResultPayload
+	seq     uint64
+	expires time.Time
+}
+
+func (j *journal) pruneResults() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.pruneResultsLocked(time.Now())
+}
+
+func (j *journal) pruneResultsLocked(now time.Time) {
+	drop := 0
+	for _, id := range j.resultOrder {
+		entry := j.taskResults[id]
+		if len(j.resultOrder)-drop <= 100 && now.Before(entry.expires) {
+			break
+		}
+		delete(j.taskResults, id)
+		drop++
+	}
+	j.resultOrder = slices.Delete(j.resultOrder, 0, drop)
 }
 
 func (j *journal) taskInventory() (ack uint64, live []proto.RunningTask, pending []string, err error) {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,28 +26,33 @@ type memLogEntry struct {
 }
 
 type memLogBuffer struct {
-	mu      sync.Mutex
-	entries []memLogEntry
-	total   int
+	mu                  sync.Mutex
+	entries             [maxMemLogEntries]memLogEntry
+	start, count, total int
 }
 
 func (b *memLogBuffer) append(t time.Time, raw []byte) {
-	cp := append([]byte(nil), bytes.TrimRight(raw, "\r\n")...)
+	line := bytes.TrimRight(raw, "\r\n")
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.entries = append(b.entries, memLogEntry{time: t, line: cp})
-	b.total += len(cp)
-	for len(b.entries) > maxMemLogEntries || (b.total > maxMemLogBytes && len(b.entries) > 1) {
-		b.total -= len(b.entries[0].line)
-		b.entries = b.entries[1:]
+	for b.count > 0 && (b.count == len(b.entries) || b.total+len(line) > maxMemLogBytes) {
+		b.total -= len(b.entries[b.start].line)
+		b.entries[b.start] = memLogEntry{}
+		b.start = (b.start + 1) % len(b.entries)
+		b.count--
 	}
+	slot := (b.start + b.count) % len(b.entries)
+	b.entries[slot] = memLogEntry{time: t, line: bytes.Clone(line)}
+	b.count++
+	b.total += len(line)
 }
 
 func (b *memLogBuffer) snapshot(since time.Time) [][]byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([][]byte, 0, len(b.entries))
-	for _, entry := range b.entries {
+	out := make([][]byte, 0, b.count)
+	for i := 0; i < b.count; i++ {
+		entry := b.entries[(b.start+i)%len(b.entries)]
 		if !entry.time.Before(since) {
 			out = append(out, entry.line)
 		}
@@ -74,7 +80,11 @@ func initMemoryLogger(service bool) *memLogBuffer {
 		stderr = os.Stderr
 	}
 	writer := &memLogWriter{buf: buf, stderr: stderr}
-	slog.SetDefault(slog.New(slog.NewJSONHandler(writer, nil)))
+	options := &slog.HandlerOptions{}
+	if strings.EqualFold(os.Getenv("GH_LOG_LEVEL"), "debug") {
+		options.Level = slog.LevelDebug
+	}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(writer, options)))
 	return buf
 }
 

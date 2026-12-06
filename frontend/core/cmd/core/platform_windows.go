@@ -8,7 +8,6 @@ import (
 	"os"
 	"runtime"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -21,6 +20,9 @@ var (
 	getPower                = kernel.NewProc("GetSystemPowerStatus")
 	getMemory               = kernel.NewProc("GlobalMemoryStatusEx")
 	setExecutionState       = kernel.NewProc("SetThreadExecutionState")
+	powerCreateRequest      = kernel.NewProc("PowerCreateRequest")
+	powerSetRequest         = kernel.NewProc("PowerSetRequest")
+	powerClearRequest       = kernel.NewProc("PowerClearRequest")
 	expandEnvStrings        = kernel.NewProc("ExpandEnvironmentStringsW")
 	wts                     = windows.NewLazySystemDLL("wtsapi32.dll")
 	querySession            = wts.NewProc("WTSQuerySessionInformationW")
@@ -74,10 +76,10 @@ func powerStatus() (*int, *bool) {
 
 func startPlatform(ctx context.Context, stop context.CancelFunc, helper string, service bool) (*host, <-chan struct{}) {
 	desktop := "no_session"
-	if helper != "" {
-		if currentProcessSessionID() > 0 {
-			desktop = desktopState(currentProcessSessionID())
-		} else if id, token, ok := interactiveSession(); ok {
+	if id := currentProcessSessionID(); id > 0 {
+		desktop = desktopState(id)
+	} else if helper != "" {
+		if id, token, ok := interactiveSession(); ok {
 			desktop = desktopState(id)
 			token.Close()
 		}
@@ -118,29 +120,29 @@ func startPlatform(ctx context.Context, stop context.CancelFunc, helper string, 
 				}
 			}
 		}()
-	} else if helper != "" {
-		go func() {
-			tick := time.NewTicker(2 * time.Second)
-			defer tick.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-tick.C:
-					signal(sessionEvents)
-				}
-			}
-		}()
+	} else if currentProcessSessionID() > 0 {
+		go p.monitorWindowsSession(ctx)
 	}
+
 	closeNetwork := monitorNetwork(p.wake)
 	go func() {
 		defer close(done)
 		defer closeNetwork()
+		defer p.stopManualKeepAwake()
 		if helper != "" {
 			p.superviseHelper(ctx, helper, sessionEvents)
 			return
 		}
-		<-ctx.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sessionEvents:
+				if session := currentProcessSessionID(); session > 0 {
+					p.set(desktopState(session), "")
+				}
+			}
+		}
 	}()
 	return p, done
 }
@@ -184,6 +186,28 @@ func monitorNetwork(ch chan struct{}) func() {
 }
 
 func keepAwake() func() {
+	const systemRequired = 1
+	reason, _ := windows.UTF16PtrFromString("GhostHand active operation or desktop power policy")
+	request := struct {
+		version, flags uint32
+		reason         *uint16
+		reserved       [3]uintptr // Storage for the detailed form of the REASON_CONTEXT union.
+	}{flags: 1, reason: reason}
+	value, _, _ := powerCreateRequest.Call(uintptr(unsafe.Pointer(&request)))
+	handle := windows.Handle(value)
+	if handle != windows.InvalidHandle && handle != 0 {
+		if ok, _, _ := powerSetRequest.Call(value, systemRequired); ok != 0 {
+			return func() {
+				powerClearRequest.Call(value, systemRequired)
+				windows.CloseHandle(handle)
+			}
+		}
+		windows.CloseHandle(handle)
+	}
+	return keepAwakeOnThread()
+}
+
+func keepAwakeOnThread() func() {
 	const continuous = 0x80000000
 	const systemRequired = 1
 	ready, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})

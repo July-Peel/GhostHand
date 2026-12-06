@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -26,11 +25,12 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	maxShellOutputBytes = 180 << 10
-	maxFSReadBytes      = 180 << 10
 )
 
 func deviceMemory() *memoryStatus {
@@ -396,8 +396,20 @@ func runLinuxProcess(ctx context.Context, timeout time.Duration, exe string, arg
 	var stdoutBuf, stderrBuf cappedBuffer
 	stdoutBuf.limit = maxShellOutputBytes
 	stderrBuf.limit = maxShellOutputBytes / 2
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	// Own the pipe readers so a detached descendant cannot keep cmd.Wait blocked.
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return linuxProcResult{launchErr: err}
+	}
+	defer outR.Close()
+	defer outW.Close()
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		return linuxProcResult{launchErr: err}
+	}
+	defer errR.Close()
+	defer errW.Close()
+	cmd.Stdout, cmd.Stderr = outW, errW
 
 	if err := runCtx.Err(); err != nil {
 		return linuxProcResult{launchErr: err}
@@ -405,24 +417,46 @@ func runLinuxProcess(ctx context.Context, timeout time.Duration, exe string, arg
 	if err := cmd.Start(); err != nil {
 		return linuxProcResult{launchErr: fmt.Errorf("启动进程失败: %w", err)}
 	}
+	outW.Close()
+	errW.Close()
 
-	done := make(chan error, 1)
+	var readers sync.WaitGroup
+	readers.Add(2)
+	go func() { defer readers.Done(); _, _ = io.Copy(&stdoutBuf, outR) }()
+	go func() { defer readers.Done(); _, _ = io.Copy(&stderrBuf, errR) }()
+
+	pid := cmd.Process.Pid
+	exited := make(chan struct{})
 	go func() {
-		done <- cmd.Wait()
+		// Keep the process ID reserved until after the process group is killed.
+		var info unix.Siginfo
+		for unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil) == unix.EINTR {
+		}
+		close(exited)
 	}()
 
-	var waitErr error
 	var timedOut bool
 	select {
-	case waitErr = <-done:
+	case <-exited:
 	case <-runCtx.Done():
 		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		select {
-		case waitErr = <-done:
-		case <-time.After(2 * time.Second):
-			_ = cmd.Process.Kill()
-		}
+		_ = syscall.Kill(-pid, syscall.SIGSTOP)
+		killLinuxTree(pid)
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	<-exited
+	waitErr := cmd.Wait()
+
+	drained := make(chan struct{})
+	go func() { readers.Wait(); close(drained) }()
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-drained:
+	case <-timer.C:
+		outR.Close()
+		errR.Close()
+		<-drained
 	}
 
 	exitCode := 0
@@ -713,59 +747,8 @@ func listFS(ctx context.Context, args proto.GUIArgs) (json.RawMessage, error) {
 	})
 }
 
-func readFS(_ context.Context, args proto.GUIArgs) (json.RawMessage, error) {
-	target := expandLinuxPath(args.Path)
-	f, err := os.Open(target)
-	if err != nil {
-		return nil, fmt.Errorf("打开文件失败: %w", err)
-	}
-	defer f.Close()
-
-	offset := args.OffsetLine
-	if offset <= 0 {
-		offset = 1
-	}
-	maxLines := args.MaxLines
-	if maxLines <= 0 {
-		maxLines = 500
-	}
-
-	reader := bufio.NewReaderSize(f, 64*1024)
-	var out strings.Builder
-	totalLines := 0
-	linesReturned := 0
-	truncated := false
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			totalLines++
-			if totalLines >= offset && linesReturned < maxLines {
-				if out.Len()+len(line) > maxFSReadBytes {
-					truncated = true
-				} else {
-					out.WriteString(strings.ToValidUTF8(line, "\uFFFD"))
-					linesReturned++
-				}
-			} else if totalLines >= offset+maxLines {
-				truncated = true
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("读取文件失败: %w", readErr)
-		}
-	}
-
-	return json.Marshal(map[string]any{
-		"path":           target,
-		"content":        out.String(),
-		"offset_line":    offset,
-		"lines_returned": linesReturned,
-		"total_lines":    totalLines,
-		"truncated":      truncated,
-	})
+func readFS(ctx context.Context, args proto.GUIArgs) (json.RawMessage, error) {
+	return readTextFile(ctx, expandLinuxPath(args.Path), args.OffsetLine, args.MaxLines)
 }
 
 func writeFS(_ context.Context, args proto.GUIArgs) (json.RawMessage, error) {

@@ -25,6 +25,10 @@ internal class CoreIpcClient private constructor(
     private val output: OutputStream,
 ) : Closeable {
     private val reader = BufferedInputStream(input)
+    var idleHeartbeatMillis = 10_000L
+        private set
+    var screenOffHeartbeatMillis = 10_000L
+        private set
 
     fun read(): JsonObject {
         val frame = ByteArrayOutputStream()
@@ -67,7 +71,12 @@ internal class CoreIpcClient private constructor(
             MessageDigest.isEqual(result.string("proof").toByteArray(), proof(nonce, "core", challenge).toByteArray())) {
             "Core IPC 认证失败"
         }
+        idleHeartbeatMillis = (result.number("idle_heartbeat_sec").takeIf { it in 30..60 } ?: 10) * 1_000L
+        screenOffHeartbeatMillis = (result.number("screen_off_heartbeat_sec").takeIf { it in 60..120 } ?: 10) * 1_000L
     }
+
+    private fun readTimeoutMillis(): Int =
+        if (idleHeartbeatMillis == 10_000L) 35_000 else (screenOffHeartbeatMillis + 55_000).toInt()
 
     companion object {
         private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -107,7 +116,7 @@ internal class CoreIpcClient private constructor(
                 local.soTimeout = 3_000
                 return CoreIpcClient(local, local.inputStream, local.outputStream).also {
                     it.register(nonce, ready)
-                    local.soTimeout = 35_000
+                    local.soTimeout = it.readTimeoutMillis()
                 }
             } catch (failure: Exception) {
                 localFailure = failure
@@ -122,7 +131,7 @@ internal class CoreIpcClient private constructor(
                 tcp.tcpNoDelay = true
                 return CoreIpcClient(tcp, tcp.getInputStream(), tcp.getOutputStream()).also {
                     it.register(nonce, ready)
-                    tcp.soTimeout = 35_000
+                    tcp.soTimeout = it.readTimeoutMillis()
                 }
             } catch (failure: Exception) {
                 runCatching { tcp.close() }

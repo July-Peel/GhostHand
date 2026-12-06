@@ -250,7 +250,9 @@ func (m *Manager) supervise(ctx context.Context, target *sshTarget) {
 		if ctx.Err() != nil {
 			return
 		}
+		stopProbe := context.AfterFunc(ctx, func() { _ = client.Close() })
 		osVersion, arch := probeRemoteSystem(ctx, client)
+		stopProbe()
 		if ctx.Err() != nil {
 			return
 		}
@@ -338,7 +340,7 @@ func dialSSH(ctx context.Context, cfg proto.SSHConnectPayload) (*ssh.Client, str
 	}
 
 	addr := net.JoinHostPort(strings.TrimSpace(cfg.Host), strconv.Itoa(cfg.Port))
-	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 60 * time.Second}
 	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, "", fmt.Errorf("连接 %s 失败: %w", addr, err)
@@ -365,40 +367,53 @@ func dialSSH(ctx context.Context, cfg proto.SSHConnectPayload) (*ssh.Client, str
 }
 
 func waitKeepAlive(ctx context.Context, client *ssh.Client) error {
-	waitDone := make(chan error, 1)
+	waitDone := make(chan struct{})
+	var waitErr error
 	go func() {
-		waitDone <- client.Wait()
+		waitErr = client.Wait()
+		close(waitDone)
 	}()
-	ticker := time.NewTicker(25 * time.Second)
+	defer func() {
+		_ = client.Close()
+		<-waitDone
+	}()
+	ticker := time.NewTicker(55 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-waitDone:
-			return err
+		case <-waitDone:
+			return waitErr
 		case <-ticker.C:
 			kaDone := make(chan error, 1)
 			go func() {
 				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
 				kaDone <- err
 			}()
-			kaTimer := time.NewTimer(10 * time.Second)
+			timer := time.NewTimer(10 * time.Second)
+			var err error
 			select {
 			case <-ctx.Done():
-				kaTimer.Stop()
-				return ctx.Err()
-			case err := <-waitDone:
-				kaTimer.Stop()
-				return err
-			case err := <-kaDone:
-				kaTimer.Stop()
+				err = ctx.Err()
+			case <-waitDone:
+				timer.Stop()
+				_ = client.Close()
+				<-kaDone
+				return waitErr
+			case err = <-kaDone:
+				timer.Stop()
 				if err != nil {
 					return err
 				}
-			case <-kaTimer.C:
-				return errors.New("SSH keepalive timeout")
+				continue
+			case <-timer.C:
+				err = errors.New("SSH keepalive timeout")
 			}
+			timer.Stop()
+			_ = client.Close()
+			<-kaDone
+			return err
 		}
 	}
 }

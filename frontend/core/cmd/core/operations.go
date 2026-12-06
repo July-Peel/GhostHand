@@ -75,6 +75,7 @@ func (a *agent) runOperations(ctx context.Context, managed bool) {
 }
 
 func (a *agent) runOperation(ctx context.Context, op pendingOperation, managed bool) (done, restart bool, err error) {
+	defer a.power.AcquireWork("operation")()
 	switch op.Kind {
 	case proto.AgentRestart:
 		if !managed {

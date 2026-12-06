@@ -8,12 +8,13 @@ const maxResultBytes = 256 * 1024;
 const encoder = new TextEncoder();
 let native;
 let pingTimer;
+let pingInterval;
 let reconnectTimer;
 let reconnectDelay = 1000;
 let uninstalling = false;
 
 chrome.alarms.onAlarm.addListener(alarm => {
-  if (alarm.name === heartbeat) connect();
+  if (alarm.name === heartbeat && !native) connect();
 });
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
@@ -31,30 +32,56 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 });
 
 async function ensureAlarm() {
-  if (!await chrome.alarms.get(heartbeat)) await chrome.alarms.create(heartbeat, {periodInMinutes: 0.5});
+  const alarm = await chrome.alarms.get(heartbeat);
+  if (!native && !uninstalling && alarm?.periodInMinutes !== 3) {
+    await chrome.alarms.create(heartbeat, {periodInMinutes: 3});
+  }
+}
+
+function scheduleReconnect() {
+  void ensureAlarm();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+}
+
+function setPingInterval(port, interval) {
+  if (pingTimer && pingInterval === interval) return;
+  clearInterval(pingTimer);
+  pingInterval = interval;
+  pingTimer = setInterval(() => post(port, {Code: "Browser.ping", Status: true}), interval);
 }
 
 function connect() {
   if (native || uninstalling) return;
   clearTimeout(reconnectTimer);
-  const port = chrome.runtime.connectNative(host);
+  let port;
+  try {
+    port = chrome.runtime.connectNative(host);
+  } catch (error) {
+    console.debug("GhostHand Native Messaging:", error.message);
+    scheduleReconnect();
+    return;
+  }
   native = port;
   port.onDisconnect.addListener(() => {
     const error = chrome.runtime.lastError?.message;
     if (native !== port) return;
     native = undefined;
     clearInterval(pingTimer);
+    pingTimer = undefined;
     for (const controller of activeRequests.values()) controller.abort();
     activeRequests.clear();
     if (!uninstalling) {
       if (error) console.debug("GhostHand Native Messaging:", error);
-      reconnectTimer = setTimeout(connect, reconnectDelay);
-      reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+      scheduleReconnect();
     }
   });
   port.onMessage.addListener(request => {
     if (request.code === "Browser.ping" && !request.requestId) {
       reconnectDelay = 1000;
+      if (request.data?.heartbeat_sec === 45) setPingInterval(port, 45000);
+      void chrome.alarms.clear(heartbeat);
       return;
     }
     if (request.code === "Browser.cancel") {
@@ -68,7 +95,7 @@ function connect() {
     Data: {extensionId: chrome.runtime.id, browser, active_tab: tab ? {tab_id: tab.id, window_id: tab.windowId,
       title: tab.title?.slice(0, 200), url: tab.url?.slice(0, 500)} : null}
   }));
-  pingTimer = setInterval(() => post(port, {Code: "Browser.ping", Status: true}), 20000);
+  setPingInterval(port, 20000);
 }
 
 function post(port, message) {
@@ -541,5 +568,4 @@ async function execute(code, args, context) {
   }
 }
 
-void ensureAlarm();
 connect();

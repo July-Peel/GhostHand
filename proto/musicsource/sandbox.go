@@ -22,15 +22,14 @@ type Sandbox struct {
 	bufferFrom goja.Callable
 	binaryView goja.Callable
 	jobs       chan func()
-	timerJobs  chan func()
-	timerWake  chan struct{}
+	workers    sync.WaitGroup
 	life       context.Context
-	stopTimers context.CancelFunc
+	stop       context.CancelFunc
 	timers     map[int]context.CancelFunc
 	nextTimer  int
 	pending    int
 	ctx        context.Context
-	mu         sync.Mutex
+	gate       chan struct{}
 	closed     bool
 	logs       []string
 	caps       map[string]proto.MusicPlatformCaps
@@ -40,18 +39,26 @@ type Sandbox struct {
 }
 
 func NewSandbox(ctx context.Context, script, env string, net Network) (*Sandbox, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	program, err := compile(script)
 	if err != nil {
 		return nil, err
 	}
-	return initialize(ctx, program, script, env, net, false)
+	s, err := initialize(ctx, program, script, env, net, false)
+	if err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 func initialize(ctx context.Context, program *goja.Program, script, env string, net Network, validation bool) (s *Sandbox, err error) {
-	life, stopTimers := context.WithCancel(context.Background())
+	life, stop := context.WithCancel(context.Background())
 	s = &Sandbox{
-		vm: goja.New(), network: net, validation: validation, life: life, stopTimers: stopTimers,
-		timerJobs: make(chan func(), 128), timerWake: make(chan struct{}, 1), timers: make(map[int]context.CancelFunc),
+		vm: goja.New(), network: net, validation: validation, life: life, stop: stop,
+		gate: make(chan struct{}, 1),
 	}
 	s.vm.SetMaxCallStackSize(2048)
 	s.vm.SetCatchableCallStackSize(512)
@@ -78,11 +85,22 @@ func initialize(ctx context.Context, program *goja.Program, script, env string, 
 func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (func() bool, error)) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
+	stopClose := context.AfterFunc(s.life, cancel)
+	defer stopClose()
+	if s.life.Err() != nil {
+		return s.life.Err()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	vm := s.vm
 	s.ctx, s.jobs, s.pending = ctx, make(chan func(), 128), 0
+	s.timers = make(map[int]context.CancelFunc)
+	defer func() {
+		cancel()
+		s.workers.Wait()
+		s.ctx, s.jobs, s.timers = nil, nil, nil
+	}()
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { vm.Interrupt("execution timeout"); close(interrupted) })
 	defer func() {
@@ -138,32 +156,9 @@ func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (fu
 			return nil
 		case f := <-s.jobs:
 			f()
-		case f := <-s.timerJobs:
-			f()
 		}
 	}
 	return nil
-}
-
-// Process timers between actions on the same serialized VM.
-func (s *Sandbox) keepTimers() {
-	for {
-		select {
-		case <-s.life.Done():
-			return
-		case <-s.timerWake:
-			s.mu.Lock()
-			if !s.closed && len(s.timerJobs) > 0 {
-				err := s.run(s.life, 15*time.Second, func() (func() bool, error) {
-					return func() bool { return len(s.timerJobs) == 0 && s.pending == 0 }, nil
-				})
-				if err != nil {
-					s.log(err.Error())
-				}
-			}
-			s.mu.Unlock()
-		}
-	}
 }
 
 func enqueue(ctx context.Context, jobs chan func(), f func()) {
@@ -184,8 +179,8 @@ func (s *Sandbox) log(text string) {
 }
 
 func (s *Sandbox) Logs() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.gate <- struct{}{}
+	defer func() { <-s.gate }()
 	return slices.Clone(s.logs)
 }
 
@@ -278,26 +273,31 @@ func (s *Sandbox) timer(call goja.FunctionCall) goja.Value {
 	}
 	delay := time.Duration(max(4, min(1800000, call.Argument(1).ToInteger()))) * time.Millisecond
 	repeating := call.Argument(2).ToBoolean()
-	limited := s.validation && repeating
-	if limited {
-		delay = max(delay, 100*time.Millisecond)
+	if repeating {
+		floor := time.Second
+		if s.validation {
+			floor = 100 * time.Millisecond
+		}
+		delay = max(delay, floor)
 	}
 	args := slices.Clone(call.Arguments[min(len(call.Arguments), 3):])
 	s.nextTimer++
 	id := s.nextTimer
-	ctx, cancel := context.WithCancel(s.life)
+	ctx, cancel := context.WithCancel(s.ctx)
 	s.timers[id] = cancel
-	jobs := s.timerJobs
+	jobs := s.jobs
+	s.workers.Add(1)
 	go func() {
-		ticker := time.NewTicker(delay)
-		defer ticker.Stop()
-		for fired := 0; ; fired++ {
+		defer s.workers.Done()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		for fired := 1; ; fired++ {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 			}
-			last := !repeating || limited && fired == 7
+			last := !repeating || fired == 8
 			enqueue(ctx, jobs, func() {
 				if ctx.Err() != nil {
 					return
@@ -314,13 +314,10 @@ func (s *Sandbox) timer(call goja.FunctionCall) goja.Value {
 					s.log("timer callback: " + err.Error())
 				}
 			})
-			select {
-			case s.timerWake <- struct{}{}:
-			default:
-			}
 			if last {
 				return
 			}
+			timer.Reset(delay)
 		}
 	}()
 	return s.vm.ToValue(id)
@@ -370,22 +367,32 @@ func readCaps(vm *goja.Runtime, value goja.Value) (map[string]proto.MusicPlatfor
 }
 
 func (s *Sandbox) Close() {
-	s.stopTimers()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stop()
+	s.gate <- struct{}{}
+	defer func() { <-s.gate }()
 	s.closed = true
-	s.vm = nil
+	s.vm, s.handler, s.bufferFrom, s.binaryView = nil, nil, nil, nil
 }
 
+var errNoResult = errors.New("source returned no result")
+
+type scriptException struct{ message string }
+
+func (e scriptException) Error() string { return e.message }
+
 func (s *Sandbox) Call(ctx context.Context, platform, action string, info any, result any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	select {
+	case s.gate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.gate }()
 	if s.closed || s.handler == nil || !slices.Contains(s.caps[platform].Actions, action) {
 		return errors.New("source does not implement action")
 	}
 	var value goja.Value
 	var promise *goja.Promise
-	return s.run(ctx, 15*time.Second, func() (func() bool, error) {
+	err := s.run(ctx, 15*time.Second, func() (func() bool, error) {
 		var err error
 		value, err = s.handler(goja.Undefined(), s.vm.ToValue(map[string]any{"source": platform, "action": action, "info": info}))
 		if err != nil {
@@ -416,7 +423,7 @@ func (s *Sandbox) Call(ctx context.Context, platform, action string, info any, r
 				panic(err)
 			}
 			if goja.IsUndefined(encoded) {
-				panic(errors.New("source returned no result"))
+				panic(errNoResult)
 			}
 			raw := encoded.String()
 			if len(raw) > MaxResponse {
@@ -428,4 +435,8 @@ func (s *Sandbox) Call(ctx context.Context, platform, action string, info any, r
 			return true
 		}, nil
 	})
+	if exception, ok := err.(*goja.Exception); ok {
+		return scriptException{exception.Error()}
+	}
+	return err
 }

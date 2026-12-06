@@ -3,10 +3,14 @@ import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { errorText, post, request, requestError } from './api'
 
+type PlatformVerification = {
+  ok: boolean; elapsed_ms: number; format?: string; quality?: string; error?: string; lossless_error?: string
+  catalog_ok?: boolean; catalog_error?: string
+}
 type Source = {
   id: string; name: string; version: string; author: string; homepage: string; import_url: string
   priority: number; enabled: boolean; script_content?: string; verify_status: string; verify_summary: string; verify_error?: string
-  verify_detail?: { update_alert?: { log: string; update_url?: string }; platforms?: Record<string, { ok: boolean; elapsed_ms: number; format?: string; quality?: string; error?: string }>; console?: string[] }
+  verify_detail?: { update_alert?: { log: string; update_url?: string }; platforms?: Record<string, PlatformVerification>; console?: string[] }
   bound_devices: number
 }
 type Node = {
@@ -155,9 +159,18 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       <label><input name="enabled" type="checkbox" defaultChecked={detail.data.enabled} /> 启用</label>
       <label>源码<textarea name="script" rows={5} defaultValue={detail.data.script_content} required /></label>
       {detail.data.verify_detail?.update_alert && <p className="settings-hint">{detail.data.verify_detail.update_alert.log} {detail.data.verify_detail.update_alert.update_url}</p>}
-      {Object.entries(detail.data.verify_detail?.platforms ?? {}).map(([platform, result]) => <p className="settings-hint" key={platform}>
-        {platform} · {result.ok ? [result.format, result.quality, result.elapsed_ms + ' ms'].join(' · ') : result.error}
-      </p>)}
+      {Object.entries(detail.data.verify_detail?.platforms ?? {}).map(([platform, result]) => <div key={platform}>
+        <p className="settings-hint">
+          {platform} · {result.ok ? [result.format, result.quality, result.elapsed_ms + ' ms'].filter(Boolean).join(' · ') : '解析失败'}
+        </p>
+        {!result.ok && result.error && <p className="audio-verify-error">{result.error}</p>}
+        {result.lossless_error && <p className="audio-verify-error">无损验证失败 · {result.lossless_error}</p>}
+        {result.catalog_ok === false && <p className="audio-verify-error">
+          ⚠ 目录搜索不可用{result.catalog_error && ' · ' + result.catalog_error}
+        </p>}
+      </div>)}
+      {Object.values(detail.data.verify_detail?.platforms ?? {}).some(result => !result.ok) &&
+        <p className="settings-hint">平台解析失败可能与音源脚本或其上游服务有关。可搭配其他音源作为备用。</p>}
       {!!detail.data.verify_detail?.console?.length && <details><summary>脚本日志</summary><pre>{detail.data.verify_detail.console.join('\n')}</pre></details>}
       {verificationPicker('music-detail-verification-hint')}
       <div className="audio-button-row">

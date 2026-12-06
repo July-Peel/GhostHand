@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"ghosthand/proto"
+	"ghosthand/proto/internal/httppool"
 	"github.com/coder/websocket"
 )
 
@@ -84,13 +85,19 @@ func (c Client) headers() http.Header {
 	h.Set("Cookie", "muid="+strings.ToUpper(randomID())+";")
 	return h
 }
+
+var ttsTransports httppool.Pool[string]
+
+func CloseIdleConnections() { ttsTransports.CloseIdleConnections() }
+
 func (c Client) httpClient() *http.Client {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	if c.Config.ProxyURL != "" {
-		p, _ := url.Parse(c.Config.ProxyURL)
-		t.Proxy = http.ProxyURL(p)
-	}
-	t.DisableKeepAlives = true
+	proxyURL := c.Config.ProxyURL
+	t := ttsTransports.Get(proxyURL, func(t *http.Transport) {
+		if proxyURL != "" {
+			proxy, _ := url.Parse(proxyURL)
+			t.Proxy = http.ProxyURL(proxy)
+		}
+	})
 	return &http.Client{Transport: t}
 }
 func (c Client) Synthesize(ctx context.Context, text, style string) (Chunk, error) {

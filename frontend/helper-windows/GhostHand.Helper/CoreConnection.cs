@@ -33,11 +33,11 @@ internal static class CoreConnection
         {
             AutoFlush = true
         };
-        await SendAsync("helper.register", 1, new { nonce, tasks = true, mcp = true, audio = true, audio_queue = true, browser_bridge = true, lock_desktop = true }, reader, writer);
-        await new HelperTaskSession(reader, writer).RunAsync();
+        var idleHeartbeatSeconds = await RegisterAsync("helper.register", 1, new { nonce, tasks = true, mcp = true, audio = true, audio_queue = true, browser_bridge = true, lock_desktop = true }, reader, writer);
+        await new HelperTaskSession(reader, writer, idleHeartbeatSeconds).RunAsync();
     }
 
-    private static async Task SendAsync(
+    private static async Task<int> RegisterAsync(
         string method, int id, object parameters, StreamReader reader, StreamWriter writer)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -60,6 +60,9 @@ internal static class CoreConnection
         {
             throw new IOException("GhostHand Core rejected the IPC request.");
         }
+        return result.TryGetProperty("idle_heartbeat_sec", out var interval) &&
+            interval.ValueKind == JsonValueKind.Number && interval.TryGetInt32(out var seconds) && seconds is >= 30 and <= 60
+            ? seconds : 10;
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]

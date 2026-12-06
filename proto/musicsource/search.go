@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -29,6 +30,7 @@ type Track struct {
 	Picture            string         `json:"pic,omitempty"`
 	AvailableQualities []string       `json:"available_qualities"`
 	Info               map[string]any `json:"-"`
+	catalogQuery       string
 }
 
 var tagsHTML = regexp.MustCompile("<[^>]+>")
@@ -171,20 +173,28 @@ type SearchResult struct {
 
 var Platforms = []string{"wy", "tx", "kg", "kw", "mg"}
 
-func (n Network) Search(ctx context.Context, platform, keyword string, page, limit int) (SearchResult, error) {
+func (n Network) Search(ctx context.Context, platform, keyword string, page, limit int) (result SearchResult, err error) {
+	started := time.Now()
+	defer func() {
+		slog.Debug("music catalog search", "platform", platform, "elapsed_ms", time.Since(started).Milliseconds(), "tracks", len(result.Tracks), "error", err)
+	}()
 	q := url.QueryEscape(keyword)
 	endpoint := map[string]string{
 		"wy": fmt.Sprintf("https://music.163.com/api/search/get/web?s=%s&type=1&limit=%d&offset=%d", q, limit, (page-1)*limit),
 		"tx": fmt.Sprintf("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=%s&p=%d&n=%d&format=json&new_json=1", q, page, limit),
 		"kg": fmt.Sprintf("https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword=%s&hifiquality=0&pagesize=%d&PrivilegeFilter=0&page=%d", q, limit, page),
-		"kw": fmt.Sprintf("https://search.kuwo.cn/r.s?all=%s&pn=%d&rn=%d&ft=music&client=kt&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&newver=1&vermerge=1", q, page-1, limit),
+		"kw": fmt.Sprintf("https://search.kuwo.cn/r.s?all=%s&pn=%d&rn=%d&ft=music&client=kt&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&newver=1&vermerge=1&vipver=1&ver=kwplayer_ar_9.2.2.1&uid=794762570&cluster=0&strategy=2012&issubtitle=1", q, page-1, limit),
 		"mg": fmt.Sprintf("https://jadeite.migu.cn/music_search/v3/search/searchAll?isCorrect=0&isCopyright=1&searchSwitch=%s&pageSize=%d&text=%s&pageNo=%d&sort=0&sid=USS",
 			url.QueryEscape(`{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1,"songlist":0,"lyricSong":0}`), limit, q, page),
 	}[platform]
 	if endpoint == "" {
 		return SearchResult{}, fmt.Errorf("unknown metadata platform %s", platform)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	timeout := 7 * time.Second
+	if platform == "tx" {
+		timeout = 1500 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	if err != nil {
@@ -211,7 +221,11 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 		req.Header.Set("channel", "0146921")
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 11) AppleWebKit/534.30 Mobile Safari/534.30")
 	}
-	resp, err := n.Client().Do(req)
+	client := n.Client()
+	if n.catalogTransport != nil {
+		client.Transport = n.catalogTransport
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return SearchResult{}, requestFailure(err)
 	}
@@ -225,6 +239,11 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 	if err := decoder.Decode(&data); err != nil {
 		return SearchResult{}, err
 	}
+	if body, ok := data.(map[string]any); ok && platform == "tx" {
+		if code := field(body, "code"); code != "" && code != "0" {
+			return SearchResult{}, fmt.Errorf("tx search service code %s", code)
+		}
+	}
 	return decodeSearch(platform, data, limit), nil
 }
 
@@ -233,7 +252,7 @@ func decodeSearch(platform string, data any, limit int) SearchResult {
 	seen := map[string]bool{}
 	var walk func(any, int)
 	walk = func(v any, depth int) {
-		if len(result.Tracks) >= limit || depth > 5 {
+		if len(result.Tracks) >= limit || depth > 12 {
 			return
 		}
 		switch v := v.(type) {
@@ -245,13 +264,16 @@ func decodeSearch(platform string, data any, limit int) SearchResult {
 				}
 				return
 			}
-			count, _ := strconv.Atoi(field(v, "total", "songCount", "totalnum", "TOTAL", "totalCount"))
+			count, _ := strconv.Atoi(field(v, "total", "songCount", "totalnum", "TOTAL", "totalCount", "sum"))
 			result.Total = max(count, result.Total)
-			for _, k := range []string{"list", "songs", "info", "abslist", "data", "result", "song", "musics", "musicList", "items", "songResultData", "resultList", "lists", "body", "music.search.SearchCgiService", "req", "baseInfo", "simpleSongData"} {
+			for _, k := range []string{"list", "songs", "info", "abslist", "data", "result", "song", "musics", "musicList", "items", "item_song", "songResultData", "resultList", "lists", "body", "music.search.SearchCgiService", "req", "req_0", "req_1", "baseInfo", "simpleSongData"} {
 				walk(v[k], depth+1)
 			}
 		case []any:
 			for _, item := range v {
+				if len(result.Tracks) >= limit {
+					break
+				}
 				walk(item, depth+1)
 			}
 		}

@@ -78,7 +78,6 @@ func TestAudioProxyServesWhileCachingDownload(t *testing.T) {
 	if _, err := writer.Write(chunk); err != nil {
 		t.Fatal(err)
 	}
-	proxy.release(stream, true)
 	if _, err := writer.Write(chunk); err != nil {
 		t.Fatal(err)
 	}
@@ -97,5 +96,9 @@ func TestAudioProxyServesWhileCachingDownload(t *testing.T) {
 	case <-cached:
 	case <-ctx.Done():
 		t.Fatalf("waiting for cached download: %v", ctx.Err())
+	}
+	proxy.release(stream, true)
+	if proxy.streams[stream.id] != stream {
+		t.Fatal("completed stream was not retained")
 	}
 }

@@ -67,7 +67,9 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(maxTimeout)*time.Millisecond)
 	jobs, operation := s.jobs, s.ctx
 	s.pending++
+	s.workers.Add(1)
 	go func() {
+		defer s.workers.Done()
 		defer cancel()
 		var response map[string]any
 		var rawBody []byte

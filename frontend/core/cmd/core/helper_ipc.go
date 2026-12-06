@@ -41,15 +41,17 @@ type helperLink struct {
 }
 
 type helperAudioEvent struct {
-	link *helperLink
+	link  *helperLink
 	state proto.AudioState
 }
 
-func (p *host) audioLinkClosed(link *helperLink){
+func (p *host) audioLinkClosed(link *helperLink) {
 	p.mu.Lock()
-	onDisconnect:=p.audioDisconnected
+	onDisconnect := p.audioDisconnected
 	p.mu.Unlock()
-	if onDisconnect!=nil{onDisconnect(link)}
+	if onDisconnect != nil {
+		onDisconnect(link)
+	}
 }
 
 type captureReply struct {
@@ -141,14 +143,22 @@ func (p *host) callHelperSession(ctx context.Context, session uint32, task, meth
 	if ipc == nil || (session != 0 && ipc.session != session) {
 		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper unavailable")}
 	}
-	return p.callHelperLink(ctx,ipc,task,method,params)
+	return p.callHelperLink(ctx, ipc, task, method, params)
 }
 
-func (p *host) callHelperLink(ctx context.Context,ipc *helperLink,task,method string,params any)(captureReply,error){
-	if err:=ctx.Err();err!=nil{return captureReply{},err}
-	if ipc==nil{return captureReply{},taskFailure{proto.ErrHelperUnavailable,errors.New("Helper unavailable")}}
-	select{case <-ipc.done:return captureReply{},taskFailure{proto.ErrHelperUnavailable,errors.New("Helper disconnected")};default:}
-	audio:=strings.HasPrefix(method,"audio.")
+func (p *host) callHelperLink(ctx context.Context, ipc *helperLink, task, method string, params any) (captureReply, error) {
+	if err := ctx.Err(); err != nil {
+		return captureReply{}, err
+	}
+	if ipc == nil {
+		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper unavailable")}
+	}
+	select {
+	case <-ipc.done:
+		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper disconnected")}
+	default:
+	}
+	audio := strings.HasPrefix(method, "audio.")
 	if audio && !ipc.audio {
 		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper 需要升级以支持音频播放")}
 	}
@@ -194,7 +204,9 @@ func (p *host) callHelperLink(ctx context.Context,ipc *helperLink,task,method st
 		ipc.waitStopped()
 		return captureReply{}, ctx.Err()
 	case <-ipc.done:
-		if !audio {ipc.waitStopped()}
+		if !audio {
+			ipc.waitStopped()
+		}
 		if err := ctx.Err(); err != nil {
 			return captureReply{}, err
 		}
@@ -233,7 +245,8 @@ func (l *helperLink) waitStopped() {
 }
 
 func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.Scanner) error {
-	deadline := time.Now().Add(30 * time.Second)
+	const heartbeatTimeout = 150 * time.Second
+	deadline := time.Now().Add(heartbeatTimeout)
 	for {
 		var frame struct {
 			Version string          `json:"jsonrpc"`
@@ -254,13 +267,13 @@ func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.S
 		}
 		switch {
 		case frame.Method == "helper.heartbeat" && frame.ID > 0:
-			deadline = time.Now().Add(30 * time.Second)
+			deadline = time.Now().Add(heartbeatTimeout)
 			if link.android && len(frame.Params) > 0 {
 				var state proto.DeviceState
 				if json.Unmarshal(frame.Params, &state) == nil {
 					switch state.DesktopState {
 					case "screen_off", "locked", "unlocked":
-						p.set(state.DesktopState, "")
+						p.reportAndroidDesktop(link, state.DesktopState)
 					}
 				}
 			}
@@ -271,13 +284,15 @@ func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.S
 			var event proto.AudioState
 			if json.Unmarshal(frame.Params, &event) == nil {
 				p.mu.Lock()
-				events:=p.audioEvents
+				events := p.audioEvents
 				p.mu.Unlock()
-				if events!=nil {
+				if events != nil {
 					select {
-					case events<-helperAudioEvent{link,event}:
-					case <-ctx.Done():return ctx.Err()
-					default:return errors.New("audio state event queue full")
+					case events <- helperAudioEvent{link, event}:
+					case <-ctx.Done():
+						return ctx.Err()
+					default:
+						return errors.New("audio state event queue full")
 					}
 				}
 			}

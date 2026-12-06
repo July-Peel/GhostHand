@@ -18,16 +18,19 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"ghosthand/proto/internal/httppool"
 )
 
 const MaxResponse = 2 << 20
 const browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 
 type Network struct {
-	AllowedHosts []string
-	ProxyURL     string
-	SystemProxy  bool
-	AllowFakeIP  bool
+	AllowedHosts     []string
+	ProxyURL         string
+	SystemProxy      bool
+	AllowFakeIP      bool
+	catalogTransport http.RoundTripper
 }
 
 func NetworkFromEnvironment() Network {
@@ -119,53 +122,9 @@ func (n Network) Client() *http.Client {
 }
 
 func (n Network) client(redirects int) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DisableKeepAlives = true
-	transport.ResponseHeaderTimeout = 12 * time.Second
-	var proxy *url.URL
-	var proxyErr error
-	if n.ProxyURL != "" {
-		proxy, proxyErr = parseProxyURL(n.ProxyURL)
-	}
-	dialer := net.Dialer{Timeout: 3 * time.Second}
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if proxyErr != nil {
-			return nil, proxyErr
-		}
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		if proxy != nil {
-			if !n.allowed(host) && !publicProxyHost(host) {
-				return nil, errors.New("network destination is blocked")
-			}
-			return dialProxy(ctx, dialer, proxy, address)
-		}
-		addresses, err := n.addresses(ctx, host)
-		if err != nil {
-			return nil, err
-		}
-		var firstErr error
-		for _, ip := range addresses {
-			target := net.JoinHostPort(ip.String(), port)
-			conn, err := dialer.DialContext(ctx, network, target)
-			if err == nil {
-				return conn, nil
-			}
-			if firstErr == nil {
-				firstErr = err
-			}
-			if ctx.Err() != nil {
-				break
-			}
-		}
-		return nil, fmt.Errorf("could not connect to %s: %w", host, firstErr)
-	}
-	var roundTripper http.RoundTripper = transport
+	var roundTripper http.RoundTripper = n.transport()
 	if n.ProxyURL == "" && n.SystemProxy {
-		direct := transport
+		direct := roundTripper
 		roundTripper = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			proxy, err := http.ProxyFromEnvironment(req)
 			if err != nil {
@@ -176,7 +135,7 @@ func (n Network) client(redirects int) *http.Client {
 			}
 			config := n
 			config.ProxyURL = proxy.String()
-			return config.client(redirects).Transport.RoundTrip(req)
+			return config.transport().RoundTrip(req)
 		})
 	}
 	return &http.Client{Transport: roundTripper, CheckRedirect: func(req *http.Request, previous []*http.Request) error {
@@ -192,6 +151,67 @@ func (n Network) client(redirects int) *http.Client {
 		}
 		return err
 	}}
+}
+
+type networkTransportKey struct {
+	proxy, allowedHosts string
+	fakeIP              bool
+}
+
+var musicTransports httppool.Pool[networkTransportKey]
+
+func CloseIdleConnections() { musicTransports.CloseIdleConnections() }
+
+func (n Network) transport() *http.Transport {
+	key := networkTransportKey{n.ProxyURL, fmt.Sprintf("%q", n.AllowedHosts), n.AllowFakeIP}
+	// Copy the allowlist so subsequent changes to the caller's slice cannot
+	// change the policy of an existing transport.
+	n.AllowedHosts = slices.Clone(n.AllowedHosts)
+	n.catalogTransport = nil
+	return musicTransports.Get(key, func(transport *http.Transport) {
+		transport.Proxy = nil
+		transport.ResponseHeaderTimeout = 12 * time.Second
+		var proxy *url.URL
+		var proxyErr error
+		if n.ProxyURL != "" {
+			proxy, proxyErr = parseProxyURL(n.ProxyURL)
+		}
+		dialer := net.Dialer{Timeout: 3 * time.Second}
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if proxyErr != nil {
+				return nil, proxyErr
+			}
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			if proxy != nil {
+				if !n.allowed(host) && !publicProxyHost(host) {
+					return nil, errors.New("network destination is blocked")
+				}
+				return dialProxy(ctx, dialer, proxy, address)
+			}
+			addresses, err := n.addresses(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var firstErr error
+			for _, ip := range addresses {
+				target := net.JoinHostPort(ip.String(), port)
+				conn, err := dialer.DialContext(ctx, network, target)
+				if err == nil {
+					return conn, nil
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			return nil, fmt.Errorf("could not connect to %s: %w", host, firstErr)
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

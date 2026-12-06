@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
+	"time"
 
 	"ghosthand/proto"
 )
@@ -32,7 +34,7 @@ type journal struct {
 	opOrder            []uint64
 	tasksMap           map[string]localTask
 	forceHelperPending bool
-	taskResults        map[string]json.RawMessage
+	taskResults        map[string]cachedTaskResult
 	resultOrder        []string
 	changed            chan struct{}
 }
@@ -48,7 +50,7 @@ func openMemoryJournal() *journal {
 		inbox:       make(map[string]struct{}),
 		operations:  make(map[uint64]pendingOperation),
 		tasksMap:    make(map[string]localTask),
-		taskResults: make(map[string]json.RawMessage),
+		taskResults: make(map[string]cachedTaskResult),
 		changed:     make(chan struct{}, 1),
 	}
 }
@@ -67,7 +69,7 @@ func (j *journal) resetForFreshSession() {
 	j.opOrder = nil
 	j.tasksMap = make(map[string]localTask)
 	j.forceHelperPending = false
-	j.taskResults = make(map[string]json.RawMessage)
+	j.taskResults = make(map[string]cachedTaskResult)
 	j.resultOrder = nil
 }
 
@@ -99,6 +101,7 @@ func (j *journal) acknowledgeLocked(ack uint64) error {
 		j.outbox = append([]proto.Envelope(nil), j.outbox[idx:]...)
 	}
 	j.outboundAck = ack
+	j.pruneResultsLocked(time.Now())
 	return nil
 }
 
@@ -286,6 +289,9 @@ func (j *journal) finish(op pendingOperation, outcome proto.OperationOutcome) er
 		return err
 	}
 	delete(j.operations, op.Seq)
+	if idx := slices.Index(j.opOrder, op.Seq); idx >= 0 {
+		j.opOrder = slices.Delete(j.opOrder, idx, idx+1)
+	}
 	signal(j.changed)
 	return nil
 }

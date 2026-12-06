@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -21,12 +22,16 @@ type standardHeartbeatTimer struct{ *time.Ticker }
 func (t standardHeartbeatTimer) Chan() <-chan time.Time { return t.C }
 
 type host struct {
-	audioEvents chan helperAudioEvent
-	audioDisconnected func(*helperLink)
+	audioEvents        chan helperAudioEvent
+	audioDisconnected  func(*helperLink)
 	captureMu          sync.Mutex
 	androidMaintenance sync.RWMutex
 	mu                 sync.Mutex
 	desktop            string
+	manualMu           sync.Mutex
+	manualCancel       func()
+	manualTimer        *time.Timer
+	manualStopContext  func() bool
 	helper             string
 	battery            *int
 	charging           *bool
@@ -98,6 +103,75 @@ func (p *host) set(desktop, helper string) {
 	}
 	if changed {
 		signal(p.changed)
+	}
+}
+
+func (p *host) desktopState() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.desktop
+}
+
+func (p *host) reportAndroidDesktop(link *helperLink, state string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ipc == link && p.desktop != state {
+		p.desktop = state
+		signal(p.changed)
+	}
+}
+
+func (p *host) powerScreen(ctx context.Context, args proto.GUIArgs) ([]byte, bool, error) {
+	if currentPlatform() == proto.Windows && args.Action == "keep_awake" {
+		if err := ctx.Err(); err != nil {
+			return nil, true, err
+		}
+		duration := args.DurationSec
+		if duration <= 0 {
+			duration = 300
+		}
+		duration = min(duration, 86400)
+		p.manualKeepAwake(ctx, time.Duration(duration)*time.Second)
+		data, err := json.Marshal(map[string]any{"status": "ok", "action": "keep_awake", "duration_sec": duration})
+		return data, true, err
+	}
+	return corePowerScreen(ctx, args)
+}
+
+func (p *host) manualKeepAwake(ctx context.Context, duration time.Duration) {
+	p.manualMu.Lock()
+	defer p.manualMu.Unlock()
+	if p.manualTimer != nil {
+		p.manualTimer.Stop()
+		p.manualStopContext()
+	} else {
+		p.manualCancel = keepAwake()
+	}
+	var timer *time.Timer
+	clearRequest := func() {
+		p.manualMu.Lock()
+		defer p.manualMu.Unlock()
+		if p.manualTimer == timer {
+			p.clearManualKeepAwake()
+		}
+	}
+	timer = time.AfterFunc(duration, clearRequest)
+	p.manualTimer = timer
+	p.manualStopContext = context.AfterFunc(ctx, clearRequest)
+}
+
+func (p *host) stopManualKeepAwake() {
+	p.manualMu.Lock()
+	defer p.manualMu.Unlock()
+	p.clearManualKeepAwake()
+}
+
+func (p *host) clearManualKeepAwake() {
+	if p.manualTimer != nil {
+		p.manualTimer.Stop()
+		p.manualStopContext()
+		p.manualCancel()
+		p.manualTimer, p.manualStopContext, p.manualCancel = nil, nil, nil
 	}
 }
 

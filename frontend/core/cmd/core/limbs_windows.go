@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -34,7 +32,6 @@ import (
 
 const (
 	maxShellOutputBytes = 180 << 10
-	maxFSReadBytes      = 180 << 10
 )
 
 func execShell(ctx context.Context, args proto.GUIArgs) (json.RawMessage, error) {
@@ -334,61 +331,20 @@ func runWinProcess(ctx context.Context, timeout time.Duration, exe string, argv 
 		}
 	}
 
-	cmd := exec.Command(exe, argv...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	attr := &syscall.SysProcAttr{HideWindow: true}
-	if rawCmdLine != "" {
-		attr.CmdLine = rawCmdLine
-	}
-	cmd.SysProcAttr = attr
-	cmd.Env = append(os.Environ(), "PYTHONIOENCODING=utf-8")
-
-	var stdoutBuf, stderrBuf cappedBuffer
-	stdoutBuf.limit = maxShellOutputBytes
-	stderrBuf.limit = maxShellOutputBytes / 2
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-
-	if err := runCtx.Err(); err != nil {
-		return winProcResult{launchErr: err}
-	}
-	if err := cmd.Start(); err != nil {
-		return winProcResult{launchErr: fmt.Errorf("启动进程失败: %w", err)}
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	var waitErr error
-	var timedOut bool
-	select {
-	case waitErr = <-done:
-	case <-runCtx.Done():
-		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		killProcessTree(uint32(cmd.Process.Pid))
-		select {
-		case waitErr = <-done:
-		case <-time.After(2 * time.Second):
-			_ = cmd.Process.Kill()
+	env := os.Environ()
+	for i := 0; i < len(env); i++ {
+		name, _, _ := strings.Cut(env[i], "=")
+		if strings.EqualFold(name, "PYTHONIOENCODING") {
+			env = append(env[:i], env[i+1:]...)
+			break
 		}
 	}
-
-	exitCode := exitCodeFromError(waitErr)
-	stdout, stdoutTruncated := stdoutBuf.output()
-	stderr, stderrTruncated := stderrBuf.output()
-	return winProcResult{
-		exitCode:  exitCode,
-		stdout:    stdout,
-		stderr:    stderr,
-		duration:  time.Since(started).Milliseconds(),
-		truncated: stdoutTruncated || stderrTruncated,
-		timedOut:  timedOut,
-		runAs:     currentPrivilegeLabel(),
-	}
+	env = append(env, "PYTHONIOENCODING=utf-8")
+	block := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
+	res, _ := runWindowsJob(runCtx, exe, argv, rawCmdLine, cwd, 0, &block[0])
+	res.duration = time.Since(started).Milliseconds()
+	res.runAs = currentPrivilegeLabel()
+	return res
 }
 
 func runWithToken(ctx context.Context, exe string, argv []string, rawCmdLine, cwd string, token windows.Token) (winProcResult, bool) {
@@ -397,21 +353,72 @@ func runWithToken(ctx context.Context, exe string, argv []string, rawCmdLine, cw
 		return winProcResult{}, false
 	}
 	defer windows.DestroyEnvironmentBlock(envBlock)
+	return runWindowsJob(ctx, exe, argv, rawCmdLine, cwd, token, envBlock)
+}
+
+func runWindowsJob(ctx context.Context, exe string, argv []string, rawCmdLine, cwd string, token windows.Token, env *uint16) (winProcResult, bool) {
+	fail := func(err error) (winProcResult, bool) {
+		return winProcResult{launchErr: fmt.Errorf("启动进程失败: %w", err)}, true
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() {
+		if job != 0 {
+			windows.CloseHandle(job)
+		}
+	}()
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		return fail(err)
+	}
 
 	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), InheritHandle: 1}
 	var outR, outW, errR, errW windows.Handle
 	if err := windows.CreatePipe(&outR, &outW, &sa, 0); err != nil {
-		return winProcResult{}, false
+		return fail(err)
 	}
 	defer windows.CloseHandle(outR)
+	defer func() {
+		if outW != 0 {
+			windows.CloseHandle(outW)
+		}
+	}()
 	if err := windows.CreatePipe(&errR, &errW, &sa, 0); err != nil {
-		windows.CloseHandle(outW)
-		return winProcResult{}, false
+		return fail(err)
 	}
 	defer windows.CloseHandle(errR)
+	defer func() {
+		if errW != 0 {
+			windows.CloseHandle(errW)
+		}
+	}()
+	if err := windows.SetHandleInformation(outR, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+		return fail(err)
+	}
+	if err := windows.SetHandleInformation(errR, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+		return fail(err)
+	}
+	nul, _ := windows.UTF16PtrFromString("NUL")
+	input, err := windows.CreateFile(nul, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, &sa, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		return fail(err)
+	}
+	defer windows.CloseHandle(input)
 
-	_ = windows.SetHandleInformation(outR, windows.HANDLE_FLAG_INHERIT, 0)
-	_ = windows.SetHandleInformation(errR, windows.HANDLE_FLAG_INHERIT, 0)
+	attrs, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		return fail(err)
+	}
+	defer attrs.Delete()
+	handles := [...]windows.Handle{input, outW, errW}
+	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), unsafe.Sizeof(handles)); err != nil {
+		return fail(err)
+	}
 
 	cmdLine := rawCmdLine
 	if cmdLine == "" {
@@ -419,98 +426,91 @@ func runWithToken(ctx context.Context, exe string, argv []string, rawCmdLine, cw
 	}
 	exePtr, err := windows.UTF16PtrFromString(exe)
 	if err != nil {
-		windows.CloseHandle(outW)
-		windows.CloseHandle(errW)
-		return winProcResult{}, false
+		return fail(err)
 	}
 	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
-		windows.CloseHandle(outW)
-		windows.CloseHandle(errW)
-		return winProcResult{}, false
+		return fail(err)
 	}
 	var cwdPtr *uint16
 	if cwd != "" {
-		cwdPtr, _ = windows.UTF16PtrFromString(cwd)
+		cwdPtr, err = windows.UTF16PtrFromString(cwd)
+		if err != nil {
+			return fail(err)
+		}
 	}
+	si := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Flags = windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW
+	si.ShowWindow = windows.SW_HIDE
+	si.StdInput, si.StdOutput, si.StdErr = input, outW, errW
 
-	si := windows.StartupInfo{
-		Cb:         uint32(unsafe.Sizeof(windows.StartupInfo{})),
-		Flags:      windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW,
-		ShowWindow: windows.SW_HIDE,
-		StdOutput:  outW,
-		StdErr:     errW,
-	}
-	var pi windows.ProcessInformation
-	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_BREAKAWAY_FROM_JOB)
 	if err := ctx.Err(); err != nil {
-		windows.CloseHandle(outW)
-		windows.CloseHandle(errW)
 		return winProcResult{launchErr: err}, true
 	}
-	err = windows.CreateProcessAsUser(token, exePtr, cmdPtr, nil, nil, true, flags, envBlock, cwdPtr, &si, &pi)
+	var pi windows.ProcessInformation
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT |
+		windows.CREATE_SUSPENDED | windows.EXTENDED_STARTUPINFO_PRESENT)
+	if token != 0 {
+		err = windows.CreateProcessAsUser(token, exePtr, cmdPtr, nil, nil, true, flags, env, cwdPtr, &si.StartupInfo, &pi)
+		if err != nil {
+			return winProcResult{}, false
+		}
+	} else if err := windows.CreateProcess(exePtr, cmdPtr, nil, nil, true, flags, env, cwdPtr, &si.StartupInfo, &pi); err != nil {
+		return fail(err)
+	}
+	defer windows.CloseHandle(pi.Thread)
+	defer windows.CloseHandle(pi.Process)
 	windows.CloseHandle(outW)
 	windows.CloseHandle(errW)
-	if err != nil {
-		return winProcResult{}, false
+	outW, errW = 0, 0
+
+	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+		return fail(err)
 	}
-	windows.CloseHandle(pi.Thread)
-	defer windows.CloseHandle(pi.Process)
+	if err := ctx.Err(); err != nil {
+		return winProcResult{launchErr: err}, true
+	}
+	if _, err := windows.ResumeThread(pi.Thread); err != nil {
+		return fail(err)
+	}
 
-	var stdoutBuf, stderrBuf cappedBuffer
-	stdoutBuf.limit = maxShellOutputBytes
-	stderrBuf.limit = maxShellOutputBytes / 2
-
+	stdoutBuf := cappedBuffer{limit: maxShellOutputBytes}
+	stderrBuf := cappedBuffer{limit: maxShellOutputBytes / 2}
 	var readers sync.WaitGroup
 	readers.Add(2)
-	go func() {
-		defer readers.Done()
-		readHandleInto(outR, &stdoutBuf)
-	}()
-	go func() {
-		defer readers.Done()
-		readHandleInto(errR, &stderrBuf)
-	}()
-
-	waitCh := make(chan struct{})
+	go func() { defer readers.Done(); readHandleInto(outR, &stdoutBuf) }()
+	go func() { defer readers.Done(); readHandleInto(errR, &stderrBuf) }()
+	exited := make(chan struct{})
 	go func() {
 		_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
-		close(waitCh)
+		close(exited)
 	}()
 
 	var timedOut bool
 	select {
-	case <-waitCh:
+	case <-exited:
 	case <-ctx.Done():
 		timedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		killProcessTree(pi.ProcessId)
-		select {
-		case <-waitCh:
-		case <-time.After(2 * time.Second):
-			_ = windows.TerminateProcess(pi.Process, 1)
-		}
 	}
-
-	readersDone := make(chan struct{})
-	go func() {
-		readers.Wait()
-		close(readersDone)
-	}()
-	select {
-	case <-readersDone:
-	case <-time.After(2 * time.Second):
+	// The job owns all inherited pipe writers. Kill it before draining readers.
+	if err := windows.TerminateJobObject(job, 1); err != nil {
+		// Kill-on-close remains in force even if explicit termination fails.
+		windows.CloseHandle(job)
+		job = 0
 	}
+	<-exited
+	readers.Wait()
 
 	var exitCode uint32
 	_ = windows.GetExitCodeProcess(pi.Process, &exitCode)
 	stdout, stdoutTruncated := stdoutBuf.output()
 	stderr, stderrTruncated := stderrBuf.output()
 	return winProcResult{
-		exitCode:  int(exitCode),
-		stdout:    stdout,
-		stderr:    stderr,
-		truncated: stdoutTruncated || stderrTruncated,
-		timedOut:  timedOut,
+		exitCode: int(exitCode), stdout: stdout, stderr: stderr,
+		truncated: stdoutTruncated || stderrTruncated, timedOut: timedOut,
 	}, true
 }
 
@@ -537,17 +537,6 @@ func killProcessTree(pid uint32) {
 	cmd := exec.CommandContext(ctx, "taskkill.exe", "/F", "/T", "/PID", strconv.FormatUint(uint64(pid), 10))
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	_ = cmd.Run()
-}
-
-func exitCodeFromError(err error) int {
-	if err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
-	}
-	return 1
 }
 
 type cappedBuffer struct {
@@ -897,59 +886,8 @@ func listFS(ctx context.Context, args proto.GUIArgs) (json.RawMessage, error) {
 	})
 }
 
-func readFS(_ context.Context, args proto.GUIArgs) (json.RawMessage, error) {
-	target := expandWinPath(args.Path)
-	f, err := os.Open(target)
-	if err != nil {
-		return nil, fmt.Errorf("打开文件失败: %w", err)
-	}
-	defer f.Close()
-
-	offset := args.OffsetLine
-	if offset <= 0 {
-		offset = 1
-	}
-	maxLines := args.MaxLines
-	if maxLines <= 0 {
-		maxLines = 500
-	}
-
-	reader := bufio.NewReaderSize(f, 64*1024)
-	var out strings.Builder
-	totalLines := 0
-	linesReturned := 0
-	truncated := false
-	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			totalLines++
-			if totalLines >= offset && linesReturned < maxLines {
-				if out.Len()+len(line) > maxFSReadBytes {
-					truncated = true
-				} else {
-					out.WriteString(strings.ToValidUTF8(line, "\uFFFD"))
-					linesReturned++
-				}
-			} else if totalLines >= offset+maxLines {
-				truncated = true
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, fmt.Errorf("读取文件失败: %w", readErr)
-		}
-	}
-
-	return json.Marshal(map[string]any{
-		"path":           target,
-		"content":        out.String(),
-		"offset_line":    offset,
-		"lines_returned": linesReturned,
-		"total_lines":    totalLines,
-		"truncated":      truncated,
-	})
+func readFS(ctx context.Context, args proto.GUIArgs) (json.RawMessage, error) {
+	return readTextFile(ctx, expandWinPath(args.Path), args.OffsetLine, args.MaxLines)
 }
 
 func writeFS(_ context.Context, args proto.GUIArgs) (json.RawMessage, error) {
@@ -984,25 +922,8 @@ func writeFS(_ context.Context, args proto.GUIArgs) (json.RawMessage, error) {
 	})
 }
 
-func corePowerScreen(_ context.Context, args proto.GUIArgs) (json.RawMessage, bool, error) {
-	if args.Action != "keep_awake" {
-		return nil, false, nil
-	}
-	dur := args.DurationSec
-	if dur <= 0 {
-		dur = 300
-	}
-	if dur > 86400 {
-		dur = 86400
-	}
-	go func() {
-		release := keepAwake()
-		timer := time.NewTimer(time.Duration(dur) * time.Second)
-		<-timer.C
-		release()
-	}()
-	data, err := json.Marshal(map[string]any{"status": "ok", "action": "keep_awake", "duration_sec": dur})
-	return data, true, err
+func corePowerScreen(context.Context, proto.GUIArgs) (json.RawMessage, bool, error) {
+	return nil, false, nil
 }
 
 func expandWinPath(raw string) string {

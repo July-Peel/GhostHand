@@ -328,7 +328,12 @@ func TestValidatorAndOpenAudioChecks(t *testing.T) {
 	defer srv.Close()
 
 	u, _ := url.Parse(srv.URL)
-	netCfg := Network{AllowedHosts: []string{u.Hostname()}}
+	netCfg := Network{
+		AllowedHosts: []string{u.Hostname()},
+		catalogTransport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return catalogResponse(http.StatusOK, "{}"), nil
+		}),
+	}
 
 	// Verify 5-point fake-audio checks directly.
 	if a, err := netCfg.OpenAudio(context.Background(), srv.URL+"/ok.mp3", "wy", true); err != nil || a.Format != "mp3" {
@@ -367,6 +372,9 @@ func TestValidatorAndOpenAudioChecks(t *testing.T) {
 	}
 	if !report.Platforms["wy"].OK || !report.Platforms["wy"].Lossless {
 		t.Fatalf("expected wy OK + lossless fallback to flac, got %+v", report.Platforms["wy"])
+	}
+	if wy := report.Platforms["wy"]; wy.CatalogOK == nil || *wy.CatalogOK || !strings.Contains(wy.CatalogError, "trk_wy_186016") {
+		t.Fatalf("expected wy to report a missing catalog reference despite successful playback: %+v", wy)
 	}
 	if report.Platforms["kw"].OK {
 		t.Fatalf("expected kw 181521B fake audio to be rejected, got %+v", report.Platforms["kw"])

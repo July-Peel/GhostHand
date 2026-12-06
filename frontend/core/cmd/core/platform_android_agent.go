@@ -4,7 +4,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,12 +17,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"ghosthand/proto"
+	"ghosthand/proto/edgetts"
+	"ghosthand/proto/musicsource"
 	"golang.org/x/sys/unix"
 )
 
@@ -116,6 +124,12 @@ func powerStatus() (*int, *bool) {
 }
 
 func androidDesktop(ctx context.Context) string {
+	// fb0 reports blanking on some devices. Other values need a power query.
+	blank, _ := os.ReadFile("/sys/class/graphics/fb0/blank")
+	switch strings.TrimSpace(string(blank)) {
+	case "1", "2", "3", "4":
+		return "screen_off"
+	}
 	power, err := androidCommand(ctx, "dumpsys", "power")
 	if err != nil {
 		return "no_session"
@@ -140,7 +154,15 @@ func androidDesktop(ctx context.Context) string {
 }
 
 func refreshPlatformState(ctx context.Context, p *host) {
-	p.set(androidDesktop(ctx), "")
+	if p.helperLink() == nil {
+		state := androidDesktop(ctx)
+		p.reportAndroidDesktop(nil, state)
+	}
+}
+
+var androidStatusFile struct {
+	sync.Mutex
+	saved []byte
 }
 
 func platformStatus(state proto.DeviceState, connected bool) {
@@ -149,10 +171,20 @@ func platformStatus(state proto.DeviceState, connected bool) {
 		Online  bool   `json:"online"`
 		Version string `json:"version"`
 	}{state, connected, version})
-	_ = writeAndroidFile(filepath.Join(androidDir, "run", "status.json"), data, 0600)
+	androidStatusFile.Lock()
+	defer androidStatusFile.Unlock()
+	if !bytes.Equal(androidStatusFile.saved, data) {
+		if writeAndroidFile(filepath.Join(androidDir, "run", "status.json"), data, 0600) == nil {
+			androidStatusFile.saved = data
+		}
+	}
 }
 
 func platformInfo(ctx context.Context, p *host, args proto.GUIArgs) any {
+	return androidPlatformInfo(ctx, p, args, nil)
+}
+
+func androidPlatformInfo(ctx context.Context, p *host, args proto.GUIArgs, runtimeStatus *coreRuntimeStatus) any {
 	refreshPlatformState(ctx, p)
 	var temperature *float64
 	if data, err := os.ReadFile("/sys/class/power_supply/battery/temp"); err == nil {
@@ -164,6 +196,7 @@ func platformInfo(ctx context.Context, p *host, args proto.GUIArgs) any {
 	return struct {
 		proto.DeviceState
 		systemMetrics
+		*coreRuntimeStatus
 		Platform           proto.Platform `json:"platform"`
 		OSVersion          string         `json:"os_version"`
 		Arch               string         `json:"arch"`
@@ -171,7 +204,7 @@ func platformInfo(ctx context.Context, p *host, args proto.GUIArgs) any {
 		BatteryTemperature *float64       `json:"battery_temp_c,omitempty"`
 		LogicalCPUs        int            `json:"logical_cpu_count"`
 		Memory             *memoryStatus  `json:"memory,omitempty"`
-	}{p.snapshot(), readSystemMetrics(ctx, args), proto.Android, osVersion(), runtime.GOARCH, androidRootManager(), temperature, runtime.NumCPU(), deviceMemory()}
+	}{p.snapshot(), readSystemMetrics(ctx, args), runtimeStatus, proto.Android, osVersion(), runtime.GOARCH, androidRootManager(), temperature, runtime.NumCPU(), deviceMemory()}
 }
 
 func platformLogs(ctx context.Context, since time.Time) [][]byte {
@@ -269,22 +302,34 @@ func corePowerScreen(ctx context.Context, args proto.GUIArgs) (json.RawMessage, 
 	return data, true, err
 }
 
-func refreshAndroidDNS() {
+func refreshAndroidDNS(ctx context.Context) bool {
+	output, err := androidCommand(ctx, "getprop")
+	if err != nil && androidDNS.Load() != nil {
+		return false
+	}
 	var servers []string
-	for _, name := range []string{"net.dns1", "net.dns2"} {
-		if ip := net.ParseIP(getprop(name)); ip != nil {
+	for _, line := range strings.Split(output, "\n") {
+		name, value, ok := strings.Cut(line, "]: [")
+		if !ok || (name != "[net.dns1" && name != "[net.dns2") {
+			continue
+		}
+		if ip := net.ParseIP(strings.TrimSuffix(value, "]")); ip != nil {
 			servers = append(servers, ip.String())
 		}
 	}
 	servers = append(servers, "223.5.5.5", "8.8.8.8")
+	if old := androidDNS.Load(); old != nil && slices.Equal(*old, servers) {
+		return false
+	}
 	androidDNS.Store(&servers)
+	return true
 }
 
 func configurePlatformTransport() {
 	if os.Getenv("SSL_CERT_DIR") == "" {
 		_ = os.Setenv("SSL_CERT_DIR", "/system/etc/security/cacerts:/apex/com.android.conscrypt/cacerts")
 	}
-	refreshAndroidDNS()
+	refreshAndroidDNS(context.Background())
 	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		servers := *androidDNS.Load()
 		index := androidDNSIndex.Add(1) - 1
@@ -318,18 +363,161 @@ func monitorAndroidNetlink(ctx context.Context, protocol int, groups uint32, onE
 	}
 }
 
+// Compare interface addresses and default routes without volatile route lifetime attributes.
+func androidNetworkSnapshot() (string, bool) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return "", false
+	}
+	var entries []string
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return "", false
+		}
+		for _, addr := range addrs {
+			entries = append(entries, fmt.Sprintf("if:%d:%s:%s", iface.Index, iface.Name, addr))
+		}
+	}
+	rib, err := syscall.NetlinkRIB(unix.RTM_GETROUTE, unix.AF_UNSPEC)
+	var routes []syscall.NetlinkMessage
+	if err == nil {
+		routes, _ = syscall.ParseNetlinkMessage(rib)
+	}
+	for i := range routes {
+		msg := &routes[i]
+		if msg.Header.Type != unix.RTM_NEWROUTE || len(msg.Data) < unix.SizeofRtMsg ||
+			msg.Data[1] != 0 || msg.Data[7] != unix.RTN_UNICAST {
+			continue
+		}
+		attrs, err := syscall.ParseNetlinkRouteAttr(msg)
+		if err != nil {
+			continue
+		}
+		parts := []string{fmt.Sprintf("%d:%d", msg.Data[0], msg.Data[4])}
+		for _, attr := range attrs {
+			switch attr.Attr.Type {
+			case unix.RTA_OIF, unix.RTA_GATEWAY, unix.RTA_PRIORITY, unix.RTA_TABLE, unix.RTA_MULTIPATH:
+				parts = append(parts, fmt.Sprintf("%d:%x", attr.Attr.Type, attr.Value))
+			}
+		}
+		sort.Strings(parts)
+		entries = append(entries, strings.Join(parts, ","))
+	}
+	sort.Strings(entries)
+	return strings.Join(entries, "\n"), true
+}
+
+func (p *host) monitorAndroidRoutes(ctx context.Context) {
+	changed := make(chan struct{}, 1)
+	baseline, valid := androidNetworkSnapshot()
+	groups := uint32(unix.RTMGRP_LINK | unix.RTMGRP_IPV4_IFADDR | unix.RTMGRP_IPV6_IFADDR |
+		unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV6_ROUTE)
+	go monitorAndroidNetlink(ctx, unix.NETLINK_ROUTE, groups, func(message []byte) {
+		for len(message) >= unix.NLMSG_HDRLEN {
+			kind := binary.NativeEndian.Uint16(message[4:6])
+			switch kind {
+			case unix.RTM_NEWLINK, unix.RTM_DELLINK, unix.RTM_NEWADDR, unix.RTM_DELADDR:
+				signal(changed)
+				return
+			case unix.RTM_NEWROUTE, unix.RTM_DELROUTE:
+				if len(message) > unix.NLMSG_HDRLEN+1 && message[unix.NLMSG_HDRLEN+1] == 0 {
+					signal(changed)
+					return
+				}
+			}
+			length := int(binary.NativeEndian.Uint32(message[:4]))
+			if length < unix.NLMSG_HDRLEN || length >= len(message) {
+				return
+			}
+			length = (length + 3) &^ 3
+			if length > len(message) {
+				return
+			}
+			message = message[length:]
+		}
+	})
+	var lastDNS time.Time
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	var pending <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			if pending == nil {
+				timer.Reset(1800 * time.Millisecond)
+				pending = timer.C
+			}
+		case <-pending:
+			pending = nil
+			next, ok := androidNetworkSnapshot()
+			routesChanged := ok && (!valid || next != baseline)
+			if ok {
+				baseline, valid = next, true
+			}
+			dnsChanged := false
+			if routesChanged || time.Since(lastDNS) >= 30*time.Second {
+				dnsChanged = refreshAndroidDNS(ctx)
+				lastDNS = time.Now()
+			}
+			if routesChanged || dnsChanged {
+				musicsource.CloseIdleConnections()
+				edgetts.CloseIdleConnections()
+				signal(p.wake)
+			}
+		}
+	}
+}
+
+func (p *host) monitorAndroidPower(ctx context.Context) {
+	supply := make(map[string]string)
+	monitorAndroidNetlink(ctx, unix.NETLINK_KOBJECT_UEVENT, 1, func(message []byte) {
+		if !bytes.Contains(message, []byte("SUBSYSTEM=power_supply\x00")) {
+			return
+		}
+		var name, state []byte
+		for len(message) > 0 {
+			var field []byte
+			field, message, _ = bytes.Cut(message, []byte{0})
+			switch {
+			case bytes.HasPrefix(field, []byte("POWER_SUPPLY_NAME=")):
+				name = field[len("POWER_SUPPLY_NAME="):]
+			case bytes.HasPrefix(field, []byte("POWER_SUPPLY_ONLINE=")):
+				state = field
+			case state == nil && bytes.HasPrefix(field, []byte("POWER_SUPPLY_STATUS=")):
+				status := field[len("POWER_SUPPLY_STATUS="):]
+				switch string(status) {
+				case "Charging", "Full":
+					state = []byte("online")
+				case "Discharging", "Not charging":
+					state = []byte("offline")
+				}
+			}
+		}
+		changed := len(name) > 0 && len(state) > 0 && supply[string(name)] != string(state)
+		if changed {
+			supply[string(name)] = string(state)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if changed || time.Since(p.sampledAt) >= 30*time.Second {
+			p.readBattery()
+			p.notifyPowerChange()
+		}
+	})
+}
+
 func startPlatform(ctx context.Context, _ context.CancelFunc, _ string, _ bool) (*host, <-chan struct{}) {
 	p := newHost(androidDesktop(ctx), "unavailable")
 	done := make(chan struct{})
-	go monitorAndroidNetlink(ctx, unix.NETLINK_ROUTE, unix.RTMGRP_LINK|unix.RTMGRP_IPV4_IFADDR|unix.RTMGRP_IPV6_IFADDR, func(_ []byte) {
-		refreshAndroidDNS()
-		signal(p.wake)
-	})
-	go monitorAndroidNetlink(ctx, unix.NETLINK_KOBJECT_UEVENT, 1, func(message []byte) {
-		if strings.Contains(string(message), "SUBSYSTEM=power_supply") {
-			p.powerChanged()
-		}
-	})
+	go p.monitorAndroidRoutes(ctx)
+	go p.monitorAndroidPower(ctx)
 	go func() {
 		defer close(done)
 		if os.Geteuid() == 0 {

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
@@ -48,8 +49,8 @@ func (p *host) capture(ctx context.Context, task string) ([]byte, error) {
 func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIArgs, maxSide int, allowLocked bool) ([]byte, json.RawMessage, error) {
 	p.captureMu.Lock()
 	defer p.captureMu.Unlock()
-	refreshPlatformState(ctx, p)
-	state := p.snapshot().DesktopState
+	state := androidDesktop(ctx)
+	p.set(state, "")
 	if state == "screen_off" || (!allowLocked && state == "locked") {
 		return nil, nil, taskFailure{proto.ErrDesktopLocked, errors.New("E_DESKTOP_LOCKED")}
 	}
@@ -71,38 +72,16 @@ func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIAr
 	} else if args.WindowOnly || args.WindowID != "" {
 		return nil, nil, errors.New("选择窗口需要启用 Android 无障碍执行器")
 	}
-	read := func() ([]byte, error) {
-		if link := p.helperLink(); link != nil {
-			defer link.send(0, "overlay.finish_capture", proto.TaskRef{TaskID: task}, nil)
-			prepare, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_, err := p.callHelperLink(prepare, link, task, "overlay.prepare_capture", proto.TaskRef{TaskID: task})
-			cancel()
-			if err != nil {
-				return nil, err
-			}
+	if link := p.helperLink(); link != nil {
+		defer link.send(0, "overlay.finish_capture", proto.TaskRef{TaskID: task}, nil)
+		prepare, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := p.callHelperLink(prepare, link, task, "overlay.prepare_capture", proto.TaskRef{TaskID: task})
+		cancel()
+		if err != nil {
+			return nil, nil, err
 		}
-		capture, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
-		defer cancel()
-		cmd := exec.CommandContext(capture, "/system/bin/screencap", "-p")
-		output := cappedBuffer{limit: 32 << 20}
-		cmd.Stdout = &output
-		if err := cmd.Run(); err != nil {
-			return nil, err
-		}
-		if output.truncated {
-			return nil, errors.New("Android screenshot too large")
-		}
-		return output.buf.Bytes(), nil
 	}
-	raw, err := read()
-	if err != nil {
-		return nil, nil, err
-	}
-	config, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 24<<20 {
-		return nil, nil, errors.New("invalid Android screencap")
-	}
-	img, err := png.Decode(bytes.NewReader(raw))
+	img, err := readAndroidScreenshot(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -128,13 +107,8 @@ func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIAr
 	scale := min(1.0, float64(maxSide)/float64(max(bounds.Dx(), bounds.Dy())))
 	size := image.Pt(max(1, int(float64(bounds.Dx())*scale)), max(1, int(float64(bounds.Dy())*scale)))
 	canvas := image.NewRGBA(image.Rectangle{Max: size})
-	for y := 0; y < size.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		for x := 0; x < size.X; x++ {
-			canvas.Set(x, y, img.At(bounds.Min.X+x*bounds.Dx()/size.X, bounds.Min.Y+y*bounds.Dy()/size.Y))
-		}
+	if err := scaleAndroidScreenshot(ctx, canvas, img, bounds); err != nil {
+		return nil, nil, err
 	}
 	if args.Annotate && !observed.Blank {
 		for _, mark := range observed.Elements {
@@ -150,21 +124,134 @@ func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIAr
 		observed.Elements = nil
 	}
 	observed.ImageSize = [2]int{size.X, size.Y}
+	const targetBytes = 350 << 10
 	var out bytes.Buffer
-	for _, quality := range []int{82, 75, 65, 56, 45} {
+	quality := 78
+	if size.X*size.Y > 1_000_000 {
+		quality = 74
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		out.Reset()
 		if err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: quality}); err != nil {
 			return nil, nil, err
 		}
-		if out.Len() <= 350<<10 {
+		if out.Len() <= targetBytes || quality == 40 {
 			break
 		}
+		quality = max(40, min(quality-6, quality*targetBytes/out.Len()))
 	}
 	if out.Len() > proto.MaxScreenshotSize {
 		return nil, nil, errors.New("Android JPEG exceeds limit")
 	}
 	data, err := json.Marshal(observed)
 	return out.Bytes(), data, err
+}
+
+func readAndroidScreenshot(ctx context.Context) (image.Image, error) {
+	read := func(args ...string) ([]byte, error) {
+		capture, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
+		defer cancel()
+		cmd := exec.CommandContext(capture, "/system/bin/screencap", args...)
+		output := cappedBuffer{limit: 32 << 20}
+		cmd.Stdout = &output
+		if err := cmd.Run(); err != nil {
+			return nil, err
+		}
+		if output.truncated {
+			return nil, errors.New("Android screenshot too large")
+		}
+		return output.buf.Bytes(), nil
+	}
+	if raw, err := read(); err == nil {
+		if img := decodeAndroidRawScreenshot(raw); img != nil {
+			return img, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err := read("-p")
+	if err != nil {
+		return nil, err
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 24<<20 {
+		return nil, errors.New("invalid Android screencap")
+	}
+	return png.Decode(bytes.NewReader(raw))
+}
+
+func decodeAndroidRawScreenshot(raw []byte) image.Image {
+	if len(raw) < 12 {
+		return nil
+	}
+	width := uint64(binary.LittleEndian.Uint32(raw[0:4]))
+	height := uint64(binary.LittleEndian.Uint32(raw[4:8]))
+	format := binary.LittleEndian.Uint32(raw[8:12])
+	if width == 0 || height == 0 || width*height > 24<<20 || (format != 1 && format != 2) {
+		return nil
+	}
+	header := len(raw) - int(width*height*4)
+	if header != 12 && header != 16 {
+		return nil
+	}
+	pixels := raw[header:]
+	if format == 2 { // RGBX_8888
+		for i := 3; i < len(pixels); i += 4 {
+			pixels[i] = 255
+		}
+	}
+	return &image.RGBA{Pix: pixels, Stride: int(width) * 4, Rect: image.Rect(0, 0, int(width), int(height))}
+}
+
+func scaleAndroidScreenshot(ctx context.Context, canvas *image.RGBA, img image.Image, crop image.Rectangle) error {
+	width, height := canvas.Bounds().Dx(), canvas.Bounds().Dy()
+	var pix []byte
+	var stride int
+	var straightAlpha bool
+	switch src := img.(type) {
+	case *image.RGBA:
+		pix, stride = src.Pix[src.PixOffset(crop.Min.X, crop.Min.Y):], src.Stride
+	case *image.NRGBA:
+		pix, stride = src.Pix[src.PixOffset(crop.Min.X, crop.Min.Y):], src.Stride
+		straightAlpha = true
+	}
+	columns := make([]int, width)
+	for x := range columns {
+		columns[x] = x * crop.Dx() / width
+	}
+	for y := 0; y < height; y++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sourceY := y * crop.Dy() / height
+		if pix == nil {
+			for x, sourceX := range columns {
+				canvas.Set(x, y, img.At(crop.Min.X+sourceX, crop.Min.Y+sourceY))
+			}
+			continue
+		}
+		row := pix[sourceY*stride:]
+		dst := canvas.Pix[y*canvas.Stride:]
+		if !straightAlpha && crop.Dx() == width {
+			copy(dst[:width*4], row[:width*4])
+			continue
+		}
+		for x, sourceX := range columns {
+			from, to := sourceX*4, x*4
+			copy(dst[to:to+4], row[from:from+4])
+			if straightAlpha && row[from+3] != 255 {
+				alpha := uint32(row[from+3])
+				for c := 0; c < 3; c++ {
+					dst[to+c] = byte(uint32(row[from+c]) * 0x101 * alpha / 255 >> 8)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func markBounds(bounds [4]int) image.Rectangle {

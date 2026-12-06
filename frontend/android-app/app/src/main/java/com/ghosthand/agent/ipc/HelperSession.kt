@@ -28,6 +28,7 @@ internal class HelperSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val calls = mutableMapOf<Int, Pending>()
     private var currentTask: JsonObject? = null
+    @Volatile private var taskActive = false
     private var overlayContext: Context? = null
     private var taskOverlay: TaskMarqueeOverlay? = null
     private var captureHidden = false
@@ -76,13 +77,17 @@ internal class HelperSession(
                     coroutineScope {
                         val heartbeat = launch {
                             while (isActive) {
-                                try {
+                                val screen = try {
                                     sendHeartbeat(connection)
                                 } catch (failure: Exception) {
                                     connection.closeSafely()
                                     throw failure
                                 }
-                                delay(10_000)
+                                delay(when {
+                                    taskActive -> 10_000L
+                                    screen == "screen_off" -> connection.screenOffHeartbeatMillis
+                                    else -> connection.idleHeartbeatMillis
+                                })
                             }
                         }
                         try {
@@ -134,7 +139,7 @@ internal class HelperSession(
         audio.windowConfigurationChanged()
     }
 
-    private fun sendHeartbeat(connection: CoreIpcClient) {
+    private fun sendHeartbeat(connection: CoreIpcClient): String {
         val screen = when {
             !requireNotNull(context.getSystemService(PowerManager::class.java)).isInteractive -> "screen_off"
             requireNotNull(context.getSystemService(KeyguardManager::class.java)).isKeyguardLocked -> "locked"
@@ -143,6 +148,7 @@ internal class HelperSession(
         connection.send(rpc(heartbeatID.incrementAndGet(), "helper.heartbeat", buildJsonObject {
             put("desktop_state", screen)
         }))
+        return screen
     }
 
     private fun receive(connection: CoreIpcClient, frame: JsonObject) {
@@ -217,6 +223,10 @@ internal class HelperSession(
 
     private fun showTask(task: JsonObject?, completed: Boolean = false) {
         currentTask = task
+        taskActive = when (task?.string("state")) {
+            "running", "cancelling" -> true
+            else -> false
+        }
         if (!closed) updateNotification(task)
         if (task != null) {
             audio.taskVisible(true)

@@ -20,7 +20,8 @@ import (
 )
 
 type speechSession struct {
-	link *helperLink
+	endWork            func()
+	link               *helperLink
 	id, title, saveDir string
 	args               proto.AudioArgs
 	chunks             []string
@@ -200,8 +201,14 @@ func (a *agent) speak(ctx context.Context, args proto.AudioArgs) (any, error) {
 		return nil, err
 	}
 	keep, cancel := context.WithCancel(r.ctx)
-	go func(){select{case <-keep.Done():case <-link.done:cancel()}}()
-	session := &speechSession{link:link,id: id, title: title, args: args, chunks: chunks, ctx: keep, cancel: cancel, index: -1, volume: args.Volume, marquee: args.Marquee, nativeQueue: link.audioQueue}
+	go func() {
+		select {
+		case <-keep.Done():
+		case <-link.done:
+			cancel()
+		}
+	}()
+	session := &speechSession{link: link, id: id, title: title, args: args, chunks: chunks, ctx: keep, cancel: cancel, index: -1, volume: args.Volume, marquee: args.Marquee, nativeQueue: link.audioQueue}
 	if args.SaveAudio != "" {
 		if !filepath.IsAbs(args.SaveAudio) || !strings.EqualFold(filepath.Ext(args.SaveAudio), ".mp3") {
 			cancel()
@@ -214,6 +221,7 @@ func (a *agent) speak(ctx context.Context, args proto.AudioArgs) (any, error) {
 		}
 	}
 	session.pipeline = edgetts.NewPipeline(keep, chunks, func(ctx context.Context, text string) (edgetts.Chunk, error) {
+		defer a.power.AcquireWork("speech synthesis")()
 		cfg := r.speechConfig(args)
 		var chunk edgetts.Chunk
 		var err error
@@ -245,6 +253,7 @@ func (a *agent) speak(ctx context.Context, args proto.AudioArgs) (any, error) {
 		r.endSpeech(r.speech)
 	}
 	r.speech = session
+	r.setSpeechActive(session, true)
 	a.queueSpeechLocked(session)
 	return map[string]any{"status": "speaking", "title": title, "voice": first.Voice, "voice_label": edgetts.VoiceName(first.Voice), "rate": r.speechConfig(args).Rate, "total_chars": utf8.RuneCountInString(text),
 		"total_chunks": len(chunks), "estimated_duration_ms": first.DurationMS * int64(len(chunks)), "music_policy_applied": r.speechConfig(args).MusicPolicy, "save_audio_path": args.SaveAudio}, nil
@@ -256,7 +265,17 @@ func speechError(err error) error {
 	}
 	return fmt.Errorf("%s: %w", proto.ErrTTSSynthFailed, err)
 }
+func (r *audioRuntime) setSpeechActive(s *speechSession, active bool) {
+	if active && s.endWork == nil {
+		s.endWork = r.power.AcquireWork("speech playback")
+	} else if !active && s.endWork != nil {
+		s.endWork()
+		s.endWork = nil
+	}
+}
+
 func (r *audioRuntime) endSpeech(s *speechSession) {
+	defer r.setSpeechActive(s, false)
 	s.cancel()
 	if s.pipeline != nil {
 		s.pipeline.Close()
@@ -299,7 +318,7 @@ func (a *agent) startSpeechChunk(ctx context.Context, s *speechSession, index in
 	if err != nil {
 		return err
 	}
-	if _, err := a.audioRPCOn(ctx,s.link,"audio.play",play); err != nil {
+	if _, err := a.audioRPCOn(ctx, s.link, "audio.play", play); err != nil {
 		r.proxy.release(stream, false)
 		return err
 	}
@@ -331,7 +350,9 @@ func (a *agent) controlSpeech(ctx context.Context, args proto.AudioArgs) (any, e
 		current, revision := session.index, session.revision
 		if index != current {
 			session.seeking = true
-			if session.next==nil{session.cancelPrefetch()}
+			if session.next == nil {
+				session.cancelPrefetch()
+			}
 			defer func() {
 				r.playerMu.Lock()
 				defer r.playerMu.Unlock()
@@ -399,7 +420,7 @@ func (a *agent) retryMusic(session *musicSession) {
 		r.playerMu.Lock()
 		if r.music == session {
 			r.music = nil
-			r.proxy.release(session.stream, false)
+			r.closeMusic(session, false)
 		}
 		r.playerMu.Unlock()
 	}
@@ -408,14 +429,18 @@ func (a *agent) retryMusic(session *musicSession) {
 func (a *agent) applyMusicStateLocked(session *musicSession, st proto.AudioState) {
 	r := a.audio
 	switch st.State {
+	case "playing", "buffering":
+		r.setMusicActive(session, true)
+	case "paused":
+		r.setMusicActive(session, false)
 	case "ended", "stopped":
 		r.music = nil
-		r.proxy.release(session.stream, true)
+		r.closeMusic(session, true)
 	case "error":
 		isDecode := st.Reason == "decode_error" || strings.Contains(st.Error, string(proto.ErrPlaybackDecodeFailed))
 		if session.source == "" || !isDecode {
 			r.music = nil
-			r.proxy.release(session.stream, false)
+			r.closeMusic(session, false)
 			return
 		}
 		if !session.retrying {
@@ -425,20 +450,20 @@ func (a *agent) applyMusicStateLocked(session *musicSession, st proto.AudioState
 	}
 }
 
-func (a *agent) audioEvent(link *helperLink,st proto.AudioState) {
+func (a *agent) audioEvent(link *helperLink, st proto.AudioState) {
 	r := a.audio
 	if st.Channel == "music" {
 		r.playerMu.Lock()
 		defer r.playerMu.Unlock()
 		if starting := r.musicStarting; starting != nil && starting.link == link && starting.id == st.SessionID {
 			switch st.State {
-			case "ended", "stopped", "error":
+			case "playing", "buffering", "paused", "ended", "stopped", "error":
 				starting.startEvent = &st
 			}
 			return
 		}
 		session := r.music
-		if session == nil || session.link!=link || session.id != st.SessionID {
+		if session == nil || session.link != link || session.id != st.SessionID {
 			return
 		}
 		a.applyMusicStateLocked(session, st)
@@ -449,7 +474,7 @@ func (a *agent) audioEvent(link *helperLink,st proto.AudioState) {
 	}
 	r.playerMu.Lock()
 	session := r.speech
-	if session == nil || session.link!=link || session.id != st.SessionID || (session.nativeQueue && session.revision != st.Revision) {
+	if session == nil || session.link != link || session.id != st.SessionID || (session.nativeQueue && session.revision != st.Revision) {
 		r.playerMu.Unlock()
 		return
 	}
@@ -468,13 +493,23 @@ func (a *agent) audioEvent(link *helperLink,st proto.AudioState) {
 		return
 	}
 	switch st.State {
+	case "playing", "speaking", "buffering":
+		r.setSpeechActive(session, true)
+		r.playerMu.Unlock()
+		return
+	case "paused":
+		r.setSpeechActive(session, false)
+		r.playerMu.Unlock()
+		return
 	case "ended":
 		if session.index+1 == len(session.chunks) {
 			r.speech = nil
 			r.playerMu.Unlock()
-			go func(){
+			go func() {
 				defer r.endSpeech(session)
-				if session.saveDir!=""&&r.saveSpeech(session)==nil{a.notifyMedia(r.ctx,session.args.SaveAudio)}
+				if session.saveDir != "" && r.saveSpeech(session) == nil {
+					a.notifyMedia(r.ctx, session.args.SaveAudio)
+				}
 			}()
 			return
 		}
@@ -490,10 +525,12 @@ func (a *agent) audioEvent(link *helperLink,st proto.AudioState) {
 		}
 		revision := session.revision
 		r.playerMu.Unlock()
-		go func(){
-			if err:=a.advanceSpeech(session.ctx,session,revision,st.ChunkIndex+1);err!=nil{
+		go func() {
+			if err := a.advanceSpeech(session.ctx, session, revision, st.ChunkIndex+1); err != nil {
 				r.playerMu.Lock()
-				if r.speech==session&&session.revision==revision{a.stopSpeechLocked(session)}
+				if r.speech == session && session.revision == revision {
+					a.stopSpeechLocked(session)
+				}
 				r.playerMu.Unlock()
 			}
 		}()

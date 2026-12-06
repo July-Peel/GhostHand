@@ -41,13 +41,15 @@ type MusicUpdateAlert struct {
 	UpdateURL string `json:"update_url,omitempty"`
 }
 type MusicSourceItem struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Version  string `json:"version"`
-	Priority int    `json:"priority"`
-	SHA256   string `json:"sha256"`
-	Script   string `json:"script,omitempty"`
-	FetchURL string `json:"fetch_url,omitempty"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	Version           string   `json:"version"`
+	Priority          int      `json:"priority"`
+	SHA256            string   `json:"sha256"`
+	Script            string   `json:"script,omitempty"`
+	FetchURL          string   `json:"fetch_url,omitempty"`
+	VerifiedPlatforms []string `json:"verified_platforms,omitempty"`
+	FailedPlatforms   []string `json:"failed_platforms,omitempty"`
 }
 type MusicSourceSyncPayload struct {
 	OperationID  string            `json:"operation_id"`

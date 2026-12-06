@@ -137,7 +137,7 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 		p.terminalDone = make(chan struct{})
 		p.terminalSessions = make(map[string]*TerminalSession)
 	}
-	welcome := proto.WelcomePayload{HeartbeatSec: interval, ServerTime: now.UnixMilli(), TaskHeartbeat: hello.TaskInventory}
+	welcome := proto.WelcomePayload{HeartbeatSec: interval, ServerTime: now.UnixMilli(), TaskHeartbeat: hello.TaskInventory, ActiveTaskHeartbeat: hello.TaskInventory}
 	if hello.Platform == proto.Android {
 		welcome.HeartbeatMaxSec = 270
 		if s.cloudflare {

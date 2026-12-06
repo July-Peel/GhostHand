@@ -33,6 +33,7 @@ type musicSession struct {
 	tried      []string
 	retrying   bool
 	startEvent *proto.AudioState
+	endWork    func()
 }
 
 type musicRetry struct {
@@ -121,7 +122,10 @@ func (r *audioRuntime) remember(tracks []musicsource.Track) {
 	}
 }
 func (r *audioRuntime) searchMusic(ctx context.Context, args proto.AudioArgs) (any, error) {
-	registry, release := r.manager.Acquire()
+	registry, release, err := r.acquireMusic(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	result := registry.Search(ctx, strings.TrimSpace(args.Keyword), args.Platform, args.Page, args.Limit)
 	if ctx.Err() != nil {
@@ -156,12 +160,15 @@ func (r *audioRuntime) track(ctx context.Context, registry *musicsource.Registry
 			return track, nil
 		}
 	}
-	result := registry.Search(ctx, args.Keyword, "all", 1, 15)
-	if len(result.Tracks) == 0 {
+	track, ok := registry.FindTrack(ctx, args.Keyword, args.Quality)
+	if err := ctx.Err(); err != nil {
+		return musicsource.Track{}, err
+	}
+	if !ok {
 		return musicsource.Track{}, errors.New(string(proto.ErrMusicNotFound))
 	}
-	r.remember(result.Tracks)
-	return result.Tracks[0], nil
+	r.remember([]musicsource.Track{track})
+	return track, nil
 }
 func cleanFilename(raw string) string {
 	name := strings.Map(func(r rune) rune {
@@ -242,7 +249,10 @@ func (a *agent) notifyMedia(ctx context.Context, path string) {
 }
 func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, error) {
 	r := a.audio
-	registry, release := r.manager.Acquire()
+	registry, release, err := r.acquireMusic(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer release()
 	track, err := r.track(ctx, registry, args)
 	if err != nil {
@@ -339,6 +349,7 @@ func lyricCues(text string) []proto.AudioSubtitle {
 	return cues
 }
 func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry musicRetry) (any, error) {
+	defer a.power.AcquireWork("music playback setup")()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -389,7 +400,10 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 			}
 		}
 	} else {
-		registry, release := r.manager.Acquire()
+		registry, release, err := r.acquireMusic(ctx)
+		if err != nil {
+			return nil, err
+		}
 		defer release()
 		if len(retry.tried) > 0 {
 			track = retry.track
@@ -481,9 +495,10 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	}
 	if playErr == nil {
 		if r.music != nil {
-			r.proxy.release(r.music.stream, true)
+			r.closeMusic(r.music, true)
 		}
 		r.music = session
+		r.setMusicActive(session, true)
 		if event := session.startEvent; event != nil {
 			a.applyMusicStateLocked(session, *event)
 			session.startEvent = nil
@@ -506,6 +521,22 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 	return map[string]any{"status": "playing", "engine": engine, "marquee_mode": args.Marquee, "track_id": track.ID, "title": track.Title, "artist": track.Artist, "album": track.Album, "platform": track.Platform,
 		"resolved_by_source": session.source, "actual_quality": quality, "duration_ms": track.DurationMS, "volume_pct": volume, "has_lyric": len(cues) > 0, "pic": picture, "saved_path": savedPath}, nil
 }
+func (r *audioRuntime) setMusicActive(session *musicSession, active bool) {
+	if active && session.endWork == nil {
+		release := r.power.AcquireWork("music playback")
+		endUse := r.beginMusicUse()
+		session.endWork = func() { endUse(); release() }
+	} else if !active && session.endWork != nil {
+		session.endWork()
+		session.endWork = nil
+	}
+}
+
+func (r *audioRuntime) closeMusic(session *musicSession, cache bool) {
+	r.proxy.release(session.stream, cache)
+	r.setMusicActive(session, false)
+}
+
 func (a *agent) audioRPC(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	return a.audioRPCOn(ctx, a.platform.helperLink(), method, params)
 }
@@ -536,7 +567,7 @@ func (a *agent) controlAudio(ctx context.Context, channel string, args proto.Aud
 	if err == nil && args.Action == "stop" && channel == "music" {
 		r.playerMu.Lock()
 		if r.music != nil {
-			r.proxy.release(r.music.stream, true)
+			r.closeMusic(r.music, true)
 			r.music = nil
 		}
 		r.playerMu.Unlock()

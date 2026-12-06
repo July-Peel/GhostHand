@@ -11,6 +11,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -30,7 +32,7 @@ const (
 	browserPipeAccess    = 0x12019b // Read/write and synchronize, without permission to create pipe instances.
 	browserMaxRequest    = 512 << 10
 	browserMaxResponse   = 8 << 20
-	browserHeartbeatWait = 50 * time.Second
+	browserHeartbeatWait = 120 * time.Second
 )
 
 type browserRequest struct {
@@ -82,6 +84,10 @@ type browserPeer struct {
 }
 
 func readBrowserFrame(reader io.Reader, maxSize int) ([]byte, error) {
+	return readBrowserFrameInto(reader, maxSize, nil)
+}
+
+func readBrowserFrameInto(reader io.Reader, maxSize int, storage []byte) ([]byte, error) {
 	var header [4]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, err
@@ -90,7 +96,11 @@ func readBrowserFrame(reader io.Reader, maxSize int) ([]byte, error) {
 	if length == 0 || length > uint32(maxSize) {
 		return nil, errors.New("invalid Native Messaging frame length")
 	}
-	data := make([]byte, length)
+	data := storage
+	if uint32(len(storage)) < length {
+		data = make([]byte, length)
+	}
+	data = data[:length]
 	if _, err := io.ReadFull(reader, data); err != nil {
 		return nil, err
 	}
@@ -130,6 +140,10 @@ func runBrowserProcess(args []string) (bool, error) {
 }
 
 func runNativeMessagingHost() error {
+	runtime.GOMAXPROCS(1)
+	debug.SetMemoryLimit(16 << 20)
+	debug.SetGCPercent(50)
+	newPowerQoS()(true)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	pipe, err := dialBrowserPipe(ctx)
@@ -152,8 +166,9 @@ func runNativeMessagingHost() error {
 }
 
 func copyBrowserFrames(dst io.Writer, src io.Reader, limit int) error {
+	storage := make([]byte, 64<<10)
 	for {
-		data, err := readBrowserFrame(src, limit)
+		data, err := readBrowserFrameInto(src, limit, storage)
 		if err != nil {
 			return err
 		}
@@ -297,7 +312,7 @@ func (bridge *browserBridge) accept(ctx context.Context, conn net.Conn) {
 		bridge.mu.Unlock()
 		close(peer.done)
 	}()
-	_ = peer.send(browserRequest{Code: "Browser.ping"})
+	_ = peer.send(browserRequest{Code: "Browser.ping", Data: json.RawMessage("{\"heartbeat_sec\":45}")})
 	peer.read()
 }
 
@@ -430,7 +445,7 @@ func (peer *browserPeer) read() {
 			return
 		}
 		if reply.ID == "" && reply.Code == "Browser.ping" {
-			if err := peer.send(browserRequest{Code: "Browser.ping"}); err != nil {
+			if err := peer.send(browserRequest{Code: "Browser.ping", Data: json.RawMessage("{\"heartbeat_sec\":45}")}); err != nil {
 				return
 			}
 			continue

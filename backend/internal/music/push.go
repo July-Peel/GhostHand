@@ -1,8 +1,8 @@
 package music
 
 import (
-	"context"
 	"cmp"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ghosthand/proto"
+	"ghosthand/proto/musicsource"
 )
 
 type query interface {
@@ -81,9 +82,14 @@ func SetDesired(ctx context.Context, tx *sql.Tx, device string, items []proto.Mu
 	if err != nil {
 		return proto.MusicSourceSyncPayload{}, err
 	}
-	items=slices.Clone(items)
+	items = slices.Clone(items)
 	if items == nil {
 		items = []proto.MusicSourceItem{}
+	}
+	for i := range items {
+		if err := loadPlatformHints(ctx, tx, &items[i]); err != nil {
+			return proto.MusicSourceSyncPayload{}, err
+		}
 	}
 	sortSources(items)
 	p := proto.MusicSourceSyncPayload{OperationID: id, BundleHash: proto.MusicBundleHash(items), Sources: items}
@@ -101,6 +107,34 @@ func SetDesired(ctx context.Context, tx *sql.Tx, device string, items []proto.Mu
 	}
 	return p, RecordEvent(ctx, tx, device, "music.device.sync", map[string]any{"device_id": device, "operation_id": id, "sync_state": state, "desired_bundle_hash": p.BundleHash})
 }
+
+func loadPlatformHints(ctx context.Context, tx *sql.Tx, item *proto.MusicSourceItem) error {
+	item.VerifiedPlatforms, item.FailedPlatforms = nil, nil
+	var detail string
+	err := tx.QueryRowContext(ctx, `SELECT verify_detail_json FROM music_sources WHERE id=? AND script_sha256=?`, item.ID, item.SHA256).Scan(&detail)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var report musicsource.Report
+	if json.Unmarshal([]byte(detail), &report) != nil {
+		return nil
+	}
+	for platform, result := range report.Platforms {
+		switch {
+		case result.OK && (result.CatalogOK == nil || *result.CatalogOK):
+			item.VerifiedPlatforms = append(item.VerifiedPlatforms, platform)
+		case !result.OK:
+			item.FailedPlatforms = append(item.FailedPlatforms, platform)
+		}
+	}
+	slices.Sort(item.VerifiedPlatforms)
+	slices.Sort(item.FailedPlatforms)
+	return nil
+}
+
 func (s *Service) Push(ctx context.Context, user int64, in PushInput, online func(string) bool) ([]Device, error) {
 	if in.Mode == "" {
 		in.Mode = "replace"

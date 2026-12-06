@@ -135,7 +135,7 @@ func (s *Service) Decide(ctx context.Context, user int64, device, id string, app
 				return err
 			}
 		} else if state == proto.WaitingUser {
-			if _, err := tx.ExecContext(ctx, "UPDATE tasks SET state='running' WHERE id=?", task); err != nil {
+			if _, err := tx.ExecContext(ctx, "UPDATE tasks SET state='running',last_heartbeat_at=?,stalled=0 WHERE id=?", now, task); err != nil {
 				return err
 			}
 		}
