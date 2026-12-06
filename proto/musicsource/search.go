@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +30,8 @@ type Track struct {
 	Interval           string         `json:"interval"`
 	Picture            string         `json:"pic,omitempty"`
 	AvailableQualities []string       `json:"available_qualities"`
+	VersionTag         string         `json:"version_tag,omitempty"` // Recording version inferred from catalog metadata.
+	IsOriginal         bool           `json:"is_original"`           // Whether metadata indicates the original studio recording.
 	Info               map[string]any `json:"-"`
 	catalogQuery       string
 }
@@ -120,6 +121,7 @@ func NewTrack(platform string, m map[string]any) (Track, bool) {
 	if t.Album == "" {
 		t.Album = field(album, "name", "title", "albumName")
 	}
+	t.Album = cleanMetadata(t.Album)
 	if t.Picture == "" {
 		t.Picture = field(album, "picUrl", "pic", "cover")
 	}
@@ -191,12 +193,12 @@ func NewTrack(platform string, m map[string]any) (Track, bool) {
 		meta["songId"] = id
 	}
 	t.Info["meta"] = meta
-	duration, _ := strconv.ParseFloat(field(m, "duration_ms", "dt", "duration", "Duration", "DURATION", "interval", "length"), 64)
-	if field(m, "duration_ms", "dt") == "" && duration < 10000 {
+	duration, _ := strconv.ParseFloat(get("duration_ms", "dt", "duration", "Duration", "DURATION", "interval", "length"), 64)
+	if get("duration_ms", "dt") == "" && duration < 10000 {
 		duration *= 1000
 	}
 	t.DurationMS = int64(duration)
-	t.Interval = field(m, "interval")
+	t.Interval = get("interval")
 	if strings.Contains(t.Interval, ":") && t.DurationMS == 0 {
 		a, b, _ := strings.Cut(t.Interval, ":")
 		mins, _ := strconv.ParseInt(a, 10, 64)
@@ -207,7 +209,7 @@ func NewTrack(platform string, m map[string]any) (Track, bool) {
 	t.Info["name"], t.Info["singer"], t.Info["albumName"], t.Info["source"] = t.Title, t.Artist, t.Album, platform
 	t.Info["interval"], t.Info["duration"] = t.Interval, t.DurationMS/1000
 	t.ID = "trk_" + platform + "_" + id
-	return t, true
+	return tagTrack(t), true
 }
 
 func trackAlbum(m map[string]any) map[string]any {
@@ -369,23 +371,18 @@ func identity(s string) string {
 	}, s)
 }
 
-func artistIdentity(value string) string {
-	parts := strings.FieldsFunc(value, func(r rune) bool { return strings.ContainsRune("、/&＆,，;；", r) })
-	for i, part := range parts {
-		parts[i] = identity(part)
-	}
-	slices.Sort(parts)
-	return strings.Join(parts, "")
-}
-
 func Matches(a, b Track) bool {
-	if identity(a.Title) != identity(b.Title) || identity(a.Title) == "" {
+	version := classifyTrackVersion(a)
+	if version != classifyTrackVersion(b) || coreTitle(a.Title) == "" || coreTitle(a.Title) != coreTitle(b.Title) {
 		return false
 	}
-	if artistIdentity(a.Artist) == "" || artistIdentity(a.Artist) != artistIdentity(b.Artist) {
+	if !artistMatches(a.Artist, b.Artist) {
 		return false
 	}
-	if a.DurationMS > 0 && b.DurationMS > 0 && (a.DurationMS-b.DurationMS > 4000 || b.DurationMS-a.DurationMS > 4000) {
+	if version == versionOriginal && a.DurationMS >= 120_000 && b.DurationMS > 0 && b.DurationMS < 90_000 {
+		return false
+	}
+	if a.DurationMS > 0 && b.DurationMS > 0 && (a.DurationMS-b.DurationMS > 15_000 || b.DurationMS-a.DurationMS > 15_000) {
 		return false
 	}
 	return true

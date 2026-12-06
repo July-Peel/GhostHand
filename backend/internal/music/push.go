@@ -17,6 +17,15 @@ type query interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
+
+type DesiredSource struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Version  string `json:"version,omitempty"`
+	Priority int    `json:"priority"`
+	SHA256   string `json:"sha256"`
+}
+
 type Device struct {
 	ID          string          `json:"device_id"`
 	Name        string          `json:"device_name"`
@@ -29,6 +38,7 @@ type Device struct {
 	Operation   string          `json:"operation_id"`
 	Detail      string          `json:"detail"`
 	Loaded      json.RawMessage `json:"loaded_sources"`
+	Desired     []DesiredSource `json:"desired_sources"`
 	AppliedAt   *int64          `json:"applied_at"`
 }
 type PushInput struct {
@@ -40,22 +50,45 @@ type PushInput struct {
 	Force   bool     `json:"force"`
 }
 
+const deviceStateQuery = `SELECT d.id,d.name,d.platform,d.conn_state,COALESCE(m.desired_bundle_hash,''),COALESCE(m.applied_bundle_hash,''),
+ COALESCE(m.sync_state,'idle'),COALESCE(m.last_operation_id,''),COALESCE(m.last_sync_detail,''),COALESCE(m.loaded_sources_json,'[]'),
+ COALESCE(m.desired_sources_json,'[]'),m.applied_at FROM devices d LEFT JOIN device_music_sync_state m ON m.device_id=d.id
+ WHERE d.is_demo=0 AND d.platform IN ('windows','android')`
+
+func scanDevice(row interface{ Scan(...any) error }) (Device, error) {
+	var d Device
+	var loaded string
+	var desired []byte
+	if err := row.Scan(&d.ID, &d.Name, &d.Platform, &d.Connection, &d.DesiredHash, &d.AppliedHash, &d.State,
+		&d.Operation, &d.Detail, &loaded, &desired, &d.AppliedAt); err != nil {
+		return Device{}, err
+	}
+	d.Loaded = json.RawMessage(loaded)
+	if err := json.Unmarshal(desired, &d.Desired); err != nil {
+		return Device{}, err
+	}
+	if d.Desired == nil {
+		d.Desired = []DesiredSource{}
+	}
+	return d, nil
+}
+
+func deviceState(ctx context.Context, q query, deviceID string) (Device, error) {
+	return scanDevice(q.QueryRowContext(ctx, deviceStateQuery+` AND d.id=?`, deviceID))
+}
+
 func Devices(ctx context.Context, q query, platform string) ([]Device, error) {
-	rows, err := q.QueryContext(ctx, `SELECT d.id,d.name,d.platform,d.conn_state,COALESCE(m.desired_bundle_hash,''),COALESCE(m.applied_bundle_hash,''),
- COALESCE(m.sync_state,'idle'),COALESCE(m.last_operation_id,''),COALESCE(m.last_sync_detail,''),COALESCE(m.loaded_sources_json,'[]'),m.applied_at
- FROM devices d LEFT JOIN device_music_sync_state m ON m.device_id=d.id WHERE d.is_demo=0 AND d.platform IN ('windows','android') AND (?='' OR d.platform=?) ORDER BY d.name,d.id`, platform, platform)
+	rows, err := q.QueryContext(ctx, deviceStateQuery+` AND (?='' OR d.platform=?) ORDER BY d.name,d.id`, platform, platform)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	devices := []Device{}
 	for rows.Next() {
-		var d Device
-		var loaded string
-		if err := rows.Scan(&d.ID, &d.Name, &d.Platform, &d.Connection, &d.DesiredHash, &d.AppliedHash, &d.State, &d.Operation, &d.Detail, &loaded, &d.AppliedAt); err != nil {
+		d, err := scanDevice(rows)
+		if err != nil {
 			return nil, err
 		}
-		d.Loaded = json.RawMessage(loaded)
 		devices = append(devices, d)
 	}
 	return devices, rows.Err()
@@ -142,7 +175,11 @@ func (s *Service) Push(ctx context.Context, user int64, in PushInput, online fun
 	if in.Mode == "" {
 		in.Mode = "replace"
 	}
-	if in.Mode != "replace" && in.Mode != "merge" && in.Mode != "clear" || !in.All && len(in.Devices) == 0 || len(in.Sources) > proto.MaxMusicSources {
+	if in.Mode != "replace" && in.Mode != "merge" && in.Mode != "clear" && in.Mode != "remove" ||
+		!in.All && len(in.Devices) == 0 || len(in.Sources) > proto.MaxMusicSources {
+		return nil, ErrInput
+	}
+	if in.Mode == "remove" && (len(in.Sources) == 0 || slices.Contains(in.Sources, "")) {
 		return nil, ErrInput
 	}
 	if in.Mode == "clear" {
@@ -178,7 +215,11 @@ func (s *Service) Push(ctx context.Context, user int64, in PushInput, online fun
 			}
 		}
 		sources := []proto.MusicSourceItem{}
-		for _, id := range in.Sources {
+		var pushSourceIDs []string
+		if in.Mode != "remove" {
+			pushSourceIDs = in.Sources
+		}
+		for _, id := range pushSourceIDs {
 			if slices.ContainsFunc(sources, func(item proto.MusicSourceItem) bool { return item.ID == id }) {
 				continue
 			}
@@ -202,6 +243,17 @@ func (s *Service) Push(ctx context.Context, user int64, in PushInput, online fun
 			} else if in.Offline != nil && !*in.Offline {
 				d.State = "skipped_offline"
 				out = append(out, d)
+				continue
+			}
+			if in.Mode == "remove" {
+				updated, err := removeDeviceSources(ctx, tx, d, in.Sources, state)
+				if err == sql.ErrNoRows {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				out = append(out, updated)
 				continue
 			}
 			items := slices.Clone(sources)
@@ -235,12 +287,14 @@ func (s *Service) Push(ctx context.Context, user int64, in PushInput, online fun
 					return err
 				}
 			}
-			p, err := SetDesired(ctx, tx, d.ID, items, state)
+			if _, err := SetDesired(ctx, tx, d.ID, items, state); err != nil {
+				return err
+			}
+			updated, err := deviceState(ctx, tx, d.ID)
 			if err != nil {
 				return err
 			}
-			d.DesiredHash, d.Operation, d.State = p.BundleHash, p.OperationID, state
-			out = append(out, d)
+			out = append(out, updated)
 		}
 		return nil
 	})
@@ -267,6 +321,70 @@ func (s *Service) Resync(ctx context.Context, device string, online bool) error 
 		return err
 	})
 }
+
+func (s *Service) RemoveDeviceSource(ctx context.Context, deviceID, sourceID string, online bool) (Device, bool, error) {
+	if deviceID == "" || sourceID == "" {
+		return Device{}, false, ErrInput
+	}
+	state := "pending_offline"
+	if online {
+		state = "pushing"
+	}
+	var updated Device
+	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+		d, err := deviceState(ctx, tx, deviceID)
+		if err != nil {
+			return err
+		}
+		updated, err = removeDeviceSources(ctx, tx, d, []string{sourceID}, state)
+		return err
+	})
+	if err != nil {
+		return Device{}, false, err
+	}
+	return updated, online, nil
+}
+
+func removeDeviceSources(ctx context.Context, tx *sql.Tx, d Device, sourceIDs []string, state string) (Device, error) {
+	desired, err := Desired(ctx, tx, d.ID)
+	if err != nil {
+		return Device{}, err
+	}
+	remaining := slices.DeleteFunc(desired.Sources, func(item proto.MusicSourceItem) bool {
+		return slices.Contains(sourceIDs, item.ID)
+	})
+	removed := len(remaining) != len(desired.Sources)
+	for _, id := range sourceIDs {
+		result, err := tx.ExecContext(ctx, `DELETE FROM device_music_sources WHERE device_id=? AND source_id=?`, d.ID, id)
+		if err != nil {
+			return Device{}, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return Device{}, err
+		}
+		removed = removed || count > 0
+	}
+	if !removed {
+		var loaded []proto.LoadedMusicSourceStatus
+		if err := json.Unmarshal(d.Loaded, &loaded); err != nil {
+			return Device{}, err
+		}
+		if !slices.ContainsFunc(loaded, func(item proto.LoadedMusicSourceStatus) bool {
+			return slices.Contains(sourceIDs, item.ID)
+		}) {
+			return Device{}, sql.ErrNoRows
+		}
+		if d.State == "pushing" {
+			return d, nil
+		}
+	}
+	if _, err := SetDesired(ctx, tx, d.ID, remaining, state); err != nil {
+		return Device{}, err
+	}
+	return deviceState(ctx, tx, d.ID)
+}
+
 func ApplyMusicResult(ctx context.Context, tx *sql.Tx, device string, p proto.MusicSourceSyncResultPayload) error {
 	if p.State != "synced" && p.State != "partial" && p.State != "failed" || len(p.LoadedSources) > proto.MaxMusicSources {
 		return ErrInput

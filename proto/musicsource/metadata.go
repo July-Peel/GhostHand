@@ -98,7 +98,7 @@ func Quality(s string) string {
 
 func QualityFallback(requested string, declared []string) []string {
 	tiers := map[string][]string{
-		"master":     {"master", "hires", "flac", "320k", "192k", "128k"},
+		"master":     {"master", "atmos_plus", "atmos", "hires", "flac", "320k", "192k", "128k"},
 		"atmos_plus": {"atmos_plus", "atmos", "hires", "flac", "320k", "192k", "128k"},
 		"atmos":      {"atmos", "hires", "flac", "320k", "192k", "128k"},
 		"hires":      {"hires", "flac", "320k", "192k", "128k"},

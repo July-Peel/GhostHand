@@ -162,31 +162,56 @@ func (r *Registry) Names() []string {
 }
 
 func (r *Registry) Search(ctx context.Context, keyword, platform string, page, limit int) SearchResult {
-	return r.search(ctx, keyword, platform, page, limit, "")
+	return r.search(ctx, keyword, platform, page, limit, "", 0)
 }
 
-// FindTrack uses the same relevance ranking as Search and breaks ties using the
-// sources which can serve the requested quality or one of its fallbacks.
 func (r *Registry) FindTrack(ctx context.Context, keyword, quality string) (Track, bool) {
-	result := r.search(ctx, keyword, "all", 1, resolveCatalogLimit, quality)
-	if len(result.Tracks) == 0 {
+	tracks := r.FindOriginalTracks(ctx, keyword, quality, 1)
+	if len(tracks) == 0 {
 		return Track{}, false
 	}
-	return result.Tracks[0], true
+	return tracks[0], true
 }
 
-func (r *Registry) search(ctx context.Context, keyword, platform string, page, limit int, quality string) SearchResult {
+// FindOriginalTracks ranks matching recordings and reserves candidates from
+// different platforms where possible.
+func (r *Registry) FindOriginalTracks(ctx context.Context, keyword, quality string, maxCandidates int) []Track {
+	if maxCandidates <= 0 {
+		return nil
+	}
+	if quality == "" {
+		quality = "flac"
+	}
+	return r.search(ctx, keyword, "all", 1, max(resolveCatalogLimit, maxCandidates), quality, maxCandidates).Tracks
+}
+
+func (r *Registry) search(ctx context.Context, keyword, platform string, page, limit int, quality string, maxCandidates int) SearchResult {
 	started := time.Now()
 	out := SearchResult{Tracks: []Track{}}
 	if limit <= 0 {
 		return out
 	}
+	intent := parseQueryIntent(keyword)
+	query := intent.CleanKeyword
+	if intent.specialVersion() {
+		query = catalogKeyword(intent.Raw)
+	}
+	if query == "" {
+		return out
+	}
 	var jobs []func(context.Context) SearchResult
+	searchPlatform := func(ctx context.Context, box *Sandbox, p string) SearchResult {
+		result, _ := r.searchCatalog(ctx, box, p, query, page, limit)
+		if intent.specialVersion() && query != intent.CleanKeyword && len(result.Tracks) < limit {
+			base, _ := r.searchCatalog(ctx, box, p, intent.CleanKeyword, page, limit)
+			return SearchResult{Tracks: append(slices.Clone(result.Tracks), base.Tracks...), Total: max(result.Total, base.Total)}
+		}
+		return result
+	}
 	for _, p := range Platforms {
 		if platform == "all" || platform == p {
 			jobs = append(jobs, func(ctx context.Context) SearchResult {
-				res, _ := r.searchCatalog(ctx, nil, p, keyword, page, limit)
-				return res
+				return searchPlatform(ctx, nil, p)
 			})
 		}
 	}
@@ -194,8 +219,7 @@ func (r *Registry) search(ctx context.Context, keyword, platform string, page, l
 		for _, p := range slices.Sorted(maps.Keys(e.sandbox.caps)) {
 			if (platform == "all" || platform == p) && slices.Contains(e.sandbox.caps[p].Actions, "musicSearch") {
 				jobs = append(jobs, func(ctx context.Context) SearchResult {
-					result, _ := r.searchCatalog(ctx, e.sandbox, p, keyword, page, limit)
-					return result
+					return searchPlatform(ctx, e.sandbox, p)
 				})
 			}
 		}
@@ -204,7 +228,6 @@ func (r *Registry) search(ctx context.Context, keyword, platform string, page, l
 	defer cancel()
 	groups := searchConcurrent(search, jobs)
 	seen := map[string]bool{}
-	normalized := identity(keyword)
 	ranks := map[string]healthRank{}
 	available := map[string][]string{}
 	health := r.healthSnapshot()
@@ -220,26 +243,99 @@ func (r *Registry) search(ctx context.Context, keyword, platform string, page, l
 				ranks[t.Platform], available[t.Platform] = r.platformAvailability(t.Platform, quality, health)
 			}
 			t.AvailableQualities = available[t.Platform]
-			t.catalogQuery = keyword
-			candidates = append(candidates, t)
+			t.catalogQuery = query
+			candidates = append(candidates, tagTrack(t))
 		}
 	}
-	score := func(t Track) int {
-		title, artist := identity(t.Title), identity(t.Artist)
-		if normalized == title+artist || normalized == artist+title {
-			return 0
-		}
-		if normalized == title {
-			return 1
-		}
-		if strings.Contains(normalized, title) && artist != "" && strings.Contains(normalized, artist) {
-			return 2
-		}
-		return 3
+	intent = inferSongQuery(intent, candidates)
+	strict := maxCandidates > 0
+	wantTitle := intent.WantTitle
+	if wantTitle == "" {
+		wantTitle = intent.CleanKeyword
 	}
-	slices.SortStableFunc(candidates, func(a, b Track) int {
-		return cmp.Or(cmp.Compare(score(a), score(b)), cmp.Compare(ranks[a.Platform], ranks[b.Platform]))
+	exact, core := titleIdentity(wantTitle), coreTitle(wantTitle)
+	type rankedTrack struct {
+		Track
+		key                string
+		versionRank, match int
+	}
+	var ranked []rankedTrack
+	platformsByRecording := map[string]map[string]bool{}
+	complete := map[string]bool{}
+	const (
+		preferred = iota
+		liveFallback
+		otherVersion
+	)
+	for _, t := range candidates {
+		if intent.WantArtist != "" && !artistMatches(intent.WantArtist, t.Artist) {
+			continue
+		}
+		title := coreTitle(t.Title)
+		match := 3
+		switch {
+		case exact == titleIdentity(t.Title) && intent.WantArtist != "" && (t.DurationMS >= 120_000 || t.DurationMS <= 0):
+			match = 0
+		case core == title && intent.WantArtist != "":
+			match = 1
+		case exact == titleIdentity(t.Title) || core == title:
+			match = 2
+		}
+		if strict && match == 3 {
+			continue
+		}
+		versionRank := otherVersion
+		switch {
+		case intent.allows(t.VersionTag), !intent.specialVersion() && t.IsOriginal:
+			versionRank = preferred
+		case !intent.specialVersion() && t.VersionTag == versionLive:
+			versionRank = liveFallback
+		}
+		if strict && versionRank == otherVersion {
+			continue
+		}
+		names := artists(t.Artist)
+		slices.Sort(names)
+		key := title + "|" + strings.Join(names, "/") + "|" + t.VersionTag
+		if platformsByRecording[key] == nil {
+			platformsByRecording[key] = map[string]bool{}
+		}
+		platformsByRecording[key][t.Platform] = true
+		complete[key] = complete[key] || t.DurationMS >= 120_000
+		ranked = append(ranked, rankedTrack{t, key, versionRank, match})
+	}
+	isSnippet := func(t rankedTrack) bool {
+		return complete[t.key] && t.DurationMS > 0 && t.DurationMS < 90_000
+	}
+	slices.SortStableFunc(ranked, func(a, b rankedTrack) int {
+		if isSnippet(a) != isSnippet(b) {
+			if isSnippet(a) {
+				return 1
+			}
+			return -1
+		}
+		if (a.match == 3) != (b.match == 3) {
+			return cmp.Compare(a.match, b.match)
+		}
+		if order := cmp.Or(cmp.Compare(a.versionRank, b.versionRank), cmp.Compare(a.match, b.match),
+			cmp.Compare(len(platformsByRecording[b.key]), len(platformsByRecording[a.key]))); order != 0 {
+			return order
+		}
+		if (a.DurationMS >= 120_000) != (b.DurationMS >= 120_000) {
+			return cmp.Compare(b.DurationMS, a.DurationMS)
+		}
+		return cmp.Compare(ranks[a.Platform], ranks[b.Platform])
 	})
+	candidates = candidates[:0]
+	for _, t := range ranked {
+		if strict && (isSnippet(t) || len(candidates) > 0 && t.versionRank != ranked[0].versionRank) {
+			continue
+		}
+		candidates = append(candidates, t.Track)
+	}
+	if strict {
+		limit = maxCandidates
+	}
 	out.Tracks = reservePlatforms(candidates, limit)
 	slog.Debug("music search completed", "platform", platform, "elapsed_ms", time.Since(started).Milliseconds(), "tracks", len(out.Tracks))
 	return out
@@ -283,13 +379,32 @@ func scriptSearch(ctx context.Context, s *Sandbox, p, k string, page, limit int)
 }
 
 type Resolved struct {
-	Track   Track
-	Source  string
-	Quality string
-	Audio   Audio
-	Choice  PlaybackChoice
-	network Network
-	sandbox *Sandbox
+	Track       Track
+	Source      string
+	Quality     string
+	Audio       Audio
+	Choice      PlaybackChoice
+	BitrateKbps float64
+	network     Network
+	sandbox     *Sandbox
+	trialSong   string
+}
+
+// CheckResolvedSize validates an unknown-length response before it is used.
+// Update the stream metadata only after the actual length has passed.
+func (r *Registry) CheckResolvedSize(resolved *Resolved, size int64) error {
+	check, err := ValidateAudioSize(resolved.Audio.Format, size, resolved.Track.DurationMS)
+	key := sourcePlatform{resolved.sandbox, resolved.Track.Platform}
+	if err != nil {
+		if IsTrialAudio(err) {
+			r.recordTrial(key, resolved.trialSong)
+		}
+		return err
+	}
+	quality := check.quality(resolved.Choice.Quality)
+	resolved.Audio.Size, resolved.BitrateKbps, resolved.Quality = size, check.BitrateKbps, quality
+	r.recordHealth(key, healthy)
+	return nil
 }
 
 func (resolved Resolved) Lyrics(ctx context.Context) string {

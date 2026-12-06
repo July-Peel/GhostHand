@@ -15,12 +15,21 @@ type Source = {
   verify_detail?: { update_alert?: { log: string; update_url?: string }; platforms?: Record<string, PlatformVerification>; console?: string[] }
   bound_devices: number
 }
+type DesiredSource = {
+  id: string; name: string; version?: string; priority: number; sha256: string
+}
+type LoadedSource = {
+  id: string; name: string; state: string; error?: string
+  sources?: Record<string, { actions: string[]; qualitys?: string[] | null }>
+}
 type Node = {
   device_id: string; device_name: string; platform: string; conn_state: string; sync_state: string
   verify_ready?: boolean
   desired_bundle_hash: string; applied_bundle_hash: string; detail: string
-  loaded_sources: { id: string; name: string; state: string; error?: string; sources?: Record<string, { actions: string[]; qualitys?: string[] | null }> }[]
+  loaded_sources: LoadedSource[] | null
+  desired_sources?: DesiredSource[]
 }
+type NodeSource = { id: string; name: string; desired: boolean; loaded?: LoadedSource }
 type Voice = { id: string; short_name: string; locale: string }
 type Config = {
   provider: string; voice: string; rate: string; pitch: string; volume_pct: number; music_policy: string
@@ -33,7 +42,22 @@ const ttsFields = ['provider', 'voice', 'rate', 'pitch', 'volume_pct', 'music_po
 const keys = { sources: ['audio-sources'], devices: ['audio-devices'], config: ['tts-config'], voices: ['tts-voices'] } as const
 const labels: Record<string, string> = {
   pending: '待验证', running: '验证中', verified: '可用', partial: '部分可用', deprecated: '需更新',
-  failed: '失败', idle: '未配置', pushing: '正在同步', pending_offline: '上线后同步', synced: '已生效', skipped_offline: '跳过离线设备',
+  failed: '失败', idle: '未配置', pushing: '正在同步', pending_offline: '上线后同步', synced: '已生效', skipped_offline: '跳过离线设备', loaded: '已加载',
+}
+
+function mergeNodeSources(node: Node): NodeSource[] {
+  const loaded = node.loaded_sources ?? []
+  if (!node.desired_sources) {
+    return loaded.map(source => ({ id: source.id, name: source.name, desired: true, loaded: source }))
+  }
+  const merged = new Map<string, NodeSource>()
+  for (const { id, name } of node.desired_sources) merged.set(id, { id, name, desired: true })
+  for (const source of loaded) {
+    const item = merged.get(source.id)
+    if (item) item.loaded = source
+    else merged.set(source.id, { id: source.id, name: source.name, desired: false, loaded: source })
+  }
+  return [...merged.values()]
 }
 
 function updateLink(value?: string) {
@@ -47,6 +71,7 @@ function updateLink(value?: string) {
 
 function probeFailure(result: PlatformVerification) {
   const error = result.error?.toLowerCase() ?? ''
+  if (result.failure_kind === 'trial') return '仅返回试听'
   if (result.failure_kind === 'upstream' || (result.http_status ?? 0) >= 500 || /no such host|nxdomain/.test(error)) return '上游接口离线或不可用'
   if (result.failure_kind === 'rate_limit' || result.http_status === 429 || /限流|rate limit|too many requests|过速|过快|频繁/.test(error)) return '触发限流'
   if (result.failure_kind === 'script') return '脚本异常'
@@ -95,26 +120,42 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       </p>}
     </div>
   </div>
-  const enabledSelection = selectedSources.filter(id => sources.data?.some(s => s.id === id && s.enabled))
+  const removing = pushMode === 'remove'
+  const sourceSelection = selectedSources.filter(id => sources.data?.some(s => s.id === id && (s.enabled || removing)))
   const refresh = () => Promise.all([client.invalidateQueries({ queryKey: keys.sources }), client.invalidateQueries({ queryKey: keys.devices })])
   const mutate = useMutation({
-    mutationFn: ({ path, body }: { path: string; body: object | FormData }) => request<{ affected_devices?: string[] }>(path,
+    mutationFn: ({ path, body }: { path: string; body: object | FormData }) => request<{
+      affected_devices?: string[]; sync_state?: string; results?: Node[]
+    }>(path,
       body instanceof FormData ? { method: 'POST', headers: { 'X-CSRF-Token': csrf }, body } : post(body, csrf)),
-    onSuccess: async (result, { path }) => {
+    onSuccess: async (result, { path, body }) => {
       const bound = path.endsWith('/update') ? result?.affected_devices : undefined
-      setNotice(bound?.length
-        ? '已保存。下列节点需重新推送才能应用变更：' + bound.map(id => nodes.data?.find(node => node.device_id === id)?.device_name ?? id).join('、')
-        : '已提交')
+      let message = '已提交'
+      if (bound?.length) {
+        message = '已保存。下列节点需重新推送才能应用变更：' + bound.map(id => nodes.data?.find(node => node.device_id === id)?.device_name ?? id).join('、')
+      } else if (/^\/api\/devices\/[^/]+\/music\/sources\/[^/]+\/delete$/.test(path)) {
+        message = result.sync_state === 'pending_offline'
+          ? '已从节点期望列表移除，节点上线后将自动卸载。'
+          : '已向节点下发移除指令，正在热卸载…'
+      } else if (path === '/api/music/push' && 'mode' in body && body.mode === 'remove') {
+        if (result.results?.length === 0) message = '所选节点没有这些音源。'
+        else if (result.results?.every(node => node.sync_state === 'skipped_offline')) message = '已跳过所选离线节点。'
+      }
+      setNotice(message)
       await refresh()
     },
   })
   useEffect(() => {
     const events = new EventSource('/api/events')
     for (const [event, key] of [
-      ['music.source.verified', keys.sources], ['music.device.sync', keys.devices], ['device.changed', keys.devices], ['tts.device.sync', keys.config],
+      ['music.source.verified', keys.sources], ['device.changed', keys.devices], ['tts.device.sync', keys.config],
     ] as const) {
       events.addEventListener(event, () => { void client.invalidateQueries({ queryKey: key }) })
     }
+    events.addEventListener('music.device.sync', () => {
+      void client.invalidateQueries({ queryKey: keys.devices })
+      void client.invalidateQueries({ queryKey: keys.sources })
+    })
     events.addEventListener('refresh', () => {
       for (const key of [keys.sources, keys.devices, keys.config]) void client.invalidateQueries({ queryKey: key })
     })
@@ -138,10 +179,23 @@ export function AudioSettings({ csrf }: { csrf: string }) {
   }
   const push = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (removing && !window.confirm(`确定从${all ? '所有 Windows 和 Android 节点' : '所选节点'}移除选中的音源吗？音源仍保留在中央音源库。`)) return
     mutate.mutate({ path: '/api/music/push', body: {
       mode: pushMode, all_devices: all, device_ids: selectedDevices,
-      source_ids: enabledSelection, sync_offline: offline, force,
+      source_ids: pushMode === 'clear' ? [] : sourceSelection, sync_offline: offline, force: !removing && force,
     } })
+  }
+  const clearNode = (node: Node) => {
+    if (!window.confirm(`确定清空节点「${node.device_name}」上的全部音源吗？此操作仅影响该节点。`)) return
+    mutate.mutate({ path: '/api/music/push', body: {
+      mode: 'clear', all_devices: false, device_ids: [node.device_id], source_ids: [], sync_offline: true, force: false,
+    } })
+  }
+  const removeNodeSource = (node: Node, item: NodeSource) => {
+    if (!window.confirm(`确定从节点「${node.device_name}」移除音源「${item.name}」吗？此操作仅影响该节点。`)) return
+    mutate.mutate({
+      path: `/api/devices/${encodeURIComponent(node.device_id)}/music/sources/${encodeURIComponent(item.id)}/delete`, body: {},
+    })
   }
 
   return <section className="settings-form audio-settings" aria-label="音频设置">
@@ -164,7 +218,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
     {sources.isError && <p role="alert" className="inline-error">{errorText(sources.error)}</p>}
     {sources.data?.length === 0 && <p className="settings-hint">暂无音源。</p>}
     {sources.data?.map(source => <div className="audio-list-row" key={source.id}>
-      <label><input type="checkbox" checked={selectedSources.includes(source.id)} disabled={!source.enabled}
+      <label><input type="checkbox" checked={selectedSources.includes(source.id) && (source.enabled || removing)} disabled={!source.enabled && !removing}
         onChange={() => toggle(source.id, selectedSources, setSelectedSources)} /> {source.name}</label>
       <span>{labels[source.verify_status] ?? source.verify_status} · 已推送 {source.bound_devices} 台 · {source.verify_summary}</span>
       {source.verify_error && source.verify_error !== source.verify_summary && <small className="audio-verify-error">原因：{source.verify_error}</small>}
@@ -227,26 +281,49 @@ export function AudioSettings({ csrf }: { csrf: string }) {
     {nodes.isError && <p className="inline-error" role="alert">{errorText(nodes.error)}</p>}
     <form className="settings-form" onSubmit={push}>
       <label><input type="checkbox" checked={all} onChange={event => setAll(event.target.checked)} /> 所有 Windows 和 Android 节点</label>
-      {nodes.data?.map(node => <div className="audio-list-row" key={node.device_id}>
-        <label><input type="checkbox" checked={all || selectedDevices.includes(node.device_id)} disabled={all}
-          onChange={() => toggle(node.device_id, selectedDevices, setSelectedDevices)} /> {node.device_name}</label>
-        <span>{node.platform} · {node.conn_state === 'online' ? '在线' : '离线'} · {labels[node.sync_state] ?? node.sync_state}{node.detail ? ' · ' + node.detail : ''}</span>
-        <button type="button" className="text-button" disabled={mutate.isPending} onClick={() => mutate.mutate({
-          path: '/api/devices/' + encodeURIComponent(node.device_id) + '/music/resync', body: {},
-        })}>重同步</button>
-        {!!node.loaded_sources?.length && <details><summary>已加载音源</summary>
-          {node.loaded_sources.map(source => <p className="settings-hint" key={source.id}>
-            {source.name} · {source.error ?? (Object.entries(source.sources ?? {}).map(([platform, caps]) =>
-              [platform, caps.qualitys?.join('/')].filter(Boolean).join(' ')).join(' · ') || labels[source.state] || source.state)}
-          </p>)}
-        </details>}
-      </div>)}
+      {nodes.data?.map(node => {
+        const nodeSources = mergeNodeSources(node)
+        const loadedCount = node.loaded_sources?.length ?? 0
+        const desiredCount = node.desired_sources?.length ?? loadedCount
+        const isSyncing = node.sync_state === 'pushing' || node.sync_state === 'pending_offline'
+        return <div className="audio-list-row" key={node.device_id}>
+          <label><input type="checkbox" checked={all || selectedDevices.includes(node.device_id)} disabled={all}
+            onChange={() => toggle(node.device_id, selectedDevices, setSelectedDevices)} /> {node.device_name}</label>
+          <span>{node.platform} · {node.conn_state === 'online' ? '在线' : '离线'} · {labels[node.sync_state] ?? node.sync_state}{node.detail ? ' · ' + node.detail : ''}</span>
+          <div className="audio-node-actions">
+            <button type="button" className="text-button" disabled={mutate.isPending} onClick={() => mutate.mutate({
+              path: '/api/devices/' + encodeURIComponent(node.device_id) + '/music/resync', body: {},
+            })}>重同步</button>
+            {nodeSources.length > 0 && (desiredCount > 0 || !isSyncing) && <button type="button" className="text-button audio-danger-button"
+              disabled={mutate.isPending} onClick={() => clearNode(node)}>清空</button>}
+          </div>
+          {nodeSources.length > 0 && <details>
+            <summary>{loadedCount === desiredCount && nodeSources.length === loadedCount ? `已加载音源（${loadedCount}）` : `节点音源（已加载 ${loadedCount} / 目标 ${desiredCount}）`}</summary>
+            {nodeSources.map(item => {
+              const { loaded } = item
+              const retry = !item.desired && node.sync_state === 'failed'
+              const tag = retry ? '移除失败' : !item.desired ? '待节点移除' : !loaded ? '待节点加载' : ''
+              const capabilities = Object.entries(loaded?.sources ?? {}).map(([platform, caps]) =>
+                [platform, caps.qualitys?.join('/')].filter(Boolean).join(' ')).join(' · ')
+              const detail = loaded && (loaded.error || capabilities || labels[loaded.state] || loaded.state)
+              return <div className="audio-node-source-row" key={item.id}>
+                <p className="settings-hint">{item.name}{tag && <span className="audio-source-tag">{tag}</span>}{detail && ' · ' + detail}</p>
+                {(item.desired || !isSyncing) && <button type="button" className="text-button audio-danger-button"
+                  disabled={mutate.isPending} onClick={() => removeNodeSource(node, item)}>{retry ? '重试移除' : '移除'}</button>}
+              </div>
+            })}
+          </details>}
+        </div>
+      })}
       <label>推送方式<select value={pushMode} onChange={event => setPushMode(event.target.value)}>
         <option value="replace">替换</option><option value="merge">追加或更新</option><option value="clear">清空</option>
+        <option value="remove">从所选节点移除</option>
       </select></label>
       <label><input type="checkbox" checked={offline} onChange={event => setOffline(event.target.checked)} /> 离线节点上线后同步</label>
-      <label><input type="checkbox" checked={force} onChange={event => setForce(event.target.checked)} /> 允许推送未通过验证的音源</label>
-      <button className="primary-button" disabled={mutate.isPending || (!all && !selectedDevices.length) || (pushMode !== 'clear' && !enabledSelection.length)}>推送到节点</button>
+      {!removing && <label><input type="checkbox" checked={force} onChange={event => setForce(event.target.checked)} /> 允许推送未通过验证的音源</label>}
+      <button className="primary-button" disabled={mutate.isPending || (!all && !selectedDevices.length) || (pushMode !== 'clear' && !sourceSelection.length)}>
+        {removing ? '移除所选音源' : '推送到节点'}
+      </button>
     </form>
     {mutate.isError ? <p className="inline-error" role="alert">{errorText(mutate.error)}</p> : notice && <p role="status">{notice}</p>}
     <TTSSettings csrf={csrf} />

@@ -24,20 +24,21 @@ const maxMusicSourceJSON = 6*proto.MaxMusicScript + (32 << 10)
 
 func (s *Server) audioRoutes(mux *http.ServeMux) {
 	for pattern, handler := range map[string]sessionHandler{
-		"GET /api/music/sources":                  s.listMusicSources,
-		"GET /api/music/sources/{id}":             s.getMusicSource,
-		"POST /api/music/sources":                 s.createMusicSource,
-		"POST /api/music/sources/{id}/update":     s.updateMusicSource,
-		"POST /api/music/sources/{id}/verify":     s.verifyMusicSource,
-		"POST /api/music/sources/{id}/delete":     s.deleteMusicSource,
-		"POST /api/music/push":                    s.pushMusic,
-		"GET /api/music/devices":                  s.musicDevices,
-		"POST /api/devices/{device}/music/resync": s.resyncMusic,
-		"GET /api/tts/voices":                     s.ttsVoices,
-		"GET /api/tts/config":                     s.getTTS,
-		"POST /api/tts/config":                    s.setTTS,
-		"POST /api/devices/{device}/tts/config":   s.setTTS,
-		"POST /api/tts/preview":                   s.previewTTS,
+		"GET /api/music/sources":                               s.listMusicSources,
+		"GET /api/music/sources/{id}":                          s.getMusicSource,
+		"POST /api/music/sources":                              s.createMusicSource,
+		"POST /api/music/sources/{id}/update":                  s.updateMusicSource,
+		"POST /api/music/sources/{id}/verify":                  s.verifyMusicSource,
+		"POST /api/music/sources/{id}/delete":                  s.deleteMusicSource,
+		"POST /api/music/push":                                 s.pushMusic,
+		"GET /api/music/devices":                               s.musicDevices,
+		"POST /api/devices/{device}/music/resync":              s.resyncMusic,
+		"POST /api/devices/{device}/music/sources/{id}/delete": s.removeDeviceMusicSource,
+		"GET /api/tts/voices":                                  s.ttsVoices,
+		"GET /api/tts/config":                                  s.getTTS,
+		"POST /api/tts/config":                                 s.setTTS,
+		"POST /api/devices/{device}/tts/config":                s.setTTS,
+		"POST /api/tts/preview":                                s.previewTTS,
 	} {
 		mux.HandleFunc(pattern, s.require(handler))
 	}
@@ -264,6 +265,24 @@ func (s *Server) resyncMusic(w http.ResponseWriter, r *http.Request, _ auth.Sess
 	s.agents.WakeAudio(id, false)
 	writeJSON(w, 202, map[string]string{"device_id": id})
 }
+
+func (s *Server) removeDeviceMusicSource(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
+	deviceID := r.PathValue("device")
+	device, wake, err := s.agents.AudioService().RemoveDeviceSource(
+		r.Context(), deviceID, r.PathValue("id"), s.agents.AudioOnline(deviceID),
+	)
+	if err != nil {
+		audioError(w, r, err)
+		return
+	}
+	// The node may have connected while the removal was being committed.
+	if wake || s.agents.AudioOnline(deviceID) {
+		s.agents.WakeAudio(deviceID, false)
+	}
+	device.VerifyReady = s.agents.CanVerifyMusic(deviceID)
+	writeJSON(w, http.StatusOK, device)
+}
+
 func (s *Server) fetchMusicScript(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)

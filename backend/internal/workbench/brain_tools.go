@@ -26,6 +26,9 @@ func toolTimeout(tool string, args json.RawMessage) time.Duration {
 	if tool == proto.ToolMusicDownload {
 		return 180 * time.Second
 	}
+	if tool == proto.ToolMusicPlay {
+		return 120 * time.Second
+	}
 	timeout := 75 * time.Second
 	if tool == proto.ToolBrowserAct {
 		if parsed, err := proto.ValidateBrowserTool(tool, args); err == nil &&

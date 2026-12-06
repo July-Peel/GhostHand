@@ -142,6 +142,10 @@ func (p *audioProxy) file(file *os.File, mime string, size int64) (*audioStream,
 	return s, path, err
 }
 func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, size int64, mime string, archive func(string)) (*audioStream, string, error) {
+	return p.stageVerified(ctx, cancel, body, size, mime, archive, nil)
+}
+
+func (p *audioProxy) stageVerified(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, size int64, mime string, archive func(string), verify func(int64) error) (*audioStream, string, error) {
 	if size == 0 || size < -1 || size > maxAudioBytes {
 		body.Close()
 		cancel()
@@ -190,6 +194,9 @@ func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body 
 		closeErr := file.Close()
 		if err == nil {
 			err = closeErr
+		}
+		if err == nil && verify != nil {
+			err = verify(written)
 		}
 		s.mu.Lock()
 		if err == nil && (s.retired || ctx.Err() != nil) {

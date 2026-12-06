@@ -29,18 +29,20 @@ func catalogResponse(status int, content string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(content))}
 }
 
-func buildTestRegistry(t *testing.T, network Network, item proto.MusicSourceItem) *Registry {
+func buildTestRegistry(t *testing.T, network Network, items ...proto.MusicSourceItem) *Registry {
 	t.Helper()
-	registry, status := Build(context.Background(), []proto.MusicSourceItem{item}, "desktop", network)
+	registry, statuses := Build(context.Background(), items, "desktop", network)
 	t.Cleanup(registry.Close)
-	if status[0].State != "loaded" {
-		t.Fatalf("source initialization: %+v", status)
+	for _, status := range statuses {
+		if status.State != "loaded" {
+			t.Fatalf("source initialization: %+v", status)
+		}
 	}
 	return registry
 }
 
 func TestResolveUsesDirectedCatalogAndKeepsAudioStream(t *testing.T) {
-	payload := append([]byte("fLaC"), bytes.Repeat([]byte{0x11}, 128<<10)...)
+	payload := append([]byte("fLaC"), bytes.Repeat([]byte{0x11}, 16<<20)...)
 	for _, reused := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cached=%v", reused), func(t *testing.T) {
 			release := make(chan struct{})
@@ -151,8 +153,8 @@ func TestResolveAggregatesPlatformErrorsAndSkipsQualities(t *testing.T) {
 	}
 	message := err.Error()
 	for _, want := range []string{
-		"E_MUSIC_RESOLVE_FAILED", "kg: source returned no result", "mg: TypeError",
-		"wy: Error: lookup example.invalid: no such host", "kw: no matching track in catalog", "tx: catalog search: HTTP 500",
+		"E_MUSIC_RESOLVE_FAILED", "kg[broken]: source returned no result", "mg[broken]: TypeError",
+		"wy[broken]: Error: lookup example.invalid: no such host", "kw[broken]: no matching track in catalog", "tx[broken]: catalog search: HTTP 500",
 	} {
 		if !strings.Contains(message, want) {
 			t.Errorf("missing %q in %q", want, message)
@@ -166,7 +168,7 @@ func TestResolveAggregatesPlatformErrorsAndSkipsQualities(t *testing.T) {
 	}
 }
 
-func TestSearchPreservesPlatformsAndUsesHealthOnTies(t *testing.T) {
+func TestSearchPreservesPlatformsAndRanksCompleteMetadataFirst(t *testing.T) {
 	registry := buildTestRegistry(t, Network{catalogTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Hostname() {
 		case "search.kuwo.cn":
@@ -187,7 +189,7 @@ func TestSearchPreservesPlatformsAndUsesHealthOnTies(t *testing.T) {
 		lx.send('inited', { sources: { kg: caps, kw: caps, wy: caps } });
 	`})
 	result := registry.Search(context.Background(), referenceProbeQuery, "all", 1, 3)
-	if len(result.Tracks) != 3 || result.Tracks[0].Platform != "kg" || result.Tracks[1].Platform != "kw" || result.Tracks[2].Platform != "wy" {
+	if len(result.Tracks) != 3 || result.Tracks[0].Platform != "kw" || result.Tracks[1].Platform != "kg" || result.Tracks[2].Platform != "wy" {
 		t.Fatalf("unexpected platform ranking/reservation: %+v", result.Tracks)
 	}
 	if len(result.Tracks[2].AvailableQualities) != 0 {

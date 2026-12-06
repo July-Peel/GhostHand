@@ -452,7 +452,7 @@ func (a *agent) retryMusic(session *musicSession) {
 			cancel()
 		}
 	}()
-	retry := musicRetry{expectedSession: session, track: session.track, tried: session.tried}
+	retry := musicRetry{expectedSession: session, selection: session.selection}
 	if _, err := a.playMusic(ctx, session.args, retry); err != nil {
 		r.playerMu.Lock()
 		if r.music == session {

@@ -304,8 +304,8 @@ func TestSandboxUpdateAlertNullSafetyAndTimeout(t *testing.T) {
 }
 
 func TestValidatorAndOpenAudioChecks(t *testing.T) {
-	mp3Payload := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte{0x55}, 40000)...)
-	flacPayload := append([]byte("fLaC"), bytes.Repeat([]byte{0x11}, 50000)...)
+	mp3Payload := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte{0x55}, 4<<20)...)
+	flacPayload := append([]byte("fLaC"), bytes.Repeat([]byte{0x11}, 12<<20)...)
 	kuwoFake := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x00"), bytes.Repeat([]byte{0x22}, 181521-10)...)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -383,7 +383,7 @@ func TestValidatorAndOpenAudioChecks(t *testing.T) {
 	if wy := report.Platforms["wy"]; wy.CatalogOK == nil || *wy.CatalogOK || !strings.Contains(wy.CatalogError, "trk_wy_66842") {
 		t.Fatalf("expected wy to report a missing catalog reference despite successful playback: %+v", wy)
 	}
-	if report.Platforms["kw"].OK {
+	if report.Platforms["kw"].OK || report.Platforms["kw"].FailureKind != "trial" {
 		t.Fatalf("expected kw 181521B fake audio to be rejected, got %+v", report.Platforms["kw"])
 	}
 }

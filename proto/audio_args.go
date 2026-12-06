@@ -129,11 +129,11 @@ func ValidateAudio(name string, raw json.RawMessage) (AudioArgs, error) {
 			args.Limit = 10
 		}
 	case ToolMusicDownload, ToolMusicPlay:
-		if args.TrackID == "" && strings.TrimSpace(args.Keyword) == "" && !(name == ToolMusicPlay && args.Path != "") && !(name == ToolMusicDownload && args.Platform != "" && args.SongID != "" && args.Title != "") {
+		if args.TrackID == "" && strings.TrimSpace(args.Keyword) == "" && !(name == ToolMusicPlay && args.Path != "") && !(args.Platform != "" && args.SongID != "" && args.Title != "") {
 			return args, ErrToolArguments
 		}
 		if args.Quality == "" {
-			args.Quality = "320k"
+			args.Quality = "flac"
 		}
 		if args.Marquee == "" {
 			args.Marquee = "flash_then_banner"

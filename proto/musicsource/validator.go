@@ -9,7 +9,6 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -183,29 +182,15 @@ func (p *probePace) wait(ctx context.Context) error {
 	return nil
 }
 
-var rateCode = regexp.MustCompile(`\b429\b`)
-var serverFailureCode = regexp.MustCompile(`(?i)\bHTTP\s+5\d{2}\b`)
-
-func rateLimitError(err error, status int) bool {
-	return status == http.StatusTooManyRequests || err != nil &&
-		(rateCode.MatchString(err.Error()) || hasAnyMarker(strings.ToLower(err.Error()), "限流", "too many requests", "rate limit", "请求过于频繁", "过于频繁", "请求频繁", "请求过速", "请求过快", "操作过快", "请稍后再试", "too fast"))
-}
-
-func hasAnyMarker(message string, markers ...string) bool {
-	for _, marker := range markers {
-		if strings.Contains(message, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 func probeFailureKind(err error, status int) string {
 	msg := strings.ToLower(err.Error())
+	status = errorHTTPStatus(err, status)
 	switch {
+	case IsTrialAudio(err):
+		return "trial"
 	case rateLimitError(err, status):
 		return "rate_limit"
-	case status >= 500 || serverFailureCode.MatchString(msg) ||
+	case status == 401 || status == 403 || status >= 500 ||
 		hasAnyMarker(msg, "no such host", "nxdomain", "host has no addresses", "connection refused", "connection reset", "network is unreachable"):
 		return "upstream"
 	case hasAnyMarker(msg, "版权", "copyright", "下架", "歌曲不存在", "无此歌曲", "会员", "vip"):
@@ -257,44 +242,64 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		}
 		playback = append(playback, first)
 	}
-	attempt := func(ctx context.Context, track Track, q string) (Audio, error) {
+	attempt := func(ctx context.Context, track Track, q string) (Audio, AudioCheckResult, error) {
 		if err := pace.wait(ctx); err != nil {
-			return Audio{}, err
+			return Audio{}, AudioCheckResult{}, err
 		}
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		raw, err := musicURL(ctx, box, track, q)
 		if err != nil {
-			return Audio{}, err
+			return Audio{}, AudioCheckResult{}, err
 		}
 		probe, stopProbe := context.WithTimeout(ctx, 8*time.Second)
 		defer stopProbe()
 		audio, err := v.Network.OpenAudio(probe, raw, p, true)
-		if audio.Body != nil {
+		if err == nil && audio.Size < 0 && audio.Status == http.StatusPartialContent {
 			audio.Body.Close()
+			audio, err = v.Network.OpenAudio(probe, raw, p, false)
 		}
-		return audio, err
+		if err != nil {
+			return audio, AudioCheckResult{}, err
+		}
+		defer audio.Body.Close()
+		if audio.Size >= 0 {
+			check, err := validateCompleteAudio(audio, track, q)
+			return audio, check, err
+		}
+		// With no size in the headers, a range prefix alone cannot prove
+		// completeness. Read a bounded body, then use its measured size.
+		const maxProbeBytes = 32 << 20
+		n, readErr := io.Copy(io.Discard, io.LimitReader(audio.Body, maxProbeBytes))
+		if readErr != nil {
+			return audio, AudioCheckResult{}, readErr
+		}
+		check, err := ValidateAudioSize(audio.Format, n, track.DurationMS)
+		if n < maxProbeBytes {
+			audio.Size = n
+		}
+		return audio, check, err
 	}
 	retriedRateLimit := false
-	try := func(ctx context.Context, track Track, q string) (Audio, error) {
-		audio, err := attempt(ctx, track, q)
+	try := func(ctx context.Context, track Track, q string) (Audio, AudioCheckResult, error) {
+		audio, check, err := attempt(ctx, track, q)
 		if !rateLimitError(err, audio.Status) {
-			return audio, err
+			return audio, check, err
 		}
 		result.RateLimited = true
 		shouldRetry := !retriedRateLimit
 		retriedRateLimit = true
 		pace.paced, pace.cooldownUntil = true, time.Now().Add(2200*time.Millisecond)
 		if shouldRetry && ctx.Err() == nil {
-			retry, retryErr := attempt(ctx, track, q)
+			retry, retryCheck, retryErr := attempt(ctx, track, q)
 			if rateLimitError(retryErr, retry.Status) {
 				pace.cooldownUntil = time.Now().Add(2200 * time.Millisecond)
 			}
 			if !errors.Is(retryErr, context.DeadlineExceeded) && !errors.Is(retryErr, context.Canceled) {
-				return retry, retryErr
+				return retry, retryCheck, retryErr
 			}
 		}
-		return audio, err
+		return audio, check, err
 	}
 	var passing Track
 	var firstErr error
@@ -303,7 +308,7 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		return errors.As(err, &timeout) && timeout.Timeout()
 	}
 	recordError := func(err error, status int) {
-		if firstErr == nil || (isTimeout(firstErr) && !isTimeout(err)) || rateLimitError(err, status) {
+		if firstErr == nil || IsTrialAudio(err) || (isTimeout(firstErr) && !isTimeout(err)) || rateLimitError(err, status) {
 			firstErr, result.Error, result.HTTPStatus = err, err.Error(), status
 			result.FailureKind = probeFailureKind(err, status)
 		}
@@ -315,11 +320,11 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 			if ctx.Err() != nil {
 				break
 			}
-			audio, err := try(ctx, t, q)
+			audio, check, err := try(ctx, t, q)
 			if err != nil {
 				recordError(err, audio.Status)
 				switch probeFailureKind(err, audio.Status) {
-				case "upstream", "script", "rate_limit":
+				case "upstream", "script", "rate_limit", "trial":
 					return true
 				case "track":
 					return false
@@ -332,10 +337,10 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 			}
 			passing = t
 			result.HTTPStatus = audio.Status
-			result.OK, result.Error, result.Format, result.Size, result.Quality = true, "", audio.Format, audio.Size, Quality(q)
+			result.OK, result.Error, result.Format, result.Size, result.Quality = true, "", audio.Format, audio.Size, check.quality(q)
 			result.FailureKind = ""
-			if audio.Size > 0 && t.DurationMS > 0 {
-				result.BitrateKbps = int64(float64(audio.Size) * 8 / float64(t.DurationMS))
+			if audio.Size >= 0 {
+				result.BitrateKbps = int64(check.BitrateKbps)
 			}
 			return false
 		}
@@ -411,15 +416,15 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 	if lossless && result.OK {
 		checked := 0
 		for _, q := range candidates {
-			if Quality(q) != "flac" && Quality(q) != "hires" {
+			if qualityTier(q) != tierLossless {
 				continue
 			}
 			if checked == 2 || ctx.Err() != nil {
 				break
 			}
 			checked++
-			audio, err := try(ctx, passing, q)
-			result.Lossless = err == nil && audio.Format == "flac"
+			audio, check, err := try(ctx, passing, q)
+			result.Lossless = err == nil && check.IsLossless
 			if result.Lossless {
 				result.LosslessError = ""
 				break
@@ -428,7 +433,7 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 				if err != nil {
 					result.LosslessError = err.Error()
 				} else {
-					result.LosslessError = "未返回 FLAC 音频"
+					result.LosslessError = "未返回完整无损音频"
 				}
 			}
 			if rateLimitError(err, audio.Status) {

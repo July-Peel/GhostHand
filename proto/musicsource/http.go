@@ -147,7 +147,7 @@ func (n Network) client(redirects int) *http.Client {
 		}
 		_, err := HTTPURL(req.URL.String())
 		if err == nil && strings.Contains(strings.ToLower(req.URL.Path), "/nf/resource/") {
-			return errors.New("placeholder audio URL")
+			return fmt.Errorf("%w: trial URL detected", errTrialAudio)
 		}
 		return err
 	}}
@@ -332,8 +332,8 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	if err != nil {
 		return Audio{}, err
 	}
-	if strings.Contains(strings.ToLower(u.Path), "/nf/resource/") {
-		return Audio{}, errors.New("placeholder audio URL")
+	if isTrialOrPlaceholderURL(u) {
+		return Audio{}, fmt.Errorf("%w: trial URL detected", errTrialAudio)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -348,6 +348,13 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 		req.Header.Set("Range", "bytes=0-65535")
 	}
 	client := n.client(3)
+	redirect := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, previous []*http.Request) error {
+		if isTrialOrPlaceholderURL(req.URL) {
+			return fmt.Errorf("%w: trial URL detected", errTrialAudio)
+		}
+		return redirect(req, previous)
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return Audio{}, requestFailure(err)
@@ -386,7 +393,7 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 			rejectRange = rejectRange || sizeErr != nil || last >= size || (!probe && last+1 != size)
 		}
 		if !units || !ok || !hasTotal || start != "0" || endErr != nil || rejectRange {
-			return fail(errors.New("invalid or incomplete upstream range"))
+			return fail(fmt.Errorf("%w: invalid or incomplete upstream range", errTrialAudio))
 		}
 		bodySize = last + 1
 		if size < 0 {
@@ -395,7 +402,7 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 				return n.OpenAudio(ctx, raw, platform, false)
 			}
 			if !probe {
-				return fail(errors.New("upstream range does not specify the complete audio size"))
+				return fail(fmt.Errorf("%w: upstream range does not specify the complete audio size", errTrialAudio))
 			}
 		}
 	}
@@ -403,7 +410,7 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	const probeBytes = 64 << 10
 	const placeholderSize = 181521
 	if size >= 0 && (size <= minAudio || size == placeholderSize) {
-		return fail(fmt.Errorf("invalid audio length %d", size))
+		return fail(fmt.Errorf("%w: invalid audio length %d", errTrialAudio, size))
 	}
 	count := int64(probeBytes)
 	if size < 0 && (!probe || platform == "kw") && res.StatusCode == http.StatusOK {
@@ -417,16 +424,19 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	}
 	prefix := bufio.NewReaderSize(res.Body, int(count))
 	b, err := prefix.Peek(int(count))
+	if bodySize >= 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		return fail(fmt.Errorf("%w: truncated audio header", errTrialAudio))
+	}
 	if err != nil && (bodySize >= 0 || !errors.Is(err, io.EOF)) {
 		return fail(err)
 	}
 	if size < 0 && len(b) <= minAudio {
-		return fail(fmt.Errorf("invalid audio length %d", len(b)))
+		return fail(fmt.Errorf("%w: invalid audio length %d", errTrialAudio, len(b)))
 	}
 	if size < 0 && errors.Is(err, io.EOF) {
 		size = int64(len(b))
 		if size == placeholderSize {
-			return fail(fmt.Errorf("placeholder audio length %d", size))
+			return fail(fmt.Errorf("%w: placeholder audio length %d", errTrialAudio, size))
 		}
 	}
 	result.Format, result.MIME = AudioFormat(b)

@@ -158,7 +158,7 @@ func TestSandboxConsoleAndUnknownLxOnEvents(t *testing.T) {
 }
 
 func TestValidatorRateLimitBackoffAndSkippedPlatforms(t *testing.T) {
-	audio := append([]byte("ID3"), bytes.Repeat([]byte{1}, 48<<10)...)
+	audio := append([]byte("ID3"), bytes.Repeat([]byte{1}, 10<<20)...)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/mpeg")
 		http.ServeContent(w, r, "probe.mp3", time.Time{}, bytes.NewReader(audio))

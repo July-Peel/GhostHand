@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -247,11 +248,21 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 	}
 	result := proto.MusicSourceSyncResultPayload{OperationID: b.OperationID, AppliedBundleHash: b.BundleHash,
 		State: stateName, Detail: fmt.Sprintf("%d/%d 音源已加载", count, len(statuses)), LoadedSources: statuses, AppliedAt: time.Now().UnixMilli()}
+	r.tracksMu.Lock()
 	r.manager.Swap(registry)
-	r.loaded.Store(true)
 	r.syncMu.Lock()
+	changed := r.snapshot.AppliedBundleHash != b.BundleHash
 	r.snapshot = result
 	r.syncMu.Unlock()
+	if changed {
+		clear(r.tracks)
+	}
+	r.tracksMu.Unlock()
+	r.loaded.Store(true)
+	if changed && len(b.Sources) == 0 {
+		// Reclaim the retired sandboxes even while playback keeps the governor active.
+		go debug.FreeOSMemory()
+	}
 	return result
 }
 

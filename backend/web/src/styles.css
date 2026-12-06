@@ -576,6 +576,13 @@ dialog::backdrop { background: var(--scrim); }
 }
 .audio-list-row > span { flex: 1 1 12rem; }
 .audio-list-row > details { flex-basis: 100%; }
+.audio-node-actions { display: inline-flex; align-items: center; gap: 10px; flex: none; }
+.audio-node-source-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 4px 0; }
+.audio-node-source-row > p { margin: 0; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.audio-node-source-row > button { flex: none; }
+.audio-source-tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px; font-size: 12px; background: var(--muted); }
+.audio-danger-button { color: var(--danger); }
+.audio-danger-button:hover:not(:disabled) { background: var(--danger-bg); }
 .audio-button-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .audio-settings textarea, .audio-settings select { max-width: 100%; }
 .settings-form label:has(> input[type="checkbox"]) { display: inline-flex; align-items: center; gap: 8px; justify-self: start; }

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"ghosthand/proto"
 	"ghosthand/proto/musicsource"
@@ -27,10 +28,9 @@ type musicSession struct {
 	link       *helperLink
 	id         string
 	stream     *audioStream
-	track      musicsource.Track
 	args       proto.AudioArgs
 	source     string
-	tried      []musicsource.PlaybackChoice
+	selection  musicSelection
 	retrying   bool
 	startEvent *proto.AudioState
 	started    chan string
@@ -41,9 +41,57 @@ type musicSession struct {
 type musicRetry struct {
 	// An asynchronous retry can replace only the session that failed to decode.
 	expectedSession *musicSession
-	track           musicsource.Track
-	tried           []musicsource.PlaybackChoice
+	selection       musicSelection
 	generation      uint64
+}
+
+type musicSelection struct {
+	candidates []musicsource.Track
+	tried      []musicsource.PlaybackChoice
+}
+
+const musicTransferRetries = 3
+
+func (s *musicSelection) reject(choice musicsource.PlaybackChoice, err error) {
+	if musicsource.IsTrialAudio(err) {
+		// Once this platform/source returns a preview for this recording,
+		// its other quality URLs are also unsuitable for this candidate.
+		choice.Quality = ""
+	}
+	s.tried = append(slices.Clone(s.tried), choice)
+}
+
+func (s *musicSelection) resolve(ctx context.Context, registry *musicsource.Registry, quality string) (musicsource.Resolved, error) {
+	var failures []error
+	for len(s.candidates) > 0 {
+		result, err := registry.Resolve(ctx, s.candidates[0], quality, s.tried...)
+		if err == nil {
+			return result, nil
+		}
+		if ctx.Err() != nil || err.Error() == string(proto.ErrMusicNoSource) {
+			return musicsource.Resolved{}, err
+		}
+		failures = append(failures, err)
+		s.candidates, s.tried = s.candidates[1:], nil
+	}
+	if len(failures) == 1 {
+		return musicsource.Resolved{}, failures[0]
+	}
+	var summary strings.Builder
+	summary.WriteString(string(proto.ErrMusicResolveFailed))
+	for i, err := range failures {
+		detail := strings.TrimPrefix(err.Error(), string(proto.ErrMusicResolveFailed)+": ")
+		limit := 950 / len(failures)
+		if len(detail) > limit {
+			limit -= len("…")
+			for !utf8.RuneStart(detail[limit]) {
+				limit--
+			}
+			detail = detail[:limit] + "…"
+		}
+		fmt.Fprintf(&summary, " | 候选 %d: %s", i+1, detail)
+	}
+	return musicsource.Resolved{}, errors.New(summary.String())
 }
 
 func verifyMusicSource(ctx context.Context, req proto.MusicSourceVerifyPayload) proto.MusicSourceVerifyReply {
@@ -101,10 +149,16 @@ func (a *agent) executeAudio(ctx context.Context, call proto.MCPCall) proto.MCPR
 	}
 	return result
 }
-func (r *audioRuntime) remember(tracks []musicsource.Track) {
+func (r *audioRuntime) remember(registry *musicsource.Registry, tracks []musicsource.Track) {
 	now := time.Now()
 	r.tracksMu.Lock()
 	defer r.tracksMu.Unlock()
+	// An in-flight search can finish after its source registry was replaced.
+	active, release := r.manager.Acquire()
+	release()
+	if active != registry {
+		return
+	}
 	for key, item := range r.tracks {
 		if now.After(item.expires) {
 			delete(r.tracks, key)
@@ -134,14 +188,14 @@ func (r *audioRuntime) searchMusic(ctx context.Context, args proto.AudioArgs) (a
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	r.remember(result.Tracks)
+	r.remember(registry, result.Tracks)
 	if len(result.Tracks) == 0 {
 		return nil, errors.New(string(proto.ErrMusicNotFound))
 	}
 	return map[string]any{"keyword": args.Keyword, "active_sources": registry.Names(), "tracks": result.Tracks, "total": result.Total}, nil
 }
 
-func (r *audioRuntime) track(ctx context.Context, registry *musicsource.Registry, args proto.AudioArgs) (musicsource.Track, error) {
+func (r *audioRuntime) musicTracks(ctx context.Context, registry *musicsource.Registry, args proto.AudioArgs) ([]musicsource.Track, error) {
 	if args.TrackID != "" {
 		r.tracksMu.Lock()
 		cached, ok := r.tracks[args.TrackID]
@@ -150,28 +204,32 @@ func (r *audioRuntime) track(ctx context.Context, registry *musicsource.Registry
 			cached.used = now
 			r.tracks[args.TrackID] = cached
 			r.tracksMu.Unlock()
-			return cached.track, nil
+			return []musicsource.Track{cached.track}, nil
 		}
 		r.tracksMu.Unlock()
 		if args.Keyword == "" {
-			return musicsource.Track{}, errors.New(string(proto.ErrMusicNotFound))
+			return nil, errors.New(string(proto.ErrMusicNotFound))
 		}
 	}
 	if args.SongID != "" {
 		fields := map[string]any{"id": args.SongID, "name": args.Title, "singer": args.Artist}
 		if track, ok := musicsource.NewTrack(args.Platform, fields); ok {
-			return track, nil
+			return []musicsource.Track{track}, nil
 		}
 	}
-	track, ok := registry.FindTrack(ctx, args.Keyword, args.Quality)
+	limit := 3
+	if args.TrackID != "" || args.SongID != "" {
+		limit = 1
+	}
+	tracks := registry.FindOriginalTracks(ctx, args.Keyword, args.Quality, limit)
 	if err := ctx.Err(); err != nil {
-		return musicsource.Track{}, err
+		return nil, err
 	}
-	if !ok {
-		return musicsource.Track{}, errors.New(string(proto.ErrMusicNotFound))
+	if len(tracks) == 0 {
+		return nil, errors.New(string(proto.ErrMusicNotFound))
 	}
-	r.remember([]musicsource.Track{track})
-	return track, nil
+	r.remember(registry, tracks)
+	return tracks, nil
 }
 func cleanFilename(raw string) string {
 	name := strings.Map(func(r rune) rune {
@@ -277,40 +335,36 @@ func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, e
 		return nil, err
 	}
 	defer release()
-	track, err := r.track(ctx, registry, args)
+	candidates, err := r.musicTracks(ctx, registry, args)
 	if err != nil {
 		return nil, err
 	}
-	resolved, err := registry.Resolve(ctx, track, args.Quality)
-	if err != nil {
-		return nil, err
-	}
-	defer resolved.Audio.Body.Close()
 	dir, err := a.audioFolder(ctx, args.SaveDir)
 	if err != nil {
 		return nil, err
 	}
-	if resolved.Audio.Size > maxAudioBytes {
-		return nil, errors.New(string(proto.ErrMusicDownloadFailed))
-	}
-	path := trackFile(dir, args.Filename, resolved.Track, resolved.Audio.Format)
-	var size int64
-	err = atomicAudioFile(path, args.Overwrite, func(w io.Writer) error {
-		if resolved.Audio.Size >= 0 {
-			var err error
-			size, err = io.CopyN(w, resolved.Audio.Body, resolved.Audio.Size)
-			return err
+	selection := musicSelection{candidates: candidates}
+	var resolved musicsource.Resolved
+	var path string
+	var transferErr error
+	for retry := 0; ; retry++ {
+		resolved, err = selection.resolve(ctx, registry, args.Quality)
+		if err != nil {
+			if transferErr != nil {
+				err = fmt.Errorf("%s: %w", proto.ErrMusicDownloadFailed, errors.Join(transferErr, err))
+			}
+			return nil, err
 		}
-		var err error
-		size, err = io.Copy(w, io.LimitReader(resolved.Audio.Body, maxAudioBytes+1))
-		if size > maxAudioBytes {
-			return errors.New("audio exceeds download size limit")
+		path, transferErr = downloadResolvedMusic(registry, &resolved, dir, args)
+		if transferErr == nil {
+			break
 		}
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", proto.ErrMusicDownloadFailed, err)
+		if retry == musicTransferRetries || !errors.Is(transferErr, errInvalidMusicTransfer) || ctx.Err() != nil {
+			return nil, fmt.Errorf("%s: %w", proto.ErrMusicDownloadFailed, transferErr)
+		}
+		selection.reject(resolved.Choice, transferErr)
 	}
+	r.remember(registry, []musicsource.Track{resolved.Track})
 	a.notifyMedia(ctx, path)
 	lyricPath := ""
 	if args.IncludeLyric {
@@ -325,8 +379,44 @@ func (a *agent) downloadMusic(ctx context.Context, args proto.AudioArgs) (any, e
 			}
 		}
 	}
-	return map[string]any{"status": "ok", "track_id": track.ID, "title": track.Title, "artist": track.Artist, "platform": resolved.Track.Platform, "resolved_by_source": resolved.Source,
-		"requested_quality": args.Quality, "actual_quality": resolved.Quality, "format": resolved.Audio.Format, "file_path": path, "lyric_path": lyricPath, "size_bytes": size, "duration_ms": resolved.Track.DurationMS}, nil
+	track := resolved.Track
+	return map[string]any{"status": "ok", "track_id": track.ID, "title": track.Title, "artist": track.Artist, "platform": track.Platform, "resolved_by_source": resolved.Source,
+		"requested_quality": args.Quality, "actual_quality": resolved.Quality, "format": resolved.Audio.Format, "file_path": path, "lyric_path": lyricPath,
+		"size_bytes": resolved.Audio.Size, "bitrate_kbps": resolved.BitrateKbps, "duration_ms": track.DurationMS, "is_original": track.IsOriginal, "version_tag": track.VersionTag}, nil
+}
+
+var errInvalidMusicTransfer = errors.New("invalid or incomplete music transfer")
+
+func downloadResolvedMusic(registry *musicsource.Registry, resolved *musicsource.Resolved, dir string, args proto.AudioArgs) (string, error) {
+	defer resolved.Audio.Body.Close()
+	if resolved.Audio.Size > maxAudioBytes {
+		return "", errors.New("audio exceeds download size limit")
+	}
+	path := trackFile(dir, args.Filename, resolved.Track, resolved.Audio.Format)
+	err := atomicAudioFile(path, args.Overwrite, func(w io.Writer) error {
+		if resolved.Audio.Size >= 0 {
+			_, err := io.CopyN(w, resolved.Audio.Body, resolved.Audio.Size)
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %w", errInvalidMusicTransfer, err)
+			}
+			return err
+		}
+		size, err := io.Copy(w, io.LimitReader(resolved.Audio.Body, maxAudioBytes+1))
+		if err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("%w: %w", errInvalidMusicTransfer, err)
+			}
+			return err
+		}
+		if size > maxAudioBytes {
+			return fmt.Errorf("%w: audio exceeds download size limit", errInvalidMusicTransfer)
+		}
+		if err := registry.CheckResolvedSize(resolved, size); err != nil {
+			return fmt.Errorf("%w: %w", errInvalidMusicTransfer, err)
+		}
+		return nil
+	})
+	return path, err
 }
 
 var lyricTag = regexp.MustCompile(`\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]`)
@@ -371,6 +461,86 @@ func lyricCues(text string) []proto.AudioSubtitle {
 	}
 	return cues
 }
+
+func (a *agent) stageMusicPlayback(ctx context.Context, registry *musicsource.Registry, args proto.AudioArgs, selection *musicSelection) (musicsource.Resolved, *audioStream, string, string, error) {
+	r := a.audio
+	var lastTransfer error
+	for retry := 0; ; retry++ {
+		transfer, cancel := context.WithTimeout(r.ctx, 3*time.Minute)
+		detach := context.AfterFunc(ctx, cancel)
+		resolved, err := selection.resolve(transfer, registry, args.Quality)
+		if err != nil {
+			detach()
+			cancel()
+			return musicsource.Resolved{}, nil, "", "", errors.Join(lastTransfer, err)
+		}
+
+		var savedPath string
+		var archive func(string)
+		if args.SaveLocal {
+			dir, err := a.audioFolder(ctx, "")
+			if err != nil {
+				detach()
+				cancel()
+				resolved.Audio.Body.Close()
+				return musicsource.Resolved{}, nil, "", "", err
+			}
+			savedPath = trackFile(dir, "", resolved.Track, resolved.Audio.Format)
+			archive = func(cached string) {
+				err := atomicAudioFile(savedPath, false, func(w io.Writer) error {
+					f, err := os.Open(cached)
+					if err != nil {
+						return err
+					}
+					defer f.Close()
+					_, err = io.Copy(w, f)
+					return err
+				})
+				if err == nil {
+					a.notifyMedia(r.ctx, savedPath)
+				} else {
+					slog.Warn("archive played music failed", "path", savedPath, "error", err)
+				}
+			}
+		}
+		audio := resolved.Audio
+		if audio.Size >= 0 {
+			detach()
+			stream, address, err := r.proxy.stage(transfer, cancel, audio.Body, audio.Size, audio.MIME, archive)
+			return resolved, stream, address, savedPath, err
+		}
+
+		// The player cannot safely start from an unverified chunked body.
+		// Use a short transfer deadline here so another source can take over.
+		deadline := time.AfterFunc(25*time.Second, cancel)
+		stream, address, err := r.proxy.stageVerified(transfer, cancel, audio.Body, audio.Size, audio.MIME, archive, func(size int64) error {
+			return registry.CheckResolvedSize(&resolved, size)
+		})
+		if err != nil {
+			deadline.Stop()
+			detach()
+			return musicsource.Resolved{}, nil, "", "", err
+		}
+		select {
+		case <-stream.finished:
+			err = stream.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+		deadline.Stop()
+		detach()
+		if err == nil {
+			return resolved, stream, address, savedPath, nil
+		}
+		r.proxy.release(stream, false)
+		if retry == musicTransferRetries || ctx.Err() != nil {
+			return musicsource.Resolved{}, nil, "", "", err
+		}
+		lastTransfer = err
+		selection.reject(resolved.Choice, err)
+	}
+}
+
 func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry musicRetry) (any, error) {
 	defer a.power.AcquireWork("music playback setup")()
 	if err := ctx.Err(); err != nil {
@@ -399,7 +569,9 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 		return nil, err
 	}
 	session := &musicSession{link: link, id: id, args: args, generation: retry.generation, started: make(chan string, 1)}
-	var streamURL, mimeType, quality, savedPath, lyric, picture string
+	var streamURL, mimeType, quality, savedPath, lyric, picture, format string
+	var sizeBytes int64
+	var bitrateKbps float64
 	track := musicsource.Track{}
 	if args.Path != "" {
 		if !filepath.IsAbs(args.Path) {
@@ -411,7 +583,8 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 		}
 		var magic [64]byte
 		n, _ := file.ReadAt(magic[:], 0)
-		_, mimeType = musicsource.AudioFormat(magic[:n])
+		format, mimeType = musicsource.AudioFormat(magic[:n])
+		sizeBytes = info.Size()
 		if mimeType == "" {
 			file.Close()
 			return nil, errors.New(string(proto.ErrPlaybackDecodeFailed))
@@ -434,55 +607,23 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 			return nil, err
 		}
 		defer release()
-		if len(retry.tried) > 0 {
-			track = retry.track
-		} else {
-			track, err = r.track(ctx, registry, args)
+		selection := retry.selection
+		if len(selection.candidates) == 0 {
+			selection.candidates, err = r.musicTracks(ctx, registry, args)
 			if err != nil {
 				return nil, err
 			}
 		}
-		session.track = track
-		resolveCtx, cancel := context.WithTimeout(r.ctx, 3*time.Minute)
-		detach := context.AfterFunc(ctx, cancel)
-		resolved, err := registry.Resolve(resolveCtx, track, args.Quality, retry.tried...)
-		detach()
+		resolved, stream, address, archivePath, err := a.stageMusicPlayback(ctx, registry, args, &selection)
 		if err != nil {
-			cancel()
 			return nil, err
 		}
-		var archive func(string)
-		if args.SaveLocal {
-			dir, err := a.audioFolder(ctx, "")
-			if err != nil {
-				cancel()
-				resolved.Audio.Body.Close()
-				return nil, err
-			}
-			savedPath = trackFile(dir, "", resolved.Track, resolved.Audio.Format)
-			archive = func(cached string) {
-				err := atomicAudioFile(savedPath, false, func(w io.Writer) error {
-					f, err := os.Open(cached)
-					if err != nil {
-						return err
-					}
-					defer f.Close()
-					_, err = io.Copy(w, f)
-					return err
-				})
-				if err == nil {
-					a.notifyMedia(r.ctx, savedPath)
-				} else {
-					slog.Warn("archive played music failed", "path", savedPath, "error", err)
-				}
-			}
-		}
+		session.stream, streamURL, savedPath = stream, address, archivePath
 		session.source, quality, mimeType = resolved.Source, resolved.Quality, resolved.Audio.MIME
-		session.tried = append(slices.Clone(retry.tried), resolved.Choice)
-		session.stream, streamURL, err = r.proxy.stage(resolveCtx, cancel, resolved.Audio.Body, resolved.Audio.Size, mimeType, archive)
-		if err != nil {
-			return nil, err
-		}
+		format, sizeBytes, bitrateKbps = resolved.Audio.Format, resolved.Audio.Size, resolved.BitrateKbps
+		selection.reject(resolved.Choice, nil)
+		session.selection = selection
+		r.remember(registry, []musicsource.Track{resolved.Track})
 		if args.ShowLyric == nil || *args.ShowLyric {
 			limit, end := context.WithTimeout(ctx, 1200*time.Millisecond)
 			lyric = resolved.Lyrics(limit)
@@ -550,7 +691,7 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 			go a.stopHelperAudio(link, "music", session.id, 0)
 		}
 		if session.source != "" && strings.Contains(playErr.Error(), string(proto.ErrPlaybackDecodeFailed)) {
-			retry.track, retry.tried = session.track, session.tried
+			retry.selection = session.selection
 			retry.expectedSession = retryCurrent
 			return a.playMusic(ctx, args, retry)
 		}
@@ -565,7 +706,8 @@ func (a *agent) playMusic(ctx context.Context, args proto.AudioArgs, retry music
 		return nil, errors.New(string(proto.ErrPlaybackDecodeFailed))
 	}
 	return map[string]any{"status": status, "engine": engine, "marquee_mode": args.Marquee, "track_id": track.ID, "title": track.Title, "artist": track.Artist, "album": track.Album, "platform": track.Platform,
-		"resolved_by_source": session.source, "actual_quality": quality, "duration_ms": track.DurationMS, "volume_pct": volume, "has_lyric": len(cues) > 0, "pic": picture, "saved_path": savedPath}, nil
+		"resolved_by_source": session.source, "actual_quality": quality, "duration_ms": track.DurationMS, "volume_pct": volume, "has_lyric": len(cues) > 0, "pic": picture, "saved_path": savedPath,
+		"format": format, "size_bytes": sizeBytes, "bitrate_kbps": bitrateKbps, "is_original": track.IsOriginal, "version_tag": track.VersionTag}, nil
 }
 
 func notifyAudioStart(started chan string, state string) {
