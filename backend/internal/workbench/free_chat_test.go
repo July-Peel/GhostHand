@@ -176,11 +176,12 @@ func testChatSSHConnectionTools(t *testing.T, task brainTask, connectArgs, disco
 	modelCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var reply string
+	memory := &deviceTurn{memory: new(persistedSession)}
 	if task.source == "chat" {
-		reply, err = s.runFreeChat(modelCtx, task)
+		reply, err = s.runFreeChat(modelCtx, task, memory)
 	} else {
 		unlock := taskUnlock{service: s, task: task}
-		reply, err = s.runLoop(modelCtx, task, &unlock)
+		reply, err = s.runLoop(modelCtx, task, &unlock, memory)
 	}
 	if err != nil || reply != "已连接并断开。" {
 		t.Fatalf("chat reply = %q, err = %v", reply, err)

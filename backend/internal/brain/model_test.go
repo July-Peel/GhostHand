@@ -13,7 +13,7 @@ import (
 	"ghosthand/proto"
 )
 
-func TestToolLimitAndHistoryCompaction(t *testing.T) {
+func TestToolLimitAndImmutableOutputCap(t *testing.T) {
 	s := &Session{names: map[string]string{"device_get_status": proto.ToolStatus}}
 	output := make([]json.RawMessage, 100)
 	for i := range output {
@@ -27,23 +27,15 @@ func TestToolLimitAndHistoryCompaction(t *testing.T) {
 		t.Fatal("100 parallel calls accepted")
 	}
 	s.input = nil
-	full := "head:" + strings.Repeat("示例", 1000) + ":tail"
+	full := "head:" + strings.Repeat("示例", 4000) + ":tail"
 	for i := 0; i < 26; i++ {
 		s.Return([]Call{{ID: fmt.Sprint(i)}}, []Observation{{Text: full}})
-		if i == 23 && s.input[0].(map[string]any)["output"] != full {
-			t.Fatal("history was compacted before the 25th round")
-		}
 	}
+	first := s.input[0].(map[string]any)["output"].(string)
 	for i, item := range s.input {
 		text := item.(map[string]any)["output"].(string)
-		if i >= 11 {
-			if text != full {
-				t.Fatalf("recent round %d was compacted", i)
-			}
-			continue
-		}
 		if !strings.HasPrefix(text, "head:") || !strings.HasSuffix(text, ":tail") ||
-			!strings.Contains(text, "历史长输出已截断") || len(text) > 2100 || !utf8.ValidString(text) {
+			!strings.Contains(text, "工具输出已截断") || len(text) > 16384 || !utf8.ValidString(text) || text != first {
 			t.Fatalf("invalid compacted output at round %d", i)
 		}
 	}
@@ -58,7 +50,7 @@ func TestUserImagesSurviveToolRounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Clear()
-	for i, want := range [][]string{{original}, {original, screenshot}, {original}} {
+	for i, want := range [][]string{{original}, {original, screenshot}, {original, screenshot}} {
 		turn, err := s.Next(t.Context())
 		if err != nil {
 			t.Fatal(err)

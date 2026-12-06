@@ -50,7 +50,6 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const isSSHDevice = isLinuxDevice && device.ssh_managed
   const isAgentAICapable = isWindowsDevice || isLinuxDevice || isAndroidDevice
   const terminalOnline = device.conn_state === 'online' || device.conn_state === 'unstable'
-  const chatBusy = isFreeChat && device.task_state !== 'idle'
   const [activeTerminal, setActiveTerminal] = useState<TerminalShell | null>(null)
   const [details, setDetails] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
@@ -83,6 +82,13 @@ export function Conversation({ device, devices, commands, session, opened, back 
     getNextPageParam: page => page.has_older ? page.messages[0]?.id : undefined,
   })
   const messages = (history.data?.pages ?? []).slice().reverse().flatMap(page => page.messages)
+  const metrics = history.data?.pages[0]?.llm_session
+  const sessionTitle = metrics && [
+    `最近输入 ${metrics.session_tokens.toLocaleString()} Tokens`,
+    `最近缓存命中 ${metrics.cached_tokens.toLocaleString()} Tokens`,
+    `累计缓存命中率 ${(metrics.cache_hit_rate * 100).toFixed(1)}%`,
+    `已压缩 ${metrics.compaction_count} 次`,
+  ].join(' · ')
   const physicalDevices = useMemo(() => devices.filter(d => !d.is_demo && !d.revoked && d.id !== FREE_CHAT_ID), [devices])
   const mentionTokens = useMemo(() => deviceMentionTokens(physicalDevices), [physicalDevices])
   const mention = mentionCursor === null || mentionDismissed ? null : detectMentionQuery(draft, mentionCursor)
@@ -197,7 +203,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
 
   function submit(text: string) {
     const value = text.trim()
-    if ((!value && pendingImages.length === 0) || send.isPending || clear.isPending || chatBusy || preparingRef.current) return
+    if ((!value && pendingImages.length === 0) || send.isPending || clear.isPending || preparingRef.current) return
     if (!isFreeChat && pendingImages.length > 0 && (value.startsWith('/') || commands.some(command => command.title === value))) {
       setImageError('快捷指令不支持携带图片，请直接发送文字指令或移除图片。')
       return
@@ -346,7 +352,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
         <button className="icon-button mobile-back" type="button" aria-label="返回设备列表" onClick={back}><ArrowLeft size={21} /></button>
         <DeviceIcon device={device} />
         <div className="chat-title">
-          <div><h1>{device.name}</h1>{device.is_demo && <span className="demo-label">模拟设备</span>}</div>
+          <div><h1 title={sessionTitle}>{device.name}</h1>{device.is_demo && <span className="demo-label">模拟设备</span>}</div>
           {isFreeChat ? <p className="chat-model" title={device.os_version}>直连大模型 · {device.os_version}</p>
             : <p><Connection state={device.conn_state} /><span className="title-divider" />{desktops[device.desktop_state]}</p>}
         </div>
@@ -404,7 +410,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
           <button
             type="button"
             className="header-clear-button"
-            title={isFreeChat ? '清空闲聊记录和图片，停止当前回复' : '清空当前设备的所有聊天记录并删除对应大模型会话'}
+            title="清空聊天记录和图片，删除大模型会话"
             aria-label="清空记录"
             disabled={clear.isPending}
             onClick={() => { clear.reset(); setConfirmClear(true) }}
@@ -540,7 +546,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
                 </button>
                 <button
                   type="submit" className="primary-button send-button" aria-label="发送消息"
-                  disabled={(!draft.trim() && pendingImages.length === 0) || send.isPending || clear.isPending || chatBusy || preparing}
+                  disabled={(!draft.trim() && pendingImages.length === 0) || send.isPending || clear.isPending || preparing}
                 >
                   {send.isPending ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}
                 </button>
@@ -559,9 +565,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
         >
           <div className="confirm-panel-body">
             <p>确定要清空「{device.name}」的所有聊天记录吗？</p>
-            <p className="confirm-panel-note">{isFreeChat
-              ? '图片附件会一并删除，进行中的回复会停止。清空后无法恢复。'
-              : '对应的大模型会话也会被一并删除（进行中的 AI 任务会立即停止），此操作无法恢复。'}</p>
+            <p className="confirm-panel-note">图片附件和大模型会话会一并删除，进行中的 AI 任务会停止。清空后无法恢复。</p>
             {clear.isError && <p className="inline-error" role="alert"><CircleAlert size={15} />{errorText(clear.error)}</p>}
             <div className="confirm-panel-actions">
               <button type="button" className="secondary-button" disabled={clear.isPending} onClick={() => setConfirmClear(false)}>取消</button>
@@ -764,6 +768,7 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
 
 function StatusMessage({ card }: { card: StatusCard }) {
   const android = card.android
+  const memory = android?.memory ?? card.memory
   const size = (bytes: number) => (bytes / (1024 ** 3)).toFixed(1) + ' GiB'
   return (
     <article className="message-card status-card">
@@ -776,12 +781,12 @@ function StatusMessage({ card }: { card: StatusCard }) {
         {card.charging !== null && <div><dt>充电状态</dt><dd>{card.charging ? '充电中' : '未充电'}</dd></div>}
         <div><dt>系统</dt><dd>{card.os_version} · {card.arch}</dd></div>
         <div><dt>{android ? '屏幕' : '桌面'}</dt><dd>{desktops[card.desktop_state]}</dd></div>
+        {memory && <div><dt>可用内存</dt><dd>{size(memory.available_bytes)} / {size(memory.total_bytes)}</dd></div>}
         {android && <>
           <div><dt>Root</dt><dd>{android.root_manager}</dd></div>
           <div><dt>无障碍执行器</dt><dd>{helpers[android.helper_state]}</dd></div>
           {android.battery_temp_c !== undefined && <div><dt>电池温度</dt><dd>{android.battery_temp_c.toFixed(1)} °C</dd></div>}
           <div><dt>CPU</dt><dd>{android.logical_cpu_count} 核{android.cpu_pct !== undefined ? ' · ' + android.cpu_pct.toFixed(1) + '%' : ''}</dd></div>
-          {android.memory && <div><dt>可用内存</dt><dd>{size(android.memory.available_bytes)} / {size(android.memory.total_bytes)}</dd></div>}
           {android.disks?.map(disk => <div key={disk.drive}><dt>{disk.drive}</dt><dd>{size(disk.free_bytes)} / {size(disk.total_bytes)}</dd></div>)}
           {!!android.local_ips?.length && <div><dt>本机地址</dt><dd>{android.local_ips.join('、')}</dd></div>}
         </>}

@@ -97,7 +97,7 @@ func (s *Service) dispatchTask(ctx context.Context) error {
 		var device string
 		var seq sql.NullInt64
 		err := tx.QueryRowContext(ctx, `SELECT t.id,t.device_id,t.capability,t.lane,t.expires_at,t.title,t.assign_seq`+
-			eligibleTasks+` ORDER BY t.assign_seq IS NULL,t.created_at,t.id LIMIT 1`, now, now).
+			eligibleTasks+` ORDER BY t.assign_seq IS NULL,t.created_at,t.rowid LIMIT 1`, now, now).
 			Scan(&assignment.TaskID, &device, &assignment.Capability, &assignment.Lane, &assignment.ExpiresAt, &assignment.Title, &seq)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -244,12 +244,23 @@ func (s *Service) Control(ctx context.Context, userID int64, device, task, actio
 			if request == "" || !command.supported(info) {
 				return ErrUnsupported
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO chat_messages(device_id,sender,type,text,created_at)
-				VALUES (?,'user','text',?,?)`, device, request, now); err != nil {
+			message, err := tx.ExecContext(ctx, `INSERT INTO chat_messages(device_id,sender,type,text,created_at)
+				VALUES (?,'user','text',?,?)`, device, request, now)
+			if err != nil {
 				return err
 			}
-			if err := createTask(ctx, tx, userID, info, command, prompt, created); err != nil {
+			createdTask, err := createTask(ctx, tx, userID, info, command, prompt, created)
+			if err != nil {
 				return err
+			}
+			if createdTask != "" {
+				id, err := message.LastInsertId()
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE chat_messages SET task_id=? WHERE id=?", createdTask, id); err != nil {
+					return err
+				}
 			}
 		case action == "cancel" && state == proto.Cancelled:
 			return nil

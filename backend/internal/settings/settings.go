@@ -27,6 +27,8 @@ type Kind string
 const (
 	WebDAV Kind = "webdav"
 	LLM    Kind = "llm"
+
+	DefaultCompactThreshold = 60000
 )
 
 type ValidationError string
@@ -40,10 +42,11 @@ func (e WebDAVSetupError) Unwrap() error { return e.err }
 
 // Configuration is internal. The authenticated settings API opts in to returning credentials.
 type Configuration struct {
-	Endpoint     string
-	Label        string // WebDAV username or LLM model.
-	Secret       string `json:"-"`
-	Instructions string
+	Endpoint         string
+	Label            string // WebDAV username or LLM model.
+	Secret           string `json:"-"`
+	Instructions     string
+	CompactThreshold int
 }
 
 func (c Configuration) FreeChatEnabled() bool {
@@ -51,10 +54,11 @@ func (c Configuration) FreeChatEnabled() bool {
 }
 
 type Update struct {
-	Endpoint     string
-	Label        string
-	Secret       *string // nil keeps the credential, an empty string removes it.
-	Instructions *string // nil keeps the saved prompt, an empty string uses the default.
+	Endpoint         string
+	Label            string
+	Secret           *string // nil keeps the credential, an empty string removes it.
+	Instructions     *string // nil keeps the saved prompt, an empty string uses the default.
+	CompactThreshold *int    // nil keeps the saved value, zero disables automatic compaction.
 }
 
 type Service struct {
@@ -144,17 +148,17 @@ func (s *Service) Open(aad, sealed []byte) ([]byte, error) {
 }
 
 func (s *Service) Read(ctx context.Context) (map[Kind]Configuration, error) {
-	rows, err := s.store.QueryContext(ctx, "SELECT kind, endpoint, label, secret, instructions FROM integration_settings")
+	rows, err := s.store.QueryContext(ctx, "SELECT kind, endpoint, label, secret, instructions, compact_threshold FROM integration_settings")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make(map[Kind]Configuration, 2)
+	items := map[Kind]Configuration{LLM: {CompactThreshold: DefaultCompactThreshold}}
 	for rows.Next() {
 		var kind Kind
 		var config Configuration
 		var sealed []byte
-		if err := rows.Scan(&kind, &config.Endpoint, &config.Label, &sealed, &config.Instructions); err != nil {
+		if err := rows.Scan(&kind, &config.Endpoint, &config.Label, &sealed, &config.Instructions, &config.CompactThreshold); err != nil {
 			return nil, err
 		}
 		config.Secret, err = s.openSecret(kind, sealed)
@@ -203,7 +207,7 @@ func (s *Service) Save(ctx context.Context, userID int64, kind Kind, input Updat
 	return s.store.Write(ctx, func(tx *sql.Tx) error {
 		if destination == nil && kind == LLM {
 			// A prompt remains editable even when the model endpoint is disabled.
-			if err := writeConfig(ctx, tx, kind, "", "", nil, input.Instructions); err != nil {
+			if err := writeConfig(ctx, tx, kind, "", "", nil, input); err != nil {
 				return err
 			}
 		} else if destination == nil {
@@ -322,20 +326,25 @@ func (s *Service) saveConfig(ctx context.Context, tx *sql.Tx, kind Kind, input U
 	if len(sealed) != 0 {
 		credential = sealed
 	}
-	return writeConfig(ctx, tx, kind, destination.String(), input.Label, credential, input.Instructions)
+	return writeConfig(ctx, tx, kind, destination.String(), input.Label, credential, input)
 }
 
-func writeConfig(ctx context.Context, tx *sql.Tx, kind Kind, endpoint, label string, credential any, instructions *string) error {
+func writeConfig(ctx context.Context, tx *sql.Tx, kind Kind, endpoint, label string, credential any, input Update) error {
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO integration_settings(kind, endpoint, label, secret, updated_at, instructions)
-		VALUES (?, ?, ?, ?, ?, COALESCE(?, ''))
+		INSERT INTO integration_settings(kind, endpoint, label, secret, updated_at, instructions, compact_threshold)
+		VALUES (?, ?, ?, ?, ?, COALESCE(?, ''), COALESCE(?, ?))
 		ON CONFLICT(kind) DO UPDATE SET endpoint=excluded.endpoint, label=excluded.label,
-		    secret=excluded.secret, updated_at=excluded.updated_at, instructions=COALESCE(?, integration_settings.instructions)
-	`, kind, endpoint, label, credential, time.Now().UnixMilli(), instructions, instructions)
+		    secret=excluded.secret, updated_at=excluded.updated_at, instructions=COALESCE(?, integration_settings.instructions),
+		    compact_threshold=COALESCE(?, integration_settings.compact_threshold)
+	`, kind, endpoint, label, credential, time.Now().UnixMilli(), input.Instructions, input.CompactThreshold, DefaultCompactThreshold,
+		input.Instructions, input.CompactThreshold)
 	return err
 }
 
 func validate(kind Kind, input Update) (*url.URL, error) {
+	if n := input.CompactThreshold; n != nil && *n != 0 && (*n < 20000 || *n > 200000) {
+		return nil, ValidationError("自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。")
+	}
 	if input.Instructions != nil && (utf8.RuneCountInString(*input.Instructions) > 16000 || strings.ContainsRune(*input.Instructions, '\x00')) {
 		return nil, ValidationError("系统提示词最多 16000 个字符，且不能包含空字节。")
 	}

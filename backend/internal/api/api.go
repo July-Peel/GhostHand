@@ -374,7 +374,7 @@ func workbenchError(w http.ResponseWriter, r *http.Request, err error) {
 		fail(w, http.StatusNotFound, "任务不存在。")
 	case errors.Is(err, workbench.ErrTaskControl):
 		fail(w, http.StatusConflict, "任务当前无法执行此操作。")
-	case errors.Is(err, workbench.ErrFreeChatDisabled), errors.Is(err, workbench.ErrFreeChatBusy):
+	case errors.Is(err, workbench.ErrFreeChatDisabled):
 		fail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, workbench.ErrChatImagesExpired):
 		fail(w, http.StatusConflict, err.Error())

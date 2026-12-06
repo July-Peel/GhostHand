@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"ghosthand/backend/internal/brain"
@@ -24,7 +23,6 @@ const freeChatInstructions = `当前频道是「随意闲聊」，没有绑定�
 
 var (
 	ErrFreeChatDisabled = errors.New("请先在「系统设置 → 模型接口」配置服务地址、API Key 和模型。")
-	ErrFreeChatBusy     = errors.New("上一条消息仍在处理，请稍后再发送。")
 )
 
 type FreeChatStatus struct {
@@ -44,24 +42,20 @@ func (s *Service) FreeChatStatus(ctx context.Context) (FreeChatStatus, error) {
 		return status, nil
 	}
 	err = s.store.QueryRowContext(ctx, `SELECT COALESCE((SELECT state FROM tasks
-		WHERE device_id=? AND source='chat' AND state IN ('running','waiting_user') LIMIT 1), 'idle')`,
+		WHERE device_id=? AND source='chat' AND state IN ('running','waiting_user')
+		ORDER BY state='waiting_user' DESC LIMIT 1), 'idle')`,
 		FreeChatDeviceID).Scan(&status.TaskState)
 	return status, err
 }
 
 func insertFreeChat(ctx context.Context, tx *sql.Tx, user int64, text string, images []storedImage, now time.Time) error {
-	var enabled, busy bool
-	if err := tx.QueryRowContext(ctx, `SELECT
-		EXISTS(SELECT 1 FROM integration_settings WHERE kind='llm' AND endpoint<>'' AND label<>'' AND secret IS NOT NULL),
-		EXISTS(SELECT 1 FROM tasks WHERE device_id=? AND source='chat' AND state IN ('running','waiting_user'))`,
-		FreeChatDeviceID).Scan(&enabled, &busy); err != nil {
+	var enabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM integration_settings
+		WHERE kind='llm' AND endpoint<>'' AND label<>'' AND secret IS NOT NULL)`).Scan(&enabled); err != nil {
 		return err
 	}
 	if !enabled {
 		return ErrFreeChatDisabled
-	}
-	if busy {
-		return ErrFreeChatBusy
 	}
 	title := limitText(text, 80)
 	if title == "" {
@@ -79,27 +73,6 @@ func insertFreeChat(ctx context.Context, tx *sql.Tx, user int64, text string, im
 	return RecordChange(ctx, tx, FreeChatDeviceID)
 }
 
-func (s *Service) freeChatHistory(ctx context.Context, task string) ([]brain.Message, error) {
-	rows, err := s.store.QueryContext(ctx, `SELECT CASE sender WHEN 'agent' THEN 'assistant' ELSE 'user' END,text
-		FROM chat_messages WHERE device_id=? AND sender IN ('user','agent') AND type='text' AND text<>''
-		AND id < (SELECT id FROM chat_messages WHERE task_id=? AND sender='user' AND type='text' LIMIT 1)
-		ORDER BY id DESC LIMIT 20`, FreeChatDeviceID, task)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var history []brain.Message
-	for rows.Next() {
-		var message brain.Message
-		if err := rows.Scan(&message.Role, &message.Text); err != nil {
-			return nil, err
-		}
-		history = append(history, message)
-	}
-	slices.Reverse(history)
-	return history, rows.Err()
-}
-
 func freeChatTools() []proto.MCPTool {
 	tools := make([]proto.MCPTool, 0, len(proto.DeviceTools)+len(MCPSSHConnectionTools)+2)
 	tools = append(tools, MCPDevicesTool, AddressedMCPTool(proto.ConfirmTool, false))
@@ -112,7 +85,7 @@ func freeChatTools() []proto.MCPTool {
 	return tools
 }
 
-func (s *Service) runFreeChat(ctx context.Context, task brainTask) (string, error) {
+func (s *Service) runFreeChat(ctx context.Context, task brainTask, current *deviceTurn) (string, error) {
 	if err := s.awaitBrain(ctx, task.id); err != nil {
 		return "", err
 	}
@@ -124,39 +97,23 @@ func (s *Service) runFreeChat(ctx context.Context, task brainTask) (string, erro
 	if !config.FreeChatEnabled() {
 		return "", ErrFreeChatDisabled
 	}
-	history, err := s.freeChatHistory(ctx, task.id)
+	mentioned, err := s.resolveMentions(ctx, task.device, task.prompt)
 	if err != nil {
 		return "", err
 	}
-	images, err := s.loadTaskUserImages(ctx, task.id)
-	if err != nil {
+	instructions := brain.ResolveInstructions(config.Instructions) + "\n" + proto.AudioPrompt + "\n" + freeChatInstructions
+	routing := mentionInstructions(task.device, "", mentioned)
+	if err := s.startDeviceTurn(ctx, task, current, config, instructions, freeChatTools(), task.prompt, routing); err != nil {
 		return "", err
 	}
-	prompt := task.prompt
-	mentioned, err := s.resolveMentions(ctx, task.device, prompt)
-	if err != nil {
-		return "", err
-	}
-	if prompt == "" && len(images) > 0 {
-		prompt = imageAnalysisPrompt
-	}
-	session, err := brain.NewWithImages(config.Endpoint, config.Secret, config.Label, prompt, images, freeChatTools())
-	if err != nil {
-		return "", err
-	}
-	defer session.Clear()
-	session.SetInstructions(config.Instructions + "\n" + proto.AudioPrompt)
-	if instructions := mentionInstructions(task.device, "", mentioned); instructions != "" {
-		history = append(history, brain.Message{Role: "developer", Text: instructions})
-	}
-	session.PrependHistory(append([]brain.Message{{Role: "developer", Text: freeChatInstructions}}, history...))
+	session := &current.memory.session
 	runner := chatToolRunner{service: s, task: task, remote: configs[settings.WebDAV]}
 	attempts := 0
 	for {
 		if err := s.awaitBrain(ctx, task.id); err != nil {
 			return "", err
 		}
-		turn, err := session.Next(ctx)
+		turn, err := session.NextWithCompaction(ctx, config.CompactThreshold)
 		if err != nil || len(turn.Calls) == 0 {
 			return turn.Text, err
 		}

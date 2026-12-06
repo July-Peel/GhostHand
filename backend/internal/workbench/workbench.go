@@ -67,8 +67,9 @@ type Message struct {
 }
 
 type Page struct {
-	Messages []Message `json:"messages"`
-	HasOlder bool      `json:"has_older"`
+	Messages   []Message          `json:"messages"`
+	HasOlder   bool               `json:"has_older"`
+	LLMSession *LLMSessionMetrics `json:"llm_session,omitempty"`
 }
 
 type TaskCard struct {
@@ -159,6 +160,8 @@ type Service struct {
 	dataDir         string
 	brainMu         sync.Mutex
 	brainSessions   map[string]map[string]context.CancelFunc
+	llmMu           sync.Mutex
+	llmSessions     map[string]*persistedSession
 	mcpWindowMu     sync.Mutex
 	mcpWindows      map[string]mcpWindow
 	refreshSeq      atomic.Int64
@@ -176,6 +179,7 @@ func New(store *db.Store, config *settings.Service, dataDir string, demo bool) (
 	return &Service{
 		store: store, config: config, demo: demo, fileDir: dir, dataDir: dataDir,
 		brainSessions: make(map[string]map[string]context.CancelFunc),
+		llmSessions:   make(map[string]*persistedSession),
 	}, nil
 }
 
@@ -341,6 +345,21 @@ func (s *Service) Messages(ctx context.Context, deviceID string, before int64) (
 		page.Messages = page.Messages[:pageSize]
 	}
 	slices.Reverse(page.Messages)
+	if before == 0 {
+		var metrics LLMSessionMetrics
+		var totalInput, totalCached int
+		err := s.store.QueryRowContext(ctx, `SELECT last_input_tokens,last_cached_tokens,total_input_tokens,
+			total_cached_tokens,compaction_count FROM device_llm_sessions WHERE device_id=?`, deviceID).
+			Scan(&metrics.SessionTokens, &metrics.CachedTokens, &totalInput, &totalCached, &metrics.CompactionCount)
+		if err == nil && totalInput > 0 {
+			metrics.CacheHitRate = cacheHitRate(totalInput, totalCached)
+		}
+		if err == nil {
+			page.LLMSession = &metrics
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Page{}, err
+		}
+	}
 	return page, nil
 }
 
@@ -414,17 +433,29 @@ func (s *Service) Send(ctx context.Context, userID int64, deviceID, text string,
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `
+		message, err := tx.ExecContext(ctx, `
 			INSERT INTO chat_messages(device_id, sender, type, text, created_at) VALUES (?, 'user', 'text', ?, ?)
-		`, deviceID, text, now.UnixMilli()); err != nil {
+		`, deviceID, text, now.UnixMilli())
+		if err != nil {
 			return err
 		}
+		var task string
 		if command.Capability != "" {
-			if err := createTask(ctx, tx, userID, device, command, "", now); err != nil {
+			task, err = createTask(ctx, tx, userID, device, command, "", now)
+		} else {
+			task, err = s.queueBrain(ctx, tx, device, userID, text, configs[settings.LLM], now)
+		}
+		if err != nil {
+			return err
+		}
+		if task != "" {
+			id, err := message.LastInsertId()
+			if err != nil {
 				return err
 			}
-		} else if err := s.queueBrain(ctx, tx, device, userID, text, configs[settings.LLM], now); err != nil {
-			return err
+			if _, err := tx.ExecContext(ctx, "UPDATE chat_messages SET task_id=? WHERE id=?", task, id); err != nil {
+				return err
+			}
 		}
 		return RecordChange(ctx, tx, deviceID)
 	})
@@ -500,6 +531,7 @@ func insertUserMessage(ctx context.Context, tx *sql.Tx, device, task, text strin
 func (s *Service) ClearMessages(ctx context.Context, userID int64, deviceID string) error {
 	var files []AttachmentFiles
 	var stopped []string
+	s.llmMu.Lock()
 	err := s.store.Write(ctx, func(tx *sql.Tx) error {
 		var exists bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND (is_demo=0 OR ?))",
@@ -512,7 +544,7 @@ func (s *Service) ClearMessages(ctx context.Context, userID int64, deviceID stri
 
 		rows, err := tx.QueryContext(ctx, `SELECT t.id, t.control='force', t.assign_seq IS NOT NULL
 			FROM tasks t JOIN devices d ON d.id=t.device_id
-			WHERE t.device_id=? AND d.is_demo=0 AND (t.assign_seq IS NOT NULL OR t.source='chat')
+			WHERE t.device_id=? AND d.is_demo=0 AND (t.assign_seq IS NOT NULL OR t.source IN ('brain','chat','mcp'))
 			AND t.state IN ('queued','dispatched','running','paused','waiting_user','cancelling')`, deviceID)
 		if err != nil {
 			return err
@@ -549,16 +581,17 @@ func (s *Service) ClearMessages(ctx context.Context, userID int64, deviceID stri
 		if err != nil {
 			return err
 		}
-		if deviceID == FreeChatDeviceID {
-			for _, file := range files {
-				if _, err := tx.ExecContext(ctx, `INSERT INTO chat_attachment_deletions
-					(id,storage_backend,storage_key,thumb_key,storage_ref) VALUES (?,?,?,?,?)`,
-					file.ID, file.Kind, file.Key, file.Thumb, file.Ref); err != nil {
-					return err
-				}
+		for _, file := range files {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO chat_attachment_deletions
+				(id,storage_backend,storage_key,thumb_key,storage_ref) VALUES (?,?,?,?,?)`,
+				file.ID, file.Kind, file.Key, file.Thumb, file.Ref); err != nil {
+				return err
 			}
 		}
 
+		if _, err := tx.ExecContext(ctx, "DELETE FROM device_llm_sessions WHERE device_id=?", deviceID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM chat_messages WHERE device_id=?", deviceID); err != nil {
 			return err
 		}
@@ -571,6 +604,10 @@ func (s *Service) ClearMessages(ctx context.Context, userID int64, deviceID stri
 		}
 		return RecordChange(ctx, tx, deviceID)
 	})
+	if err == nil {
+		delete(s.llmSessions, deviceID)
+	}
+	s.llmMu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -578,12 +615,8 @@ func (s *Service) ClearMessages(ctx context.Context, userID int64, deviceID stri
 		s.cancelBrainSession(deviceID, task)
 	}
 	for _, file := range files {
-		if deviceID == FreeChatDeviceID {
-			if err := s.deletePendingChatAttachment(ctx, file); err != nil {
-				slog.Error("delete chat attachment files", "id", file.ID, "error", err)
-			}
-		} else {
-			s.deleteAttachmentFiles(ctx, file)
+		if err := s.deletePendingChatAttachment(ctx, file); err != nil {
+			slog.Error("delete chat attachment files", "id", file.ID, "error", err)
 		}
 	}
 	return nil
@@ -601,6 +634,9 @@ func (s *Service) RefreshSeq() int64 {
 // CleanupDeviceState cancels active LLM sessions, deletes attachment files, and notifies browsers to refresh.
 func (s *Service) CleanupDeviceState(ctx context.Context, deviceID string, files []AttachmentFiles) {
 	s.cancelDeviceBrainSessions(deviceID)
+	s.llmMu.Lock()
+	delete(s.llmSessions, deviceID)
+	s.llmMu.Unlock()
 	s.mcpWindowMu.Lock()
 	delete(s.mcpWindows, deviceID)
 	s.mcpWindowMu.Unlock()
@@ -610,15 +646,14 @@ func (s *Service) CleanupDeviceState(ctx context.Context, deviceID string, files
 	s.MarkRefresh()
 }
 
-func createTask(ctx context.Context, tx *sql.Tx, userID int64, device Device, command Command, prompt string, now time.Time) error {
+func createTask(ctx context.Context, tx *sql.Tx, userID int64, device Device, command Command, prompt string, now time.Time) (string, error) {
 	source, title := "quick", command.Title
 	ttl := taskTTL
 	if command.Capability == proto.BrainTask {
 		source, title = "brain", limitText(prompt, 80)
 		ttl = brainTaskTTL
 	}
-	_, err := insertTask(ctx, tx, userID, device, command, prompt, source, title, now, ttl, false)
-	return err
+	return insertTask(ctx, tx, userID, device, command, prompt, source, title, now, ttl, false)
 }
 
 func insertTask(ctx context.Context, tx *sql.Tx, userID int64, device Device, command Command, prompt, source, title string,

@@ -19,20 +19,23 @@ type StatusSnapshot struct {
 	BatteryPct   *int                  `json:"battery_pct"`
 	Charging     *bool                 `json:"charging"`
 	DesktopState string                `json:"desktop_state"`
+	Memory       *statusMemory         `json:"memory,omitempty"`
 	Android      *androidStatusDetails `json:"android,omitempty"`
 }
 
+type statusMemory struct {
+	Total     uint64 `json:"total_bytes"`
+	Available uint64 `json:"available_bytes"`
+}
+
 type androidStatusDetails struct {
-	HelperState        string   `json:"helper_state"`
-	RootManager        string   `json:"root_manager"`
-	BatteryTemperature *float64 `json:"battery_temp_c,omitempty"`
-	CPU                *float64 `json:"cpu_pct,omitempty"`
-	LogicalCPUs        int      `json:"logical_cpu_count"`
-	Memory             *struct {
-		Total     uint64 `json:"total_bytes"`
-		Available uint64 `json:"available_bytes"`
-	} `json:"memory,omitempty"`
-	Disks []struct {
+	HelperState        string        `json:"helper_state"`
+	RootManager        string        `json:"root_manager"`
+	BatteryTemperature *float64      `json:"battery_temp_c,omitempty"`
+	CPU                *float64      `json:"cpu_pct,omitempty"`
+	LogicalCPUs        int           `json:"logical_cpu_count"`
+	Memory             *statusMemory `json:"memory,omitempty"`
+	Disks              []struct {
 		Path  string `json:"drive"`
 		Total uint64 `json:"total_bytes"`
 		Free  uint64 `json:"free_bytes"`
@@ -264,7 +267,10 @@ func publishResult(ctx context.Context, tx *sql.Tx, device string, capability pr
 		}
 		payload, kind = media, "media"
 	} else {
-		var state proto.DeviceState
+		var state struct {
+			proto.DeviceState
+			Memory *statusMemory `json:"memory"`
+		}
 		if json.Unmarshal(result.Result, &state) != nil ||
 			(state.BatteryPct != nil && (*state.BatteryPct < 0 || *state.BatteryPct > 100)) {
 			return ErrTaskMessage
@@ -288,6 +294,10 @@ func publishResult(ctx context.Context, tx *sql.Tx, device string, capability pr
 			}
 		}
 		snapshot.Title = commandFor(capability).Title
+		if capability == proto.DeviceInfo && snapshot.Android == nil && state.Memory != nil &&
+			state.Memory.Total > 0 && state.Memory.Available <= state.Memory.Total {
+			snapshot.Memory = state.Memory
+		}
 		snapshot.BatteryPct, snapshot.Charging = state.BatteryPct, state.Charging
 		if _, err := tx.ExecContext(ctx, "UPDATE devices SET battery_pct=?,charging=? WHERE id=?",
 			state.BatteryPct, state.Charging, device); err != nil {

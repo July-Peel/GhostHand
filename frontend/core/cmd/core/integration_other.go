@@ -27,7 +27,12 @@ func refreshPlatformState(context.Context, *host) {}
 
 func platformStatus(proto.DeviceState, bool) {}
 
-func platformInfo(_ context.Context, p *host, _ proto.GUIArgs) any { return p.snapshot() }
+func platformInfo(_ context.Context, p *host, _ proto.GUIArgs) any {
+	return struct {
+		proto.DeviceState
+		Memory *memoryStatus `json:"memory,omitempty"`
+	}{p.snapshot(), deviceMemory()}
+}
 
 func platformLogs(context.Context, time.Time) [][]byte { return nil }
 

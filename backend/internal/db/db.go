@@ -57,6 +57,9 @@ var m52Schema string
 //go:embed m53.sql
 var m53Schema string
 
+//go:embed m54.sql
+var m54Schema string
+
 type Mutation func(*sql.Tx) error
 
 type writeRequest struct {
@@ -136,7 +139,7 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version < 0 || version > 14 {
+	if version < 0 || version > 15 {
 		return fmt.Errorf("unsupported SQLite schema version %d", version)
 	}
 	if version == 0 {
@@ -245,6 +248,14 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=14"); err != nil {
+			return err
+		}
+	}
+	if version < 15 {
+		if _, err := tx.ExecContext(ctx, m54Schema); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "PRAGMA user_version=15"); err != nil {
 			return err
 		}
 	}

@@ -39,6 +39,8 @@ func TestMigrateV13DeletesMCPChatMessages(t *testing.T) {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
+			DROP TABLE device_llm_sessions;
+			ALTER TABLE integration_settings DROP COLUMN compact_threshold;
 			DROP TABLE device_tts_sync_state;
 			DROP TABLE tts_configs;
 			DROP TABLE device_music_sync_state;
@@ -68,8 +70,8 @@ func TestMigrateV13DeletesMCPChatMessages(t *testing.T) {
 	if err := reopened.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("user_version = %d, want 14", version)
+	if version != 15 {
+		t.Fatalf("user_version = %d, want 15", version)
 	}
 	if err := reopened.QueryRowContext(ctx, "SELECT COUNT(*) FROM chat_messages WHERE task_id='t_mcp'").Scan(&mcpCount); err != nil {
 		t.Fatal(err)

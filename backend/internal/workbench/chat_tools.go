@@ -30,8 +30,6 @@ func (s *Service) planChatCalls(ctx context.Context, task brainTask, calls []bra
 		case call.Name == MCPDevicesTool.Name && crossDevice:
 		case call.Name != proto.ToolConfirm && !IsMCPToolAllowed(call.Name) && !isSSHConnectionTool(call.Name):
 			p.problem = "未知的设备工具。"
-		case !crossDevice && !isSSHConnectionTool(call.Name):
-			p.device = task.device
 		default:
 			defaultDevice := task.device
 			if task.source == "chat" && call.Name != proto.ToolConfirm {
@@ -241,6 +239,7 @@ func (r *chatToolRunner) executeRemote(ctx context.Context, call chatToolCall, n
 				observation.Text += " 截图未能保存到当前聊天记录。"
 			} else {
 				observation.Text += " 截图已写入当前聊天，附件 ID：" + id
+				observation.ImageID = id
 			}
 		}
 	}

@@ -223,7 +223,7 @@ func recordToolResult(ctx context.Context, tx *sql.Tx, device, task string, raw 
 	return touchTask(ctx, tx, task, now)
 }
 
-func (s *Service) completeBrain(ctx, parent context.Context, t brainTask, reply string, state proto.TaskState) error {
+func (s *Service) completeBrain(ctx, parent context.Context, t brainTask, reply string, state proto.TaskState, memory *deviceTurn) error {
 	for parent.Err() == nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil
@@ -233,7 +233,7 @@ func (s *Service) completeBrain(ctx, parent context.Context, t brainTask, reply 
 		}
 		changed := s.store.Changed()
 		finish, cancel := context.WithTimeout(parent, 8*time.Second)
-		err := s.finishBrain(finish, t, reply, state)
+		err := s.finishBrain(finish, t, reply, state, memory)
 		cancel()
 		if !errors.Is(err, errBrainWait) {
 			return err
@@ -246,8 +246,9 @@ func (s *Service) completeBrain(ctx, parent context.Context, t brainTask, reply 
 	return nil
 }
 
-func (s *Service) finishBrain(ctx context.Context, t brainTask, reply string, state proto.TaskState) error {
-	return s.store.Write(ctx, func(tx *sql.Tx) error {
+func (s *Service) finishBrain(ctx context.Context, t brainTask, reply string, state proto.TaskState, memory *deviceTurn) error {
+	saved := false
+	err := s.store.Write(ctx, func(tx *sql.Tx) error {
 		var current proto.TaskState
 		var control string
 		err := tx.QueryRowContext(ctx, "SELECT state,control FROM tasks WHERE id=?", t.id).Scan(&current, &control)
@@ -261,6 +262,12 @@ func (s *Service) finishBrain(ctx context.Context, t brainTask, reply string, st
 			return errBrainWait
 		}
 		now := time.Now().UnixMilli()
+		if state == proto.Succeeded && memory != nil {
+			if err := memory.save(ctx, tx, t, now); err != nil {
+				return err
+			}
+			saved = true
+		}
 		code := proto.ErrorCode("")
 		switch state {
 		case proto.Failed:
@@ -288,4 +295,8 @@ func (s *Service) finishBrain(ctx context.Context, t brainTask, reply string, st
 		}
 		return RecordChange(ctx, tx, t.device)
 	})
+	if err == nil && saved {
+		memory.committed(t.device)
+	}
+	return err
 }

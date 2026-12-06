@@ -58,7 +58,13 @@ type Observation struct {
 	Text       string
 	JPEG       []byte
 	ImageLabel string
+	ImageID    string
 	Error      bool
+}
+
+type Image struct {
+	ID   string
+	JPEG []byte
 }
 
 type Message struct {
@@ -67,17 +73,18 @@ type Message struct {
 }
 
 type Session struct {
-	endpoint       string
-	key            string
-	model          string
-	instructions   string
-	tools          []responseTool
-	names          map[string]string
-	input          []any
-	images         []map[string]any
-	userImages     []map[string]any
-	outputRounds   [][]map[string]any
-	returnedRounds int
+	endpoint      string
+	key           string
+	model         string
+	instructions  string
+	tools         []responseTool
+	names         map[string]string
+	input         []any
+	turnStarts    []int
+	activeTurn    bool
+	measuredItems int
+	images        []turnImage
+	state         SessionState
 }
 
 func ResolveInstructions(custom string) string {
@@ -107,15 +114,7 @@ func ResolveInstructionsForPlatform(platform proto.Platform, custom string) stri
 }
 
 func (s *Session) SetInstructions(instructions string) {
-	s.instructions = instructions
-}
-
-func (s *Session) PrependHistory(history []Message) {
-	input := make([]any, 0, len(history)+len(s.input))
-	for _, message := range history {
-		input = append(input, message)
-	}
-	s.input = append(input, s.input...)
+	s.instructions = ResolveInstructions(instructions)
 }
 
 type responseTool struct {
@@ -161,33 +160,29 @@ func New(endpoint, key, model, prompt string, tools []proto.MCPTool) (*Session, 
 }
 
 func NewWithImages(endpoint, key, model, prompt string, initialImages [][]byte, tools []proto.MCPTool) (*Session, error) {
-	address, err := endpointFor(endpoint, "responses")
-	if err != nil {
+	s := new(Session)
+	if err := s.Configure(endpoint, key, model, "", tools); err != nil {
 		return nil, err
 	}
+	images := make([]Image, 0, len(initialImages))
+	for _, data := range initialImages {
+		images = append(images, Image{JPEG: data})
+	}
+	s.AppendUserTurn(prompt, images)
+	return s, nil
+}
+
+func (s *Session) Configure(endpoint, key, model, instructions string, tools []proto.MCPTool) error {
+	address, err := endpointFor(endpoint, "responses")
+	if err != nil {
+		return err
+	}
 	if model == "" {
-		return nil, errors.New("请选择模型。")
+		return errors.New("请选择模型。")
 	}
-	s := &Session{
-		endpoint: address, key: key, model: model, names: make(map[string]string),
-		tools: make([]responseTool, 0, len(tools)),
-	}
-	var content any = prompt
-	if len(initialImages) > 0 {
-		blocks := []any{map[string]any{"type": "input_text", "text": prompt}}
-		for _, data := range initialImages {
-			if len(data) == 0 {
-				continue
-			}
-			block := imageBlock(data)
-			blocks = append(blocks, block)
-			s.userImages = append(s.userImages, block)
-		}
-		if len(s.userImages) > 0 {
-			content = blocks
-		}
-	}
-	s.input = []any{map[string]any{"role": "user", "content": content}}
+	s.endpoint, s.key, s.model, s.instructions = address, key, model, ResolveInstructions(instructions)
+	s.names = make(map[string]string, len(tools))
+	s.tools = make([]responseTool, 0, len(tools))
 	for _, tool := range tools {
 		name := modelToolName(tool.Name)
 		s.names[name] = tool.Name
@@ -196,7 +191,8 @@ func NewWithImages(endpoint, key, model, prompt string, initialImages [][]byte, 
 			Type: "function", Name: name, Description: tool.Description, Parameters: tool.InputSchema,
 		})
 	}
-	return s, nil
+	slices.SortFunc(s.tools, func(a, b responseTool) int { return strings.Compare(a.Name, b.Name) })
+	return nil
 }
 
 func modelToolName(name string) string {
@@ -215,7 +211,7 @@ func ListModels(ctx context.Context, endpoint, key string) ([]string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := requestJSON(ctx, http.MethodGet, address, key, nil, &response); err != nil {
+	if err := requestJSON(ctx, http.MethodGet, address, key, "", nil, &response); err != nil {
 		return nil, err
 	}
 	if response.Data == nil {
@@ -231,16 +227,19 @@ func ListModels(ctx context.Context, endpoint, key string) ([]string, error) {
 	return slices.Compact(models), nil
 }
 
-type responseError int
-
-func (e responseError) Error() string {
-	if e == http.StatusUnauthorized || e == http.StatusForbidden {
-		return fmt.Sprintf("模型服务拒绝访问（HTTP %d），请检查 API Key。", e)
-	}
-	return fmt.Sprintf("模型服务返回 HTTP %d。", e)
+type responseError struct {
+	status int
+	detail string
 }
 
-func requestJSON(ctx context.Context, method, address, key string, payload, response any) error {
+func (e responseError) Error() string {
+	if e.status == http.StatusUnauthorized || e.status == http.StatusForbidden {
+		return fmt.Sprintf("模型服务拒绝访问（HTTP %d），请检查 API Key。", e.status)
+	}
+	return fmt.Sprintf("模型服务返回 HTTP %d。", e.status)
+}
+
+func requestJSON(ctx context.Context, method, address, key, sessionID string, payload, response any) error {
 	if len(key) > 4096 || strings.ContainsAny(key, "\r\n\x00") {
 		return ErrAPIKey
 	}
@@ -263,6 +262,11 @@ func requestJSON(ctx context.Context, method, address, key string, payload, resp
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	if sessionID != "" {
+		req.Header.Set("X-Session-ID", sessionID)
+		req.Header.Set("Session_id", sessionID)
+		req.Header.Set("X-Session-Affinity", sessionID)
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -272,7 +276,8 @@ func requestJSON(ctx context.Context, method, address, key string, payload, resp
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return responseError(res.StatusCode)
+		body, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+		return responseError{status: res.StatusCode, detail: strings.ToLower(strings.TrimSpace(string(body)))}
 	}
 	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(response); err != nil {
 		if ctx.Err() != nil {
@@ -286,9 +291,19 @@ func requestJSON(ctx context.Context, method, address, key string, payload, resp
 type responseOutput struct {
 	Status string            `json:"status"`
 	Output []json.RawMessage `json:"output"`
+	Usage  struct {
+		Usage
+		InputDetails struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
+	} `json:"usage"`
 }
 
 func (s *Session) Next(ctx context.Context) (Turn, error) {
+	return s.NextWithCompaction(ctx, 0)
+}
+
+func (s *Session) next(ctx context.Context) (Turn, error) {
 	request := map[string]any{
 		"model": s.model, "instructions": ResolveInstructions(s.instructions), "input": s.input,
 		"store": false, "include": []string{"reasoning.encrypted_content"},
@@ -296,18 +311,18 @@ func (s *Session) Next(ctx context.Context) (Turn, error) {
 	if len(s.tools) > 0 {
 		request["tools"] = s.tools
 	}
-	var result responseOutput
-	err := requestJSON(ctx, http.MethodPost, s.endpoint, s.key, request, &result)
+	result, err := s.request(ctx, s.endpoint, request)
 	var status responseError
-	if errors.As(err, &status) && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && (len(s.images) > 0 || len(s.userImages) > 0) {
-		s.clearImages()
-		s.clearUserImages()
-		result = responseOutput{}
-		err = requestJSON(ctx, http.MethodPost, s.endpoint, s.key, request, &result)
+	if errors.As(err, &status) && (status.status == http.StatusBadRequest || status.status == http.StatusUnprocessableEntity) &&
+		!isContextOverflow(err) && len(s.images) > 0 {
+		s.solidifyImages(true)
+		result, err = s.request(ctx, s.endpoint, request)
 	}
 	if err != nil {
 		return Turn{}, err
 	}
+	s.state.Last = result.Usage.Usage
+	s.measuredItems = len(s.input)
 	if result.Status == "failed" || result.Status == "cancelled" || result.Status == "incomplete" {
 		return Turn{}, errors.New("模型未完成此次响应。")
 	}
@@ -347,6 +362,15 @@ func (s *Session) readTurn(output []json.RawMessage) (Turn, error) {
 					text.WriteString(content.Refusal)
 				}
 			}
+			// Some compatible gateways omit the required role on assistant output.
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return Turn{}, err
+			}
+			if len(fields["role"]) == 0 {
+				fields["role"] = json.RawMessage(`"assistant"`)
+				raw, _ = json.Marshal(fields)
+			}
 		case "function_call":
 			if item.CallID == "" || len(item.CallID) > 128 || seen[item.CallID] || len(turn.Calls) >= MaxSteps {
 				return Turn{}, errors.New("模型返回了无效的工具调用 ID。")
@@ -376,80 +400,101 @@ func (s *Session) readTurn(output []json.RawMessage) (Turn, error) {
 }
 
 func (s *Session) Clear() {
-	s.clearImages()
-	s.clearUserImages()
-	s.input = nil
-	s.tools = nil
-	s.names = nil
-	s.outputRounds = nil
-	s.returnedRounds = 0
+	*s = Session{}
 }
 
-func (s *Session) clearImages() {
-	clearImageBlocks(s.images, "该截图保留在聊天记录中。")
+type turnImage struct {
+	id    string
+	block map[string]any
+	user  bool
+}
+
+func (s *Session) AppendUserTurn(prompt string, initialImages []Image) {
+	s.turnStarts = append(s.turnStarts, len(s.input))
+	s.activeTurn = true
+	var blocks []any
+	for _, image := range initialImages {
+		if len(image.JPEG) > 0 {
+			blocks = append(blocks, s.addImage(image, true))
+		}
+	}
+	var content any = prompt
+	if len(blocks) > 0 {
+		content = append([]any{map[string]any{"type": "input_text", "text": prompt}}, blocks...)
+	}
+	s.input = append(s.input, map[string]any{"role": "user", "content": content})
+}
+
+func (s *Session) FinishTurn() {
+	s.solidifyImages(false)
+	s.activeTurn = false
+}
+
+func (s *Session) solidifyImages(fallback bool) {
+	for _, image := range s.images {
+		text := "[截图用于本轮视觉观察]"
+		switch {
+		case fallback && image.user:
+			text = "用户上传了图片（当前模型不支持视觉输入）。"
+		case fallback:
+			text = "设备截图未作为视觉输入发送。"
+		case image.user:
+			text = "[用户上传了图片]"
+		}
+		if image.id != "" {
+			placeholder := "[图片已保存在聊天记录，附件 ID: " + image.id + "]"
+			if fallback {
+				text += " " + placeholder
+			} else {
+				text = placeholder
+			}
+		}
+		delete(image.block, "image_url")
+		delete(image.block, "detail")
+		image.block["type"], image.block["text"] = "input_text", text
+	}
 	s.images = nil
 }
 
-func (s *Session) clearUserImages() {
-	clearImageBlocks(s.userImages, "用户上传了图片（当前模型不支持视觉输入）。")
-	s.userImages = nil
-}
-
-func clearImageBlocks(blocks []map[string]any, text string) {
-	for _, block := range blocks {
-		delete(block, "image_url")
-		delete(block, "detail")
-		block["type"], block["text"] = "input_text", text
-	}
-}
-
-func imageBlock(data []byte) map[string]any {
-	return map[string]any{"type": "input_image", "detail": "auto", "image_url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(data)}
+func (s *Session) addImage(image Image, user bool) map[string]any {
+	block := map[string]any{"type": "input_image", "detail": "auto", "image_url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(image.JPEG)}
+	s.images = append(s.images, turnImage{id: image.ID, block: block, user: user})
+	return block
 }
 
 func (s *Session) Return(calls []Call, observed []Observation) {
-	s.clearImages()
 	var images []any
-	var outputs []map[string]any
 	for i, call := range calls {
 		result := observed[i]
-		output := map[string]any{"type": "function_call_output", "call_id": call.ID, "output": result.Text}
+		output := map[string]any{"type": "function_call_output", "call_id": call.ID, "output": truncateOutput(result.Text, 16384)}
 		s.input = append(s.input, output)
-		outputs = append(outputs, output)
 		if len(result.JPEG) > 0 {
-			image := imageBlock(result.JPEG)
+			image := s.addImage(Image{ID: result.ImageID, JPEG: result.JPEG}, false)
 			label := "设备屏幕的截图观察"
 			if result.ImageLabel != "" {
 				label += " · " + result.ImageLabel
 			}
 			images = append(images, map[string]any{"type": "input_text", "text": label}, image)
-			s.images = append(s.images, image)
 		}
 	}
 	if len(images) > 0 {
 		s.input = append(s.input, map[string]any{"role": "user", "content": images})
 	}
-	s.outputRounds = append(s.outputRounds, outputs)
-	s.returnedRounds++
-	if s.returnedRounds <= 24 {
-		return
+}
+
+func truncateOutput(text string, limit int) string {
+	text = strings.ToValidUTF8(text, "�")
+	if len(text) <= limit {
+		return text
 	}
-	for _, round := range s.outputRounds[:len(s.outputRounds)-15] {
-		for _, output := range round {
-			text := output["output"].(string)
-			if len(text) <= 4096 {
-				continue
-			}
-			head, tail := 1024, len(text)-1024
-			for !utf8.RuneStart(text[head]) {
-				head--
-			}
-			for !utf8.RuneStart(text[tail]) {
-				tail++
-			}
-			output["output"] = text[:head] + "\n...[历史长输出已截断]...\n" + text[tail:]
-		}
+	const marker = "\n...[工具输出已截断]...\n"
+	half := (limit - len(marker)) / 2
+	head, tail := half, len(text)-half
+	for !utf8.RuneStart(text[head]) {
+		head--
 	}
-	s.outputRounds = append(s.outputRounds[:0], s.outputRounds[len(s.outputRounds)-15:]...)
-	clear(s.outputRounds[len(s.outputRounds):cap(s.outputRounds)])
+	for !utf8.RuneStart(text[tail]) {
+		tail++
+	}
+	return text[:head] + marker + text[tail:]
 }

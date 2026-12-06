@@ -410,7 +410,7 @@ func (s *Service) runMCP(parent context.Context, task brainTask) {
 	if parent.Err() != nil {
 		return
 	}
-	if err := s.completeBrain(ctx, parent, task, "", state); err != nil {
+	if err := s.completeBrain(ctx, parent, task, "", state, nil); err != nil {
 		slog.Error("finish MCP task", "task", task.id, "error", err)
 	}
 }

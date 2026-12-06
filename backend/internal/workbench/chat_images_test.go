@@ -44,7 +44,7 @@ func TestChatImageTaskAndRetention(t *testing.T) {
 			return
 		}
 		content := request.Input[0].Content
-		if content[0].Text != imageAnalysisPrompt ||
+		if !strings.HasPrefix(content[0].Text, imageAnalysisPrompt) ||
 			content[1].URL != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(wantJPEG) {
 			t.Error("unexpected initial prompt or image")
 		}
@@ -107,7 +107,8 @@ func TestChatImageTaskAndRetention(t *testing.T) {
 	}
 	modelCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if result, err := s.runLoop(modelCtx, brainTask{id: task.ID, device: "win1", title: task.Title}, nil); err != nil || result != "已读取图片" {
+	memory := &deviceTurn{memory: new(persistedSession)}
+	if result, err := s.runLoop(modelCtx, brainTask{id: task.ID, device: "win1", title: task.Title}, nil, memory); err != nil || result != "已读取图片" {
 		t.Fatalf("runLoop = %q, %v", result, err)
 	}
 	if err := s.store.Write(ctx, func(tx *sql.Tx) error {

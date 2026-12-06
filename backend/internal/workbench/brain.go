@@ -59,9 +59,9 @@ func CanonicalResources(resources []proto.MCPResource) []proto.MCPResource {
 }
 
 func (s *Service) queueBrain(ctx context.Context, tx *sql.Tx, device Device, user int64, prompt string,
-	config settings.Configuration, now time.Time) error {
+	config settings.Configuration, now time.Time) (string, error) {
 	if message := brainUnavailable(device, config); message != "" {
-		return addReply(ctx, tx, device.ID, "", message, now.UnixMilli())
+		return "", addReply(ctx, tx, device.ID, "", message, now.UnixMilli())
 	}
 	return createTask(ctx, tx, user, device, brainCommand, prompt, now)
 }
@@ -106,7 +106,7 @@ func (s *Service) RunBrain(ctx context.Context) {
 			err := s.store.QueryRowContext(ctx, `SELECT id,device_id,prompt,title,source,created_by FROM tasks
 				WHERE ((source='brain' AND ?) OR (source='mcp' AND ?) OR (source='chat' AND ?))
 				AND state='running' AND control='' AND brain_started_at IS NULL
-				ORDER BY created_at,id LIMIT 1`, brainReady, mcpReady, chatReady).
+				ORDER BY created_at,rowid LIMIT 1`, brainReady, mcpReady, chatReady).
 				Scan(&task.id, &task.device, &task.prompt, &task.title, &task.source, &task.user)
 			if err == nil {
 				claimed, err := s.claimBrain(ctx, task.id)
@@ -209,7 +209,7 @@ func (s *Service) recoverBrain(ctx context.Context) error {
 		if t.source == "chat" {
 			message = "服务重启，上一轮回复已中断。"
 		}
-		if err := s.finishBrain(ctx, t, message, proto.Failed); err != nil {
+		if err := s.finishBrain(ctx, t, message, proto.Failed, nil); err != nil {
 			return err
 		}
 	}
@@ -266,14 +266,25 @@ func (s *Service) runBrain(parent context.Context, task brainTask) {
 	s.registerBrainSession(task.device, task.id, cancel)
 	defer s.unregisterBrainSession(task.device, task.id)
 	go s.watchBrain(ctx, cancel, task.id)
+	memory, err := s.acquireDeviceSession(ctx, task.device)
+	if err != nil {
+		return
+	}
+	turn := &deviceTurn{memory: memory}
+	unlock := taskUnlock{service: s, task: task}
+	defer unlock.finish(parent)
+	defer func() {
+		turn.abort(parent, s, task.device)
+		<-memory.gate
+	}()
 	var reply string
-	var err error
 	if task.source == "chat" {
-		reply, err = s.runFreeChat(ctx, task)
+		reply, err = s.runFreeChat(ctx, task, turn)
 	} else {
-		unlock := taskUnlock{service: s, task: task}
-		defer unlock.finish(parent)
-		reply, err = s.runLoop(ctx, task, &unlock)
+		reply, err = s.runLoop(ctx, task, &unlock, turn)
+	}
+	if err == nil && ctx.Err() == nil {
+		err = turn.prepare()
 	}
 	if parent.Err() != nil {
 		return
@@ -297,7 +308,7 @@ func (s *Service) runBrain(parent context.Context, task brainTask) {
 	if strings.TrimSpace(reply) == "" {
 		reply = "模型未返回总结。"
 	}
-	if err := s.completeBrain(ctx, parent, task, reply, state); err != nil {
+	if err := s.completeBrain(ctx, parent, task, reply, state, turn); err != nil {
 		slog.Error("finish AI task", "task", task.id, "error", err)
 	}
 }
@@ -384,13 +395,26 @@ func (s *Service) deviceAutoApprove(ctx context.Context, device string) bool {
 	return auto
 }
 
-func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnlock) (string, error) {
+func deviceChatTools() []proto.MCPTool {
+	const routing = "目标设备 ID 或唯一名称。不填时操作本机。跨设备操作仅限本条消息引用的设备。"
+	tools := make([]proto.MCPTool, 0, len(proto.DeviceTools)+len(MCPSSHConnectionTools)+2)
+	tools = append(tools, MCPDevicesTool, addressedMCPTool(proto.ConfirmTool, false, routing))
+	for _, tool := range proto.DeviceTools {
+		tools = append(tools, addressedMCPTool(tool, false, routing))
+	}
+	for _, tool := range MCPSSHConnectionTools {
+		tools = append(tools, addressedMCPTool(tool, false, routing))
+	}
+	return tools
+}
+
+func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnlock, current *deviceTurn) (string, error) {
 	var selfName, raw string
 	var platform proto.Platform
-	var autoApprove, selfSSH bool
-	if err := s.store.QueryRowContext(ctx, `SELECT name, mcp_tools, platform, auto_approve=1 AND platform<>'android',
+	var selfSSH bool
+	if err := s.store.QueryRowContext(ctx, `SELECT name, mcp_tools, platform,
 		EXISTS (SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id) FROM devices d WHERE id=?`, task.device).
-		Scan(&selfName, &raw, &platform, &autoApprove, &selfSSH); err != nil {
+		Scan(&selfName, &raw, &platform, &selfSSH); err != nil {
 		return "", err
 	}
 	var advertised []proto.MCPTool
@@ -411,44 +435,22 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 		return "", err
 	}
 	config := configs[settings.LLM]
-	modelTools := tools
-	if len(mentioned) > 0 {
-		const routing = "目标设备 ID 或唯一名称。不填或指定当前设备时操作本机，指定本条消息引用的设备时跨设备操作。"
-		modelTools = make([]proto.MCPTool, 0, len(proto.DeviceTools)+2)
-		modelTools = append(modelTools, MCPDevicesTool, addressedMCPTool(proto.ConfirmTool, false, routing))
-		for _, tool := range proto.DeviceTools {
-			modelTools = append(modelTools, addressedMCPTool(tool, false, routing))
-		}
-	} else if !autoApprove {
-		modelTools = append(slices.Clone(tools), proto.ConfirmTool)
+	instructions := brain.ResolveInstructionsForPlatform(platform, config.Instructions) + "\n" + proto.AudioPrompt + "\n" +
+		mentionInstructions(task.device, selfName, nil)
+	if selfSSH {
+		instructions += "\n" + sshChatInstructions
 	}
-	hasSSHTarget := selfSSH || slices.ContainsFunc(mentioned, func(device MCPDevice) bool { return device.SSHManaged })
-	if hasSSHTarget {
-		for _, tool := range MCPSSHConnectionTools {
-			modelTools = append(modelTools, AddressedMCPTool(tool, false))
+	routing := ""
+	if len(mentioned) > 0 || strings.Contains(task.prompt, "@") {
+		routing = mentionInstructions(task.device, selfName, mentioned)
+		if !selfSSH && slices.ContainsFunc(mentioned, func(device MCPDevice) bool { return device.SSHManaged }) {
+			routing += "\n" + sshChatInstructions
 		}
 	}
-	images, err := s.loadTaskUserImages(ctx, task.id)
-	if err != nil {
+	if err := s.startDeviceTurn(ctx, task, current, config, instructions, deviceChatTools(), task.prompt, routing); err != nil {
 		return "", err
 	}
-	prompt := task.prompt
-	if prompt == "" && len(images) > 0 {
-		prompt = imageAnalysisPrompt
-	}
-	session, err := brain.NewWithImages(config.Endpoint, config.Secret, config.Label, prompt, images, modelTools)
-	if err != nil {
-		return "", err
-	}
-	defer session.Clear()
-	session.SetInstructions(brain.ResolveInstructionsForPlatform(platform, config.Instructions) + "\n" + proto.AudioPrompt)
-	if hasSSHTarget || strings.Contains(task.prompt, "@") {
-		instructions := mentionInstructions(task.device, selfName, mentioned)
-		if hasSSHTarget {
-			instructions += "\n" + sshChatInstructions
-		}
-		session.PrependHistory([]brain.Message{{Role: "developer", Text: instructions}})
-	}
+	session := &current.memory.session
 	runner := chatToolRunner{service: s, task: task, remote: configs[settings.WebDAV]}
 	local := localChatTools{name: selfName, crossDevice: len(mentioned) > 0, allowed: allowed, unlock: unlock}
 	attempts := 0
@@ -459,7 +461,7 @@ func (s *Service) runLoop(ctx context.Context, task brainTask, unlock *taskUnloc
 		if err := s.awaitBrain(ctx, task.id); err != nil {
 			return "", err
 		}
-		turn, err := session.Next(ctx)
+		turn, err := session.NextWithCompaction(ctx, config.CompactThreshold)
 		if err != nil {
 			return "", err
 		}
@@ -554,6 +556,7 @@ func (r *chatToolRunner) executeLocal(ctx context.Context, call chatToolCall, lo
 		observation.Text += " 截图已写入聊天，附件 ID：" + result.AttachmentID
 		if data, err := s.loadModelImage(ctx, result.AttachmentID); err == nil {
 			observation.JPEG = data
+			observation.ImageID = result.AttachmentID
 			if local.crossDevice && local.name != "" {
 				observation.ImageLabel = "[" + local.name + "] " + label
 			}
@@ -621,7 +624,7 @@ func (s *Service) loadModelImage(ctx context.Context, id string) ([]byte, error)
 	return data, nil
 }
 
-func (s *Service) loadTaskUserImages(ctx context.Context, task string) ([][]byte, error) {
+func (s *Service) loadTaskUserImages(ctx context.Context, task string) ([]brain.Image, error) {
 	rows, err := s.store.QueryContext(ctx, `SELECT id FROM attachments
 		WHERE task_id=? AND upload_id`+userUploadIDs+` ORDER BY upload_id`, task)
 	if err != nil {
@@ -639,13 +642,13 @@ func (s *Service) loadTaskUserImages(ctx context.Context, task string) ([][]byte
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	var images [][]byte
+	var images []brain.Image
 	for _, id := range ids {
 		data, err := s.loadModelImage(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		images = append(images, data)
+		images = append(images, brain.Image{ID: id, JPEG: data})
 	}
 	return images, nil
 }

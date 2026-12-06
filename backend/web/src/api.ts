@@ -1,7 +1,7 @@
 export type Session = { username: string; csrf_token: string; expires_at: number }
 export type SystemSettings = {
   webdav: { url: string; username: string; password: string }
-  llm: { base_url: string; model: string; api_key: string; instructions: string; default_instructions: string }
+  llm: { base_url: string; model: string; api_key: string; instructions: string; default_instructions: string; compact_threshold: number }
 }
 
 export const FREE_CHAT_ID = '__chat__'
@@ -63,6 +63,7 @@ export type ConfirmCard = {
 
 export type StatusCard = Pick<Device, 'battery_pct' | 'charging' | 'os_version' | 'arch' | 'desktop_state'> & {
   title: string
+  memory?: { total_bytes: number; available_bytes: number }
   android?: {
     helper_state: Device['helper_state']
     root_manager: string
@@ -84,7 +85,11 @@ export type Message = MessageBase & (
   | { type: 'media'; payload: MediaCard }
   | { type: 'confirm_card'; payload: ConfirmCard }
 )
-export type MessagePage = { messages: Message[]; has_older: boolean }
+export type MessagePage = {
+  messages: Message[]
+  has_older: boolean
+  llm_session?: { session_tokens: number; cached_tokens: number; cache_hit_rate: number; compaction_count: number }
+}
 type DevicesResponse = {
   devices: Device[]
   commands: Command[]
@@ -154,8 +159,8 @@ export const api = {
   saveWebDAV: (url: string, username: string, password: string, csrf: string) => request<void>(
     '/api/settings/webdav', post({ url, username, password }, csrf),
   ),
-  saveLLM: (baseURL: string, model: string, key: string, instructions: string, csrf: string) => request<void>(
-    '/api/settings/llm', post({ base_url: baseURL, model, api_key: key, instructions }, csrf),
+  saveLLM: (baseURL: string, model: string, key: string, instructions: string, compactThreshold: number, csrf: string) => request<void>(
+    '/api/settings/llm', post({ base_url: baseURL, model, api_key: key, instructions, compact_threshold: compactThreshold }, csrf),
   ),
   listModels: (baseURL: string, key: string, csrf: string) => request<{ models: string[] }>(
     '/api/settings/llm/models', post({ base_url: baseURL, api_key: key }, csrf),
