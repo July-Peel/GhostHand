@@ -140,6 +140,10 @@ func (c Client) edge(ctx context.Context, text, style string) (chunk Chunk, serv
 	u.RawQuery = q.Encode()
 	conn, res, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{HTTPClient: c.httpClient(), HTTPHeader: c.headers()})
 	if err != nil {
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = fmt.Errorf("%s: %w", requestErr.Op, requestErr.Err)
+		}
 		if res != nil {
 			status = res.StatusCode
 			serverTime, _ = http.ParseTime(res.Header.Get("Date"))

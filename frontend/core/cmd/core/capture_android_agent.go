@@ -59,7 +59,7 @@ func (p *host) captureAndroid(ctx context.Context, task string, args proto.GUIAr
 	}
 	var observed androidObservation
 	link := p.helperLink()
-	if (args.Annotate || args.WindowOnly || args.WindowID != "") && link != nil && link.mcp {
+	if (args.Annotate || args.WindowOnly || args.WindowID != "") && link != nil && link.supportsMCP() {
 		arguments, _ := json.Marshal(proto.GUIArgs{WindowID: args.WindowID})
 		call := proto.MCPCall{TaskID: task, Tool: proto.ToolInspect, Arguments: arguments}
 		reply, err := p.callHelper(ctx, task, "mcp.call", call)

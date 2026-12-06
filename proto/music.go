@@ -17,7 +17,7 @@ const (
 	MusicSourceVerifyResult MessageType = "music.source_verify_result"
 	TTSConfigSync           MessageType = "tts.config_sync"
 	TTSConfigSyncResult     MessageType = "tts.config_sync_result"
-	MaxMusicScript                      = 512 << 10
+	MaxMusicScript                      = 1 << 20
 	MaxMusicSources                     = 16
 	MaxMusicFrame                       = 7 << 20 // JSON escaping can expand an inline script bundle.
 	MaxMusicVerifyReport                = 256 << 10

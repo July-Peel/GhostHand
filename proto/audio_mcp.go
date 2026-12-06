@@ -26,7 +26,7 @@ var AudioTools = []MCPTool{
 	{ToolMusicControl, "查询或控制音乐播放、音量和跑马灯。", toolSchema(`"action":{"type":"string","enum":["status","pause","resume","stop","seek","volume","marquee"]},"position_ms":{"type":"integer","minimum":0,"maximum":86400000},`+audioVolume+","+audioMarquee, `"action"`), "interactive"},
 	{ToolTTSSpeak, "朗读文本、设备上的文档或剪贴板。古诗使用 poetry 样式。", toolSchema(`"text":{"type":"string","maxLength":50000},"file_path":{"type":"string","maxLength":512},"from_clipboard":{"type":"boolean"},"title":{"type":"string","maxLength":120},"voice":{"type":"string","maxLength":80},"rate":{"type":"string","maxLength":16},"pitch":{"type":"string","maxLength":16},"style_preset":{"type":"string","enum":["default","poetry","document","news"]},"clean_markdown":{"type":"boolean","default":true},"music_policy":{"type":"string","enum":["pause","duck","keep"]},"save_audio_path":{"type":"string","maxLength":512},`+audioVolume+","+audioMarquee, ""), "interactive"},
 	{ToolTTSControl, "查询或控制朗读、切换段落、调整音量和跑马灯。", toolSchema(`"action":{"type":"string","enum":["status","pause","resume","stop","next_chunk","prev_chunk","volume","marquee"]},`+audioVolume+","+audioMarquee, `"action"`), "interactive"},
-	{ToolTTSVoices, "查询当前设备默认朗读音色、语速和可用音色。", toolSchema(`"locale":{"type":"string","maxLength":24,"default":"zh"}`, ""), "read_only"},
+	{ToolTTSVoices, "查询当前设备默认朗读音色、语速和可用音色。", toolSchema(`"locale":{"type":"string","maxLength":24,"default":"zh-CN"}`, ""), "read_only"},
 }
 
 func IsAudioTool(name string) bool {

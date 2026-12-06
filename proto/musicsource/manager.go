@@ -287,6 +287,7 @@ type Resolved struct {
 	Source  string
 	Quality string
 	Audio   Audio
+	Choice  PlaybackChoice
 	network Network
 	sandbox *Sandbox
 }

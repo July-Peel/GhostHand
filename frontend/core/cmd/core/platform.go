@@ -121,6 +121,20 @@ func (p *host) reportAndroidDesktop(link *helperLink, state string) {
 	}
 }
 
+func (p *host) reportAndroidAccessibility(link *helperLink, ready bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ipc != link || link.accessibility.Swap(ready) == ready {
+		return
+	}
+	p.helper = "unavailable"
+	if link.supportsMCP() {
+		p.helper = "ready"
+	}
+	signal(p.changed)
+	signal(p.sessionEvents)
+}
+
 func (p *host) powerScreen(ctx context.Context, args proto.GUIArgs) ([]byte, bool, error) {
 	if currentPlatform() == proto.Windows && args.Action == "keep_awake" {
 		if err := ctx.Err(); err != nil {

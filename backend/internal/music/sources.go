@@ -1,6 +1,7 @@
 package music
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"ghosthand/backend/internal/db"
@@ -24,7 +26,14 @@ type Service struct {
 	Context        context.Context
 	Network        musicsource.Network
 	slots          chan struct{}
+	verifyMu       sync.Mutex
+	deviceSlots    map[string]*deviceVerifySlot
 	VerifyOnDevice func(context.Context, string, string, VerifyInput) (musicsource.Report, error)
+}
+
+type deviceVerifySlot struct {
+	active chan struct{}
+	users  int
 }
 
 var ErrInput = errors.New("invalid audio request")
@@ -111,6 +120,9 @@ func scanSource(row interface{ Scan(...any) error }, full bool) (Source, error) 
 func verificationError(report musicsource.Report) string {
 	for _, platform := range slices.Sorted(maps.Keys(report.Platforms)) {
 		p := report.Platforms[platform]
+		if p.Skipped {
+			continue
+		}
 		if !p.OK && p.Error != "" {
 			return platform + ": " + p.Error
 		}
@@ -168,8 +180,20 @@ func (s *Service) fetch(ctx context.Context, address string) (string, error) {
 	if response.StatusCode != 200 {
 		return "", fmt.Errorf("%w: source HTTP %d", ErrInput, response.StatusCode)
 	}
+	const htmlMessage = "获取到的内容为网页而非 JS 脚本。若为 GitHub 链接，请使用 raw.githubusercontent.com 原始链接"
+	if strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/html") {
+		return "", fmt.Errorf("%w: %s", ErrInput, htmlMessage)
+	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, proto.MaxMusicScript+1))
-	return string(body), err
+	if err != nil {
+		return "", err
+	}
+	prefix := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xef\xbb\xbf")))
+	prefix = bytes.ToLower(prefix[:min(len(prefix), 16)])
+	if bytes.HasPrefix(prefix, []byte("<!doctype html")) || bytes.HasPrefix(prefix, []byte("<html")) {
+		return "", fmt.Errorf("%w: %s", ErrInput, htmlMessage)
+	}
+	return string(body), nil
 }
 func populate(source *Source, script string) error {
 	if err := musicsource.CheckScript(script); err != nil {
@@ -288,7 +312,8 @@ func (s *Service) Update(ctx context.Context, id string, in SourceInput) (Source
 	generation := ""
 	options := VerifyInput{DeviceID: in.VerifyDevice}
 	if changed {
-		source.Status, source.Summary, source.Detail, source.Caps, source.VerifiedAt = "pending", "", json.RawMessage("{}"), json.RawMessage("{}"), nil
+		source.Status, source.VerifyError, source.Summary = "pending", "", ""
+		source.Detail, source.Caps, source.VerifiedAt = json.RawMessage("{}"), json.RawMessage("{}"), nil
 		if in.AutoVerify == nil || *in.AutoVerify {
 			generation, err = proto.NewID()
 			if err != nil {
@@ -413,10 +438,48 @@ func (s *Service) ResumeValidation() {
 	}
 }
 
+func (s *Service) acquireDeviceVerifier(device string) (func(), error) {
+	if device == "" {
+		return func() {}, nil
+	}
+	s.verifyMu.Lock()
+	if s.deviceSlots == nil {
+		s.deviceSlots = make(map[string]*deviceVerifySlot)
+	}
+	slot := s.deviceSlots[device]
+	if slot == nil {
+		slot = &deviceVerifySlot{active: make(chan struct{}, 1)}
+		s.deviceSlots[device] = slot
+	}
+	slot.users++
+	s.verifyMu.Unlock()
+
+	done := func() {
+		s.verifyMu.Lock()
+		defer s.verifyMu.Unlock()
+		slot.users--
+		if slot.users == 0 {
+			delete(s.deviceSlots, device)
+		}
+	}
+	select {
+	case slot.active <- struct{}{}:
+		return func() { <-slot.active; done() }, nil
+	case <-s.Context.Done():
+		done()
+		return nil, s.Context.Err()
+	}
+}
+
 func (s *Service) validate(source Source, generation string, options VerifyInput) <-chan musicsource.Report {
 	done := make(chan musicsource.Report, 1)
 	go func() {
 		defer close(done)
+		release, err := s.acquireDeviceVerifier(options.DeviceID)
+		if err != nil {
+			return
+		}
+		defer release()
 		select {
 		case <-s.Context.Done():
 			return
@@ -424,7 +487,15 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		}
 		defer func() { <-s.slots }()
 		started := time.Now()
-		ctx, cancel := context.WithTimeout(s.Context, 90*time.Second)
+		ctx, cancel := context.WithTimeout(s.Context, 115*time.Second)
+		defer cancel()
+		var current bool
+		err = s.Store.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM music_sources
+			WHERE id=? AND script_sha256=? AND verify_generation=? AND verify_status='running')`,
+			source.ID, source.SHA, generation).Scan(&current)
+		if err != nil || !current {
+			return
+		}
 		var report musicsource.Report
 		if options.DeviceID == "" {
 			report = (musicsource.Validator{Network: s.Network}).Verify(ctx, source.Script, options.Platforms, options.CheckLossless)
@@ -442,7 +513,7 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		cancel()
 		platformErrors := make(map[string]string)
 		for platform, result := range report.Platforms {
-			if !result.OK || result.LosslessError != "" || result.CatalogError != "" {
+			if !result.Skipped && (!result.OK || result.LosslessError != "" || result.CatalogError != "") {
 				platformErrors[platform] = strings.TrimSpace(result.Error + " " + result.LosslessError + " " + result.CatalogError)
 			}
 		}
@@ -455,7 +526,7 @@ func (s *Service) validate(source Source, generation string, options VerifyInput
 		now := time.Now().UnixMilli()
 		detail, _ := json.Marshal(report)
 		caps, _ := json.Marshal(report.Capabilities)
-		err := s.Store.Write(s.Context, func(tx *sql.Tx) error {
+		err = s.Store.Write(s.Context, func(tx *sql.Tx) error {
 			result, err := tx.ExecContext(s.Context, `UPDATE music_sources SET verify_status=?,verify_summary=?,verify_detail_json=?,declared_caps_json=?,verified_at=? WHERE id=? AND script_sha256=? AND verify_generation=?`,
 				report.Status, report.Summary, string(detail), string(caps), now, source.ID, source.SHA, generation)
 			if err := checkChanged(result, err); err != nil {

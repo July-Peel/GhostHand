@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -50,9 +52,9 @@ func scalar(v any) string {
 	case int:
 		return strconv.Itoa(value)
 	case int64:
-		return strconv.FormatInt(value,10)
+		return strconv.FormatInt(value, 10)
 	case uint64:
-		return strconv.FormatUint(value,10)
+		return strconv.FormatUint(value, 10)
 	}
 	return ""
 }
@@ -84,7 +86,14 @@ func artistName(v any) string {
 	return ""
 }
 func NewTrack(platform string, m map[string]any) (Track, bool) {
-	t := Track{Platform: platform, Title: field(m, "name", "title", "songName", "SongName", "SONGNAME", "audioName"), Artist: field(m, "singer", "artist", "artistName", "singerName", "SingerName", "ARTIST", "singers"), Album: field(m, "albumName", "album", "AlbumName", "ALBUM"), Picture: field(m, "pic", "picUrl", "cover", "img"), Info: map[string]any{}}
+	originalMeta, _ := m["meta"].(map[string]any)
+	get := func(keys ...string) string {
+		if value := field(m, keys...); value != "" {
+			return value
+		}
+		return field(originalMeta, keys...)
+	}
+	t := Track{Platform: platform, Title: get("name", "title", "songName", "SongName", "SONGNAME", "audioName"), Artist: get("singer", "artist", "artistName", "singerName", "SingerName", "ARTIST", "singers"), Album: get("albumName", "album", "AlbumName", "ALBUM"), Picture: get("pic", "picUrl", "cover", "img"), Info: maps.Clone(m)}
 	t.Title = cleanMetadata(t.Title)
 	t.Artist = cleanMetadata(t.Artist)
 	if t.Artist == "" {
@@ -94,59 +103,94 @@ func NewTrack(platform string, m map[string]any) (Track, bool) {
 			}
 		}
 	}
-	if t.Album == "" {
-		for _, key := range []string{"album", "al"} {
-			if a, ok := m[key].(map[string]any); ok {
-				t.Album = field(a, "name", "title")
-				if t.Picture == "" {
-					t.Picture = field(a, "picUrl", "pic")
-				}
-			}
+	meta := make(map[string]any, len(originalMeta)+12)
+	maps.Copy(meta, originalMeta)
+	set := func(key, value string) {
+		if value != "" {
+			t.Info[key], meta[key] = value, value
+		} else {
+			delete(t.Info, key)
+			delete(meta, key)
 		}
 	}
-	for k, v := range m {
-		t.Info[k] = v
+	album := trackAlbum(m)
+	if album == nil {
+		album = trackAlbum(originalMeta)
 	}
-	id := field(m, "songmid", "mid", "id", "songId", "songid", "hash", "rid", "copyrightId", "audioId")
+	if t.Album == "" {
+		t.Album = field(album, "name", "title", "albumName")
+	}
+	if t.Picture == "" {
+		t.Picture = field(album, "picUrl", "pic", "cover")
+	}
+	albumID := get("albumId", "albumid", "albumID", "AlbumID", "ALBUMID", "album_id")
+	if albumID == "" {
+		albumID = field(album, "id", "albumId", "albumid")
+	}
+	albumMid := get("albumMid", "albumMID", "albummid", "album_mid")
+	if albumMid == "" {
+		albumMid = field(album, "mid", "albumMid")
+	}
+	set("albumId", albumID)
+	set("albumMid", albumMid)
+	set("albumName", t.Album)
+	hash := get("hash", "FileHash", "fileHash")
+	songID := get("songId", "songid", "song_id")
+	id := get("songmid", "mid", "id", "songId", "songid", "hash", "rid", "copyrightId", "audioId")
 	switch platform {
 	case "wy":
-		id = field(m, "songId", "id", "songmid")
+		id = get("songId", "id", "songmid", "mid")
+		songID = id
 	case "tx":
-		id = field(m, "songmid", "mid", "id")
-		media := field(m, "strMediaMid", "mediaId", "media_mid")
+		id = get("songmid", "songMid", "mid", "id", "songId", "songid")
+		media := get("strMediaMid", "mediaId", "media_mid")
 		if f, ok := m["file"].(map[string]any); ok && media == "" {
-			media = field(f, "media_mid")
+			media = field(f, "media_mid", "mediaMid")
 		}
-		t.Info["strMediaMid"], t.Info["mediaId"] = media, media
+		set("strMediaMid", media)
+		set("mediaId", media)
+		if candidate := get("id"); songID == "" {
+			if _, err := strconv.ParseUint(candidate, 10, 64); err == nil {
+				songID = candidate
+			}
+		}
 	case "kg":
-		id = field(m, "hash", "FileHash", "fileHash", "id")
-		t.Info["hash"] = id
-		t.Info["albumId"] = field(m, "albumId", "AlbumID", "album_id")
+		if hash == "" {
+			hash = get("id", "songmid", "songId")
+		}
+		id = hash
+		set("albumAudioId", get("albumAudioId", "album_audio_id", "AlbumAudioID", "audioId", "Audioid", "audio_id"))
 	case "kw":
-		id = strings.TrimPrefix(field(m, "rid", "MUSICRID", "musicrid", "id", "songmid"), "MUSIC_")
-		t.Info["rid"] = id
+		id = strings.TrimPrefix(get("rid", "MUSICRID", "musicrid", "id", "songmid", "songId"), "MUSIC_")
+		set("rid", id)
 	case "mg":
-		id = field(m, "copyrightId", "copyrightID", "id", "songmid")
-		t.Info["copyrightId"] = id
+		id = get("copyrightId", "copyrightID", "id", "songmid", "songId")
+		set("copyrightId", id)
 	}
 	if id == "" || t.Title == "" {
 		return Track{}, false
 	}
-	t.Info["id"], t.Info["songmid"], t.Info["mid"] = id, id, id
-	t.Info["songId"] = id
-	switch platform {
-	case "tx":
-		t.Info["songId"] = field(m, "songId", "songid", "id")
-	case "mg":
-		if songID := field(m, "songId", "songid"); songID != "" {
-			t.Info["songId"] = songID
-		}
+	set("id", id)
+	set("songmid", id)
+	set("mid", id)
+	if songID == "" && platform != "tx" {
+		songID = id
 	}
-	for _, key := range []string{"hash", "rid", "strMediaMid", "mediaId", "copyrightId"} {
-		if t.Info[key] == nil {
-			t.Info[key] = ""
+	set("songId", songID)
+	set("hash", hash)
+	for _, key := range []string{"rid", "strMediaMid", "mediaId", "copyrightId", "albumAudioId"} {
+		value := field(t.Info, key)
+		if value == "" {
+			value = field(meta, key)
 		}
+		set(key, value)
 	}
+	// LX's common meta.songId can identify a track even if a platform has
+	// no separate numeric songId (for example a QQ track with only a mid).
+	if songID == "" {
+		meta["songId"] = id
+	}
+	t.Info["meta"] = meta
 	duration, _ := strconv.ParseFloat(field(m, "duration_ms", "dt", "duration", "Duration", "DURATION", "interval", "length"), 64)
 	if field(m, "duration_ms", "dt") == "" && duration < 10000 {
 		duration *= 1000
@@ -164,6 +208,19 @@ func NewTrack(platform string, m map[string]any) (Track, bool) {
 	t.Info["interval"], t.Info["duration"] = t.Interval, t.DurationMS/1000
 	t.ID = "trk_" + platform + "_" + id
 	return t, true
+}
+
+func trackAlbum(m map[string]any) map[string]any {
+	for _, key := range []string{"album", "al"} {
+		if album, ok := m[key].(map[string]any); ok {
+			return album
+		}
+	}
+	if albums, ok := m["albums"].([]any); ok && len(albums) > 0 {
+		album, _ := albums[0].(map[string]any)
+		return album
+	}
+	return nil
 }
 
 type SearchResult struct {
@@ -192,7 +249,7 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 	}
 	timeout := 7 * time.Second
 	if platform == "tx" {
-		timeout = 1500 * time.Millisecond
+		timeout = 3500 * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -225,18 +282,11 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 	if n.catalogTransport != nil {
 		client.Transport = n.catalogTransport
 	}
-	resp, err := client.Do(req)
+	data, err := readCatalog(client, req, platform)
+	if err != nil && ctx.Err() == nil && retryCatalogRead(err) {
+		data, err = readCatalog(client, req.Clone(ctx), platform)
+	}
 	if err != nil {
-		return SearchResult{}, requestFailure(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return SearchResult{}, fmt.Errorf("%s search HTTP %d", platform, resp.StatusCode)
-	}
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, MaxResponse))
-	decoder.UseNumber()
-	var data any
-	if err := decoder.Decode(&data); err != nil {
 		return SearchResult{}, err
 	}
 	if body, ok := data.(map[string]any); ok && platform == "tx" {
@@ -245,6 +295,32 @@ func (n Network) Search(ctx context.Context, platform, keyword string, page, lim
 		}
 	}
 	return decodeSearch(platform, data, limit), nil
+}
+
+func readCatalog(client *http.Client, req *http.Request, platform string) (any, error) {
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, requestFailure(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("%s search HTTP %d", platform, resp.StatusCode)
+	}
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, MaxResponse))
+	decoder.UseNumber()
+	var data any
+	if err := decoder.Decode(&data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func retryCatalogRead(err error) bool {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	return strings.Contains(text, "connection reset") || strings.Contains(text, "forcibly closed by the remote host")
 }
 
 func decodeSearch(platform string, data any, limit int) SearchResult {

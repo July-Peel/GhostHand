@@ -5,7 +5,9 @@ import { errorText, post, request, requestError } from './api'
 
 type PlatformVerification = {
   ok: boolean; elapsed_ms: number; format?: string; quality?: string; error?: string; lossless_error?: string
+  http_status?: number; size_bytes?: number; bitrate_kbps?: number
   catalog_ok?: boolean; catalog_error?: string
+  skipped?: boolean; skip_reason?: string; rate_limited?: boolean; failure_kind?: string; probe_track?: string
 }
 type Source = {
   id: string; name: string; version: string; author: string; homepage: string; import_url: string
@@ -17,7 +19,7 @@ type Node = {
   device_id: string; device_name: string; platform: string; conn_state: string; sync_state: string
   verify_ready?: boolean
   desired_bundle_hash: string; applied_bundle_hash: string; detail: string
-  loaded_sources: { id: string; name: string; state: string; error?: string; sources?: Record<string, { actions: string[]; qualitys: string[] }> }[]
+  loaded_sources: { id: string; name: string; state: string; error?: string; sources?: Record<string, { actions: string[]; qualitys?: string[] | null }> }[]
 }
 type Voice = { id: string; short_name: string; locale: string }
 type Config = {
@@ -34,6 +36,25 @@ const labels: Record<string, string> = {
   failed: '失败', idle: '未配置', pushing: '正在同步', pending_offline: '上线后同步', synced: '已生效', skipped_offline: '跳过离线设备',
 }
 
+function updateLink(value?: string) {
+  try {
+    const url = new URL(value ?? '')
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function probeFailure(result: PlatformVerification) {
+  const error = result.error?.toLowerCase() ?? ''
+  if (result.failure_kind === 'upstream' || (result.http_status ?? 0) >= 500 || /no such host|nxdomain/.test(error)) return '上游接口离线或不可用'
+  if (result.failure_kind === 'rate_limit' || result.http_status === 429 || /限流|rate limit|too many requests|过速|过快|频繁/.test(error)) return '触发限流'
+  if (result.failure_kind === 'script') return '脚本异常'
+  if (result.failure_kind === 'track') return '曲目不可用'
+  if (result.failure_kind === 'timeout') return '探活超时'
+  return '解析失败'
+}
+
 export function AudioSettings({ csrf }: { csrf: string }) {
   const client = useQueryClient()
   const sources = useQuery({ queryKey: keys.sources, queryFn: () => request<Source[]>('/api/music/sources') })
@@ -43,6 +64,10 @@ export function AudioSettings({ csrf }: { csrf: string }) {
     queryKey: [...keys.sources, detailID], queryFn: () => request<Source>('/api/music/sources/' + encodeURIComponent(detailID)),
     enabled: !!detailID,
   })
+  const alert = detail.data?.verify_detail?.update_alert
+  const updateURL = updateLink(alert?.update_url)
+  const verificationPlatforms = Object.entries(detail.data?.verify_detail?.platforms ?? {})
+  const verificationLogs = detail.data?.verify_detail?.console ?? []
   const [importMode, setImportMode] = useState('inline')
   const [importFormKey, setImportFormKey] = useState(0)
   const [verifyDevice, setVerifyDevice] = useState('')
@@ -158,20 +183,31 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       <label>优先级<input name="priority" type="number" defaultValue={detail.data.priority} min={-100000} max={100000} /></label>
       <label><input name="enabled" type="checkbox" defaultChecked={detail.data.enabled} /> 启用</label>
       <label>源码<textarea name="script" rows={5} defaultValue={detail.data.script_content} required /></label>
-      {detail.data.verify_detail?.update_alert && <p className="settings-hint">{detail.data.verify_detail.update_alert.log} {detail.data.verify_detail.update_alert.update_url}</p>}
-      {Object.entries(detail.data.verify_detail?.platforms ?? {}).map(([platform, result]) => <div key={platform}>
-        <p className="settings-hint">
-          {platform} · {result.ok ? [result.format, result.quality, result.elapsed_ms + ' ms'].filter(Boolean).join(' · ') : '解析失败'}
-        </p>
-        {!result.ok && result.error && <p className="audio-verify-error">{result.error}</p>}
-        {result.lossless_error && <p className="audio-verify-error">无损验证失败 · {result.lossless_error}</p>}
-        {result.catalog_ok === false && <p className="audio-verify-error">
-          ⚠ 目录搜索不可用{result.catalog_error && ' · ' + result.catalog_error}
-        </p>}
-      </div>)}
-      {Object.values(detail.data.verify_detail?.platforms ?? {}).some(result => !result.ok) &&
+      {alert && <p className="settings-hint">{alert.log} {updateURL && <a href={updateURL} target="_blank" rel="noreferrer">查看音源更新</a>}</p>}
+      {verificationPlatforms.map(([platform, result]) => result.skipped
+        ? <p className="settings-hint" key={platform}>{platform} · 已跳过 · {result.skip_reason ?? '暂未内置该平台目录'}</p>
+        : <div key={platform}>
+          <p className="settings-hint">
+            {platform} · {[
+              result.ok ? result.format : probeFailure(result),
+              result.quality,
+              result.bitrate_kbps ? '约 ' + result.bitrate_kbps + ' kbps' : '',
+              result.size_bytes && result.size_bytes > 0 ? (result.size_bytes / 1048576).toFixed(2) + ' MiB' : '',
+              result.http_status ? 'HTTP ' + result.http_status : '',
+              result.elapsed_ms + ' ms',
+            ].filter(Boolean).join(' · ')}
+          </p>
+          {result.probe_track && <p className="settings-hint">探活曲目 {result.probe_track}</p>}
+          {result.rate_limited && result.failure_kind !== 'rate_limit' && <p className="settings-hint">探活期间触发限流，已降低请求频率。</p>}
+          {!result.ok && result.error && <p className="audio-verify-error">{result.error}</p>}
+          {result.lossless_error && <p className="audio-verify-error">无损验证失败 · {result.lossless_error}</p>}
+          {result.catalog_ok === false && <p className="audio-verify-error">
+            ⚠ 目录搜索不可用{result.catalog_error && ' · ' + result.catalog_error}
+          </p>}
+        </div>)}
+      {verificationPlatforms.some(([, result]) => !result.ok && !result.skipped) &&
         <p className="settings-hint">平台解析失败可能与音源脚本或其上游服务有关。可搭配其他音源作为备用。</p>}
-      {!!detail.data.verify_detail?.console?.length && <details><summary>脚本日志</summary><pre>{detail.data.verify_detail.console.join('\n')}</pre></details>}
+      {verificationLogs.length > 0 && <details><summary>脚本日志（{verificationLogs.length} 条）</summary><pre>{verificationLogs.join('\n')}</pre></details>}
       {verificationPicker('music-detail-verification-hint')}
       <div className="audio-button-row">
         <button className="primary-button" disabled={mutate.isPending}>保存</button>
@@ -200,7 +236,8 @@ export function AudioSettings({ csrf }: { csrf: string }) {
         })}>重同步</button>
         {!!node.loaded_sources?.length && <details><summary>已加载音源</summary>
           {node.loaded_sources.map(source => <p className="settings-hint" key={source.id}>
-            {source.name} · {source.error ?? (Object.entries(source.sources ?? {}).map(([platform, caps]) => platform + ' ' + caps.qualitys.join('/')).join(' · ') || source.state)}
+            {source.name} · {source.error ?? (Object.entries(source.sources ?? {}).map(([platform, caps]) =>
+              [platform, caps.qualitys?.join('/')].filter(Boolean).join(' ')).join(' · ') || labels[source.state] || source.state)}
           </p>)}
         </details>}
       </div>)}

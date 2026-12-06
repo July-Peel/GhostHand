@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ type PlatformReport struct {
 	HTTPStatus    int    `json:"http_status,omitempty"`
 	Format        string `json:"format,omitempty"`
 	Size          int64  `json:"size_bytes,omitempty"`
+	BitrateKbps   int64  `json:"bitrate_kbps,omitempty"`
 	Quality       string `json:"quality,omitempty"`
 	Lossless      bool   `json:"lossless,omitempty"`
 	Error         string `json:"error,omitempty"`
@@ -30,6 +32,10 @@ type PlatformReport struct {
 	ProbeOrigin   string `json:"probe_origin,omitempty"`
 	CatalogOK     *bool  `json:"catalog_ok,omitempty"`
 	CatalogError  string `json:"catalog_error,omitempty"`
+	Skipped       bool   `json:"skipped,omitempty"`
+	SkipReason    string `json:"skip_reason,omitempty"`
+	RateLimited   bool   `json:"rate_limited,omitempty"`
+	FailureKind   string `json:"failure_kind,omitempty"`
 }
 type Report struct {
 	Status       string                             `json:"status"`
@@ -44,6 +50,10 @@ type Report struct {
 type Validator struct {
 	Network     Network
 	Environment string
+}
+
+func skipPlatformProbe(platform string, caps proto.MusicPlatformCaps) bool {
+	return platform == "local" || !slices.Contains(Platforms, platform) && !slices.Contains(caps.Actions, "musicSearch")
 }
 
 func (v Validator) Verify(ctx context.Context, script string, platforms []string, lossless bool) Report {
@@ -83,11 +93,30 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 			selected = append(selected, p)
 		}
 	}
+	if len(selected) == 0 {
+		report.Summary = "音源未声明所选平台"
+		return report
+	}
 	var ok []string
-	directOnly := 0
+	directOnly, skipped, eligible := 0, 0, 0
+	for _, platform := range keys {
+		if !skipPlatformProbe(platform, box.caps[platform]) {
+			eligible++
+		}
+	}
+	pace := &probePace{}
 	for _, platform := range selected {
+		if skipPlatformProbe(platform, box.caps[platform]) {
+			reason := "当前系统暂未内置该平台目录"
+			if platform == "local" {
+				reason = "本地文件平台无需联网探活"
+			}
+			report.Platforms[platform] = PlatformReport{Skipped: true, SkipReason: reason}
+			skipped++
+			continue
+		}
 		before := box.Logs()
-		result := v.probe(ctx, box, platform, lossless)
+		result := v.probe(ctx, box, platform, lossless, pace)
 		report.Platforms[platform] = result
 		switch {
 		case result.OK && (result.CatalogOK == nil || *result.CatalogOK):
@@ -107,24 +136,93 @@ func (v Validator) Verify(ctx context.Context, script string, platforms []string
 	}
 	if len(ok)+directOnly > 0 {
 		report.Status = "partial"
-		if len(ok) == len(keys) {
+		if len(ok) == eligible {
 			report.Status = "verified"
 		}
 	}
-	report.Summary = fmt.Sprintf("%d/%d 平台可用", len(ok), len(selected))
+	report.Summary = fmt.Sprintf("%d/%d 平台可用", len(ok), len(selected)-skipped)
+	if len(selected) == skipped {
+		report.Summary = "没有可探活的平台"
+	}
 	if len(ok) > 0 {
 		report.Summary += " (" + strings.Join(ok, ", ") + ")"
 	}
 	if directOnly > 0 {
 		report.Summary += fmt.Sprintf(" · %d 个平台仅通过解析", directOnly)
 	}
+	if skipped > 0 {
+		report.Summary += fmt.Sprintf(" · %d 个平台已跳过", skipped)
+	}
 	return report
 }
 
-func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless bool) (result PlatformReport) {
+type probePace struct {
+	last, cooldownUntil time.Time
+	paced               bool
+}
+
+func (p *probePace) wait(ctx context.Context) error {
+	interval := 250 * time.Millisecond
+	if p.paced {
+		interval = 700 * time.Millisecond
+	}
+	delay := max(time.Until(p.last.Add(interval)), time.Until(p.cooldownUntil))
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.last = time.Now()
+	return nil
+}
+
+var rateCode = regexp.MustCompile(`\b429\b`)
+var serverFailureCode = regexp.MustCompile(`(?i)\bHTTP\s+5\d{2}\b`)
+
+func rateLimitError(err error, status int) bool {
+	return status == http.StatusTooManyRequests || err != nil &&
+		(rateCode.MatchString(err.Error()) || hasAnyMarker(strings.ToLower(err.Error()), "限流", "too many requests", "rate limit", "请求过于频繁", "过于频繁", "请求频繁", "请求过速", "请求过快", "操作过快", "请稍后再试", "too fast"))
+}
+
+func hasAnyMarker(message string, markers ...string) bool {
+	for _, marker := range markers {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func probeFailureKind(err error, status int) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case rateLimitError(err, status):
+		return "rate_limit"
+	case status >= 500 || serverFailureCode.MatchString(msg) ||
+		hasAnyMarker(msg, "no such host", "nxdomain", "host has no addresses", "connection refused", "connection reset", "network is unreachable"):
+		return "upstream"
+	case hasAnyMarker(msg, "版权", "copyright", "下架", "歌曲不存在", "无此歌曲", "会员", "vip"):
+		return "track"
+	case errors.Is(err, context.DeadlineExceeded) || hasAnyMarker(msg, "deadline exceeded", "i/o timeout"):
+		return "timeout"
+	case platformFailure(err):
+		return "script"
+	default:
+		return ""
+	}
+}
+
+func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless bool, pace *probePace) (result PlatformReport) {
 	started := time.Now()
 	defer func() { result.ElapsedMS = time.Since(started).Milliseconds() }()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 	caps := box.caps[p]
 	if !slices.Contains(caps.Actions, "musicUrl") {
@@ -146,32 +244,55 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		result.Error = "没有可用音质"
 		return
 	}
-	playback := slices.Clone(candidates)
-	slices.Reverse(playback)
-	// Try the declared 320k and 128k variants first, then one other representative format.
-	slices.SortStableFunc(playback, func(a, b string) int {
-		rank := func(q string) int {
-			switch Quality(q) {
-			case "320k":
-				return 0
-			case "128k":
-				return 1
-			}
-			return 2
+	var playback []string
+	for _, quality := range []string{"320k", "128k"} {
+		if i := slices.IndexFunc(candidates, func(q string) bool { return Quality(q) == quality }); i >= 0 {
+			playback = append(playback, candidates[i])
 		}
-		return rank(a) - rank(b)
-	})
-	playback = playback[:min(len(playback), 3)]
-	try := func(ctx context.Context, track Track, q string) (Audio, error) {
+	}
+	if len(playback) == 0 {
+		first := candidates[0]
+		if len(caps.Qualitys) > 0 {
+			first = caps.Qualitys[0]
+		}
+		playback = append(playback, first)
+	}
+	attempt := func(ctx context.Context, track Track, q string) (Audio, error) {
+		if err := pace.wait(ctx); err != nil {
+			return Audio{}, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 		raw, err := musicURL(ctx, box, track, q)
 		if err != nil {
 			return Audio{}, err
 		}
-		probe, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
+		probe, stopProbe := context.WithTimeout(ctx, 8*time.Second)
+		defer stopProbe()
 		audio, err := v.Network.OpenAudio(probe, raw, p, true)
 		if audio.Body != nil {
 			audio.Body.Close()
+		}
+		return audio, err
+	}
+	retriedRateLimit := false
+	try := func(ctx context.Context, track Track, q string) (Audio, error) {
+		audio, err := attempt(ctx, track, q)
+		if !rateLimitError(err, audio.Status) {
+			return audio, err
+		}
+		result.RateLimited = true
+		shouldRetry := !retriedRateLimit
+		retriedRateLimit = true
+		pace.paced, pace.cooldownUntil = true, time.Now().Add(2200*time.Millisecond)
+		if shouldRetry && ctx.Err() == nil {
+			retry, retryErr := attempt(ctx, track, q)
+			if rateLimitError(retryErr, retry.Status) {
+				pace.cooldownUntil = time.Now().Add(2200 * time.Millisecond)
+			}
+			if !errors.Is(retryErr, context.DeadlineExceeded) && !errors.Is(retryErr, context.Canceled) {
+				return retry, retryErr
+			}
 		}
 		return audio, err
 	}
@@ -182,52 +303,64 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		return errors.As(err, &timeout) && timeout.Timeout()
 	}
 	recordError := func(err error, status int) {
-		if firstErr == nil || (isTimeout(firstErr) && !isTimeout(err)) {
+		if firstErr == nil || (isTimeout(firstErr) && !isTimeout(err)) || rateLimitError(err, status) {
 			firstErr, result.Error, result.HTTPStatus = err, err.Error(), status
+			result.FailureKind = probeFailureKind(err, status)
 		}
 	}
-	check := func(ctx context.Context, t Track, origin string) bool {
+	check := func(ctx context.Context, t Track, origin string) (skipFallback bool) {
 		result.ProbeTrack, result.ProbeOrigin = t.ID, origin
-		empty := 0
+		var previous string
 		for _, q := range playback {
 			if ctx.Err() != nil {
 				break
 			}
-			attempt, stop := context.WithTimeout(ctx, 6*time.Second)
-			audio, err := try(attempt, t, q)
-			stop()
+			audio, err := try(ctx, t, q)
 			if err != nil {
 				recordError(err, audio.Status)
-				if errors.Is(err, errNoResult) {
-					empty++
-				} else {
-					empty = 0
+				switch probeFailureKind(err, audio.Status) {
+				case "upstream", "script", "rate_limit":
+					return true
+				case "track":
+					return false
 				}
-				if empty >= 2 || platformFailure(err) {
-					break
+				if previous == err.Error() && !errors.Is(err, errNoResult) && !isTimeout(err) {
+					return true
 				}
+				previous = err.Error()
 				continue
 			}
 			passing = t
 			result.HTTPStatus = audio.Status
 			result.OK, result.Error, result.Format, result.Size, result.Quality = true, "", audio.Format, audio.Size, Quality(q)
-			return true
+			result.FailureKind = ""
+			if audio.Size > 0 && t.DurationMS > 0 {
+				result.BitrateKbps = int64(float64(audio.Size) * 8 / float64(t.DurationMS))
+			}
+			return false
 		}
 		return false
 	}
-	fallbackQuery := publicProbeQuery
 	reference, hasReference := referenceTrack(p)
+	var catalogErr error
+	catalogChecked := false
+	skipFallback := false
 	if hasReference {
-		fixed, stop := context.WithTimeout(ctx, 7*time.Second)
-		check(fixed, reference, "fixed")
+		if field(reference.Info, "albumId") == "" {
+			// Only the matching catalog recording can supplement fixed IDs.
+			lookup, stop := context.WithTimeout(ctx, 2*time.Second)
+			reference, catalogErr = v.catalogProbe(lookup, reference)
+			catalogChecked = catalogErr == nil || lookup.Err() == nil
+			stop()
+		}
+		fixed, stop := context.WithTimeout(ctx, 12*time.Second)
+		skipFallback = check(fixed, reference, "fixed")
 		stop()
-	} else {
-		fallbackQuery = referenceProbeQuery
 	}
-	if !result.OK && ctx.Err() == nil {
-		queries := []string{fallbackQuery}
-		if fallbackQuery != publicProbeQuery {
-			queries = append(queries, publicProbeQuery)
+	if !result.OK && !skipFallback && ctx.Err() == nil {
+		queries := []string{publicProbeQuery}
+		if !hasReference {
+			queries = []string{referenceProbeQuery, publicProbeQuery}
 		}
 		for _, query := range queries {
 			if result.OK || ctx.Err() != nil {
@@ -254,8 +387,8 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 				}
 				tracks = matches.Tracks
 			}
-			if len(tracks) > 0 {
-				check(ctx, tracks[0], origin)
+			if len(tracks) > 0 && check(ctx, tracks[0], origin) {
+				break
 			}
 		}
 	}
@@ -267,14 +400,11 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 		}
 	}
 	var catalog <-chan error
-	if result.OK && hasReference {
+	if result.OK && hasReference && !catalogChecked {
 		done := make(chan error, 1)
 		catalog = done
 		go func() {
-			matches, err := v.Network.Search(ctx, p, referenceProbeQuery, 1, resolveCatalogLimit)
-			if err == nil && !slices.ContainsFunc(matches.Tracks, func(t Track) bool { return t.ID == reference.ID }) {
-				err = fmt.Errorf("前 %d 条目录结果未找到探活曲目 %s", resolveCatalogLimit, reference.ID)
-			}
+			_, err := v.catalogProbe(ctx, reference)
 			done <- err
 		}()
 	}
@@ -301,17 +431,47 @@ func (v Validator) probe(ctx context.Context, box *Sandbox, p string, lossless b
 					result.LosslessError = "未返回 FLAC 音频"
 				}
 			}
+			if rateLimitError(err, audio.Status) {
+				break
+			}
 		}
 	}
 	if catalog != nil {
-		err := <-catalog
-		ok := err == nil
+		catalogErr = <-catalog
+		catalogChecked = true
+	}
+	if result.OK && catalogChecked {
+		ok := catalogErr == nil
 		result.CatalogOK = &ok
-		if err != nil {
-			result.CatalogError = err.Error()
+		if catalogErr != nil {
+			result.CatalogError = catalogErr.Error()
 		}
 	}
 	return result
+}
+
+func (v Validator) catalogProbe(ctx context.Context, reference Track) (Track, error) {
+	spec := probeSpecs[reference.Platform]
+	matches, err := v.Network.Search(ctx, reference.Platform, spec.Query, 1, resolveCatalogLimit)
+	if err != nil {
+		return reference, err
+	}
+	for _, track := range matches.Tracks {
+		if track.ID != reference.ID {
+			continue
+		}
+		fields := maps.Clone(reference.Info)
+		for key, value := range track.Info {
+			if _, exists := fields[key]; !exists {
+				fields[key] = value
+			}
+		}
+		if enriched, ok := NewTrack(reference.Platform, fields); ok {
+			return enriched, nil
+		}
+		return reference, nil
+	}
+	return reference, fmt.Errorf("前 %d 条目录结果未找到探活曲目 %s", resolveCatalogLimit, reference.ID)
 }
 
 func (n Network) lyric(ctx context.Context, t Track) string {

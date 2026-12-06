@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,27 +16,29 @@ import (
 )
 
 type Sandbox struct {
-	validation bool
-	vm         *goja.Runtime
-	network    Network
-	handler    goja.Callable
-	bufferFrom goja.Callable
-	binaryView goja.Callable
-	jobs       chan func()
-	workers    sync.WaitGroup
-	life       context.Context
-	stop       context.CancelFunc
-	timers     map[int]context.CancelFunc
-	nextTimer  int
-	pending    int
-	ctx        context.Context
-	gate       chan struct{}
-	closed     bool
-	logs       []string
-	caps       map[string]proto.MusicPlatformCaps
-	alert      *proto.MusicUpdateAlert
-	alertUntil time.Time
-	initErr    error
+	validation  bool
+	vm          *goja.Runtime
+	network     Network
+	handler     goja.Callable
+	bufferFrom  goja.Callable
+	binaryView  goja.Callable
+	jobs        chan func()
+	workers     sync.WaitGroup
+	life        context.Context
+	stop        context.CancelFunc
+	timers      map[int]context.CancelFunc
+	nextTimer   int
+	requests    map[int]goja.Callable
+	nextRequest int
+	draining    bool
+	ctx         context.Context
+	gate        chan struct{}
+	closed      bool
+	logs        []string
+	caps        map[string]proto.MusicPlatformCaps
+	alert       *proto.MusicUpdateAlert
+	alertUntil  time.Time
+	initErr     error
 }
 
 func NewSandbox(ctx context.Context, script, env string, net Network) (*Sandbox, error) {
@@ -94,12 +97,14 @@ func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (fu
 		return err
 	}
 	vm := s.vm
-	s.ctx, s.jobs, s.pending = ctx, make(chan func(), 128), 0
+	s.ctx, s.jobs = ctx, make(chan func(), 128)
 	s.timers = make(map[int]context.CancelFunc)
+	s.requests, s.nextRequest = make(map[int]goja.Callable), 0
 	defer func() {
 		cancel()
 		s.workers.Wait()
-		s.ctx, s.jobs, s.timers = nil, nil, nil
+		s.drainRequests()
+		s.ctx, s.jobs, s.timers, s.requests = nil, nil, nil, nil
 	}()
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { vm.Interrupt("execution timeout"); close(interrupted) })
@@ -161,6 +166,44 @@ func (s *Sandbox) run(ctx context.Context, limit time.Duration, start func() (fu
 	return nil
 }
 
+// Settle requests before this VM is reused. Retry callbacks can queue more
+// cancellations, but all delivery stays on the current VM thread.
+func (s *Sandbox) drainRequests() {
+	if len(s.requests) == 0 {
+		return
+	}
+	s.draining = true
+	defer func() { s.draining = false }()
+	deadline := time.Now().Add(150 * time.Millisecond)
+	interrupted := make(chan struct{})
+	timer := time.AfterFunc(time.Until(deadline), func() {
+		s.vm.Interrupt("request cleanup timeout")
+		close(interrupted)
+	})
+	defer func() {
+		if !timer.Stop() {
+			<-interrupted
+		}
+		s.vm.ClearInterrupt()
+	}()
+	start := s.nextRequest
+	for id := range s.requests {
+		start = min(start, id)
+	}
+	for id, delivered := start, 0; id < s.nextRequest && delivered < 256 && time.Now().Before(deadline); id++ {
+		cb, pending := s.requests[id]
+		if !pending {
+			continue
+		}
+		delete(s.requests, id)
+		delivered++
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = cb(goja.Undefined(), s.vm.NewGoError(context.Canceled), goja.Null(), goja.Null())
+		}()
+	}
+}
+
 func enqueue(ctx context.Context, jobs chan func(), f func()) {
 	select {
 	case <-ctx.Done():
@@ -195,10 +238,15 @@ func (s *Sandbox) install(script, env string) error {
 		"request":     s.request,
 		"on": func(call goja.FunctionCall) goja.Value {
 			fn, ok := goja.AssertFunction(call.Argument(1))
-			if call.Argument(0).String() != "request" || !ok {
+			if !ok {
 				panic(vm.NewTypeError("invalid lx.on handler"))
 			}
-			s.handler = fn
+			event := call.Argument(0).String()
+			if event == "request" {
+				s.handler = fn
+			} else {
+				s.log("lx.on: ignored unsupported event " + event)
+			}
 			return s.resolved()
 		},
 		"send": func(call goja.FunctionCall) goja.Value {
@@ -267,6 +315,9 @@ func (s *Sandbox) timer(call goja.FunctionCall) goja.Value {
 	fn, ok := goja.AssertFunction(call.Argument(0))
 	if !ok {
 		panic(s.vm.NewTypeError("timer requires a function"))
+	}
+	if s.draining {
+		return s.vm.ToValue(0)
 	}
 	if len(s.timers) >= 64 {
 		panic(s.vm.NewTypeError("too many timers"))
@@ -337,20 +388,24 @@ func readCaps(vm *goja.Runtime, value goja.Value) (map[string]proto.MusicPlatfor
 	}
 	caps := map[string]proto.MusicPlatformCaps{}
 	sources := value.ToObject(vm)
-	for _, key := range sources.Keys() {
-		if len(caps) >= 32 || key == "" || len(key) > 40 || strings.ContainsAny(key, " \t\r\n") {
+	keys := sources.Keys()
+	if len(keys) > 32 {
+		return nil, errors.New("excessive platform declarations")
+	}
+	for _, key := range keys {
+		if key == "" || len(key) > 40 || strings.ContainsAny(key, " \t\r\n") {
 			return nil, errors.New("invalid or excessive platform declarations")
 		}
 		item, ok := sources.Get(key).(*goja.Object)
 		if !ok {
 			return nil, fmt.Errorf("invalid platform capabilities: %s", key)
 		}
-		c := proto.MusicPlatformCaps{}
-		_ = vm.ExportTo(item.Get("actions"), &c.Actions)
-		_ = vm.ExportTo(item.Get("qualitys"), &c.Qualitys)
-		if len(c.Actions) > 16 || len(c.Qualitys) > 20 {
+		actions, actionsOK := capabilityList(item.Get("actions"), 16)
+		qualities, qualitiesOK := capabilityList(item.Get("qualitys"), 20)
+		if !actionsOK || !qualitiesOK {
 			return nil, errors.New("excessive platform capabilities")
 		}
+		c := proto.MusicPlatformCaps{Actions: actions, Qualitys: qualities}
 		c.Actions = slices.DeleteFunc(c.Actions, func(a string) bool { return !slices.Contains([]string{"musicUrl", "musicSearch", "lyric", "pic"}, a) })
 		c.Qualitys = slices.DeleteFunc(c.Qualitys, func(q string) bool { return Quality(q) == "" })
 		if c.Qualitys == nil {
@@ -364,6 +419,24 @@ func readCaps(vm *goja.Runtime, value goja.Value) (map[string]proto.MusicPlatfor
 		return nil, errors.New("source declares no supported actions")
 	}
 	return caps, nil
+}
+
+func capabilityList(value goja.Value, limit int) ([]string, bool) {
+	list := []string{}
+	obj, ok := value.(*goja.Object)
+	if !ok || obj.ClassName() != "Array" {
+		return list, true
+	}
+	count := obj.Get("length").ToInteger()
+	if count < 0 || count > int64(limit) {
+		return nil, false
+	}
+	for index := 0; index < int(count); index++ {
+		if item, ok := obj.Get(strconv.Itoa(index)).(goja.String); ok {
+			list = append(list, item.String())
+		}
+	}
+	return list, true
 }
 
 func (s *Sandbox) Close() {

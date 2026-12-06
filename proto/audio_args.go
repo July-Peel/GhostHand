@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
-	"unicode/utf8"
 	"unicode"
+	"unicode/utf8"
 )
 
 type AudioArgs struct {
@@ -55,8 +55,10 @@ const MaxSpeechToolArgsSize = 640 << 10
 func ValidateAudio(name string, raw json.RawMessage) (AudioArgs, error) {
 	var args AudioArgs
 	index := slices.IndexFunc(AudioTools, func(tool MCPTool) bool { return tool.Name == name })
-	limit:=MaxToolArgsSize
-	if name==ToolTTSSpeak {limit=MaxSpeechToolArgsSize}
+	limit := MaxToolArgsSize
+	if name == ToolTTSSpeak {
+		limit = MaxSpeechToolArgsSize
+	}
 	if index < 0 || len(raw) > limit {
 		return args, ErrToolArguments
 	}
@@ -106,12 +108,12 @@ func ValidateAudio(name string, raw json.RawMessage) (AudioArgs, error) {
 			}
 		}
 	}
-	args.TrackID=strings.TrimSpace(args.TrackID)
-	args.Path=strings.TrimSpace(args.Path)
-	args.File=strings.TrimSpace(args.File)
-	args.SongID=strings.TrimSpace(args.SongID)
-	args.Platform=strings.TrimSpace(args.Platform)
-	args.Title=strings.TrimSpace(args.Title)
+	args.TrackID = strings.TrimSpace(args.TrackID)
+	args.Path = strings.TrimSpace(args.Path)
+	args.File = strings.TrimSpace(args.File)
+	args.SongID = strings.TrimSpace(args.SongID)
+	args.Platform = strings.TrimSpace(args.Platform)
+	args.Title = strings.TrimSpace(args.Title)
 	switch name {
 	case ToolMusicSearch:
 		if strings.TrimSpace(args.Keyword) == "" {
@@ -158,20 +160,27 @@ func ValidateAudio(name string, raw json.RawMessage) (AudioArgs, error) {
 		}
 	case ToolTTSVoices:
 		if args.Locale == "" {
-			args.Locale = "zh"
+			args.Locale = "zh-CN"
 		}
 	}
 	return args, nil
 }
 
 func validAudioFilename(name string) bool {
- if strings.Contains(name,"..") || strings.ContainsAny(name,"/\\:*?\"<>|") ||
-  strings.Trim(name,". ")!=name || strings.IndexFunc(name,unicode.IsControl)>=0 {return false}
- base,_,_:=strings.Cut(strings.ToUpper(name),".")
- base=strings.TrimRight(base," ")
- switch base{case "CON","PRN","AUX","NUL","CONIN$","CONOUT$":return false}
- for _,prefix:=range []string{"COM","LPT"}{
-  if suffix,ok:=strings.CutPrefix(base,prefix);ok && utf8.RuneCountInString(suffix)==1&&strings.Contains("123456789¹²³",suffix){return false}
- }
- return true
+	if strings.Contains(name, "..") || strings.ContainsAny(name, "/\\:*?\"<>|") ||
+		strings.Trim(name, ". ") != name || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return false
+	}
+	base, _, _ := strings.Cut(strings.ToUpper(name), ".")
+	base = strings.TrimRight(base, " ")
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return false
+	}
+	for _, prefix := range []string{"COM", "LPT"} {
+		if suffix, ok := strings.CutPrefix(base, prefix); ok && utf8.RuneCountInString(suffix) == 1 && strings.Contains("123456789¹²³", suffix) {
+			return false
+		}
+	}
+	return true
 }

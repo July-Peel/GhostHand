@@ -29,6 +29,8 @@ internal class CoreIpcClient private constructor(
         private set
     var screenOffHeartbeatMillis = 10_000L
         private set
+    var accessibilityHeartbeat = false
+        private set
 
     fun read(): JsonObject {
         val frame = ByteArrayOutputStream()
@@ -73,6 +75,7 @@ internal class CoreIpcClient private constructor(
         }
         idleHeartbeatMillis = (result.number("idle_heartbeat_sec").takeIf { it in 30..60 } ?: 10) * 1_000L
         screenOffHeartbeatMillis = (result.number("screen_off_heartbeat_sec").takeIf { it in 60..120 } ?: 10) * 1_000L
+        accessibilityHeartbeat = result.boolean("accessibility_heartbeat")
     }
 
     private fun readTimeoutMillis(): Int =

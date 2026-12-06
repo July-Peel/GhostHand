@@ -52,7 +52,7 @@ func (a *agent) executePlatformTool(ctx context.Context, call proto.MCPCall, arg
 			result.AttachmentID = attachment.AttachmentID
 		}
 	case proto.ToolClick, proto.ToolScroll:
-		if link := a.platform.helperLink(); link != nil && link.mcp {
+		if link := a.platform.helperLink(); link != nil && link.supportsMCP() {
 			return false, result
 		}
 		refreshPlatformState(ctx, a.platform)
@@ -168,7 +168,7 @@ func (a *agent) launchAndroidApp(ctx context.Context, call proto.MCPCall, args p
 
 func (a *agent) pressAndroidKeys(ctx context.Context, call proto.MCPCall, args proto.GUIArgs) (json.RawMessage, error) {
 	link := a.platform.helperLink()
-	if link == nil || !link.mcp {
+	if link == nil || !link.supportsMCP() {
 		return nil, errors.New("E_HELPER_UNAVAILABLE")
 	}
 	for _, key := range args.Keys {

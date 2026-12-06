@@ -185,10 +185,7 @@ func (n Network) transport() *http.Transport {
 			if err != nil {
 				return nil, err
 			}
-			if proxy != nil {
-				if !n.allowed(host) && !publicProxyHost(host) {
-					return nil, errors.New("network destination is blocked")
-				}
+			if proxy != nil && n.allowed(host) {
 				return dialProxy(ctx, dialer, proxy, address)
 			}
 			addresses, err := n.addresses(ctx, host)
@@ -198,7 +195,18 @@ func (n Network) transport() *http.Transport {
 			var firstErr error
 			for _, ip := range addresses {
 				target := net.JoinHostPort(ip.String(), port)
-				conn, err := dialer.DialContext(ctx, network, target)
+				var conn net.Conn
+				var err error
+				if proxy != nil {
+					// Pin the CONNECT destination while HTTP Host and TLS SNI
+					// continue to use the original URL's hostname.
+					if n.AllowFakeIP && fakeIP.Contains(ip.Unmap()) {
+						target = address
+					}
+					conn, err = dialProxy(ctx, dialer, proxy, target)
+				} else {
+					conn, err = dialer.DialContext(ctx, network, target)
+				}
 				if err == nil {
 					return conn, nil
 				}
@@ -218,33 +226,9 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-// DNS and destination filtering after resolution belong to the configured proxy.
-// Reject local names and non-public literals before issuing a CONNECT.
-func publicProxyHost(host string) bool {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return public(ip)
-	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	labels := strings.Split(host, ".")
-	if len(labels) < 2 || len(host) > 253 {
-		return false
-	}
-	switch labels[len(labels)-1] {
-	case "localhost", "local", "internal", "lan", "home", "arpa", "corp", "onion":
-		return false
-	}
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, ch := range label {
-			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
-				return false
-			}
-		}
-	}
-	tld := labels[len(labels)-1]
-	return tld[0] >= 'a' && tld[0] <= 'z'
+func ValidateProxyURL(raw string) error {
+	_, err := parseProxyURL(raw)
+	return err
 }
 
 func parseProxyURL(raw string) (*url.URL, error) {
@@ -256,7 +240,6 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// Keep the original authority for remote DNS, HTTP Host and TLS SNI.
 func dialProxy(ctx context.Context, dialer net.Dialer, proxy *url.URL, target string) (net.Conn, error) {
 	port := proxy.Port()
 	if port == "" {
@@ -364,7 +347,7 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	if probe {
 		req.Header.Set("Range", "bytes=0-65535")
 	}
-	client := n.Client()
+	client := n.client(3)
 	res, err := client.Do(req)
 	if err != nil {
 		return Audio{}, requestFailure(err)
@@ -406,23 +389,33 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 			return fail(errors.New("invalid or incomplete upstream range"))
 		}
 		bodySize = last + 1
-		if !probe && size < 0 {
-			size = bodySize
+		if size < 0 {
+			if probe && platform == "kw" && bodySize > 32<<10 {
+				res.Body.Close()
+				return n.OpenAudio(ctx, raw, platform, false)
+			}
+			if !probe {
+				return fail(errors.New("upstream range does not specify the complete audio size"))
+			}
 		}
 	}
 	const minAudio = 32 << 10
 	const probeBytes = 64 << 10
-	if size >= 0 && (size <= minAudio || size == 181521) {
+	const placeholderSize = 181521
+	if size >= 0 && (size <= minAudio || size == placeholderSize) {
 		return fail(fmt.Errorf("invalid audio length %d", size))
 	}
-	prefix := bufio.NewReaderSize(res.Body, probeBytes)
 	count := int64(probeBytes)
+	if size < 0 && (!probe || platform == "kw") && res.StatusCode == http.StatusOK {
+		count = placeholderSize + 1
+	}
 	if size >= 0 {
 		count = min(count, size)
 	}
 	if bodySize >= 0 {
 		count = min(count, bodySize)
 	}
+	prefix := bufio.NewReaderSize(res.Body, int(count))
 	b, err := prefix.Peek(int(count))
 	if err != nil && (bodySize >= 0 || !errors.Is(err, io.EOF)) {
 		return fail(err)
@@ -432,6 +425,9 @@ func (n Network) OpenAudio(ctx context.Context, raw, platform string, probe bool
 	}
 	if size < 0 && errors.Is(err, io.EOF) {
 		size = int64(len(b))
+		if size == placeholderSize {
+			return fail(fmt.Errorf("placeholder audio length %d", size))
+		}
 	}
 	result.Format, result.MIME = AudioFormat(b)
 	if result.Format == "" {

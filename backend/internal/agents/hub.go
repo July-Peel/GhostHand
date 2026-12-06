@@ -25,6 +25,7 @@ type peer struct {
 	audioWake, ttsWake                 chan struct{}
 	musicHash, musicOperation, ttsHash string
 	musicVerifyRequests                chan proto.MusicSourceVerifyPayload
+	musicVerifyMaxSize                 int
 	musicVerifyPending                 sync.Map
 	secureTransport                    bool
 	desktopOperations                  bool
@@ -130,6 +131,11 @@ func (s *Service) attach(ctx context.Context, conn *websocket.Conn, hello proto.
 		p.musicHash, p.ttsHash = hello.MusicSourcesHash, hello.TTSConfigHash
 		if hello.MusicVerifyReady {
 			p.musicVerifyRequests = make(chan proto.MusicSourceVerifyPayload)
+			p.musicVerifyMaxSize = hello.MusicVerifyMaxSize
+			if p.musicVerifyMaxSize <= 0 {
+				p.musicVerifyMaxSize = 512 << 10
+			}
+			p.musicVerifyMaxSize = min(p.musicVerifyMaxSize, proto.MaxMusicScript)
 		}
 	}
 	if hello.TerminalOperations && (hello.Platform == proto.Windows || hello.Platform == proto.Linux || hello.Platform == proto.Android) {
@@ -358,7 +364,7 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 	if err := s.store.QueryRowContext(ctx, "SELECT agent_ack FROM devices WHERE id=?", p.id).Scan(&ack); err != nil {
 		return "network_error"
 	}
-	if p.audioWake != nil && (s.sendMusic(ctx, p, ack, false) != nil || s.sendTTS(ctx, p, ack, false) != nil) {
+	if p.audioWake != nil && (s.sendMusic(ctx, p, ack, false) != nil || s.sendTTS(ctx, p, ack) != nil) {
 		return "network_error"
 	}
 	unstable := time.NewTimer(p.interval * 3 / 2)
@@ -383,7 +389,7 @@ func (s *Service) servePeer(ctx context.Context, p *peer, sent uint64) string {
 				return "network_error"
 			}
 		case <-p.ttsWake:
-			if s.sendTTS(ctx, p, ack, true) != nil {
+			if s.sendTTS(ctx, p, ack) != nil {
 				return "network_error"
 			}
 		case <-p.desktopPolicyChanged:
@@ -697,13 +703,17 @@ func (s *Service) detach(p *peer, reason string) {
 			return err
 		}
 		var operation, desired string
-		err=tx.QueryRowContext(ctx,`UPDATE device_music_sync_state SET sync_state='pending_offline',updated_at=?
-			WHERE device_id=? AND sync_state='pushing' RETURNING last_operation_id,desired_bundle_hash`,time.Now().UnixMilli(),p.id).Scan(&operation,&desired)
-		if err!=nil&&!errors.Is(err,sql.ErrNoRows){return err}
-		if err==nil{
-			if err:=music.RecordEvent(ctx,tx,p.id,"music.device.sync",map[string]string{
-				"device_id":p.id,"operation_id":operation,"desired_bundle_hash":desired,"sync_state":"pending_offline",
-			});err!=nil{return err}
+		err = tx.QueryRowContext(ctx, `UPDATE device_music_sync_state SET sync_state='pending_offline',updated_at=?
+			WHERE device_id=? AND sync_state='pushing' RETURNING last_operation_id,desired_bundle_hash`, time.Now().UnixMilli(), p.id).Scan(&operation, &desired)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			if err := music.RecordEvent(ctx, tx, p.id, "music.device.sync", map[string]string{
+				"device_id": p.id, "operation_id": operation, "desired_bundle_hash": desired, "sync_state": "pending_offline",
+			}); err != nil {
+				return err
+			}
 		}
 		if err := workbench.RequeueUnacknowledged(ctx, tx, p.id); err != nil {
 			return err

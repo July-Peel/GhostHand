@@ -35,6 +35,7 @@ type audioProxy struct {
 }
 type audioStream struct {
 	id, token, mime, path string
+	local                 *os.File
 	memory                []byte
 	size                  int64
 	cancel                context.CancelFunc
@@ -131,9 +132,13 @@ func (p *audioProxy) bytes(data []byte, mime string) (*audioStream, string, erro
 	path, err := p.register(s)
 	return s, path, err
 }
-func (p *audioProxy) file(filename, mime string, size int64) (*audioStream, string, error) {
-	s := &audioStream{path: filename, mime: mime, size: size}
+func (p *audioProxy) file(file *os.File, mime string, size int64) (*audioStream, string, error) {
+	s := &audioStream{local: file, mime: mime, size: size}
 	path, err := p.register(s)
+	if err != nil {
+		s.close()
+		return nil, "", err
+	}
 	return s, path, err
 }
 func (p *audioProxy) stage(ctx context.Context, cancel context.CancelFunc, body io.ReadCloser, size int64, mime string, archive func(string)) (*audioStream, string, error) {
@@ -260,10 +265,10 @@ func (s *audioStream) acquire() bool {
 func (s *audioStream) put() {
 	s.mu.Lock()
 	s.refs--
-	remove := s.retired && s.refs == 0 && s.cancel != nil
+	cleanup := s.retired && s.refs == 0
 	s.mu.Unlock()
-	if remove {
-		s.remove()
+	if cleanup {
+		s.dispose()
 	}
 }
 func (s *audioStream) close() {
@@ -274,18 +279,23 @@ func (s *audioStream) close() {
 	}
 	s.retired = true
 	s.notifyReaders()
-	remove := s.refs == 0 && s.cancel != nil
+	cleanup := s.refs == 0
 	s.mu.Unlock()
 	if s.cancel != nil {
 		s.cancel()
 	}
-	if remove {
-		s.remove()
+	if cleanup {
+		s.dispose()
 	}
 }
-func (s *audioStream) remove() {
-	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("remove retired audio stream", "path", s.path, "error", err)
+func (s *audioStream) dispose() {
+	if s.local != nil {
+		_ = s.local.Close()
+	}
+	if s.cancel != nil {
+		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("remove retired audio stream", "path", s.path, "error", err)
+		}
 	}
 }
 func (p *audioProxy) release(s *audioStream, cache bool) {
@@ -377,16 +387,16 @@ func (p *audioProxy) serve(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "audio", time.Time{}, bytes.NewReader(s.memory))
 		return
 	}
+	if s.local != nil {
+		http.ServeContent(w, r, "audio", time.Time{}, io.NewSectionReader(s.local, 0, s.size))
+		return
+	}
 	f, err := os.Open(s.path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer f.Close()
-	if s.cancel == nil {
-		http.ServeContent(w, r, "audio", time.Time{}, f)
-		return
-	}
 	rangeHeader := r.Header.Get("Range")
 	s.mu.Lock()
 	size, done, streamErr := s.size, s.done, s.err

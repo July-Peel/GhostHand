@@ -42,8 +42,15 @@ func TestReferenceTrackAndMatcher(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing reference track for %s", platform)
 		}
-		if track.DurationMS != 269000 || track.Interval != "04:29" {
-			t.Fatalf("referenceTrack(%s) duration=%d interval=%q, want 269000 / 04:29", platform, track.DurationMS, track.Interval)
+		duration, interval := int64(269000), "04:29"
+		if platform == "wy" {
+			duration, interval = 205423, "03:25"
+			if track.ID != "trk_wy_66842" || probeSpecs[platform].Query != "陈奕迅 十年" {
+				t.Fatalf("unexpected NetEase probe: %+v", track)
+			}
+		}
+		if track.DurationMS != duration || track.Interval != interval {
+			t.Fatalf("referenceTrack(%s) duration=%d interval=%q, want %d / %s", platform, track.DurationMS, track.Interval, duration, interval)
 		}
 	}
 	a := Track{Title: "晴天 (Live)", Artist: "周杰伦 / 费玉清", DurationMS: 269000}
@@ -373,7 +380,7 @@ func TestValidatorAndOpenAudioChecks(t *testing.T) {
 	if !report.Platforms["wy"].OK || !report.Platforms["wy"].Lossless {
 		t.Fatalf("expected wy OK + lossless fallback to flac, got %+v", report.Platforms["wy"])
 	}
-	if wy := report.Platforms["wy"]; wy.CatalogOK == nil || *wy.CatalogOK || !strings.Contains(wy.CatalogError, "trk_wy_186016") {
+	if wy := report.Platforms["wy"]; wy.CatalogOK == nil || *wy.CatalogOK || !strings.Contains(wy.CatalogError, "trk_wy_66842") {
 		t.Fatalf("expected wy to report a missing catalog reference despite successful playback: %+v", wy)
 	}
 	if report.Platforms["kw"].OK {

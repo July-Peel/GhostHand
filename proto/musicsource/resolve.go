@@ -99,19 +99,24 @@ func (r *Registry) platformAvailability(p, quality string, health map[sourcePlat
 
 type resolveTarget struct {
 	sourcePlatform
+	id        string
 	name      string
 	rank      healthRank
 	qualities []string
 	direct    bool
 }
 
-func (r *Registry) resolveTargets(track Track, quality string, skipSources []string) []resolveTarget {
+// PlaybackChoice identifies the stream selection independently of its display name.
+type PlaybackChoice struct {
+	SourceID string
+	TrackID  string
+	Quality  string
+}
+
+func (r *Registry) resolveTargets(track Track, quality string) []resolveTarget {
 	health, now := r.healthSnapshot(), time.Now()
 	var targets []resolveTarget
 	for _, e := range r.entries {
-		if slices.Contains(skipSources, e.item.Name) {
-			continue
-		}
 		platforms := slices.Sorted(maps.Keys(e.sandbox.caps))
 		for _, p := range platforms {
 			caps := e.sandbox.caps[p]
@@ -120,7 +125,7 @@ func (r *Registry) resolveTargets(track Track, quality string, skipSources []str
 			}
 			if names := QualityFallback(quality, caps.Qualitys); len(names) != 0 {
 				key := sourcePlatform{e.sandbox, p}
-				targets = append(targets, resolveTarget{key, e.item.Name, rankPlatform(health, key, now), names, p == track.Platform})
+				targets = append(targets, resolveTarget{key, e.item.ID, e.item.Name, rankPlatform(health, key, now), names, p == track.Platform})
 			}
 		}
 	}
@@ -159,13 +164,13 @@ func (r *Registry) searchAlternates(ctx context.Context, track Track, targets []
 	return results
 }
 
-func (r *Registry) Resolve(parent context.Context, track Track, quality string, skipSources ...string) (Resolved, error) {
+func (r *Registry) Resolve(parent context.Context, track Track, quality string, rejected ...PlaybackChoice) (Resolved, error) {
 	if len(r.entries) == 0 {
 		return Resolved{}, errors.New(string(proto.ErrMusicNoSource))
 	}
 	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
-	targets := r.resolveTargets(track, quality, skipSources)
+	targets := r.resolveTargets(track, quality)
 	failures := make(resolveFailures)
 	var pending map[string]chan catalogReply
 	catalogs := make(map[string]catalogReply)
@@ -174,7 +179,7 @@ func (r *Registry) Resolve(parent context.Context, track Track, quality string, 
 			break
 		}
 		if target.direct {
-			result, _ := r.tryTrack(ctx, parent, target, track, failures)
+			result, _ := r.tryTrack(ctx, parent, target, track, failures, rejected)
 			if result.Audio.Body != nil {
 				return result, nil
 			}
@@ -192,7 +197,7 @@ func (r *Registry) Resolve(parent context.Context, track Track, quality string, 
 				return Resolved{}, failures.err(ctx.Err())
 			}
 		}
-		result := r.tryAlternates(ctx, parent, target, track, reply, failures)
+		result := r.tryAlternates(ctx, parent, target, track, reply, failures, rejected)
 		if result.Audio.Body != nil {
 			return result, nil
 		}
@@ -200,7 +205,7 @@ func (r *Registry) Resolve(parent context.Context, track Track, quality string, 
 	return Resolved{}, failures.err(ctx.Err())
 }
 
-func (r *Registry) tryAlternates(ctx, parent context.Context, target resolveTarget, track Track, catalog catalogReply, failures resolveFailures) Resolved {
+func (r *Registry) tryAlternates(ctx, parent context.Context, target resolveTarget, track Track, catalog catalogReply, failures resolveFailures, rejected []PlaybackChoice) Resolved {
 	p := target.platform
 	seen := map[string]bool{}
 	try := func(catalog catalogReply, label string) (Resolved, bool) {
@@ -216,7 +221,7 @@ func (r *Registry) tryAlternates(ctx, parent context.Context, target resolveTarg
 				continue
 			}
 			seen[candidate.ID] = true
-			if result, stopped := r.tryTrack(ctx, parent, target, candidate, failures); result.Audio.Body != nil || stopped {
+			if result, stopped := r.tryTrack(ctx, parent, target, candidate, failures, rejected); result.Audio.Body != nil || stopped {
 				return result, true
 			}
 		}
@@ -245,20 +250,24 @@ func (r *Registry) tryAlternates(ctx, parent context.Context, target resolveTarg
 	return Resolved{}
 }
 
-func (r *Registry) tryTrack(ctx, parent context.Context, target resolveTarget, track Track, failures resolveFailures) (Resolved, bool) {
+func (r *Registry) tryTrack(ctx, parent context.Context, target resolveTarget, track Track, failures resolveFailures, rejected []PlaybackChoice) (Resolved, bool) {
 	empty := 0
 	for _, q := range target.qualities {
 		if ctx.Err() != nil {
 			break
 		}
+		actual := Quality(q)
+		choice := PlaybackChoice{SourceID: target.id, TrackID: track.ID, Quality: actual}
+		if slices.Contains(rejected, choice) {
+			continue
+		}
 		raw, err := musicURL(ctx, target.sandbox, track, q)
 		var audio Audio
-		actual := Quality(q)
 		if err == nil {
 			audio, err = r.openResolvedAudio(ctx, parent, raw, track.Platform)
-			if err == nil && (actual == "hires" || actual == "flac") && audio.Format == "mp3" {
+			if err == nil && (actual == "hires" || actual == "flac") && (audio.Format == "mp3" || audio.Format == "aac") {
 				audio.Body.Close()
-				err = errors.New("source returned MP3 for lossless request")
+				err = fmt.Errorf("source returned %s for lossless request", strings.ToUpper(audio.Format))
 			}
 		}
 		if ctx.Err() != nil {
@@ -269,7 +278,7 @@ func (r *Registry) tryTrack(ctx, parent context.Context, target resolveTarget, t
 		}
 		if err == nil {
 			r.recordHealth(target.sourcePlatform, healthy)
-			return Resolved{Track: track, Source: target.name, Quality: actual, Audio: audio, network: r.network, sandbox: target.sandbox}, false
+			return Resolved{Track: track, Source: target.name, Quality: actual, Audio: audio, Choice: choice, network: r.network, sandbox: target.sandbox}, false
 		}
 		if errors.Is(err, errNoResult) {
 			empty++

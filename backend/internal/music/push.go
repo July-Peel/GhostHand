@@ -73,8 +73,10 @@ func Desired(ctx context.Context, q query, device string) (proto.MusicSourceSync
 	}
 	return p, err
 }
-func sortSources(items []proto.MusicSourceItem){
-	slices.SortFunc(items,func(a,b proto.MusicSourceItem)int{return cmp.Or(cmp.Compare(a.Priority,b.Priority),cmp.Compare(a.ID,b.ID))})
+func sortSources(items []proto.MusicSourceItem) {
+	slices.SortFunc(items, func(a, b proto.MusicSourceItem) int {
+		return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.ID, b.ID))
+	})
 }
 
 func SetDesired(ctx context.Context, tx *sql.Tx, device string, items []proto.MusicSourceItem, state string) (proto.MusicSourceSyncPayload, error) {
@@ -109,7 +111,6 @@ func SetDesired(ctx context.Context, tx *sql.Tx, device string, items []proto.Mu
 }
 
 func loadPlatformHints(ctx context.Context, tx *sql.Tx, item *proto.MusicSourceItem) error {
-	item.VerifiedPlatforms, item.FailedPlatforms = nil, nil
 	var detail string
 	err := tx.QueryRowContext(ctx, `SELECT verify_detail_json FROM music_sources WHERE id=? AND script_sha256=?`, item.ID, item.SHA256).Scan(&detail)
 	if err == sql.ErrNoRows {
@@ -119,11 +120,13 @@ func loadPlatformHints(ctx context.Context, tx *sql.Tx, item *proto.MusicSourceI
 		return err
 	}
 	var report musicsource.Report
-	if json.Unmarshal([]byte(detail), &report) != nil {
+	if json.Unmarshal([]byte(detail), &report) != nil || len(report.Platforms) == 0 {
 		return nil
 	}
+	item.VerifiedPlatforms, item.FailedPlatforms = nil, nil
 	for platform, result := range report.Platforms {
 		switch {
+		case result.Skipped:
 		case result.OK && (result.CatalogOK == nil || *result.CatalogOK):
 			item.VerifiedPlatforms = append(item.VerifiedPlatforms, platform)
 		case !result.OK:
@@ -208,10 +211,16 @@ func (s *Service) Push(ctx context.Context, user int64, in PushInput, online fun
 					return err
 				}
 				for _, item := range old.Sources {
-					if slices.ContainsFunc(items,func(e proto.MusicSourceItem)bool{return e.ID==item.ID}){continue}
+					if slices.ContainsFunc(items, func(e proto.MusicSourceItem) bool { return e.ID == item.ID }) {
+						continue
+					}
 					var exists bool
-					if err:=tx.QueryRowContext(ctx,"SELECT EXISTS(SELECT 1 FROM music_sources WHERE id=?)",item.ID).Scan(&exists);err!=nil{return err}
-					if exists{items=append(items,item)}
+					if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM music_sources WHERE id=?)", item.ID).Scan(&exists); err != nil {
+						return err
+					}
+					if exists {
+						items = append(items, item)
+					}
 				}
 			}
 			if len(items) > proto.MaxMusicSources {
@@ -272,15 +281,25 @@ func ApplyMusicResult(ctx context.Context, tx *sql.Tx, device string, p proto.Mu
 	if p.State != "failed" && desired.BundleHash != p.AppliedBundleHash {
 		return ErrInput
 	}
-	raw, _ := json.Marshal(p.LoadedSources)
-	now := time.Now().UnixMilli()
-	result, err := tx.ExecContext(ctx, `UPDATE device_music_sync_state SET applied_bundle_hash=?,sync_state=?,last_sync_detail=?,loaded_sources_json=?,applied_at=?,updated_at=? WHERE device_id=? AND last_operation_id=?`,
-		p.AppliedBundleHash, p.State, p.Detail, string(raw), now, now, device, p.OperationID)
+	raw, err := json.Marshal(p.LoadedSources)
 	if err != nil {
 		return err
 	}
-	if changed, _ := result.RowsAffected(); changed == 0 {
+	now := time.Now().UnixMilli()
+	var loaded string
+	var appliedAt *int64
+	err = tx.QueryRowContext(ctx, `UPDATE device_music_sync_state SET
+ applied_bundle_hash=?,sync_state=?,last_sync_detail=?,updated_at=?,
+ loaded_sources_json=CASE WHEN ?='failed' AND applied_bundle_hash=? THEN loaded_sources_json ELSE ? END,
+ applied_at=CASE WHEN ?='failed' AND applied_bundle_hash=? THEN applied_at ELSE NULLIF(?,0) END
+ WHERE device_id=? AND last_operation_id=? RETURNING loaded_sources_json,applied_at`,
+		p.AppliedBundleHash, p.State, p.Detail, now, p.State, p.AppliedBundleHash, string(raw),
+		p.State, p.AppliedBundleHash, p.AppliedAt, device, p.OperationID).Scan(&loaded, &appliedAt)
+	if err == sql.ErrNoRows {
 		return nil
 	}
-	return RecordEvent(ctx, tx, device, "music.device.sync", map[string]any{"device_id": device, "operation_id": p.OperationID, "sync_state": p.State, "applied_bundle_hash": p.AppliedBundleHash, "loaded_sources": p.LoadedSources, "detail": p.Detail, "applied_at": now})
+	if err != nil {
+		return err
+	}
+	return RecordEvent(ctx, tx, device, "music.device.sync", map[string]any{"device_id": device, "operation_id": p.OperationID, "sync_state": p.State, "applied_bundle_hash": p.AppliedBundleHash, "loaded_sources": json.RawMessage(loaded), "detail": p.Detail, "applied_at": appliedAt})
 }

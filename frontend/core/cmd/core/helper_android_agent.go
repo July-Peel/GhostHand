@@ -228,10 +228,11 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	}
 	_ = conn.SetDeadline(time.Time{})
 	done := make(chan struct{})
-	link := &helperLink{conn: conn, done: done, stopped: done, waiting: make(map[int]chan captureReply), android: true, audio: registration.Audio, audioQueue: registration.AudioQueue, mcp: registration.MCP && registration.Ready}
+	link := &helperLink{conn: conn, done: done, stopped: done, waiting: make(map[int]chan captureReply), android: true, audio: registration.Audio, audioQueue: registration.AudioQueue, mcp: registration.MCP}
+	link.accessibility.Store(registration.Ready)
 	defer func() { close(done); p.audioLinkClosed(link) }()
 	proof := androidProof(nonce, "core", registration.Challenge)
-	if err := link.send(frame.ID, "", nil, map[string]any{"ok": true, "proof": proof, "idle_heartbeat_sec": 45, "screen_off_heartbeat_sec": 90}); err != nil {
+	if err := link.send(frame.ID, "", nil, map[string]any{"ok": true, "proof": proof, "idle_heartbeat_sec": 45, "screen_off_heartbeat_sec": 90, "accessibility_heartbeat": true}); err != nil {
 		reject("registration reply failed", err)
 		return
 	}
@@ -240,7 +241,7 @@ func (p *host) acceptAndroidHelper(ctx context.Context, conn net.Conn, nonce str
 	previous := p.ipc
 	p.ipc = link
 	p.helper = "unavailable"
-	if link.mcp {
+	if link.supportsMCP() {
 		p.helper = "ready"
 	}
 	p.mu.Unlock()
@@ -601,7 +602,7 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 	schedule := func() {
 		timer.Stop()
 		retry = nil
-		if link := p.helperLink(); link != nil && link.mcp {
+		if link := p.helperLink(); link != nil && link.supportsMCP() {
 			unavailableSince, unboundSince, nextLaunch = time.Time{}, time.Time{}, time.Time{}
 			attempt = 0
 			return
@@ -616,7 +617,7 @@ func (p *host) superviseAndroidHelper(ctx context.Context) {
 	}
 	tick := func() {
 		link := p.helperLink()
-		if link != nil && link.mcp {
+		if link != nil && link.supportsMCP() {
 			unavailableSince, unboundSince, nextLaunch = time.Time{}, time.Time{}, time.Time{}
 			return
 		}

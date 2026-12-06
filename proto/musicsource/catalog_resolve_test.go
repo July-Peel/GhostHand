@@ -229,7 +229,7 @@ func TestResolveReportsContextAndBoundsDiagnostics(t *testing.T) {
 
 func TestDecodeQQMusicItemSong(t *testing.T) {
 	network := Network{catalogTransport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 1500*time.Millisecond {
+		if deadline, ok := req.Context().Deadline(); !ok || time.Until(deadline) > 3500*time.Millisecond {
 			t.Errorf("missing short QQ Music deadline: %v", deadline)
 		}
 		return catalogResponse(http.StatusOK, `{"req_0":{"data":{"body":{"song":{"list":[{"item_song":[
@@ -252,7 +252,7 @@ func TestOnlineMusicCatalogs(t *testing.T) {
 		t.Run(platform, func(t *testing.T) {
 			t.Parallel()
 			reference, _ := referenceTrack(platform)
-			result, err := network.Search(context.Background(), platform, referenceProbeQuery, 1, resolveCatalogLimit)
+			result, err := network.Search(context.Background(), platform, probeSpecs[platform].Query, 1, resolveCatalogLimit)
 			if err != nil {
 				t.Fatal(err)
 			}

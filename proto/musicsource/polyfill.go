@@ -113,10 +113,22 @@ const polyfill = `
   globalThis.setTimeout = (fn, delay, ...args) => __timeout(fn, delay, false, ...args)
   globalThis.setInterval = (fn, delay, ...args) => __timeout(fn, delay, true, ...args)
   globalThis.clearTimeout = globalThis.clearInterval = __clearTimeout
-  globalThis.console = Object.fromEntries(['log','info','warn','error','debug'].map(level => [level, (...args) => __log(level + ': ' + args.map(v => {
-    if (typeof v === 'string') return v
-    try { return JSON.stringify(v) } catch (_) { return String(v) }
-  }).join(' '))]))
+  const consoleText = value => {
+    if (typeof value === 'string') return value
+    try { return JSON.stringify(value) ?? String(value) } catch (_) { return '[unprintable value]' }
+  }
+  const log = (level, args) => __log(level + ': ' + args.map(consoleText).join(' '))
+  const consoleAPI = Object.fromEntries(
+    ['log','info','warn','error','debug','group','groupCollapsed','table','dir','trace']
+      .map(level => [level, (...args) => log(level, args)])
+  )
+  for (const method of ['groupEnd','time','timeEnd','timeLog','count','countReset','clear']) {
+    consoleAPI[method] = () => {}
+  }
+  consoleAPI.assert = (condition, ...args) => {
+    if (!condition) log('assert', args.length ? args : ['Assertion failed'])
+  }
+  globalThis.console = consoleAPI
   function Buffer(value, encoding) {
     if (typeof value === 'string') value = __decode(value, encoding || 'utf8')
     if (value && value.type === 'Buffer') value = value.data

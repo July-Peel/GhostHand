@@ -50,7 +50,13 @@ internal class HelperSession(
                     refreshTaskOverlay()
                     audio.refreshOverlay()
                     previous = active
-                    client?.closeSafely()
+                    client?.let { connection ->
+                        if (connection.accessibilityHeartbeat) {
+                            scope.launch(Dispatchers.IO) {
+                                runCatching { sendHeartbeat(connection) }.onFailure { connectionFailed(connection, it) }
+                            }
+                        } else connection.closeSafely()
+                    }
                 }
             }
         }
@@ -71,7 +77,7 @@ internal class HelperSession(
                 val connection = CoreIpcClient.connect(context, access != null)
                 client = connection
                 connection.use {
-                    if (context.ghostHand.accessibility.value !== access) return@use
+                    if (!connection.accessibilityHeartbeat && context.ghostHand.accessibility.value !== access) return@use
                     context.ghostHand.lastIpcIssue.value = null
                     context.ghostHand.connected.value = true
                     coroutineScope {
@@ -147,6 +153,9 @@ internal class HelperSession(
         }
         connection.send(rpc(heartbeatID.incrementAndGet(), "helper.heartbeat", buildJsonObject {
             put("desktop_state", screen)
+            if (connection.accessibilityHeartbeat) {
+                put("accessibility_ready", context.ghostHand.accessibility.value != null)
+            }
         }))
         return screen
     }

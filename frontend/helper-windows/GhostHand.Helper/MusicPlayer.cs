@@ -92,7 +92,11 @@ internal sealed class MusicPlayer : IDisposable
                 var folder = Environment.GetFolderPath(Environment.SpecialFolder.MyMusic);
                 if (string.IsNullOrEmpty(folder)) folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Music");
                 return Path.Combine(folder, "GhostHand");
-            case "audio.clipboard": return Clipboard.ContainsText() ? Clipboard.GetText() : "";
+            case "audio.clipboard":
+                var text = Clipboard.ContainsText() ? Clipboard.GetText() : "";
+                if (text.Length > 40_000)
+                    throw new CaptureException("E_TTS_FILE_UNREADABLE: 剪贴板文本过长，请使用文件路径");
+                return text;
             case "audio.scan": return new { ok = true };
         }
         var channel = Text(args, "channel") == "tts" ? speech : music;
@@ -137,10 +141,13 @@ internal sealed class MusicPlayer : IDisposable
         c.Session = Text(args, "session_id");
         c.Revision = (int)Number(args, "revision");
         c.AwaitingChunk = false;
-        if (!continuing) c.VolumeOverride = c.ModeOverride = false;
+        if (!continuing)
+        {
+            c.VolumeOverride = c.ModeOverride = false;
+            c.UserPaused = false;
+        }
         SetChunk(c, args);
         c.State = "buffering";
-        c.UserPaused = false;
         if (!continuing) c.Started = DateTime.UtcNow;
         try
         {
@@ -168,7 +175,8 @@ internal sealed class MusicPlayer : IDisposable
             {
                 if (c.Playlist == null)
                     c.Duration = Math.Max(c.Duration, (long)player.PlaybackSession.NaturalDuration.TotalMilliseconds);
-                Publish(c, Blocked(c) ? "paused" : "playing", "mcp_call");
+                var playing = player.PlaybackSession.PlaybackState == MediaPlaybackState.Playing;
+                Publish(c, Blocked(c) ? "paused" : playing ? "playing" : "buffering", "mcp_call");
             });
             player.PlaybackSession.PlaybackStateChanged += (_, _) => Post(c, player, () =>
             {
@@ -205,7 +213,7 @@ internal sealed class MusicPlayer : IDisposable
             else player.Source = MediaSource.CreateFromUri(url);
             ApplyFocus();
             if (!Blocked(c)) player.Play();
-            Publish(c, "buffering", "mcp_call");
+            Publish(c, Blocked(c) ? "paused" : "buffering", "mcp_call");
         }
         catch
         {

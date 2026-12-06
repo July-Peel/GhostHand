@@ -10,14 +10,36 @@ import (
 )
 
 var (
-	codeBlock    = regexp.MustCompile("(?ms)^ {0,3}(?:```|~~~)[^\n]*\n.*?(?:^ {0,3}(?:```|~~~)[ \t]*$|\\z)")
-	heading      = regexp.MustCompile(`(?m)^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+\.\s+)`)
+	heading      = regexp.MustCompile(`(?m)^ {0,3}(?:#{1,6}[ \t]+|>[ \t]*|[-*+][ \t]+|\d+\.[ \t]+)`)
 	markdownLink = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]+\)`)
 	webLink      = regexp.MustCompile(`https?://[^\s）。，；！？<>]+`)
 )
 
 func CleanMarkdown(s string) string {
-	s = codeBlock.ReplaceAllString(s, "\n")
+	var cleaned strings.Builder
+	var fence byte
+	var width int
+	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) <= 3 && len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			marker := trimmed[0]
+			run := len(trimmed) - len(strings.TrimLeft(trimmed, string(marker)))
+			switch {
+			case fence == 0 && run >= 3:
+				fence, width = marker, run
+				cleaned.WriteByte('\n')
+				continue
+			case fence == marker && run >= width && strings.TrimSpace(trimmed[run:]) == "":
+				fence = 0
+				continue
+			}
+		}
+		if fence == 0 {
+			cleaned.WriteString(line)
+			cleaned.WriteByte('\n')
+		}
+	}
+	s = cleaned.String()
 	s = heading.ReplaceAllString(s, "")
 	s = markdownLink.ReplaceAllString(s, "$1")
 	s = webLink.ReplaceAllString(s, "链接")

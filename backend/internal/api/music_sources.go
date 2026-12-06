@@ -1,8 +1,8 @@
 package api
 
 import (
-	"context"
 	"bufio"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -18,6 +18,9 @@ import (
 	"ghosthand/proto"
 	"ghosthand/proto/edgetts"
 )
+
+// A script byte can occupy up to six bytes in a JSON string.
+const maxMusicSourceJSON = 6*proto.MaxMusicScript + (32 << 10)
 
 func (s *Server) audioRoutes(mux *http.ServeMux) {
 	for pattern, handler := range map[string]sessionHandler{
@@ -74,8 +77,9 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 	var input music.SourceInput
 	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if media == "multipart/form-data" {
-		r.Body = http.MaxBytesReader(w, r.Body, proto.MaxMusicScript+32<<10)
-		if err := r.ParseMultipartForm(proto.MaxMusicScript + 32<<10); err != nil {
+		const maxUpload = proto.MaxMusicScript + (32 << 10)
+		r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
+		if err := r.ParseMultipartForm(maxUpload); err != nil {
 			fail(w, 400, "音源上传无效或过大。")
 			return
 		}
@@ -109,12 +113,15 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 			}
 			input.Priority = &priority
 		}
-		if raw:=r.FormValue("auto_verify");raw!=""{
-			value,err:=strconv.ParseBool(raw)
-			if err!=nil{fail(w,400,"auto_verify 必须是布尔值。");return}
-			input.AutoVerify=&value
+		if raw := r.FormValue("auto_verify"); raw != "" {
+			value, err := strconv.ParseBool(raw)
+			if err != nil {
+				fail(w, 400, "auto_verify 必须是布尔值。")
+				return
+			}
+			input.AutoVerify = &value
 		}
-	} else if !readJSONLimited(w, r, &input, 4<<20) {
+	} else if !readJSONLimited(w, r, &input, maxMusicSourceJSON) {
 		return
 	}
 	if (input.AutoVerify == nil || *input.AutoVerify) && input.VerifyDevice != "" && !s.agents.CanVerifyMusic(input.VerifyDevice) {
@@ -130,7 +137,7 @@ func (s *Server) createMusicSource(w http.ResponseWriter, r *http.Request, sessi
 }
 func (s *Server) updateMusicSource(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
 	var input music.SourceInput
-	if !readJSONLimited(w, r, &input, 4<<20) {
+	if !readJSONLimited(w, r, &input, maxMusicSourceJSON) {
 		return
 	}
 	if (input.Script != nil || input.Refetch) && (input.AutoVerify == nil || *input.AutoVerify) &&
@@ -148,20 +155,27 @@ func (s *Server) updateMusicSource(w http.ResponseWriter, r *http.Request, _ aut
 		Devices []string `json:"affected_devices"`
 	}{source, devices})
 }
-func readOptionalMusicJSON(w http.ResponseWriter,r *http.Request,target any)bool{
-	if r.Body==nil||r.Body==http.NoBody{return true}
-	buffer:=bufio.NewReader(r.Body)
-	if _,err:=buffer.Peek(1); err!=nil{
-		if errors.Is(err,io.EOF){return true}
-		fail(w,400,"无法读取请求内容。")
+func readOptionalMusicJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	if r.Body == nil || r.Body == http.NoBody {
+		return true
+	}
+	buffer := bufio.NewReader(r.Body)
+	if _, err := buffer.Peek(1); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		fail(w, 400, "无法读取请求内容。")
 		return false
 	}
-	r.Body=struct{io.Reader;io.Closer}{buffer,r.Body}
-	return readJSON(w,r,target)
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{buffer, r.Body}
+	return readJSON(w, r, target)
 }
 func (s *Server) verifyMusicSource(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {
 	var input music.VerifyInput
-	if !readOptionalMusicJSON(w,r,&input) {
+	if !readOptionalMusicJSON(w, r, &input) {
 		return
 	}
 	if input.DeviceID != "" && !s.agents.CanVerifyMusic(input.DeviceID) {
@@ -193,7 +207,7 @@ func (s *Server) deleteMusicSource(w http.ResponseWriter, r *http.Request, _ aut
 	var input struct {
 		Sync bool `json:"sync_affected_devices"`
 	}
-	if !readOptionalMusicJSON(w,r,&input) {
+	if !readOptionalMusicJSON(w, r, &input) {
 		return
 	}
 	devices, err := s.agents.AudioService().Delete(r.Context(), r.PathValue("id"), input.Sync)
@@ -263,6 +277,7 @@ func (s *Server) fetchMusicScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, script)
 }
 func (s *Server) ttsVoices(w http.ResponseWriter, r *http.Request, _ auth.Session, _ string) {

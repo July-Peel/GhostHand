@@ -154,6 +154,7 @@ func (a *agent) session(ctx context.Context) error {
 		a.audio.syncMu.Lock()
 		hello.MusicEngineReady, hello.MusicSourcesHash = true, a.audio.snapshot.AppliedBundleHash
 		hello.MusicVerifyReady = true
+		hello.MusicVerifyMaxSize = proto.MaxMusicScript
 		a.audio.syncMu.Unlock()
 		hello.TTSConfigHash = a.audio.tts.Load().ConfigSHA256
 	}
@@ -548,9 +549,11 @@ func (a *agent) exchange(ctx context.Context, conn *websocket.Conn, interval tim
 					select {
 					case musicVerify <- struct{}{}:
 						go func(ack uint64) {
-							defer func() { <-musicVerify }()
-							defer a.power.AcquireWork("music verification")()
-							reply := verifyMusicSource(ctx, req)
+							reply := func() proto.MusicSourceVerifyReply {
+								defer func() { <-musicVerify }()
+								defer a.power.AcquireWork("music verification")()
+								return verifyMusicSource(ctx, req)
+							}()
 							if ctx.Err() == nil && write(ctx, conn, proto.MusicSourceVerifyResult, reply, ack) != nil {
 								_ = conn.CloseNow()
 							}

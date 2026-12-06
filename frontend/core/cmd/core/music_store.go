@@ -22,28 +22,30 @@ import (
 )
 
 type audioRuntime struct {
-	ctx            context.Context
-	power          *powerGovernor
-	loadGate       chan struct{}
-	loaded         bool
-	useMu          sync.Mutex
-	musicUsers     int
-	lastMusicUseAt time.Time
-	eviction       *time.Timer
-	dir            string
-	manager        musicsource.Manager
-	tts            atomic.Pointer[proto.TTSConfigSyncPayload]
-	clock          atomic.Int64
-	syncMu         sync.Mutex
-	snapshot       proto.MusicSourceSyncResultPayload
-	tracksMu       sync.Mutex
-	tracks         map[string]cachedTrack
-	proxy          *audioProxy
-	playerMu       sync.Mutex
-	musicCommandMu sync.Mutex
-	music          *musicSession
-	musicStarting  *musicSession
-	speech         *speechSession
+	ctx              context.Context
+	power            *powerGovernor
+	loadGate         chan struct{}
+	loaded           atomic.Bool
+	useMu            sync.Mutex
+	musicUsers       int
+	lastMusicUseAt   time.Time
+	eviction         *time.Timer
+	dir              string
+	manager          musicsource.Manager
+	tts              atomic.Pointer[proto.TTSConfigSyncPayload]
+	clock            atomic.Int64
+	syncMu           sync.Mutex
+	snapshot         proto.MusicSourceSyncResultPayload
+	tracksMu         sync.Mutex
+	tracks           map[string]cachedTrack
+	proxy            *audioProxy
+	playerMu         sync.Mutex
+	musicCommandMu   sync.Mutex
+	musicGeneration  uint64
+	music            *musicSession
+	musicStarting    *musicSession
+	speech           *speechSession
+	speechGeneration uint64
 }
 
 func (a *agent) initAudio(ctx context.Context) error {
@@ -195,7 +197,15 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 			return fail(fmt.Errorf("music script checksum mismatch: %s", item.ID))
 		}
 	}
-	b.ProxyURL, b.AllowedHosts = "", nil
+	// Only the node's local allowlist can authorize private destinations.
+	b.AllowedHosts = nil
+	network := musicsource.NetworkFromEnvironment()
+	if b.ProxyURL != "" {
+		if err := musicsource.ValidateProxyURL(b.ProxyURL); err != nil {
+			return fail(err)
+		}
+		network.ProxyURL = b.ProxyURL
+	}
 	path := filepath.Join(r.dir, "music_sources.json")
 	pending := path + ".pending"
 	raw, err := json.Marshal(b)
@@ -207,7 +217,7 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 	}
 	defer os.Remove(pending)
 
-	registry, statuses := musicsource.Build(ctx, b.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
+	registry, statuses := musicsource.Build(ctx, b.Sources, musicScriptEnvironment(), network)
 	if err := ctx.Err(); err != nil {
 		registry.Close()
 		return fail(err)
@@ -215,9 +225,17 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 	count := len(registry.Names())
 	if count == 0 && len(statuses) != 0 {
 		registry.Close()
-		failed := fail(errors.New("没有音源完成初始化"))
-		failed.LoadedSources = statuses
-		return failed
+		details := []string{"没有音源完成初始化"}
+		for _, source := range statuses {
+			reason := source.Error
+			if source.UpdateAlert != nil {
+				reason = source.UpdateAlert.Log
+			}
+			if reason != "" {
+				details = append(details, fmt.Sprintf("%s：%.200s", source.Name, reason))
+			}
+		}
+		return fail(errors.New(strings.Join(details, "\n")))
 	}
 	if err := replaceAudioFile(pending, path); err != nil {
 		registry.Close()
@@ -230,7 +248,7 @@ func (a *agent) syncMusic(ctx context.Context, b proto.MusicSourceSyncPayload) p
 	result := proto.MusicSourceSyncResultPayload{OperationID: b.OperationID, AppliedBundleHash: b.BundleHash,
 		State: stateName, Detail: fmt.Sprintf("%d/%d 音源已加载", count, len(statuses)), LoadedSources: statuses, AppliedAt: time.Now().UnixMilli()}
 	r.manager.Swap(registry)
-	r.loaded = true
+	r.loaded.Store(true)
 	r.syncMu.Lock()
 	r.snapshot = result
 	r.syncMu.Unlock()
@@ -289,24 +307,35 @@ func (r *audioRuntime) unlockMusicLoad() { <-r.loadGate }
 
 func (r *audioRuntime) acquireMusic(ctx context.Context) (*musicsource.Registry, func(), error) {
 	end := r.beginMusicUse()
+	if err := ctx.Err(); err != nil {
+		end()
+		return nil, nil, err
+	}
+	if r.loaded.Load() {
+		registry, release := r.manager.Acquire()
+		return registry, func() { release(); end() }, nil
+	}
 	if err := r.lockMusicLoad(ctx); err != nil {
 		end()
 		return nil, nil, err
 	}
 	defer r.unlockMusicLoad()
-	if !r.loaded {
+	if !r.loaded.Load() {
 		bundle, err := r.readMusicBundle()
+		network := musicsource.NetworkFromEnvironment()
 		if err != nil {
 			bundle.Sources = nil
+		} else if bundle.ProxyURL != "" && musicsource.ValidateProxyURL(bundle.ProxyURL) == nil {
+			network.ProxyURL = bundle.ProxyURL
 		}
-		registry, _ := musicsource.Build(ctx, bundle.Sources, musicScriptEnvironment(), musicsource.NetworkFromEnvironment())
+		registry, _ := musicsource.Build(ctx, bundle.Sources, musicScriptEnvironment(), network)
 		if err := ctx.Err(); err != nil {
 			registry.Close()
 			end()
 			return nil, nil, err
 		}
 		r.manager.Swap(registry)
-		r.loaded = true
+		r.loaded.Store(true)
 	}
 	registry, release := r.manager.Acquire()
 	return registry, func() { release(); end() }, nil
@@ -338,8 +367,8 @@ func (r *audioRuntime) beginMusicUse() func() {
 			evict := r.eviction == timer && r.musicUsers == 0
 			if evict {
 				r.eviction = nil
+				r.loaded.Store(false)
 				r.manager.Evict()
-				r.loaded = false
 			}
 			r.useMu.Unlock()
 			r.unlockMusicLoad()
@@ -360,8 +389,8 @@ func (r *audioRuntime) closeMusicSources() {
 		r.eviction.Stop()
 		r.eviction = nil
 	}
+	r.loaded.Store(false)
 	r.manager.Evict()
-	r.loaded = false
 }
 
 func (r *audioRuntime) pruneIdle() {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ghosthand/proto"
@@ -35,9 +36,14 @@ type helperLink struct {
 	audio         bool
 	audioQueue    bool
 	mcp           bool
+	accessibility atomic.Bool
 	browserBridge bool
 	lockDesktop   bool
 	session       uint32
+}
+
+func (l *helperLink) supportsMCP() bool {
+	return l.mcp && (!l.android || l.accessibility.Load())
 }
 
 type helperAudioEvent struct {
@@ -162,7 +168,7 @@ func (p *host) callHelperLink(ctx context.Context, ipc *helperLink, task, method
 	if audio && !ipc.audio {
 		return captureReply{}, taskFailure{proto.ErrHelperUnavailable, errors.New("Helper 需要升级以支持音频播放")}
 	}
-	if method == "mcp.call" && !ipc.mcp {
+	if method == "mcp.call" && !ipc.supportsMCP() {
 		return captureReply{}, taskFailure{proto.ErrCapUnsupported, errors.New("当前执行器不支持 AI 工具")}
 	}
 	if strings.HasPrefix(method, "browser.") && !ipc.browserBridge {
@@ -269,8 +275,14 @@ func (p *host) readHelper(ctx context.Context, link *helperLink, reader *bufio.S
 		case frame.Method == "helper.heartbeat" && frame.ID > 0:
 			deadline = time.Now().Add(heartbeatTimeout)
 			if link.android && len(frame.Params) > 0 {
-				var state proto.DeviceState
+				var state struct {
+					DesktopState       string `json:"desktop_state"`
+					AccessibilityReady *bool  `json:"accessibility_ready"`
+				}
 				if json.Unmarshal(frame.Params, &state) == nil {
+					if state.AccessibilityReady != nil {
+						p.reportAndroidAccessibility(link, *state.AccessibilityReady)
+					}
 					switch state.DesktopState {
 					case "screen_off", "locked", "unlocked":
 						p.reportAndroidDesktop(link, state.DesktopState)

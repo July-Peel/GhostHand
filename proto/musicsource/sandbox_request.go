@@ -19,10 +19,6 @@ import (
 
 func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 	vm := s.vm
-	if s.pending >= 16 {
-		panic(vm.NewTypeError("too many HTTP requests"))
-	}
-	raw := call.Argument(0).String()
 	cb, ok := goja.AssertFunction(call.Argument(2))
 	if !ok {
 		cb, ok = goja.AssertFunction(call.Argument(1))
@@ -30,6 +26,15 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(vm.NewTypeError("request callback required"))
 	}
+	if len(s.requests) >= 32 {
+		panic(vm.NewTypeError("too many HTTP requests"))
+	}
+	if s.draining {
+		s.requests[s.nextRequest] = cb
+		s.nextRequest++
+		return vm.ToValue(func() {})
+	}
+	raw := call.Argument(0).String()
 	var opts map[string]any
 	var bindErr error
 	if object, ok := call.Argument(1).(*goja.Object); ok {
@@ -66,7 +71,10 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(maxTimeout)*time.Millisecond)
 	jobs, operation := s.jobs, s.ctx
-	s.pending++
+	redirects := requestRedirects(opts)
+	id := s.nextRequest
+	s.requests[id] = cb
+	s.nextRequest++
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()
@@ -74,10 +82,10 @@ func (s *Sandbox) request(call goja.FunctionCall) goja.Value {
 		var response map[string]any
 		var rawBody []byte
 		if err == nil {
-			response, rawBody, err = s.doRequest(req.WithContext(ctx), requestRedirects(opts))
+			response, rawBody, err = s.doRequest(req.WithContext(ctx), redirects)
 		}
 		enqueue(operation, jobs, func() {
-			s.pending--
+			delete(s.requests, id)
 			errValue, responseValue, body := goja.Null(), goja.Null(), goja.Null()
 			if err != nil {
 				errValue = vm.NewGoError(err)
@@ -153,7 +161,11 @@ func buildRequest(raw string, opt map[string]any) (*http.Request, error) {
 	if body.Len() > MaxResponse {
 		return nil, errors.New("HTTP request exceeds 2 MiB")
 	}
-	req, err := http.NewRequest(method, u.String(), &body)
+	var reader io.Reader
+	if body.Len() != 0 {
+		reader = &body
+	}
+	req, err := http.NewRequest(method, u.String(), reader)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +174,7 @@ func buildRequest(raw string, opt map[string]any) (*http.Request, error) {
 	}
 	if headers, ok := opt["headers"].(map[string]any); ok {
 		for k, v := range headers {
-			if strings.EqualFold(k, "host") || strings.EqualFold(k, "accept-encoding") || strings.HasPrefix(strings.ToLower(k), "proxy-") {
+			if v == nil || strings.EqualFold(k, "host") || strings.EqualFold(k, "accept-encoding") || strings.HasPrefix(strings.ToLower(k), "proxy-") {
 				continue
 			}
 			req.Header.Set(k, fmt.Sprint(v))
@@ -210,7 +222,7 @@ func (s *Sandbox) doRequest(req *http.Request, redirects int) (map[string]any, [
 		headers[strings.ToLower(k)] = strings.Join(v, ", ")
 	}
 	var body any
-	if json.Unmarshal(raw, &body) != nil {
+	if json.Unmarshal(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")), &body) != nil {
 		body = string(raw)
 	}
 	return map[string]any{"statusCode": res.StatusCode, "statusMessage": http.StatusText(res.StatusCode), "headers": headers, "bytes": len(raw), "body": body, "url": res.Request.URL.String()}, raw, nil

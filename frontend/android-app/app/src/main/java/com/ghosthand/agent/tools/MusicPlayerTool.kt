@@ -21,7 +21,9 @@ import com.ghosthand.agent.ipc.string
 import com.ghosthand.agent.overlay.MusicMarqueeOverlay
 import com.ghosthand.agent.overlay.OverlayWindowHost
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import kotlin.math.min
@@ -33,7 +35,7 @@ internal data class MediaBadge(
 @OptIn(UnstableApi::class)
 internal class MusicPlayerTool(
     private val context: Context,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val emit: (JsonObject) -> Unit,
     private val notification: (MediaBadge?) -> Unit,
 ) : AutoCloseable {
@@ -64,12 +66,15 @@ internal class MusicPlayerTool(
     private var adjustedAt = SystemClock.elapsedRealtime()
     private var badge: MediaBadge? = null
     private var adjusting = false
+    private var renderJob: Job? = null
 
-    init {
-        scope.launch {
-            while (true) {
-                render()
-                delay(125)
+    private fun startRendering() {
+        if (renderJob == null) {
+            renderJob = scope.launch {
+                while (isActive) {
+                    delay(125)
+                    render()
+                }
             }
         }
     }
@@ -78,7 +83,9 @@ internal class MusicPlayerTool(
         when (method) {
             "audio.clipboard" -> {
                 val clip = ClipboardTool(context).manage(buildJsonObject { put("action", "get") })
-                return JsonPrimitive(clip.string("text"))
+                val text = clip.string("text")
+                if (text.length > 40_000) throw ToolError("E_TTS_FILE_UNREADABLE: 剪贴板文本过长，请使用文件路径")
+                return JsonPrimitive(text)
             }
             "audio.folder" -> return JsonPrimitive("/sdcard/Music/GhostHand")
             "audio.scan" -> {
@@ -125,13 +132,13 @@ internal class MusicPlayerTool(
             c.flashAt = SystemClock.elapsedRealtime()
             c.volumeOverride = false
             c.modeOverride = null
+            c.userPaused = false
         }
         c.speechItems.clear()
         if (c === tts) c.speechItems[info.number("chunk_index")] = info
         c.waitingChunk = false
         c.listener?.let { c.player.removeListener(it) }
         c.info = info
-        c.userPaused = false
         c.focusLost = false
         if (!c.volumeOverride) c.volume = info.number("volume_pct", 80).coerceIn(0, 100)
         c.state = "buffering"
@@ -151,7 +158,11 @@ internal class MusicPlayerTool(
                         }
                     }
                     Player.STATE_BUFFERING -> publish(c, "buffering", "mcp_call")
-                    Player.STATE_READY -> publish(c, if (c.player.isPlaying) "playing" else if (c.userPaused) "paused" else "buffering", "mcp_call")
+                    Player.STATE_READY -> publish(c, when {
+                        c.focusLost || !c.player.playWhenReady -> "paused"
+                        c.player.isPlaying -> "playing"
+                        else -> "buffering"
+                    }, "mcp_call")
                     Player.STATE_ENDED -> {
                         publish(c, "ended", "track_ended")
                         if (c === tts && active.number("chunk_index") + 1 < active.number("total_chunks")) {
@@ -219,9 +230,11 @@ internal class MusicPlayerTool(
         c.player.addListener(listener)
         try {
             updateMediaSession()
+            render()
             applyFocus()
             c.player.prepare()
-            publish(c, "buffering", "mcp_call")
+            publish(c, if (c.player.playWhenReady) "buffering" else "paused", "mcp_call")
+            startRendering()
         } catch (_: Exception) {
             finish(c)
             throw ToolError("E_PLAYER_UNAVAILABLE")
@@ -271,8 +284,11 @@ internal class MusicPlayerTool(
         val speech = tts.info
         val policy = speech?.string("music_policy").orEmpty().ifBlank { "pause" }
         val speechFocus = speech != null && !tts.userPaused
-        val allowMusic = speech == null || policy != "pause" && (!speechFocus || !tts.focusLost)
-        val playMusic = music.info != null && !music.userPaused && !music.focusLost && allowMusic
+        val allowMusic = !speechFocus || policy != "pause" && !tts.focusLost
+        // A transient focus loss suppresses audio while keeping playWhenReady
+        // set, so the owner can resume as soon as the platform restores focus.
+        val playMusic = music.info != null && !music.userPaused && allowMusic &&
+            (!music.focusLost || (!speechFocus && music.player.playWhenReady))
         val previous = adjusting
         adjusting = true
         try {
@@ -284,10 +300,16 @@ internal class MusicPlayerTool(
                 music.player.setAudioAttributes(music.attributes, true)
             }
             setPlaying(music, playMusic)
-            if (speech != null) setPlaying(tts, speechFocus && !tts.focusLost)
+            if (speech != null) {
+                setPlaying(tts, speechFocus && (!tts.focusLost || tts.player.playWhenReady))
+                if (speechFocus && !tts.player.playWhenReady) {
+                    tts.focusLost = true
+                    setPlaying(music, false)
+                }
+            }
         } finally { adjusting = previous }
         if (music.info != null && music.state !in setOf("ended", "stopped", "error")) {
-            val state = if (!playMusic) "paused" else if (music.player.isPlaying) "playing" else "buffering"
+            val state = if (!music.player.playWhenReady || music.focusLost) "paused" else if (music.player.isPlaying) "playing" else "buffering"
             if (state != music.state) publish(music, state, "audio_focus")
         }
         render()
@@ -365,6 +387,10 @@ internal class MusicPlayerTool(
         c.player.setWakeMode(C.WAKE_MODE_NONE)
         updateMediaSession()
         applyFocus()
+        if (music.info == null && tts.info == null) {
+            renderJob?.cancel()
+            renderJob = null
+        }
     }
 
     private fun duration(c: Channel) = c.player.duration.takeIf { it > 0 } ?: c.info?.number("duration_ms", 0)?.toLong() ?: 0L
@@ -409,7 +435,7 @@ internal class MusicPlayerTool(
 
     private fun render() {
         val now = SystemClock.elapsedRealtime()
-        val desired = if (!tts.userPaused && tts.info?.string("music_policy") == "duck") 0.15f else 1f
+        val desired = if (!tts.userPaused && !tts.focusLost && tts.info?.string("music_policy") == "duck") 0.15f else 1f
         val step = min(1f, (now - adjustedAt) / 500f) * 0.85f
         gain += (desired - gain).coerceIn(-step, step)
         adjustedAt = now
@@ -447,6 +473,8 @@ internal class MusicPlayerTool(
     }
 
     override fun close() {
+        renderJob?.cancel()
+        renderJob = null
         overlay?.remove()
         session?.release()
         tts.player.release()

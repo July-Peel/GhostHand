@@ -164,8 +164,12 @@ func addResource(server *mcp.Server, desk *workbench.Service, user int64, device
 			if err != nil {
 				return nil, err
 			}
-			if len(music)==0 {music=json.RawMessage("{}")}
-			if len(tts)==0 {tts=json.RawMessage("{}")}
+			if len(music) == 0 {
+				music = json.RawMessage(`{"state":"idle"}`)
+			}
+			if len(tts) == 0 {
+				tts = json.RawMessage(`{"state":"idle"}`)
+			}
 			payload, err := json.Marshal(map[string]json.RawMessage{"music": music, "tts": tts})
 			if err != nil {
 				return nil, err

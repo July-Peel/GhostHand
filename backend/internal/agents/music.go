@@ -32,6 +32,9 @@ func (s *Service) verifyMusicOnDevice(ctx context.Context, device, script string
 	if p == nil || p.musicVerifyRequests == nil {
 		return musicsource.Report{}, errors.New("所选节点已离线或需要升级 Core")
 	}
+	if len(script) > p.musicVerifyMaxSize {
+		return musicsource.Report{}, fmt.Errorf("所选节点最多验证 %d KiB 的脚本，请升级节点 Core 或改用服务端验证", p.musicVerifyMaxSize>>10)
+	}
 	id, err := proto.NewID()
 	if err != nil {
 		return musicsource.Report{}, err
@@ -177,12 +180,12 @@ func (s *Service) sendMusic(ctx context.Context, p *peer, ack uint64, force bool
 	p.musicOperation, p.musicHash = desired.OperationID, desired.BundleHash
 	return nil
 }
-func (s *Service) sendTTS(ctx context.Context, p *peer, ack uint64, force bool) error {
+func (s *Service) sendTTS(ctx context.Context, p *peer, ack uint64) error {
 	config, _, err := music.EffectiveTTS(ctx, s.store, p.id)
 	if err != nil {
 		return err
 	}
-	if config.ConfigSHA256 == p.ttsHash && !force {
+	if config.ConfigSHA256 == p.ttsHash {
 		var applied, lastError string
 		_ = s.store.QueryRowContext(ctx, `SELECT config_sha256,error FROM device_tts_sync_state WHERE device_id=?`, p.id).Scan(&applied, &lastError)
 		if applied == config.ConfigSHA256 && lastError == "" {
