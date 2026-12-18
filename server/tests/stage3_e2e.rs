@@ -14,9 +14,10 @@ use ghosthand_server::db::{
 };
 use ghosthand_server::spawn_server;
 use gh_protocol::{
-    new_token, DeviceState, Envelope, HelloPayload, MessageType, Platform, ProbeActualFamily,
-    ProbeAppliedPayload, ProbeConfigurePayload, ProbeTargetApplied, ProbeTcpResultPayload,
-    TcpOutcome, WelcomePayload,
+    new_token, sha256_hex, DeviceState, Envelope, HelloPayload, MessageType, Operation,
+    OperationOutcome, Platform, ProbeActualFamily, ProbeAppliedPayload, ProbeConfigurePayload,
+    ProbeTargetApplied, ProbeTcpResultPayload, TaskAssignment, TaskResultPayload, TaskState,
+    TcpOutcome, WelcomePayload, CORE_UPDATE_COMPONENT,
 };
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -341,6 +342,93 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .unwrap();
     assert_eq!(linux_files.status().as_u16(), 200);
 
+    // 验证 Agent 端安全边界：未鉴权禁止访问私钥/发行包/上传/音源脚本/TTS/日志票据与安装清单。
+    let anon = reqwest::Client::new();
+    for secret_name in ["ed25519.key", "node.key"] {
+        let r = anon
+            .get(format!("{base}/api/agent/releases/{secret_name}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 401);
+        // 即使携带有效设备令牌，也因发行包隔离于 `agents/packages/` 且无排队记录而被拒绝（404）。
+        let authed_r = anon
+            .get(format!("{base}/api/agent/releases/{secret_name}"))
+            .header("X-GhostHand-Device", &device_id)
+            .header("Authorization", format!("Bearer {device_token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed_r.status().as_u16(), 404);
+    }
+    assert_eq!(
+        anon.post(format!("{base}/api/upload"))
+            .header("Content-Type", "image/jpeg")
+            .body(vec![0xffu8, 0xd8, 0xff, 0xe0])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.get(format!("{base}/api/agent/install/windows/manifest"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.get(format!("{base}/api/agent/music/sources/ms_any"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.post(format!("{base}/api/agent/tts/synthesize"))
+            .json(&json!({ "text": "测试朗读" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.post(format!("{base}/api/agent/logs/01TESTLOGOP000000000000000/ticket"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.post(format!("{base}/api/agent/logs/01TESTLOGOP000000000000000/upload"))
+            .body(vec![0x1fu8, 0x8b])
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        anon.get(format!("{base}/api/agent/components/freerdp"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
     // 8. Stop server, restart fresh on same data_dir, re-authenticate, and verify persisted history!
     drop(ws);
     srv.stop().await;
@@ -382,4 +470,242 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     assert_eq!(hist["summary"]["last_ok_latency_us"].as_u64(), Some(40_000));
 
     srv_after.stop().await;
+}
+
+/// 验证旧版 Go 协议 Agent 的完整远程运维、快捷指令任务与 Ed25519 签名热更新下发闭环（且不向旧版节点下发 2.0 探针帧）。
+#[tokio::test]
+async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
+    let dir = TempDir::new().unwrap();
+    let srv = spawn_server(ServerConfig::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("start server");
+    let base = format!("http://{}", srv.local_addr);
+    let client = reqwest::Client::builder().cookie_store(true).build().unwrap();
+
+    // 1. 管理员登录并配对一台旧版 Go Linux Agent（不声明 probe_versions）。
+    let login_resp: Value = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let csrf = login_resp["csrf_token"].as_str().unwrap().to_owned();
+
+    let device_token = new_token();
+    let pair_resp: Value = client
+        .post(format!("{base}/api/agent/pair"))
+        .json(&json!({
+            "key": "test-fixed-node-key-0123456789",
+            "machine_id": "legacy-go-machine-0001",
+            "token": device_token,
+            "name": "旧版节点",
+            "group": "回归",
+            "platform": "linux",
+            "arch": "amd64",
+            "os_version": "Debian 12"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = pair_resp["device_id"].as_str().unwrap().to_owned();
+
+    let ws_url = format!("ws://{}/api/agent/connect", srv.local_addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let hello = HelloPayload {
+        music_sources_hash: String::new(),
+        tts_config_hash: String::new(),
+        music_engine_ready: false,
+        music_verify_ready: false,
+        music_verify_max_script_size: 0,
+        device_id: device_id.clone(),
+        token: device_token.clone(),
+        agent_version: "1.9.0-go".into(),
+        core_sha256: "0".repeat(64),
+        platform: Platform::Linux,
+        last_ack: 0,
+        fresh: true,
+        caps_hash: "m5-tasks-v2-linux-uninstall-update".into(),
+        running_tasks: vec![],
+        task_inventory: true,
+        desktop_operations: false,
+        terminal_operations: true,
+        pending_task_results: vec![],
+        state: DeviceState {
+            helper_state: "none".into(),
+            desktop_state: "headless".into(),
+            battery_pct: None,
+            charging: None,
+            heartbeat_sec: Some(30),
+        },
+        probe_versions: vec![],
+        probe_fields: vec![],
+        music_download_manage: false,
+        music_jobs_v1: false,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&Envelope::new(MessageType::Hello, &hello).unwrap()).unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    // 旧版节点建连后 welcome 不得声明 probe_version，且服务端不得推送 probe.configure。
+    let w_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let w_env: Envelope = serde_json::from_str(&w_txt).unwrap();
+    assert_eq!(w_env.msg_type, MessageType::Welcome);
+    let welcome: WelcomePayload = w_env.parse_payload().unwrap();
+    assert!(welcome.probe_version.is_none());
+    assert!(!welcome.music_jobs_v1);
+
+    // 2. 下发 agent.restart -> Agent 收到 seq=1 的可靠帧 -> 回执 operation.result -> 状态变为 succeeded。
+    let op_resp = client
+        .post(format!("{base}/api/devices/{device_id}/operations"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "kind": "agent.restart" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_resp.status().as_u16(), 202);
+    let op_body: Value = op_resp.json().await.unwrap();
+    let op_id = op_body["id"].as_str().unwrap().to_owned();
+
+    let restart_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let restart_env: Envelope = serde_json::from_str(&restart_txt).unwrap();
+    assert_eq!(restart_env.msg_type, MessageType::AgentRestart);
+    assert_eq!(restart_env.seq, 1);
+    let restart_op: Operation = restart_env.parse_payload().unwrap();
+    assert_eq!(restart_op.id, op_id);
+
+    let mut outcome_env = Envelope::new(
+        MessageType::OperationResult,
+        &OperationOutcome {
+            id: op_id.clone(),
+            success: true,
+            detail: "重启完成".into(),
+        },
+    )
+    .unwrap();
+    outcome_env.seq = 1;
+    outcome_env.ack = 1;
+    ws.send(WsMessage::Text(serde_json::to_string(&outcome_env).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let conn_hist: Value = client
+        .get(format!("{base}/api/devices/{device_id}/connection"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conn_hist["operations"][0]["id"].as_str(), Some(op_id.as_str()));
+    assert_eq!(conn_hist["operations"][0]["state"].as_str(), Some("succeeded"));
+
+    // 3. 发送快捷指令 `/status` -> Agent 收到 seq=2 的 task.assign(device.info) -> 回执 task.result -> 前端收到水合后的 task_card 与 status_card。
+    let msg_resp = client
+        .post(format!("{base}/api/devices/{device_id}/messages"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "text": "/status" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status().as_u16(), 204);
+
+    let assign_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let assign_env: Envelope = serde_json::from_str(&assign_txt).unwrap();
+    assert_eq!(assign_env.msg_type, MessageType::TaskAssign);
+    assert_eq!(assign_env.seq, 2);
+    let assign: TaskAssignment = assign_env.parse_payload().unwrap();
+    assert_eq!(assign.capability, "device.info");
+
+    let mut task_res_env = Envelope::new(
+        MessageType::TaskResult,
+        &TaskResultPayload {
+            task_id: assign.task_id.clone(),
+            state: TaskState::Succeeded,
+            result: Some(
+                serde_json::value::to_raw_value(&json!({
+                    "os_version": "Debian 12",
+                    "arch": "amd64",
+                    "desktop_state": "headless"
+                }))
+                .unwrap(),
+            ),
+            error_code: None,
+        },
+    )
+    .unwrap();
+    task_res_env.seq = 2;
+    task_res_env.ack = 2;
+    ws.send(WsMessage::Text(serde_json::to_string(&task_res_env).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let page: Value = client
+        .get(format!("{base}/api/devices/{device_id}/messages"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs = page["messages"].as_array().unwrap();
+    assert!(msgs.iter().any(|m| {
+        m["type"].as_str() == Some("task_card")
+            && m["payload"]["id"].as_str() == Some(assign.task_id.as_str())
+            && m["payload"]["state"].as_str() == Some("succeeded")
+    }));
+    assert!(msgs.iter().any(|m| m["type"].as_str() == Some("status_card")));
+
+    // 4. 上传 Linux Core 安装包 -> 发起 agent.update -> Agent 收到带 Ed25519 签名的 core-binary 清单并凭设备凭证下载字节。
+    let fake_core = b"ghosthand-2.0-rust-core-binary-payload".to_vec();
+    let expected_sha = sha256_hex(&fake_core);
+    let upload_resp = client
+        .post(format!("{base}/api/pairing/linux/files/ghosthand-core"))
+        .header("X-CSRF-Token", &csrf)
+        .body(fake_core.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status().as_u16(), 200);
+
+    let upd_resp = client
+        .post(format!("{base}/api/devices/{device_id}/operations"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "kind": "agent.update" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status().as_u16(), 202);
+
+    let upd_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let upd_env: Envelope = serde_json::from_str(&upd_txt).unwrap();
+    assert_eq!(upd_env.msg_type, MessageType::AgentUpdate);
+    assert_eq!(upd_env.seq, 3);
+    let upd_op: Operation = upd_env.parse_payload().unwrap();
+    let rel = upd_op.release.expect("agent.update must carry signed release");
+    assert_eq!(rel.component, CORE_UPDATE_COMPONENT);
+    assert_eq!(rel.sha256, expected_sha);
+    assert!(!rel.signature.is_empty());
+
+    let dl_resp = reqwest::Client::new()
+        .get(format!("{base}/api/agent/core-updates/{}", rel.id))
+        .header("X-GhostHand-Device", &device_id)
+        .header("Authorization", format!("Bearer {device_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status().as_u16(), 200);
+    assert_eq!(dl_resp.bytes().await.unwrap().as_ref(), fake_core.as_slice());
+
+    drop(ws);
+    srv.stop().await;
 }

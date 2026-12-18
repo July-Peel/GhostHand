@@ -1,5 +1,7 @@
 //! Axum HTTP router, session/CSRF extractors, static Web serving, and SSE endpoints.
 
+pub mod agent_auth;
+pub mod agent_auth_models;
 pub mod errors;
 pub mod legacy_models;
 pub mod legacy_routes;
@@ -9,6 +11,8 @@ pub mod session;
 pub mod sse;
 pub mod static_web;
 
+pub use agent_auth::*;
+pub use agent_auth_models::*;
 pub use errors::*;
 pub use legacy_models::*;
 pub use legacy_routes::*;

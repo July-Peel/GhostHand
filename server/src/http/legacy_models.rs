@@ -124,3 +124,18 @@ pub struct PairingFileEntry {
     pub sha256: String,
     pub present: bool,
 }
+
+/// 节点拉取单个音源脚本时的签名查询参数模型（对齐 Go `fetchMusicScript`）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct MusicScriptFetchQuery {
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub operation: String,
+    #[serde(default)]
+    pub nonce: String,
+    #[serde(default)]
+    pub expires: String,
+    #[serde(default)]
+    pub signature: String,
+}

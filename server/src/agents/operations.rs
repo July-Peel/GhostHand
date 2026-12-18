@@ -1,13 +1,25 @@
 //! Device lifecycle operations: rename, revoke, restore, delete (with cross-DB purge queue),
 //! connection history, and remote maintenance operation queueing.
 
-use gh_protocol::{new_id, now_unix_ms, supports_core_update, supports_uninstall, Platform};
+use std::fs;
+use std::path::PathBuf;
+
+use gh_protocol::{
+    new_id, now_unix_ms, sha256_hex, supports_core_update, supports_uninstall, MessageType,
+    Operation, Platform, Release, MAX_CORE_UPDATE_SIZE,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::agents::outbox::enqueue_outbox_in_tx;
+use crate::agents::release::sign_release;
+use crate::auth::AgentKeys;
 use crate::db::{DbError, SqliteStore};
 use crate::probe::retention::enqueue_device_purge_in_tx;
+
+/// 复用协议层统一定义的 Core 与 Android APK 热更新组件标识（避免多处漂移）。
+pub use gh_protocol::{ANDROID_APK_UPDATE_COMPONENT, CORE_UPDATE_COMPONENT};
 
 #[derive(Debug, Error)]
 pub enum DeviceOpError {
@@ -15,7 +27,9 @@ pub enum DeviceOpError {
     NotFound,
     #[error("设备当前在线，请先断开或吊销后再删除。")]
     DeviceOnline,
-    #[error("操作参数无效：{0}")]
+    #[error("存在冲突的排队运维操作，请等待当前操作完成。")]
+    Conflict,
+    #[error("操作参数或设备能力不满足要求：{0}")]
     Invalid(&'static str),
     #[error("数据库错误：{0}")]
     Db(#[from] DbError),
@@ -279,50 +293,282 @@ pub async fn get_connection_history(
     out.ok_or(DeviceOpError::NotFound)
 }
 
+/// 为指定设备排队运维或热更新操作：完成安装包暂存与 Ed25519 签名、写入 `agent_releases`、`device_operations` 与 `outbox`。
 pub async fn queue_operation(
     main: &SqliteStore,
+    keys: &AgentKeys,
     device_id: &str,
     user_id: i64,
     kind: &str,
+    raw_hours: i32,
 ) -> Result<String, DeviceOpError> {
-    let valid = matches!(
-        kind,
-        "log.collect"
-            | "agent.restart"
-            | "helper.restart"
-            | "agent.update"
-            | "agent.rollback"
-            | "agent.uninstall"
-            | "android.apk_update"
-            | "device.reboot"
-            | "device.wake"
-            | "device.screen_off"
-    );
-    if !valid {
-        return Err(DeviceOpError::Invalid("不支持的运维操作类型"));
+    let msg_type = match kind {
+        "log.collect" => MessageType::LogCollect,
+        "agent.restart" => MessageType::AgentRestart,
+        "helper.restart" => MessageType::HelperRestart,
+        "agent.update" => MessageType::AgentUpdate,
+        "agent.rollback" => MessageType::AgentRollback,
+        "agent.uninstall" => MessageType::AgentUninstall,
+        "android.apk_update" => MessageType::AndroidApkUpdate,
+        "device.reboot" => MessageType::DeviceReboot,
+        "device.wake" => MessageType::DeviceWake,
+        "device.screen_off" => MessageType::DeviceScreenOff,
+        _ => return Err(DeviceOpError::Invalid("不支持的运维操作类型")),
+    };
+    let hours = if msg_type == MessageType::LogCollect {
+        let h = if raw_hours == 0 { 24 } else { raw_hours };
+        if !(1..=168).contains(&h) {
+            return Err(DeviceOpError::Invalid("日志收集时间范围须为 1–168 小时"));
+        }
+        h
+    } else if raw_hours != 0 {
+        return Err(DeviceOpError::Invalid("该操作不接受 hours 参数"));
+    } else {
+        0
+    };
+
+    // 读取设备平台、架构、能力哈希与在线态以做前置校验与更新包准备。
+    let dev_check = device_id.to_owned();
+    let dev_info: Option<(String, String, String, String)> = main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT d.platform, d.arch, COALESCE(d.caps_hash, ''), d.conn_state
+                 FROM devices d
+                 JOIN device_credentials c ON c.device_id = d.id
+                 WHERE d.id = ?1 AND c.revoked_at IS NULL",
+                params![dev_check],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+        })
+        .await?;
+    let Some((platform_s, arch, caps_hash, conn_state)) = dev_info else {
+        return Err(DeviceOpError::NotFound);
+    };
+    let platform = match platform_s.as_str() {
+        "windows" => Platform::Windows,
+        "android" => Platform::Android,
+        "linux" => Platform::Linux,
+        _ => Platform::Unknown,
+    };
+
+    // 校验平台与能力约束（对齐旧版 Go `operations.go` 与 `core_update.go`）。
+    match msg_type {
+        MessageType::HelperRestart if !matches!(platform, Platform::Windows | Platform::Android) => {
+            return Err(DeviceOpError::Invalid("当前平台不支持重启辅助进程"));
+        }
+        MessageType::AgentRollback if platform != Platform::Windows => {
+            return Err(DeviceOpError::Invalid("仅 Windows 节点支持回滚"));
+        }
+        MessageType::DeviceReboot | MessageType::DeviceWake | MessageType::DeviceScreenOff
+            if platform != Platform::Android =>
+        {
+            return Err(DeviceOpError::Invalid("仅 Android 节点支持该电源指令"));
+        }
+        MessageType::AgentUninstall
+            if !matches!(platform, Platform::Windows | Platform::Linux | Platform::Android)
+                || !supports_uninstall(&caps_hash) =>
+        {
+            return Err(DeviceOpError::Invalid("该设备不支持远程卸载"));
+        }
+        MessageType::AgentUpdate | MessageType::AndroidApkUpdate => {
+            if !supports_core_update(&platform, &caps_hash) {
+                return Err(DeviceOpError::Invalid("该设备当前版本不支持远程 Core 更新"));
+            }
+            if conn_state != "online" {
+                return Err(DeviceOpError::Invalid("节点必须在线才能发起远程更新"));
+            }
+            if msg_type == MessageType::AndroidApkUpdate
+                && (platform != Platform::Android || arch != "arm64")
+            {
+                return Err(DeviceOpError::Invalid("仅 Android arm64 节点支持 APK 远程更新"));
+            }
+        }
+        _ => {}
     }
-    // 对齐旧版 Go 契约：使用纯 26 字符 ULID 作为运维操作 ID。
+
+    // 远程更新操作：从隔离安装目录读取安装包、计算 SHA-256、写入 `core-updates/{sha256}` 并使用 Ed25519 签名。
+    let staged_release: Option<Release> = match msg_type {
+        MessageType::AgentUpdate => {
+            let src_path = match platform {
+                Platform::Windows => keys.windows_install_dir().join("ghosthand-core.exe"),
+                Platform::Linux => keys.linux_install_dir().join("ghosthand-core"),
+                Platform::Android => keys.android_install_dir().join("ghosthand-core"),
+                Platform::Unknown => {
+                    return Err(DeviceOpError::Invalid("不支持的更新目标平台"));
+                }
+            };
+            Some(stage_signed_release(
+                keys,
+                &src_path,
+                platform.clone(),
+                &arch,
+                CORE_UPDATE_COMPONENT,
+            )?)
+        }
+        MessageType::AndroidApkUpdate => {
+            let src_path = keys.android_install_dir().join("GhostHand.apk");
+            Some(stage_signed_release(
+                keys,
+                &src_path,
+                Platform::Android,
+                "arm64",
+                ANDROID_APK_UPDATE_COMPONENT,
+            )?)
+        }
+        _ => None,
+    };
+
+    // 对齐旧版 Go 契约：使用纯 26 字符 ULID 作为运维操作 ID，并在同一事务写入 `agent_releases`、`outbox`、`device_operations`、`audit_logs` 与 `browser_events`。
     let op_id = new_id();
     let op_ret = op_id.clone();
     let dev = device_id.to_owned();
     let kind_owned = kind.to_owned();
     let now = now_unix_ms();
 
-    main.write(move |tx| {
-        tx.execute(
-            "INSERT INTO device_operations(id, device_id, kind, state, detail, created_at)
-             VALUES (?1, ?2, ?3, 'queued', '', ?4)",
-            params![op_id, dev, kind_owned, now],
-        )?;
-        let detail = serde_json::json!({ "operation_id": op_id, "kind": kind_owned }).to_string();
-        tx.execute(
-            "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
-             VALUES (?1, ?2, 'device.operation', ?3, ?4)",
-            params![user_id, dev, detail, now],
-        )?;
-        Ok(())
-    })
-    .await?;
+    let res = main
+        .write_result(move |tx| -> Result<String, DeviceOpError> {
+            let busy: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM device_operations
+                        WHERE device_id = ?1 AND state = 'queued'
+                          AND (
+                              kind IN (?2, 'agent.uninstall')
+                              OR ?2 = 'agent.uninstall'
+                              OR (
+                                  kind IN ('agent.update','android.apk_update','agent.rollback','agent.restart','device.reboot')
+                                  AND ?2 IN ('agent.update','android.apk_update','agent.rollback','agent.restart','device.reboot')
+                              )
+                          )
+                     )",
+                    params![dev, kind_owned],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(DbError::Sqlite)?
+                != 0;
+            if busy {
+                return Err(DeviceOpError::Conflict);
+            }
 
-    Ok(op_ret)
+            let mut final_release = staged_release;
+            if let Some(ref mut rel) = final_release {
+                tx.execute(
+                    "INSERT INTO agent_releases(id, version, platform, arch, component, size, sha256, signature, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(platform, arch, component, version) DO NOTHING",
+                    params![
+                        rel.id,
+                        rel.version,
+                        rel.platform.as_str(),
+                        rel.arch,
+                        rel.component,
+                        rel.size,
+                        rel.sha256,
+                        rel.signature,
+                        now,
+                    ],
+                )
+                .map_err(DbError::Sqlite)?;
+                let (canonical_id, canonical_sig): (String, String) = tx
+                    .query_row(
+                        "SELECT id, signature FROM agent_releases
+                         WHERE platform = ?1 AND arch = ?2 AND component = ?3 AND version = ?4",
+                        params![rel.platform.as_str(), rel.arch, rel.component, rel.version],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(DbError::Sqlite)?;
+                rel.id = canonical_id;
+                rel.signature = canonical_sig;
+            }
+
+            let release_id = final_release.as_ref().map(|r| r.id.clone());
+            let wire_op = Operation {
+                id: op_id.clone(),
+                hours,
+                release: final_release.clone(),
+            };
+            enqueue_outbox_in_tx(tx, &dev, msg_type, &wire_op).map_err(DbError::Sqlite)?;
+
+            tx.execute(
+                "INSERT INTO device_operations(id, device_id, kind, state, detail, release_id, created_at)
+                 VALUES (?1, ?2, ?3, 'queued', '', ?4, ?5)",
+                params![op_id, dev, kind_owned, release_id, now],
+            )
+            .map_err(DbError::Sqlite)?;
+
+            let audit_detail = if let Some(ref rel) = final_release {
+                serde_json::json!({
+                    "operation_id": op_id,
+                    "kind": kind_owned,
+                    "release_id": rel.id,
+                    "sha256": rel.sha256
+                })
+                .to_string()
+            } else {
+                serde_json::json!({
+                    "operation_id": op_id,
+                    "kind": kind_owned,
+                    "hours": hours
+                })
+                .to_string()
+            };
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![user_id, dev, kind_owned, audit_detail, now],
+            )
+            .map_err(DbError::Sqlite)?;
+            tx.execute(
+                "INSERT INTO browser_events(device_id) VALUES (?1)",
+                params![dev],
+            )
+            .map_err(DbError::Sqlite)?;
+            Ok(op_ret)
+        })
+        .await?;
+
+    res
+}
+
+/// 从隔离安装目录读取待下发更新文件，原子落盘至 `agents/core-updates/{sha256}` 并生成 Ed25519 签名清单。
+fn stage_signed_release(
+    keys: &AgentKeys,
+    src_path: &PathBuf,
+    platform: Platform,
+    arch: &str,
+    component: &str,
+) -> Result<Release, DeviceOpError> {
+    let bytes = fs::read(src_path).map_err(|_| {
+        DeviceOpError::Invalid("请先在配对页上传对应平台的安装包（ghosthand-core 或 GhostHand.apk）")
+    })?;
+    if bytes.is_empty() || bytes.len() > MAX_CORE_UPDATE_SIZE {
+        return Err(DeviceOpError::Invalid("安装包大小无效或超过 256 MiB 上限"));
+    }
+    let digest = sha256_hex(&bytes);
+    let dest_dir = keys.core_updates_dir();
+    fs::create_dir_all(&dest_dir).map_err(|_| DeviceOpError::Invalid("无法创建更新包暂存目录"))?;
+    let dest = dest_dir.join(&digest);
+    if !dest.is_file() {
+        let tmp = dest_dir.join(format!(".{digest}.{}.tmp", new_id()));
+        fs::write(&tmp, &bytes).map_err(|_| DeviceOpError::Invalid("写入更新包缓存失败"))?;
+        if fs::rename(&tmp, &dest).is_err() {
+            let _ = fs::remove_file(&tmp);
+            if !dest.is_file() {
+                return Err(DeviceOpError::Invalid("原子发布更新包缓存失败"));
+            }
+        }
+    }
+    let mut release = Release {
+        id: new_id(),
+        version: digest.clone(),
+        platform,
+        arch: arch.to_owned(),
+        component: component.to_owned(),
+        size: bytes.len() as i64,
+        sha256: digest,
+        signature: String::new(),
+    };
+    sign_release(keys, &mut release);
+    Ok(release)
 }

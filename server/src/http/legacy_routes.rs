@@ -6,28 +6,37 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State, WebSocketUpgrade};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use gh_protocol::{
-    new_id, now_unix_ms, sha256_hex, MessageType, MusicSourceSyncPayload, MusicSourceVerifyPayload,
+    new_id, now_unix_ms, sha256_hex, token_hash, MessageType, MusicSourceSyncPayload,
+    MusicSourceVerifyPayload,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
+use crate::fleet::terminal::{parse_terminal_shell, relay_terminal_websocket};
+use crate::fleet::terminal_models::TerminalWsQuery;
+use crate::http::agent_auth::{
+    extract_bearer_token, is_install_origin_allowed, verify_agent_credentials,
+};
+use crate::http::agent_auth_models::{AgentAuth, InstallKeyAuth};
 use crate::http::errors::ApiError;
 use crate::http::legacy_models::{
-    DeviceRdpStatusResponse, FetchLlmModelsRequest, MusicDeviceSyncSummary, PairingFileEntry,
-    PushMusicSourcesRequest, TtsSynthesizeRequest, UpdateMusicSourceRequest,
+    DeviceRdpStatusResponse, FetchLlmModelsRequest, MusicDeviceSyncSummary, MusicScriptFetchQuery,
+    PairingFileEntry, PushMusicSourcesRequest, TtsSynthesizeRequest, UpdateMusicSourceRequest,
     UpdateRdpConfigRequest, UpdateSshConfigRequest,
 };
 use crate::http::session::{AppState, AuthSession, McpAuth};
 use crate::integrations::handle_mcp_jsonrpc;
-use crate::music::{compute_device_desired_bundle, load_global_tts_config};
+use crate::music::{
+    compute_device_desired_bundle, load_effective_tts_config, load_global_tts_config,
+};
 
 /// 构建并挂载附录 A 全部 49 条旧版 v1 兼容路由。
 pub fn build_legacy_v1_router() -> Router<AppState> {
@@ -172,24 +181,164 @@ async fn post_mcp_message(
     Json(handle_mcp_jsonrpc(&state.stores.main, body).await)
 }
 
-/// 接收节点通过上传票据提交的附件内容（`POST /api/upload`）。
+/// 接收节点凭一次性截图上传票据提交的 JPEG 附件（`POST /api/upload`，对齐 Go `uploadScreenshot` + `SaveScreenshot`）。
 async fn post_agent_upload(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    if body.is_empty() || body.len() > gh_protocol::MAX_SCREENSHOT_SIZE {
-        return Err(ApiError::bad_request("附件大小无效或超过 2 MiB 限制。"));
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if ct != "image/jpeg" {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "仅接受 JPEG 截图。",
+        ));
     }
+    let task_id = headers
+        .get("x-ghosthand-task")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let upload_id = headers
+        .get("x-ghosthand-upload")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let Some(ticket_raw) = extract_bearer_token(&headers) else {
+        return Err(ApiError::unauthorized("截图上传票据无效或已使用。"));
+    };
+    if task_id.is_empty() || (!upload_id.is_empty() && upload_id.len() != 26) {
+        return Err(ApiError::unauthorized("截图上传票据无效或已使用。"));
+    }
+    let ticket_digest =
+        token_hash(ticket_raw).map_err(|_| ApiError::unauthorized("截图上传票据无效或已使用。"))?;
+
+    if body.is_empty() || body.len() > gh_protocol::MAX_SCREENSHOT_SIZE {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "截图大小无效或超过 2 MiB 限制。",
+        ));
+    }
+    if !body.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Err(ApiError::bad_request("截图格式或尺寸无效。"));
+    }
+
+    let now = now_unix_ms();
+    // 先校验票据有效且对应任务仍处于运行/暂停态且设备未被吊销，避免无效请求写盘。
+    let ticket_valid: bool = state
+        .stores
+        .main
+        .read({
+            let tid = task_id.clone();
+            let uid = upload_id.clone();
+            let th = ticket_digest.clone();
+            move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM screenshot_tickets x
+                        JOIN tasks t ON t.id = x.task_id
+                        JOIN device_credentials c ON c.device_id = t.device_id
+                        WHERE x.task_id = ?1 AND x.upload_id = ?2
+                          AND x.token_hash = ?3 AND x.expires_at > ?4
+                          AND c.revoked_at IS NULL
+                          AND t.state IN ('running', 'paused')
+                     )",
+                    params![tid, uid, th, now],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+            }
+        })
+        .await?;
+    if !ticket_valid {
+        return Err(ApiError::unauthorized("截图上传票据无效或已使用。"));
+    }
+
     let att_id = new_id();
+    let storage_key = format!("{att_id}.jpg");
+    let thumb_key = storage_key.clone();
     let dir = state.config.data_dir.join("attachments");
     fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    let file_path = dir.join(format!("{att_id}.bin"));
-    fs::write(&file_path, &body).map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(json!({
-        "id": att_id,
-        "size": body.len(),
-        "sha256": sha256_hex(&body)
-    })))
+    let file_path = dir.join(&storage_key);
+    let tmp_path = dir.join(format!(".{att_id}.tmp"));
+    fs::write(&tmp_path, &body).map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let digest = sha256_hex(&body);
+    let size = body.len() as i64;
+    let att_id_db = att_id.clone();
+    let key_db = storage_key.clone();
+    let thumb_db = thumb_key.clone();
+    let digest_db = digest.clone();
+
+    let committed = state
+        .stores
+        .main
+        .write(move |tx| {
+            let now_tx = now_unix_ms();
+            let deleted = tx.execute(
+                "DELETE FROM screenshot_tickets
+                 WHERE task_id = ?1 AND upload_id = ?2 AND token_hash = ?3 AND expires_at > ?4
+                   AND EXISTS(
+                       SELECT 1 FROM tasks t
+                       JOIN device_credentials c ON c.device_id = t.device_id
+                       WHERE t.id = ?1 AND c.revoked_at IS NULL AND t.state IN ('running', 'paused')
+                   )",
+                params![task_id, upload_id, ticket_digest, now_tx],
+            )?;
+            if deleted == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO attachments(
+                    id, task_id, upload_id, name, mime, size, sha256,
+                    created_at, storage_backend, storage_key, thumb_key
+                 ) VALUES (?1, ?2, ?3, ?4, 'image/jpeg', ?5, ?6, ?7, 'local', ?8, ?9)",
+                params![
+                    att_id_db,
+                    task_id,
+                    upload_id,
+                    format!("{att_id_db}.jpg"),
+                    size,
+                    digest_db,
+                    now_tx,
+                    key_db,
+                    thumb_db,
+                ],
+            )?;
+            Ok(true)
+        })
+        .await;
+
+    match committed {
+        Ok(true) => {
+            if let Err(err) = fs::rename(&tmp_path, &file_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ApiError::internal(err.to_string()));
+            }
+            Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "attachment_id": att_id,
+                    "id": att_id,
+                    "size": body.len(),
+                    "sha256": digest
+                })),
+            ))
+        }
+        Ok(false) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(ApiError::unauthorized("截图上传票据无效或已使用。"))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(ApiError::from(err))
+        }
+    }
 }
 
 /// 读取已持久化附件原始字节（`GET /api/attachments/:id/content`）。
@@ -239,7 +388,7 @@ async fn serve_attachment_file(
         validate_safe_filename(&rel)?;
         let full = state.config.data_dir.join("attachments").join(&rel);
         let bytes = fs::read(&full).map_err(|_| ApiError::not_found("附件文件已缺失或清理。"))?;
-        return build_binary_response(bytes, &mime);
+        return build_binary_response(bytes, &mime, false);
     }
 
     // 兼容用户聊天图片附件（以 `{att_id}.bin` 存于本地附件目录，不依赖 tasks 外键）。
@@ -250,7 +399,7 @@ async fn serve_attachment_file(
         .join(format!("{att_id}.bin"));
     let bytes = fs::read(&fallback).map_err(|_| ApiError::not_found("附件不存在。"))?;
     let mime = sniff_attachment_mime(&bytes);
-    build_binary_response(bytes, mime)
+    build_binary_response(bytes, mime, false)
 }
 
 /// 根据文件头魔数推断聊天上传附件的 MIME 类型。
@@ -273,7 +422,7 @@ async fn get_pairing_windows_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state, "windows-install")
+    list_platform_install_files(&state.agent_keys.windows_install_dir())
 }
 
 /// 上传 Windows 配对安装包文件。
@@ -283,7 +432,7 @@ async fn post_pairing_windows_file(
     AxumPath(name): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state, "windows-install", &name, &body)
+    save_platform_install_file(&state.agent_keys.windows_install_dir(), &name, &body)
 }
 
 /// 列出 Linux 配对安装包文件清单。
@@ -291,7 +440,7 @@ async fn get_pairing_linux_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state, "linux-install")
+    list_platform_install_files(&state.agent_keys.linux_install_dir())
 }
 
 /// 上传 Linux 配对安装包文件。
@@ -301,7 +450,7 @@ async fn post_pairing_linux_file(
     AxumPath(name): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state, "linux-install", &name, &body)
+    save_platform_install_file(&state.agent_keys.linux_install_dir(), &name, &body)
 }
 
 /// 列出 Android 配对安装包文件清单。
@@ -309,7 +458,7 @@ async fn get_pairing_android_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state, "android-install")
+    list_platform_install_files(&state.agent_keys.android_install_dir())
 }
 
 /// 上传 Android 配对安装包文件。
@@ -319,7 +468,7 @@ async fn post_pairing_android_file(
     AxumPath(name): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state, "android-install", &name, &body)
+    save_platform_install_file(&state.agent_keys.android_install_dir(), &name, &body)
 }
 
 /// 下载 Android 配对包文件（APK / 模块 ZIP / Core）。
@@ -328,66 +477,135 @@ async fn get_pairing_android_download(
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state, "android-install", &name)
+    read_platform_install_file(&state.agent_keys.android_install_dir(), &name)
 }
 
-/// 生成 Windows PowerShell 在线安装引导脚本。
-async fn get_windows_install_ps1(State(state): State<AppState>) -> Response {
+/// 生成 Windows PowerShell 在线安装引导脚本（强制 HTTPS 或本机回环源）。
+async fn get_windows_install_ps1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !is_install_origin_allowed(&headers, state.config.secure_origin) {
+        return Err(ApiError::forbidden("请通过 HTTPS 下载 Windows 安装脚本。"));
+    }
     let origin = &state.config.public_origin;
     let script = format!(
         "param([string]$Server='{origin}',[string]$Key='')\nWrite-Host 'GhostHand Windows Installer'\n"
     );
-    build_binary_response(script.into_bytes(), "text/plain; charset=utf-8")
-        .unwrap_or_else(|e| e.into_response())
+    build_binary_response(script.into_bytes(), "text/plain; charset=utf-8", false)
 }
 
-/// 返回 Windows 安装文件清单与 SHA-256 摘要。
-async fn get_windows_install_manifest(State(state): State<AppState>) -> Json<Value> {
-    list_platform_install_files(&state, "windows-install")
+/// 返回 Windows 安装文件清单与 SHA-256 摘要（强制校验 `Bearer <base64(node_key)>`）。
+async fn get_windows_install_manifest(
+    InstallKeyAuth: InstallKeyAuth,
+    State(state): State<AppState>,
+) -> Json<Value> {
+    list_platform_install_files(&state.agent_keys.windows_install_dir())
 }
 
-/// 下载 Windows 安装文件。
+/// 下载 Windows 安装文件（强制校验 `Bearer <base64(node_key)>` 且隔离于 `windows-install` 目录）。
 async fn get_windows_install_file(
+    InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state, "windows-install", &name)
+    read_platform_install_file(&state.agent_keys.windows_install_dir(), &name)
 }
 
-/// 生成 Linux Shell 在线安装引导脚本。
-async fn get_linux_install_sh(State(state): State<AppState>) -> Response {
+/// 生成 Linux Shell 在线安装引导脚本（强制 HTTPS 或本机回环源）。
+async fn get_linux_install_sh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if !is_install_origin_allowed(&headers, state.config.secure_origin) {
+        return Err(ApiError::forbidden("请通过 HTTPS 下载 Linux 安装脚本。"));
+    }
     let origin = &state.config.public_origin;
     let script = format!("#!/usr/bin/env sh\nset -e\necho 'GhostHand Linux Installer ({origin})'\n");
-    build_binary_response(script.into_bytes(), "text/x-shellscript; charset=utf-8")
-        .unwrap_or_else(|e| e.into_response())
+    build_binary_response(script.into_bytes(), "text/x-shellscript; charset=utf-8", false)
 }
 
-/// 返回 Linux 安装文件清单与 SHA-256 摘要。
-async fn get_linux_install_manifest(State(state): State<AppState>) -> Json<Value> {
-    list_platform_install_files(&state, "linux-install")
+/// 返回 Linux 安装文件清单与 SHA-256 摘要（强制校验 `Bearer <base64(node_key)>`）。
+async fn get_linux_install_manifest(
+    InstallKeyAuth: InstallKeyAuth,
+    State(state): State<AppState>,
+) -> Json<Value> {
+    list_platform_install_files(&state.agent_keys.linux_install_dir())
 }
 
-/// 下载 Linux 安装文件。
+/// 下载 Linux 安装文件（强制校验 `Bearer <base64(node_key)>` 且隔离于 `linux-install` 目录）。
 async fn get_linux_install_file(
+    InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state, "linux-install", &name)
+    read_platform_install_file(&state.agent_keys.linux_install_dir(), &name)
 }
 
-/// 处理交互终端 WebSocket 入口（节点离线或未协商终端能力时明确拒绝，不伪报成功）。
+/// 处理交互终端 WebSocket 入口：校验会话、Shell 与设备在线/终端能力，并与在线 Agent 建立双向终端转发。
 async fn get_device_terminal_ws(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
-    _ws: WebSocketUpgrade,
+    Query(query): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    if state.hub.get_peer(&device).is_none() {
-        return Err(ApiError::unprocessable("目标设备当前离线，无法打开远程终端。"));
+    if device == "__chat__" {
+        return Err(ApiError::conflict("此设备不支持远程终端。"));
     }
-    Err(ApiError::unprocessable(
-        "当前 Rust 服务端交互终端转发通道尚未完成端到端接通。",
-    ))
+    let Some(shell) = parse_terminal_shell(&query.shell) else {
+        return Err(ApiError::bad_request("终端类型或尺寸无效。"));
+    };
+    if query.cols < 1 || query.rows < 1 {
+        return Err(ApiError::bad_request("终端类型或尺寸无效。"));
+    }
+    let (cols, rows) = gh_protocol::clamp_terminal_dimensions(query.cols, query.rows);
+
+    let dev_check = device.clone();
+    let dev_meta: Option<(String, i64, bool)> = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT d.platform, d.is_demo,
+                        EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id = d.id AND c.revoked_at IS NOT NULL)
+                 FROM devices d WHERE d.id = ?1",
+                params![dev_check],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+            )
+            .optional()
+        })
+        .await?;
+    let Some((platform, is_demo, revoked)) = dev_meta else {
+        return Err(ApiError::not_found("设备不存在。"));
+    };
+    if revoked
+        || is_demo != 0
+        || !matches!(platform.as_str(), "windows" | "linux" | "android")
+    {
+        return Err(ApiError::conflict("此设备不支持远程终端。"));
+    }
+
+    let Some(peer) = state.hub.get_peer(&device) else {
+        return Err(ApiError::conflict("设备离线。"));
+    };
+    let session_id = new_id();
+    let events_rx = peer.register_terminal(session_id.clone()).map_err(|reason| {
+        if reason == "busy" {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
+        } else {
+            ApiError::conflict("此设备不支持远程终端。")
+        }
+    })?;
+
+    let token = session.token;
+    let st = state.clone();
+    Ok(ws
+        .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+        .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+        .on_upgrade(move |socket| {
+            relay_terminal_websocket(socket, st, peer, session_id, events_rx, shell, cols, rows, token)
+        }))
 }
 
 /// 查询设备浏览器扩展状态。
@@ -563,114 +781,268 @@ async fn dispatch_rdp_action(
     Ok(Json(json!({ "operation_id": op_id, "dispatched": true })))
 }
 
-/// 节点凭一次性操作票据换取 RDP 凭据（当前需带有效操作记录）。
+/// 节点凭设备身份与一次性票据换取 RDP 凭据（拒绝携带 Origin 的浏览器请求，强制校验设备令牌与 Bearer 票据）。
 async fn post_agent_rdp_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(operation): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if headers.contains_key(header::ORIGIN)
+        || !is_install_origin_allowed(&headers, state.config.secure_origin)
+    {
+        return Err(ApiError::forbidden("此接口仅接受节点的 HTTPS 请求。"));
+    }
+    let device_id = headers
+        .get("x-ghosthand-device")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let device_token = headers
+        .get("x-ghosthand-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    verify_agent_credentials(&state, device_id, device_token).await?;
+    if extract_bearer_token(&headers).is_none() {
+        return Err(ApiError::unauthorized("缺少一次性 RDP 凭据票据。"));
+    }
     if operation.len() != 26 {
         return Err(ApiError::bad_request("无效的 RDP 操作 ID。"));
     }
-    Err(ApiError::not_found("未找到有效的一次性 RDP 凭据票据。"))
+    Err(ApiError::gone("E_RDP_TICKET_EXPIRED"))
 }
 
-/// 分发 FreeRDP 可选组件二进制。
-async fn get_agent_freerdp_component(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let p = state.agent_keys.agents_dir().join("windows-install").join("wfreerdp.exe");
+/// 分发 FreeRDP 可选组件二进制（强制校验设备身份，且仅从 `windows-install` 隔离目录读取）。
+async fn get_agent_freerdp_component(
+    _agent: AgentAuth,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    let p = state.agent_keys.windows_install_dir().join("wfreerdp.exe");
     let bytes = fs::read(p).map_err(|_| ApiError::not_found("未上传 FreeRDP 组件。"))?;
-    build_binary_response(bytes, "application/octet-stream")
+    build_binary_response(bytes, "application/octet-stream", true)
 }
 
-/// 下载指定运维操作收集的诊断日志包。
+/// 下载指定运维操作收集的诊断日志包（强制校验操作归属当前设备且已上传，防止跨设备越权读取）。
 async fn get_device_operation_log(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
-    AxumPath((_device, operation)): AxumPath<(String, String)>,
+    AxumPath((device, operation)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     validate_safe_filename(&operation)?;
-    let path = state
-        .agent_keys
-        .agents_dir()
-        .join("logs")
-        .join(format!("{operation}.tar.gz"));
+    let dev = device.clone();
+    let op = operation.clone();
+    let owned: bool = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM device_operations
+                    WHERE device_id = ?1 AND id = ?2 AND uploaded_at IS NOT NULL
+                 )",
+                params![dev, op],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+        })
+        .await?;
+    if !owned {
+        return Err(ApiError::not_found("日志文件不存在或尚未上传。"));
+    }
+    let path = state.agent_keys.logs_dir().join(format!("{operation}.jsonl.gz"));
     let bytes = fs::read(path).map_err(|_| ApiError::not_found("日志文件不存在或尚未上传。"))?;
-    build_binary_response(bytes, "application/gzip")
+    build_binary_response(bytes, "application/gzip", true)
 }
 
-/// 下载已签名 Agent 发行包。
+/// 下载已排队的旧版 Agent 发行包（强制校验设备身份与 `device_operations` 排队归属，且严格隔离于 `agents/packages/{id}.zip`）。
 async fn get_agent_release_file(
+    agent: AgentAuth,
     State(state): State<AppState>,
     AxumPath(release): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     validate_safe_filename(&release)?;
-    let path = state.agent_keys.agents_dir().join(&release);
-    let bytes = fs::read(path).map_err(|_| ApiError::not_found("发行包不存在。"))?;
-    build_binary_response(bytes, "application/octet-stream")
+    let dev = agent.device_id.clone();
+    let rel = release.clone();
+    let allowed: bool = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM device_operations
+                    WHERE device_id = ?1 AND release_id = ?2 AND state = 'queued'
+                 )",
+                params![dev, rel],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+        })
+        .await?;
+    if !allowed {
+        return Err(ApiError::not_found("未找到当前设备待下发的发行包。"));
+    }
+    let path = state.agent_keys.packages_dir().join(format!("{release}.zip"));
+    let bytes = fs::read(path).map_err(|_| ApiError::not_found("发行包文件不存在。"))?;
+    build_binary_response(bytes, "application/zip", true)
 }
 
-/// 下载 Core 热更新二进制包。
+/// 下载 Core 热更新二进制包（强制校验 HTTPS/回环来源、设备身份及 `agent_releases` 排队记录，按库内 64 位 SHA-256 从隔离目录读取）。
 async fn get_agent_core_update_file(
+    agent: AgentAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(release): AxumPath<String>,
 ) -> Result<Response, ApiError> {
+    if !is_install_origin_allowed(&headers, state.config.secure_origin) {
+        return Err(ApiError::forbidden("请通过 HTTPS 下载 Core 升级文件。"));
+    }
     validate_safe_filename(&release)?;
-    let path = state.agent_keys.agents_dir().join("core-updates").join(&release);
+    let dev = agent.device_id.clone();
+    let rel = release.clone();
+    let sha_opt: Option<String> = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT r.sha256
+                 FROM agent_releases r
+                 JOIN device_operations o ON o.release_id = r.id
+                 WHERE r.id = ?1 AND o.device_id = ?2 AND o.state = 'queued'
+                   AND (
+                       (r.component = 'core-binary' AND o.kind = 'agent.update')
+                       OR (r.component = 'android-apk' AND o.kind = 'android.apk_update')
+                   )",
+                params![rel, dev],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .await?;
+    let Some(digest) = sha_opt else {
+        return Err(ApiError::not_found("未找到当前设备待执行的 Core 更新包。"));
+    };
+    if digest.len() != 64 || hex::decode(&digest).is_err() {
+        return Err(ApiError::not_found("更新包校验摘要无效。"));
+    }
+    let path = state.agent_keys.core_updates_dir().join(&digest);
     let bytes = fs::read(path).map_err(|_| ApiError::not_found("Core 更新包不存在。"))?;
-    build_binary_response(bytes, "application/octet-stream")
+    build_binary_response(bytes, "application/octet-stream", true)
 }
 
-/// 为节点日志收集操作签发临时上传票据。
+/// 为节点日志收集操作签发 10 分钟一次性上传票据（强制校验设备身份与 `log.collect` 操作归属）。
 async fn post_agent_log_ticket(
+    agent: AgentAuth,
     State(state): State<AppState>,
     AxumPath(operation): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
+    validate_safe_filename(&operation)?;
     let ticket = gh_protocol::new_token();
-    let hash = sha256_hex(ticket.as_bytes());
-    let exp = now_unix_ms() + 300_000;
+    let hash = token_hash(&ticket).map_err(|e| ApiError::internal(e.to_string()))?;
+    let exp = now_unix_ms() + 600_000;
     let op = operation.clone();
+    let dev = agent.device_id.clone();
     let updated = state
         .stores
         .main
         .write(move |tx| {
             let n = tx.execute(
-                "UPDATE device_operations SET ticket_hash = ?1, ticket_expiry = ?2 WHERE id = ?3",
-                params![hash, exp, op],
+                "UPDATE device_operations
+                 SET ticket_hash = ?1, ticket_expiry = ?2
+                 WHERE id = ?3 AND device_id = ?4
+                   AND kind = 'log.collect' AND state = 'queued' AND uploaded_at IS NULL",
+                params![hash, exp, op, dev],
             )?;
             Ok(n)
         })
         .await?;
     if updated == 0 {
-        return Err(ApiError::not_found("运维操作不存在。"));
+        return Err(ApiError::not_found("未找到可签发上传票据的日志收集操作。"));
     }
-    Ok(Json(json!({ "ticket": ticket, "expires_at": exp })))
+    Ok(Json(json!({
+        "token": ticket,
+        "ticket": ticket,
+        "expires_at": exp
+    })))
 }
 
-/// 接收节点上传的诊断日志压缩包。
+/// 接收节点凭一次性日志上传票据提交的诊断日志压缩包（校验 `Bearer <ticket>` 哈希与有效期并原子消耗票据）。
 async fn post_agent_log_upload(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(operation): AxumPath<String>,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     validate_safe_filename(&operation)?;
+    let Some(ticket_raw) = extract_bearer_token(&headers) else {
+        return Err(ApiError::unauthorized("日志上传票据无效或已过期。"));
+    };
+    let ticket_digest =
+        token_hash(ticket_raw).map_err(|_| ApiError::unauthorized("日志上传票据无效或已过期。"))?;
     if body.is_empty() || body.len() > gh_protocol::MAX_LOG_SIZE {
         return Err(ApiError::bad_request("日志大小无效或超过 8 MiB 限制。"));
     }
-    let dir = state.agent_keys.agents_dir().join("logs");
-    fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    let path = dir.join(format!("{operation}.tar.gz"));
-    fs::write(&path, &body).map_err(|e| ApiError::internal(e.to_string()))?;
+
     let now = now_unix_ms();
-    state
+    let op_check = operation.clone();
+    let hash_check = ticket_digest.clone();
+    let valid: bool = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM device_operations
+                    WHERE id = ?1 AND ticket_hash = ?2 AND ticket_expiry > ?3
+                      AND uploaded_at IS NULL AND state = 'queued' AND kind = 'log.collect'
+                 )",
+                params![op_check, hash_check, now],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+        })
+        .await?;
+    if !valid {
+        return Err(ApiError::unauthorized("日志上传票据无效或已过期。"));
+    }
+
+    let dir = state.agent_keys.logs_dir();
+    fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
+    let tmp_path = dir.join(format!(".{operation}.{}.tmp", new_id()));
+    let final_path = dir.join(format!("{operation}.jsonl.gz"));
+    fs::write(&tmp_path, &body).map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let op_db = operation.clone();
+    let committed = state
         .stores
         .main
         .write(move |tx| {
-            tx.execute(
-                "UPDATE device_operations SET uploaded_at = ?1, state = 'succeeded', finished_at = ?1 WHERE id = ?2",
-                params![now, operation],
+            let now_tx = now_unix_ms();
+            let n = tx.execute(
+                "UPDATE device_operations
+                 SET uploaded_at = ?1, ticket_hash = NULL, ticket_expiry = NULL
+                 WHERE id = ?2 AND ticket_hash = ?3 AND ticket_expiry > ?1
+                   AND uploaded_at IS NULL AND state = 'queued' AND kind = 'log.collect'",
+                params![now_tx, op_db, ticket_digest],
             )?;
-            Ok(())
+            Ok(n)
         })
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+        .await;
+
+    match committed {
+        Ok(n) if n > 0 => {
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(ApiError::internal(err.to_string()));
+            }
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(ApiError::unauthorized("日志上传票据无效或已使用。"))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(ApiError::from(err))
+        }
+    }
 }
 
 /// 更新已存在 SSH 设备的连接参数（使用与 Go 兼容的 `device-ssh-v1:{device}` 加密 AAD，D3 修复）。
@@ -1118,27 +1490,60 @@ async fn post_unbind_device_music_source(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 供节点在音源包超限时按 ID 拉取单个音源脚本（`GET /api/agent/music/sources/:id`）。
+/// 供节点在音源包超限时按签名票据拉取单个音源脚本（`GET /api/agent/music/sources/:id`，对齐 Go `fetchMusicScript` + `AudioScript`）。
 async fn get_agent_music_source_script(
+    agent: AgentAuth,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
-    let row: Option<(String, String)> = state
+    Query(q): Query<MusicScriptFetchQuery>,
+) -> Result<Response, ApiError> {
+    let exp_secs = q
+        .expires
+        .parse::<i64>()
+        .map_err(|_| ApiError::forbidden("音源脚本下载签名无效或已过期。"))?;
+    if exp_secs <= now_unix_ms() / 1000 || q.nonce.trim().is_empty() || q.operation.trim().is_empty()
+    {
+        return Err(ApiError::forbidden("音源脚本下载签名无效或已过期。"));
+    }
+    if !state.agent_keys.verify_audio_script_signature(
+        &agent.device_id,
+        &id,
+        &q.sha256,
+        &q.operation,
+        &q.nonce,
+        &q.expires,
+        &q.signature,
+    ) {
+        return Err(ApiError::forbidden("音源脚本下载签名校验失败。"));
+    }
+
+    let dev = agent.device_id.clone();
+    let sid = id.clone();
+    let expected_sha = q.sha256.clone();
+    let expected_op = q.operation.clone();
+    let script_opt: Option<String> = state
         .stores
         .main
         .read(move |conn| {
             conn.query_row(
-                "SELECT script_sha256, script_content FROM music_sources WHERE id = ?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT s.script_content
+                 FROM device_music_sources d
+                 JOIN music_sources s ON s.id = d.source_id
+                 JOIN device_music_sync_state st ON st.device_id = d.device_id
+                 WHERE d.device_id = ?1 AND d.source_id = ?2
+                   AND d.enabled = 1 AND s.enabled = 1
+                   AND s.script_sha256 = ?3
+                   AND st.last_operation_id = ?4",
+                params![dev, sid, expected_sha, expected_op],
+                |r| r.get(0),
             )
             .optional()
         })
         .await?;
-    let Some((sha256, script)) = row else {
-        return Err(ApiError::not_found("音源脚本不存在。"));
+    let Some(script) = script_opt else {
+        return Err(ApiError::forbidden("当前设备无权拉取该音源脚本。"));
     };
-    Ok(Json(json!({ "sha256": sha256, "script": script })))
+    build_binary_response(script.into_bytes(), "application/octet-stream", true)
 }
 
 /// 预览当前全局 TTS 配置生成的 SSML 计划（真实音频流需连接上游 Edge-TTS 网关）。
@@ -1169,19 +1574,20 @@ async fn post_tts_preview(
     })))
 }
 
-/// 节点请求服务端代理合成 TTS（当前配置为直连 Edge-TTS 时返回明确提示）。
+/// 节点请求服务端代理合成 TTS（强制校验设备身份并核对该设备生效配置是否启用 `server_proxy`）。
 async fn post_agent_tts_synthesize(
+    agent: AgentAuth,
     State(state): State<AppState>,
     Json(input): Json<TtsSynthesizeRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if input.text.trim().is_empty() {
-        return Err(ApiError::bad_request("合成文本不能为空。"));
+    let trimmed = input.text.trim();
+    let chars = trimmed.chars().count();
+    if chars == 0 || chars > 300 {
+        return Err(ApiError::bad_request("单段朗读文本须为 1–300 字。"));
     }
-    let cfg = load_global_tts_config(&state.stores.main).await?;
-    if cfg.provider != "server_proxy" {
-        return Err(ApiError::unprocessable(
-            "当前 TTS 提供方未配置为 server_proxy，请由节点直连合成。",
-        ));
+    let cfg = load_effective_tts_config(&state.stores.main, &agent.device_id).await?;
+    if cfg.provider != "server_proxy" || !cfg.edge_endpoint.starts_with("wss://") {
+        return Err(ApiError::forbidden("该设备未启用控制器语音中转。"));
     }
     Err(ApiError::service_unavailable(
         "服务端 TTS 代理合成上游通道尚未配置外部语音服务。",
@@ -1249,11 +1655,10 @@ fn validate_safe_filename(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// 扫描指定安装目录并生成带 SHA-256 摘要的文件清单。
-fn list_platform_install_files(state: &AppState, subdir: &str) -> Json<Value> {
-    let dir: PathBuf = state.agent_keys.agents_dir().join(subdir);
+/// 扫描指定隔离安装目录并生成带 SHA-256 摘要的文件清单。
+fn list_platform_install_files(dir: &Path) -> Json<Value> {
     let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(&dir) {
+    if let Ok(read_dir) = fs::read_dir(dir) {
         for item in read_dir.flatten() {
             let path = item.path();
             if !path.is_file() {
@@ -1277,10 +1682,9 @@ fn list_platform_install_files(state: &AppState, subdir: &str) -> Json<Value> {
     Json(json!({ "files": entries }))
 }
 
-/// 原子保存管理员上传的平台配对安装包文件。
+/// 原子保存管理员上传的平台配对安装包文件到独立隔离目录。
 fn save_platform_install_file(
-    state: &AppState,
-    subdir: &str,
+    dir: &Path,
     name: &str,
     body: &[u8],
 ) -> Result<Json<Value>, ApiError> {
@@ -1288,8 +1692,7 @@ fn save_platform_install_file(
     if body.is_empty() || body.len() > gh_protocol::MAX_CORE_UPDATE_SIZE {
         return Err(ApiError::bad_request("安装包大小超出允许范围。"));
     }
-    let dir = state.agent_keys.agents_dir().join(subdir);
-    fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
+    fs::create_dir_all(dir).map_err(|e| ApiError::internal(e.to_string()))?;
     let dest = dir.join(name);
     let tmp = dir.join(format!(".{name}.tmp"));
     fs::write(&tmp, body).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1301,14 +1704,10 @@ fn save_platform_install_file(
     })))
 }
 
-/// 安全读取平台安装包文件并返回二进制下载响应。
-fn read_platform_install_file(
-    state: &AppState,
-    subdir: &str,
-    name: &str,
-) -> Result<Response, ApiError> {
+/// 安全读取平台隔离安装目录中的安装包文件并返回二进制下载响应。
+fn read_platform_install_file(dir: &Path, name: &str) -> Result<Response, ApiError> {
     validate_safe_filename(name)?;
-    let path: PathBuf = state.agent_keys.agents_dir().join(subdir).join(name);
+    let path: PathBuf = dir.join(name);
     if !Path::new(&path).is_file() {
         return Err(ApiError::not_found("安装文件尚未上传。"));
     }
@@ -1316,11 +1715,15 @@ fn read_platform_install_file(
     let mime = mime_guess::from_path(name)
         .first_raw()
         .unwrap_or("application/octet-stream");
-    build_binary_response(bytes, mime)
+    build_binary_response(bytes, mime, true)
 }
 
-/// 构造带 Content-Type 的二进制 HTTP 响应。
-fn build_binary_response(bytes: Vec<u8>, content_type: &str) -> Result<Response, ApiError> {
+/// 构造带 Content-Type（及可选 `Cache-Control: no-store`）的二进制 HTTP 响应。
+fn build_binary_response(
+    bytes: Vec<u8>,
+    content_type: &str,
+    no_store: bool,
+) -> Result<Response, ApiError> {
     let mut resp = Response::new(axum::body::Body::from(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
@@ -1328,5 +1731,11 @@ fn build_binary_response(bytes: Vec<u8>, content_type: &str) -> Result<Response,
         HeaderValue::from_str(content_type)
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    if no_store {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
     Ok(resp)
 }

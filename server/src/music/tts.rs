@@ -44,6 +44,47 @@ pub fn builtin_zh_voices() -> Vec<TtsVoiceDto> {
     ]
 }
 
+/// 读取指定设备生效的 TTS 配置（优先设备独立覆盖 `device:<id>`，否则回退 `global` 与默认值）。
+pub async fn load_effective_tts_config(
+    main: &SqliteStore,
+    device_id: &str,
+) -> Result<TtsConfigSyncPayload, DbError> {
+    let scope = format!("device:{device_id}");
+    let device_cfg: Option<TtsConfigSyncPayload> = main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT config_sha256, provider, voice, rate, pitch, volume_pct,
+                        music_policy, marquee_mode, edge_endpoint, edge_client_token,
+                        edge_chromium_ver, edge_sec_gec_ver, COALESCE(proxy_url, '')
+                 FROM tts_configs WHERE scope = ?1",
+                params![scope],
+                |r| {
+                    Ok(TtsConfigSyncPayload {
+                        config_sha256: r.get(0)?,
+                        provider: r.get(1)?,
+                        voice: r.get(2)?,
+                        rate: r.get(3)?,
+                        pitch: r.get(4)?,
+                        volume_pct: r.get(5)?,
+                        music_policy: r.get(6)?,
+                        marquee_mode: r.get(7)?,
+                        edge_endpoint: r.get(8)?,
+                        edge_client_token: r.get(9)?,
+                        edge_chromium_ver: r.get(10)?,
+                        edge_sec_gec_ver: r.get(11)?,
+                        proxy_url: r.get(12)?,
+                    })
+                },
+            )
+            .optional()
+        })
+        .await?;
+    if let Some(cfg) = device_cfg {
+        return Ok(cfg);
+    }
+    load_global_tts_config(main).await
+}
+
 pub async fn load_global_tts_config(main: &SqliteStore) -> Result<TtsConfigSyncPayload, DbError> {
     let row: Option<TtsConfigSyncPayload> = main
         .read(|conn| {

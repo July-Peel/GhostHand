@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod auth;
+pub mod brain;
 pub mod config;
 pub mod db;
 pub mod fleet;

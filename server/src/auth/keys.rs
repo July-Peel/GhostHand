@@ -10,10 +10,11 @@ use std::sync::RwLock;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
@@ -123,6 +124,7 @@ impl AgentKeys {
         for sub in [
             "",
             "logs",
+            "packages",
             "windows-install",
             "linux-install",
             "android-install",
@@ -171,8 +173,75 @@ impl AgentKeys {
         })
     }
 
-    pub fn agents_dir(&self) -> &Path {
-        &self.agents_dir
+    /// 返回与密钥根目录严格隔离的旧版发行包目录（`agents/packages`），禁止访问含 `ed25519.key`/`node.key` 的上级目录。
+    pub fn packages_dir(&self) -> PathBuf {
+        self.agents_dir.join("packages")
+    }
+
+    /// 返回与密钥根目录隔离的 Core 热更新包目录（`agents/core-updates`）。
+    pub fn core_updates_dir(&self) -> PathBuf {
+        self.agents_dir.join("core-updates")
+    }
+
+    /// 返回与密钥根目录隔离的节点诊断日志目录（`agents/logs`）。
+    pub fn logs_dir(&self) -> PathBuf {
+        self.agents_dir.join("logs")
+    }
+
+    /// 返回 Windows 安装包隔离目录（`agents/windows-install`）。
+    pub fn windows_install_dir(&self) -> PathBuf {
+        self.agents_dir.join("windows-install")
+    }
+
+    /// 返回 Linux 安装包隔离目录（`agents/linux-install`）。
+    pub fn linux_install_dir(&self) -> PathBuf {
+        self.agents_dir.join("linux-install")
+    }
+
+    /// 返回 Android 安装包隔离目录（`agents/android-install`）。
+    pub fn android_install_dir(&self) -> PathBuf {
+        self.agents_dir.join("android-install")
+    }
+
+    /// 使用恒定时间比较校验安装分发接口的 `Bearer <base64(node_key)>` 令牌（对齐 Go `requireWindowsInstallKey`/`requireLinuxInstallKey`）。
+    pub fn verify_install_bearer_key(&self, bearer: &str) -> bool {
+        let expected = STANDARD.encode(self.node_key().as_bytes());
+        expected.len() == bearer.len()
+            && bool::from(expected.as_bytes().ct_eq(bearer.as_bytes()))
+    }
+
+    /// 计算与旧版 Go `Service.audioSignature` 一致的音源脚本拉取 HMAC-SHA256 签名。
+    pub fn sign_audio_script_ticket(
+        &self,
+        device_id: &str,
+        source_id: &str,
+        sha256: &str,
+        operation: &str,
+        nonce: &str,
+        expires: &str,
+    ) -> String {
+        let msg = format!(
+            "music-source-v2\n{device_id}\n{source_id}\n{sha256}\n{operation}\n{nonce}\n{expires}"
+        );
+        hmac_sha256_hex(&self.signing_key.to_bytes(), msg.as_bytes())
+    }
+
+    /// 以恒定时间校验音源脚本拉取请求的 HMAC-SHA256 签名。
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_audio_script_signature(
+        &self,
+        device_id: &str,
+        source_id: &str,
+        sha256: &str,
+        operation: &str,
+        nonce: &str,
+        expires: &str,
+        signature: &str,
+    ) -> bool {
+        let expected =
+            self.sign_audio_script_ticket(device_id, source_id, sha256, operation, nonce, expires);
+        expected.len() == signature.len()
+            && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
     }
 
     pub fn update_public_key_b64(&self) -> String {
@@ -210,6 +279,34 @@ impl AgentKeys {
         *self.node_key.write().expect("node_key lock") = next.clone();
         Ok(next)
     }
+}
+
+/// 按 RFC 2104 计算标准 HMAC-SHA256 并输出小写十六进制摘要。
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        let digest = h.finalize();
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
 }
 
 fn generate_node_key() -> String {

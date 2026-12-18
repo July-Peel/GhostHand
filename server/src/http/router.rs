@@ -50,7 +50,7 @@ use crate::probe::{
 };
 use crate::workbench::{
     clear_device_messages, control_task, decide_confirmation, get_messages_page,
-    send_chat_message_with_payload, send_text_message, set_device_auto_approve, ChatError,
+    set_device_auto_approve, submit_user_message, ChatError,
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -616,6 +616,8 @@ async fn get_device_connection(
 #[derive(Deserialize)]
 struct QueueOperationInput {
     kind: String,
+    #[serde(default)]
+    hours: i32,
 }
 
 async fn post_device_operation(
@@ -623,12 +625,20 @@ async fn post_device_operation(
     State(state): State<AppState>,
     Path(device): Path<String>,
     Json(input): Json<QueueOperationInput>,
-) -> Result<Json<Value>, ApiError> {
-    let id = queue_operation(&state.stores.main, &device, session.user_id, &input.kind)
-        .await
-        .map_err(map_device_op_err)?;
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let id = queue_operation(
+        &state.stores.main,
+        &state.agent_keys,
+        &device,
+        session.user_id,
+        &input.kind,
+        input.hours,
+    )
+    .await
+    .map_err(map_device_op_err)?;
+    state.hub.wake_outbox(&device);
     state.events.device_changed(device);
-    Ok(Json(json!({ "id": id })))
+    Ok((StatusCode::ACCEPTED, Json(json!({ "id": id }))))
 }
 
 async fn post_revoke_device(
@@ -737,9 +747,9 @@ struct SendMessageInput {
     text: String,
 }
 
-/// 发送设备聊天消息，同时兼容纯 JSON 文本与 `multipart/form-data` 图片附件上传（D1 修复）。
+/// 发送设备聊天消息，同时兼容 JSON 文本与 `multipart/form-data` 图片上传，并派发快捷指令或 AI 大脑任务。
 async fn post_device_message(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
     req: Request,
@@ -750,7 +760,7 @@ async fn post_device_message(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
 
-    if is_multipart {
+    let (text, payload) = if is_multipart {
         let mut multipart = Multipart::from_request(req, &state)
             .await
             .map_err(|_| ApiError::bad_request("无法解析 multipart 表单请求。"))?;
@@ -798,16 +808,32 @@ async fn post_device_message(
         } else {
             Some(json!({ "attachments": attachments }))
         };
-        send_chat_message_with_payload(&state.stores.main, &device, &text, payload)
-            .await
-            .map_err(map_chat_err)?;
+        (text, payload)
     } else {
         let Json(input) = Json::<SendMessageInput>::from_request(req, &state)
             .await
             .map_err(|_| ApiError::bad_request("消息请求 JSON 格式无效。"))?;
-        send_text_message(&state.stores.main, &device, &input.text)
-            .await
-            .map_err(map_chat_err)?;
+        (input.text, None)
+    };
+
+    let online = state.hub.get_peer(&device).is_some();
+    let outcome = submit_user_message(
+        &state.stores.main,
+        &state.cipher,
+        session.user_id,
+        &device,
+        &text,
+        payload,
+        online,
+    )
+    .await
+    .map_err(map_chat_err)?;
+
+    if outcome.wake_outbox {
+        state.hub.wake_outbox(&device);
+    }
+    if let Some(brain_tid) = outcome.brain_task_id {
+        crate::brain::spawn_brain_task(state.clone(), brain_tid);
     }
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
@@ -834,6 +860,7 @@ async fn post_task_control(
     if !ok {
         return Err(ApiError::not_found("任务不存在或操作无效。"));
     }
+    state.hub.wake_outbox(&device);
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1392,7 +1419,7 @@ fn map_target_repo_err(e: TargetRepoError) -> ApiError {
 fn map_device_op_err(e: DeviceOpError) -> ApiError {
     match e {
         DeviceOpError::NotFound => ApiError::not_found(e.to_string()),
-        DeviceOpError::DeviceOnline => ApiError::conflict(e.to_string()),
+        DeviceOpError::DeviceOnline | DeviceOpError::Conflict => ApiError::conflict(e.to_string()),
         DeviceOpError::Invalid(_) => ApiError::bad_request(e.to_string()),
         DeviceOpError::Db(d) => ApiError::from(d),
     }
