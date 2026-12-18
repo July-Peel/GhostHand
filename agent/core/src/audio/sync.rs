@@ -55,17 +55,24 @@ impl AudioConfigStore {
         payload: &MusicSourceSyncPayload,
         limits: &JsExecutionLimits,
     ) -> MusicSourceSyncResultPayload {
-        let result = registry.apply_sync_bundle(payload, limits);
+        let mut result = registry.apply_sync_bundle(payload, limits);
         if result.state == "synced" || result.state == "partial" {
-            let _ = fs::create_dir_all(&self.root);
-            if let Ok(bytes) = serde_json::to_vec_pretty(payload) {
-                let tmp = self.root.join(".music_sources.json.tmp");
-                if fs::write(&tmp, &bytes).is_ok() {
-                    let _ = fs::rename(&tmp, self.sources_json_path());
-                }
+            if let Err(err) = self.persist_json(&self.sources_json_path(), payload) {
+                tracing::warn!(error = %err, "failed to persist music_sources.json");
+                result.detail = format!("{}; persist warning: {err}", result.detail);
             }
         }
         result
+    }
+
+    fn persist_json<T: serde::Serialize>(&self, dest: &Path, val: &T) -> Result<(), std::io::Error> {
+        fs::create_dir_all(&self.root)?;
+        let bytes = serde_json::to_vec_pretty(val)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = dest.with_extension("json.tmp");
+        fs::write(&tmp, &bytes)?;
+        fs::rename(&tmp, dest)?;
+        Ok(())
     }
 
     pub fn handle_source_verify(

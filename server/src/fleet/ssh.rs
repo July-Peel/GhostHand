@@ -72,8 +72,9 @@ pub async fn create_ssh_device(
         return Err(SshError::Invalid("认证方式必须为 password 或 private_key"));
     }
 
-    let device_id = format!("ssh_{}", new_id());
-    let aad = format!("ssh:{device_id}");
+    // 对齐 Go `ssh.go`：使用纯 26 字符 ULID 作为 SSH 设备主键，加密 AAD 使用 `device-ssh-v1:{device_id}`。
+    let device_id = new_id();
+    let aad = format!("device-ssh-v1:{device_id}");
     let sealed = cipher
         .seal(aad.as_bytes(), input.secret.as_bytes())
         .map_err(|_| SshError::Cipher)?;

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { cancelLiquidTransition } from '../motion/coordinator'
 
@@ -106,16 +106,26 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     pathname: window.location.pathname,
     search: window.location.search,
   }))
+  const locRef = useRef(loc)
+  locRef.current = loc
   const [guards] = useState(() => new Set<NavigationGuard>())
 
   useEffect(() => {
     const onPopState = () => {
+      // 浏览器前进/后退时同样触发未保存表单守卫，拒绝离开则恢复原地址（W2 修复）。
+      for (const guard of guards) {
+        if (!guard()) {
+          const prev = locRef.current
+          window.history.pushState(null, '', prev.pathname + prev.search)
+          return
+        }
+      }
       cancelLiquidTransition()
       setLoc({ pathname: window.location.pathname, search: window.location.search })
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [])
+  }, [guards])
 
   const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
     for (const guard of guards) {

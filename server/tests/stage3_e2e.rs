@@ -9,8 +9,8 @@
 use futures_util::{SinkExt, StreamExt};
 use ghosthand_server::config::ServerConfig;
 use ghosthand_server::db::{
-    inspect_health, LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES, MAIN_V16_NEW_TABLES,
-    METRICS_V1_TABLES,
+    inspect_health, verify_readonly_data_dir, LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES,
+    MAIN_V16_NEW_TABLES, METRICS_V1_TABLES,
 };
 use ghosthand_server::spawn_server;
 use gh_protocol::{
@@ -81,6 +81,12 @@ async fn legacy_v15_upgrades_cleanly_to_v16_preserving_data_and_restarts_idempot
         .unwrap();
     assert_eq!(metric_table_count, METRICS_V1_TABLES.len());
     srv2.stop().await;
+
+    // 只读体检命令必须在不创建或写入任何文件的前提下通过（D2 回归）。
+    let ro = verify_readonly_data_dir(dir.path()).expect("readonly verify-db");
+    assert_eq!(ro.main_user_version, 16);
+    assert!(ro.main_integrity_ok);
+    assert_eq!(ro.main_fk_violations, 0);
 }
 
 #[tokio::test]
@@ -110,7 +116,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .post(format!("{base}/api/agent/pair"))
         .json(&json!({
             "key": "test-fixed-node-key-0123456789",
-            "machine_id": "sim-machine-001",
+            "machine_id": "sim-machine-0001",
             "token": device_token,
             "name": "模拟探针节点",
             "group": "联调",
@@ -125,6 +131,9 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .await
         .unwrap();
     let device_id = pair_resp["device_id"].as_str().unwrap().to_owned();
+    // 验证 A1：与 Go deriveDeviceID 同构的 26 位纯 Crockford ULID（不带 dev_ 前缀）。
+    assert_eq!(device_id.len(), 26);
+    assert!(!device_id.starts_with("dev_"));
 
     // 3. Connect simulated Agent over real WSS `/api/agent/connect` declaring `tcping_v1`.
     let ws_url = format!("ws://{}/api/agent/connect", srv.local_addr);
@@ -209,6 +218,10 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .unwrap();
     assert_eq!(create_resp["revision"].as_u64(), Some(2));
     let target_id = create_resp["targets"][0]["target_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        create_resp["active_target_id"].as_str(),
+        Some(target_id.as_str())
+    );
 
     // Receive `probe.configure` containing `target_id` and reply with `probe.applied`.
     let cfg_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
@@ -313,6 +326,20 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .await
         .unwrap();
     assert_eq!(m_conflict.status().as_u16(), 409);
+
+    // 验证附录 A 旧版 v1 兼容路由可用（不返回 404）。
+    let music_devs = client
+        .get(format!("{base}/api/music/devices"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(music_devs.status().as_u16(), 200);
+    let linux_files = client
+        .get(format!("{base}/api/pairing/linux/files"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(linux_files.status().as_u16(), 200);
 
     // 8. Stop server, restart fresh on same data_dir, re-authenticate, and verify persisted history!
     drop(ws);

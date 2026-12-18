@@ -33,29 +33,35 @@ pub async fn set_device_auto_approve(
     Ok(changed)
 }
 
+/// 按合法状态迁移前置条件更新任务控制状态（禁止盲覆终态，D1 修复）。
 pub async fn control_task(
     main: &SqliteStore,
     device_id: &str,
     task_id: &str,
     action: &str,
 ) -> Result<bool, DbError> {
-    let next_state = match action {
-        "pause" => "paused",
-        "resume" => "running",
-        "cancel" | "force" => "cancelled",
-        "retry" => "queued",
+    let (next_state, allowed_prev_sql): (&str, &str) = match action {
+        "pause" => ("paused", "('running')"),
+        "resume" => ("running", "('paused')"),
+        "cancel" => ("cancelling", "('queued','dispatched','running','paused','waiting_user')"),
+        "force" => ("cancelled", "('queued','dispatched','running','paused','waiting_user','cancelling')"),
+        "retry" => ("queued", "('failed','cancelled','expired')"),
         _ => return Ok(false),
     };
     let dev = device_id.to_owned();
     let tid = task_id.to_owned();
     let st = next_state.to_owned();
     let now = now_unix_ms();
+    let sql = format!(
+        "UPDATE tasks
+         SET state = ?1,
+             control = ?2,
+             finished_at = CASE WHEN ?1 = 'cancelled' THEN ?3 ELSE finished_at END
+         WHERE id = ?4 AND device_id = ?5 AND state IN {allowed_prev_sql}"
+    );
+    let act = action.to_owned();
     main.write(move |tx| {
-        let n = tx.execute(
-            "UPDATE tasks SET state = ?1, finished_at = CASE WHEN ?1 = 'cancelled' THEN ?2 ELSE finished_at END
-             WHERE id = ?3 AND device_id = ?4",
-            params![st, now, tid, dev],
-        )?;
+        let n = tx.execute(&sql, params![st, act, now, tid, dev])?;
         Ok(n > 0)
     })
     .await

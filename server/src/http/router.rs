@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{FromRequest, Multipart, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -50,7 +50,7 @@ use crate::probe::{
 };
 use crate::workbench::{
     clear_device_messages, control_task, decide_confirmation, get_messages_page,
-    send_text_message, set_device_auto_approve, ChatError,
+    send_chat_message_with_payload, send_text_message, set_device_auto_approve, ChatError,
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -69,7 +69,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings/webdav", post(save_webdav))
         .route("/api/settings/llm", post(save_llm))
         .route("/api/settings/mcp", get(get_mcp_status).post(change_mcp_token))
-        .route("/api/mcp", post(mcp_http))
+        .route(
+            "/api/mcp",
+            get(crate::http::legacy_routes::get_mcp_stream)
+                .post(mcp_http)
+                .delete(crate::http::legacy_routes::delete_mcp_session),
+        )
         // SSE
         .route("/api/events", get(core_events_sse))
         .route("/api/probes/live", get(probes_live_sse))
@@ -114,6 +119,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/devices/:device/music/requests/:request", get(get_device_music_request_one))
         .route("/api/devices/:device/music/downloads", get(get_device_music_downloads))
+        // 附录 A 全部 49 条旧版 v1 兼容路由
+        .merge(crate::http::legacy_routes::build_legacy_v1_router())
         // SPA static fallback
         .fallback(static_fallback)
         .layer(middleware::from_fn(security_headers_middleware))
@@ -300,42 +307,69 @@ async fn mcp_http(
 async fn core_events_sse(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        let ev = match msg {
-            Ok(CoreSseEvent::Refresh {}) => Event::default().event("refresh").data("{}"),
-            Ok(CoreSseEvent::DeviceChanged { device_id }) => Event::default()
-                .event("device.changed")
-                .data(json!({ "device_id": device_id }).to_string()),
-            Ok(CoreSseEvent::MusicSourceVerified { source_id }) => Event::default()
-                .event("music.source.verified")
-                .data(json!({ "source_id": source_id }).to_string()),
-            Ok(CoreSseEvent::MusicDeviceSync { device_id }) => Event::default()
-                .event("music.device.sync")
-                .data(json!({ "device_id": device_id }).to_string()),
-            Ok(CoreSseEvent::TtsDeviceSync { device_id }) => Event::default()
-                .event("tts.device.sync")
-                .data(json!({ "device_id": device_id }).to_string()),
-            Ok(CoreSseEvent::MusicRequest {
-                request_id,
-                device_id,
-                state,
-                version,
-            }) => Event::default().event("music.request").data(
-                json!({
-                    "request_id": request_id,
-                    "device_id": device_id,
-                    "state": state,
-                    "version": version
-                })
-                .to_string(),
-            ),
-            Err(_) => Event::default().event("refresh").data("{}"),
-        };
-        Some(Ok(ev))
+    let has_last_id = headers.contains_key("last-event-id");
+    let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        now_unix_ms().max(1) as u64,
+    ));
+
+    // 携带 Last-Event-ID 重连时立即下发 refresh 事件触发前端补同步（D3 修复）。
+    let initial_events: Vec<Result<Event, Infallible>> = if has_last_id {
+        let id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        vec![Ok(Event::default()
+            .id(id.to_string())
+            .event("refresh")
+            .data("{}"))]
+    } else {
+        Vec::new()
+    };
+    let initial = stream::iter(initial_events);
+
+    let seq_stream = std::sync::Arc::clone(&seq);
+    let updates = BroadcastStream::new(rx).filter_map(move |msg| {
+        let s = std::sync::Arc::clone(&seq_stream);
+        async move {
+            let id = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
+            let ev = match msg {
+                Ok(CoreSseEvent::Refresh {}) => Event::default().id(id).event("refresh").data("{}"),
+                Ok(CoreSseEvent::DeviceChanged { device_id }) => Event::default()
+                    .id(id)
+                    .event("device.changed")
+                    .data(json!({ "device_id": device_id }).to_string()),
+                Ok(CoreSseEvent::MusicSourceVerified { source_id }) => Event::default()
+                    .id(id)
+                    .event("music.source.verified")
+                    .data(json!({ "source_id": source_id }).to_string()),
+                Ok(CoreSseEvent::MusicDeviceSync { device_id }) => Event::default()
+                    .id(id)
+                    .event("music.device.sync")
+                    .data(json!({ "device_id": device_id }).to_string()),
+                Ok(CoreSseEvent::TtsDeviceSync { device_id }) => Event::default()
+                    .id(id)
+                    .event("tts.device.sync")
+                    .data(json!({ "device_id": device_id }).to_string()),
+                Ok(CoreSseEvent::MusicRequest {
+                    request_id,
+                    device_id,
+                    state,
+                    version,
+                }) => Event::default().id(id).event("music.request").data(
+                    json!({
+                        "request_id": request_id,
+                        "device_id": device_id,
+                        "state": state,
+                        "version": version
+                    })
+                    .to_string(),
+                ),
+                Err(_) => Event::default().id(id).event("refresh").data("{}"),
+            };
+            Some(Ok(ev))
+        }
     });
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+    Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }
 
 #[derive(Deserialize)]
@@ -349,11 +383,13 @@ async fn probes_live_sse(
     Query(query): Query<ProbeLiveQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     if let Some(ref dev_id) = query.device {
-        // Verify device probe access before opening a device-scoped live stream.
+        // 开启单设备探针流前先执行统一资格校验（SSH/撤销/演示均拒绝）。
         map_probe_access_err(check_probe_access(&state.stores.main, dev_id, false).await)?;
     }
 
-    // Build initial full snapshot for authorized devices.
+    // 先订阅广播再构造初始快照，避免快照与订阅间隙丢失实时事件（D3 修复）。
+    let rx = state.probe_live.subscribe();
+
     let all_devices = list_devices_with_probes(
         &state.stores.main,
         &state.hub,
@@ -380,13 +416,41 @@ async fn probes_live_sse(
     let initial = stream::once(async move { Ok::<Event, Infallible>(initial_event) });
 
     let filter_device = query.device;
-    let rx = state.probe_live.subscribe();
+    let resync_state = state.clone();
     let updates = BroadcastStream::new(rx).filter_map(move |msg| {
         let filter = filter_device.clone();
+        let st = resync_state.clone();
         async move {
-            let Ok(event) = msg else { return None };
-            match event {
-                ProbeLiveEvent::TcpDelta { kind, tcp } => {
+            match msg {
+                Err(_) => {
+                    // 慢订阅者广播滞后时主动下发最新快照重同步，避免静默漏帧（D3 修复）。
+                    if let Ok(devs) = list_devices_with_probes(
+                        &st.stores.main,
+                        &st.hub,
+                        &st.probe_runtime,
+                        &st.probe_windows,
+                        &st.probe_host_cache,
+                    )
+                    .await
+                    {
+                        let mut map = BTreeMap::new();
+                        for d in devs {
+                            if let Some(ref f) = filter {
+                                if &d.id != f {
+                                    continue;
+                                }
+                            }
+                            if !d.ssh_managed && !d.is_demo && !d.revoked {
+                                map.insert(d.id, d.probe);
+                            }
+                        }
+                        return Some(Ok(Event::default()
+                            .event("snapshot")
+                            .data(json!({ "devices": map }).to_string())));
+                    }
+                    None
+                }
+                Ok(ProbeLiveEvent::TcpDelta { kind, tcp }) => {
                     if filter.as_deref().is_some_and(|f| f != tcp.device_id) {
                         return None;
                     }
@@ -394,7 +458,7 @@ async fn probes_live_sse(
                         .event("probe.delta")
                         .data(json!({ "kind": kind, "tcp": tcp }).to_string())))
                 }
-                ProbeLiveEvent::HostDelta { kind, host } => {
+                Ok(ProbeLiveEvent::HostDelta { kind, host }) => {
                     if filter.as_deref().is_some_and(|f| f != host.device_id) {
                         return None;
                     }
@@ -402,7 +466,7 @@ async fn probes_live_sse(
                         .event("probe.delta")
                         .data(json!({ "kind": kind, "host": host }).to_string())))
                 }
-                ProbeLiveEvent::Reset { device_id } => {
+                Ok(ProbeLiveEvent::Reset { device_id }) => {
                     if filter.as_deref().is_some_and(|f| f != device_id) {
                         return None;
                     }
@@ -410,7 +474,7 @@ async fn probes_live_sse(
                         .event("probe.reset")
                         .data(json!({ "device_id": device_id }).to_string())))
                 }
-                ProbeLiveEvent::Snapshot { devices } => Some(Ok(Event::default()
+                Ok(ProbeLiveEvent::Snapshot { devices }) => Some(Ok(Event::default()
                     .event("snapshot")
                     .data(json!({ "devices": devices }).to_string()))),
             }
@@ -673,15 +737,78 @@ struct SendMessageInput {
     text: String,
 }
 
+/// 发送设备聊天消息，同时兼容纯 JSON 文本与 `multipart/form-data` 图片附件上传（D1 修复）。
 async fn post_device_message(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
-    Json(input): Json<SendMessageInput>,
+    req: Request,
 ) -> Result<StatusCode, ApiError> {
-    send_text_message(&state.stores.main, &device, &input.text)
-        .await
-        .map_err(map_chat_err)?;
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+
+    if is_multipart {
+        let mut multipart = Multipart::from_request(req, &state)
+            .await
+            .map_err(|_| ApiError::bad_request("无法解析 multipart 表单请求。"))?;
+        let mut text = String::new();
+        let mut attachments = Vec::new();
+        let dir = state.config.data_dir.join("attachments");
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|_| ApiError::bad_request("multipart 字段解析失败。"))?
+        {
+            let name = field.name().unwrap_or("").to_owned();
+            if name == "text" {
+                text = field
+                    .text()
+                    .await
+                    .map_err(|_| ApiError::bad_request("消息文本字段无效。"))?;
+                continue;
+            }
+            if name == "images" || name == "image" || name == "file" {
+                if attachments.len() >= 4 {
+                    return Err(ApiError::bad_request("单条消息最多附带 4 张图片。"));
+                }
+                let file_name = field.file_name().unwrap_or("image.bin").to_owned();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| ApiError::bad_request("读取图片内容失败。"))?;
+                if bytes.is_empty() || bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE {
+                    return Err(ApiError::bad_request("图片大小无效或超过 2 MiB 限制。"));
+                }
+                std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
+                let att_id = gh_protocol::new_id();
+                std::fs::write(dir.join(format!("{att_id}.bin")), &bytes)
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                attachments.push(json!({
+                    "id": att_id,
+                    "name": file_name,
+                    "size": bytes.len()
+                }));
+            }
+        }
+        let payload = if attachments.is_empty() {
+            None
+        } else {
+            Some(json!({ "attachments": attachments }))
+        };
+        send_chat_message_with_payload(&state.stores.main, &device, &text, payload)
+            .await
+            .map_err(map_chat_err)?;
+    } else {
+        let Json(input) = Json::<SendMessageInput>::from_request(req, &state)
+            .await
+            .map_err(|_| ApiError::bad_request("消息请求 JSON 格式无效。"))?;
+        send_text_message(&state.stores.main, &device, &input.text)
+            .await
+            .map_err(map_chat_err)?;
+    }
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -773,6 +900,11 @@ async fn post_device_probe(
             "指标库不可用，当前禁止开启探针采集。",
         ));
     }
+    if input.host_enabled == Some(true) && !auth_dev.host_supported {
+        return Err(ApiError::unprocessable(
+            "该设备未声明 host_v1 能力，不支持开启主机资源采样。",
+        ));
+    }
     let capability_supported =
         auth_dev.protocol_version >= 1 && auth_dev.fields.iter().any(|f| f == "tcping_v1");
 
@@ -842,7 +974,7 @@ async fn post_create_probe_target(
         timeout_ms: input.timeout_ms,
         enabled: input.enabled,
     };
-    create_probe_target(
+    let (created_target_id, _) = create_probe_target(
         &state.stores.main,
         &device,
         session.user_id,
@@ -865,7 +997,11 @@ async fn post_create_probe_target(
         state.probe_host_cache.latest_snapshot(&device),
     )
     .await?;
-    Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
+    let mut val = serde_json::to_value(detail).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("active_target_id".into(), json!(created_target_id));
+    }
+    Ok(Json(val))
 }
 
 async fn post_update_probe_target(
@@ -875,7 +1011,7 @@ async fn post_update_probe_target(
     Json(patch): Json<TargetPatch>,
 ) -> Result<Json<Value>, ApiError> {
     let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
-    update_probe_target(
+    let (active_target_id, _) = update_probe_target(
         &state.stores.main,
         &device,
         &target,
@@ -898,7 +1034,11 @@ async fn post_update_probe_target(
         state.probe_host_cache.latest_snapshot(&device),
     )
     .await?;
-    Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
+    let mut val = serde_json::to_value(detail).unwrap_or_default();
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("active_target_id".into(), json!(active_target_id));
+    }
+    Ok(Json(val))
 }
 
 #[derive(Deserialize)]
@@ -944,6 +1084,7 @@ struct HistoryQuery {
     to: i64,
     #[serde(default = "default_step")]
     step: String,
+    cursor: Option<String>,
 }
 
 fn default_step() -> String {
@@ -967,7 +1108,16 @@ async fn get_probe_target_history(
         return Err(ApiError::not_found("监测目标不存在或不属于该设备。"));
     }
     let metrics = state.stores.metrics_store()?;
-    let history = query_target_history(metrics, &device, &target, q.from, q.to, &q.step).await?;
+    let history = query_target_history(
+        metrics,
+        &device,
+        &target,
+        q.from,
+        q.to,
+        &q.step,
+        q.cursor.as_deref(),
+    )
+    .await?;
     Ok(Json(serde_json::to_value(history).unwrap_or_default()))
 }
 
@@ -1099,6 +1249,13 @@ async fn post_device_music_request(
         .unwrap_or_else(|| json!({}));
 
     let peer = state.hub.get_peer(&device);
+    let peer_ready = peer.as_ref().is_some_and(|p| p.music_jobs_v1);
+    if !peer_ready {
+        return Err(ApiError::unprocessable(
+            "设备当前离线或尚未协商 music_jobs_v1 音乐能力。",
+        ));
+    }
+
     let (dto, is_new) = state
         .music_requests
         .create_or_get_idempotent(
@@ -1114,16 +1271,25 @@ async fn post_device_music_request(
 
     if is_new {
         if let Some(p) = peer {
-            if p.music_jobs_v1 {
-                let wire = json!({
+            let wire = json!({
+                "request_id": dto.request_id,
+                "action": dto.action,
+                "args": args,
+                "options": input.options,
+                "job_id": dto.job_id,
+                "deadline_ms": now_unix_ms() + 30_000
+            });
+            if p.send_zero_seq(MessageType::MusicRequest, &wire).await.is_err() {
+                let fail_payload = json!({
                     "request_id": dto.request_id,
-                    "action": dto.action,
-                    "args": args,
-                    "options": input.options,
-                    "job_id": dto.job_id,
-                    "deadline_ms": now_unix_ms() + 30_000
+                    "ok": false,
+                    "error_code": "E_DEVICE_OFFLINE"
                 });
-                let _ = p.send_zero_seq(MessageType::MusicRequest, &wire).await;
+                let _ = state
+                    .music_requests
+                    .handle_agent_event(&device, &MessageType::MusicResult, &fail_payload)
+                    .await;
+                return Err(ApiError::service_unavailable("音乐指令下发失败，设备已断开连接。"));
             }
         }
     }
@@ -1179,7 +1345,7 @@ async fn get_device_music_downloads(
 ) -> Result<Json<Value>, ApiError> {
     let list = state
         .music_requests
-        .list_requests(session.user_id, &device, Some("music.download"), 50)
+        .list_download_jobs_for_web(session.user_id, &device, 50)
         .await
         .map_err(map_music_req_err)?;
     Ok(Json(serde_json::to_value(list).unwrap_or_default()))

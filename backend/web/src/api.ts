@@ -27,8 +27,10 @@ export type DeviceProbeSummary = {
     last_ok_at: number | null
     last_ok_latency_us: number | null
     timeout_rate_pct: number | null
+    failure_rate_pct?: number | null
     timeout_n: number
     connection_n: number
+    window_ms?: number
     sparkline_ms: (number | null)[]
   } | null
 }

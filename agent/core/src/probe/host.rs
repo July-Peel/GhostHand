@@ -3,6 +3,7 @@
 //! First snapshot records baseline ticks/bytes only; subsequent snapshots compute CPU% and bps
 //! using monotonic clock deltas and reset cleanly on `counter_epoch` change or counter wrap.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,18 +18,23 @@ use tokio::time::{interval, MissedTickBehavior};
 
 use crate::probe::reporter::ProbeReporter;
 
+/// 正在运行的主机指标采样器句柄（支持无重启同步最新 revision 与周期对比，T2 修复）。
 pub struct HostSamplerHandle {
+    pub period_ms: u32,
+    pub revision: Arc<AtomicU64>,
     cancel_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
 }
 
 impl HostSamplerHandle {
+    /// 立即停止主机指标采样任务。
     pub fn stop(self) {
         let _ = self.cancel_tx.send(true);
         self.handle.abort();
     }
 }
 
+/// 返回当前平台默认的主机指标采集器。
 pub fn default_platform_host_collector() -> Arc<dyn HostCollector> {
     if cfg!(target_os = "windows") {
         Arc::new(WindowsHostCollector)
@@ -39,19 +45,23 @@ pub fn default_platform_host_collector() -> Arc<dyn HostCollector> {
     }
 }
 
+/// 启动与 TCPing 解耦的可选主机资源采样任务，复用连接级单调 `sample_counter`（T2 修复）。
 pub fn spawn_host_sampler(
     collector: Arc<dyn HostCollector>,
-    revision: u64,
+    initial_revision: u64,
     period_ms: u32,
+    sample_counter: Arc<AtomicU64>,
     reporter: ProbeReporter,
 ) -> HostSamplerHandle {
+    let revision = Arc::new(AtomicU64::new(initial_revision));
+    let rev_worker = Arc::clone(&revision);
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let clamped_period = period_ms.clamp(1_000, 3_600_000);
 
     let handle = tokio::spawn(async move {
         if let Ok(facts) = collector.facts() {
             let payload = ProbeFactsPayload {
-                revision,
+                revision: rev_worker.load(Ordering::Acquire),
                 counter_epoch: facts.counter_epoch,
                 hostname: facts.hostname,
                 os: facts.os,
@@ -69,7 +79,6 @@ pub fn spawn_host_sampler(
         let started_mono = Instant::now();
         let mut net_tracker = NetRateTracker::default();
         let mut prev_cpu: Option<(u64, u64)> = None;
-        let mut sample_no: u64 = 0;
 
         loop {
             tokio::select! {
@@ -107,9 +116,9 @@ pub fn spawn_host_sampler(
                         _ => (None, None),
                     };
 
-                    sample_no = sample_no.saturating_add(1);
+                    let sample_no = sample_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     let payload = ProbeHostSamplePayload {
-                        revision,
+                        revision: rev_worker.load(Ordering::Acquire),
                         sample_no,
                         sampled_at: now_unix_ms(),
                         period_ms: clamped_period,
@@ -132,5 +141,10 @@ pub fn spawn_host_sampler(
         collector.stop();
     });
 
-    HostSamplerHandle { cancel_tx, handle }
+    HostSamplerHandle {
+        period_ms: clamped_period,
+        revision,
+        cancel_tx,
+        handle,
+    }
 }

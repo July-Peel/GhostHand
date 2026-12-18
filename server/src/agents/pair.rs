@@ -1,6 +1,6 @@
 //! Agent enrollment (`POST /api/agent/pair`) and pairing key inspection/rotation.
 
-use gh_protocol::{new_id, now_unix_ms, token_hash, Enrollment, EnrollmentResult};
+use gh_protocol::{now_unix_ms, token_hash, Enrollment, EnrollmentResult};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
@@ -70,13 +70,20 @@ pub async fn redeem_pairing(
     }
     let machine_id = input.machine_id.trim().to_owned();
     let name = input.name.trim().to_owned();
-    if machine_id.is_empty() || machine_id.len() > 128 {
+    if machine_id.len() < 16 || machine_id.len() > 128 || !machine_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(PairError::InvalidInput("machine_id"));
     }
     if name.is_empty() || name.chars().count() > 80 {
         return Err(PairError::InvalidInput("name"));
     }
+    if input.group.trim().chars().count() > 80 || input.os_version.len() > 128 {
+        return Err(PairError::InvalidInput("group_or_os_version"));
+    }
+    if !matches!(input.platform, gh_protocol::Platform::Windows | gh_protocol::Platform::Linux | gh_protocol::Platform::Android) {
+        return Err(PairError::InvalidInput("platform"));
+    }
     let hashed_token = token_hash(&input.token).map_err(|_| PairError::InvalidInput("token"))?;
+    let derived_id = gh_protocol::Envelope::derive_device_id(&input.platform, &machine_id);
     let platform = input.platform.as_str().to_owned();
     let arch = input.arch.trim().to_owned();
     let os_version = input.os_version.trim().to_owned();
@@ -90,8 +97,9 @@ pub async fn redeem_pairing(
                     "SELECT d.id, c.revoked_at
                      FROM devices d
                      LEFT JOIN device_credentials c ON c.device_id = d.id
-                     WHERE d.machine_id = ?1",
-                    params![machine_id],
+                     WHERE d.id <> '__chat__' AND (d.machine_id = ?1 OR d.id = ?2)
+                     LIMIT 1",
+                    params![machine_id, derived_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
@@ -112,14 +120,22 @@ pub async fn redeem_pairing(
                 )
                 .map_err(DbError::Sqlite)?;
                 tx.execute(
-                    "UPDATE devices SET platform = ?1, arch = ?2, os_version = ?3, last_seen_at = ?4 WHERE id = ?5",
-                    params![platform, arch, os_version, now, dev_id],
+                    "UPDATE devices
+                     SET name = CASE WHEN name_customized = 1 THEN name ELSE ?1 END,
+                         arch = ?2,
+                         os_version = ?3,
+                         group_name = CASE WHEN ?4 <> '' THEN ?4 ELSE group_name END,
+                         machine_id = CASE WHEN machine_id = '' THEN ?5 ELSE machine_id END,
+                         last_seen_at = ?6
+                     WHERE id = ?7",
+                    params![name, arch, os_version, group_name, machine_id, now, dev_id],
                 )
                 .map_err(DbError::Sqlite)?;
                 return Ok(dev_id);
             }
 
-            let device_id = format!("dev_{}", new_id());
+            // 对齐 Go deriveDeviceID：使用纯 26 字符 ULID（禁止拼接 dev_ 前缀，兼容旧版 Go Core）。
+            let device_id = derived_id;
             tx.execute(
                 "INSERT INTO devices(
                     id, name, platform, arch, os_version, group_name,

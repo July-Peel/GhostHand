@@ -80,7 +80,7 @@ function probeFailure(result: PlatformVerification) {
   return '解析失败'
 }
 
-export function AudioSettings({ csrf }: { csrf: string }) {
+export function AudioSettings({ csrf, onDirty }: { csrf: string; onDirty?: (dirty: boolean) => void }) {
   const client = useQueryClient()
   const sources = useQuery({ queryKey: keys.sources, queryFn: () => request<Source[]>('/api/music/sources') })
   const nodes = useQuery({ queryKey: keys.devices, queryFn: () => request<Node[]>('/api/music/devices') })
@@ -142,6 +142,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
         else if (result.results?.every(node => node.sync_state === 'skipped_offline')) message = '已跳过所选离线节点。'
       }
       setNotice(message)
+      onDirty?.(false)
       await refresh()
     },
   })
@@ -200,7 +201,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
 
   return <section className="settings-form audio-settings" aria-label="音频设置">
     <h3>导入音乐音源</h3>
-    <form className="settings-form" key={importFormKey} onSubmit={submitImport}>
+    <form className="settings-form" key={importFormKey} onSubmit={submitImport} onChange={() => onDirty?.(true)}>
       <label>导入方式<select value={importMode} onChange={event => setImportMode(event.target.value)}>
         <option value="inline">粘贴脚本</option><option value="file">上传 .js</option><option value="url">从 URL 导入</option>
       </select></label>
@@ -225,7 +226,7 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       <button type="button" className="text-button" onClick={() => setDetailID(detailID === source.id ? '' : source.id)}>详情</button>
     </div>)}
     {detail.isError && <p className="inline-error" role="alert">{errorText(detail.error)}</p>}
-    {detail.data && <form className="settings-form" key={detail.data.id + (detail.data.script_content ?? '')} onSubmit={event => {
+    {detail.data && <form className="settings-form" key={detail.data.id + (detail.data.script_content ?? '')} onChange={() => onDirty?.(true)} onSubmit={event => {
       event.preventDefault()
       const values = new FormData(event.currentTarget)
       const script = String(values.get('script') ?? '')
@@ -326,11 +327,11 @@ export function AudioSettings({ csrf }: { csrf: string }) {
       </button>
     </form>
     {mutate.isError ? <p className="inline-error" role="alert">{errorText(mutate.error)}</p> : notice && <p role="status">{notice}</p>}
-    <TTSSettings csrf={csrf} />
+    <TTSSettings csrf={csrf} onDirty={onDirty} />
   </section>
 }
 
-function TTSSettings({ csrf }: { csrf: string }) {
+function TTSSettings({ csrf, onDirty }: { csrf: string; onDirty?: (dirty: boolean) => void }) {
   const client = useQueryClient()
   const config = useQuery({ queryKey: keys.config, queryFn: () => request<VoiceSettings>('/api/tts/config') })
   const voices = useQuery({ queryKey: keys.voices, queryFn: () => request<Voice[]>('/api/tts/voices?locale=zh') })
@@ -345,7 +346,11 @@ function TTSSettings({ csrf }: { csrf: string }) {
   const save = useMutation({
     mutationFn: (body: object) => request<Config>(
       scope ? '/api/devices/' + encodeURIComponent(scope) + '/tts/config' : '/api/tts/config', post(body, csrf)),
-    onSuccess: async () => { setStatus('配置已保存'); await client.invalidateQueries({ queryKey: keys.config }) },
+    onSuccess: async () => {
+      setStatus('配置已保存')
+      onDirty?.(false)
+      await client.invalidateQueries({ queryKey: keys.config })
+    },
   })
   const preview = useMutation({
     mutationFn: async (body: object) => {
@@ -384,6 +389,7 @@ function TTSSettings({ csrf }: { csrf: string }) {
     {config.isError && <p role="alert" className="inline-error">{errorText(config.error)}</p>}
     <label>应用范围<select value={scope} disabled={busy} onChange={event => {
       reset()
+      onDirty?.(false)
       if (url.current) URL.revokeObjectURL(url.current)
       url.current = ''
       setAudioURL('')
@@ -393,7 +399,7 @@ function TTSSettings({ csrf }: { csrf: string }) {
       {config.data?.devices.map(node => <option key={node.device_id} value={node.device_id}>{node.device_name}</option>)}
     </select></label>
     {device && <p className="settings-hint">{device.inherit_global ? '跟随全局' : '设备独立配置'} · {device.synced ? '已同步' : (device.error || '待同步')}</p>}
-    {selected && <form className="settings-form" key={scope + selected.config_sha256} onSubmit={event => {
+    {selected && <form className="settings-form" key={scope + selected.config_sha256} onChange={() => onDirty?.(true)} onSubmit={event => {
       event.preventDefault()
       const data = values(event.currentTarget)
       if (device) {

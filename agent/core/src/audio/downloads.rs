@@ -225,7 +225,24 @@ impl DownloadManager {
         file.sync_all()?;
         drop(file);
 
-        // Verify audio container header & bitrate/size integrity BEFORE publishing (Stage 4 M04/M06).
+        // 严格核对已知总字节数与实际写入字节数相等，截断文件严禁提交（M5 修复）。
+        if total_bytes > 0 && written != total_bytes {
+            let _ = self.store.update_attempt_progress(
+                job_id,
+                &attempt_id,
+                "failed",
+                written,
+                Some(total_bytes),
+                strong_etag,
+                None,
+                Some("E_MUSIC_DOWNLOAD_FAILED"),
+            );
+            return Err(DownloadError::IntegrityFailed(format!(
+                "文件长度不匹配：预期 {total_bytes} 字节，实际仅写入 {written} 字节"
+            )));
+        }
+
+        // 发布前校验音频魔数与码率完整性（M04/M06）。
         self.store
             .update_attempt_progress(
                 job_id,
@@ -265,7 +282,7 @@ impl DownloadManager {
 
         let digest = hex::encode(hasher.finalize());
 
-        // Record `committing` + target digest BEFORE atomic rename so crash recovery knows the file is valid.
+        // 原子发布前先写入 `committing` 与目标摘要；严禁先删旧文件再 rename（防止替换失败导致旧文件丢失，M5 修复）。
         self.store
             .update_attempt_progress(
                 job_id,
@@ -279,23 +296,7 @@ impl DownloadManager {
             )
             .map_err(|_| DownloadError::StaleOrCancelled)?;
 
-        if final_path.exists() {
-            if !overwrite {
-                let _ = self.store.update_attempt_progress(
-                    job_id,
-                    &attempt_id,
-                    "failed",
-                    written,
-                    Some(total_bytes),
-                    strong_etag,
-                    None,
-                    Some("E_MUSIC_DOWNLOAD_FAILED"),
-                );
-                return Err(DownloadError::FileExists);
-            }
-            let _ = fs::remove_file(&final_path);
-        }
-        fs::rename(&part_path, &final_path)?;
+        publish_part_safely(&part_path, &final_path, overwrite)?;
 
         self.store
             .update_attempt_progress(
@@ -391,6 +392,51 @@ impl DownloadManager {
             updated_at: now,
         };
         self.store.create_or_get(&rec)
+    }
+}
+
+/// 安全发布同卷临时 `.part` 文件：非覆盖模式拒绝覆写已有文件，覆盖模式先备份旧文件并在替换失败时自动回滚（M5 修复）。
+fn publish_part_safely(part_path: &Path, final_path: &Path, overwrite: bool) -> Result<(), DownloadError> {
+    if !overwrite {
+        if final_path.exists() {
+            return Err(DownloadError::FileExists);
+        }
+        // 使用硬链接实现原子的“目标存在则失败”，避免 TOCTOU 覆盖；跨不支持硬链接文件系统时回退检查后重命名。
+        match fs::hard_link(part_path, final_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(part_path);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(DownloadError::FileExists);
+            }
+            Err(_) => {
+                if final_path.exists() {
+                    return Err(DownloadError::FileExists);
+                }
+                fs::rename(part_path, final_path)?;
+                return Ok(());
+            }
+        }
+    }
+
+    if !final_path.exists() {
+        fs::rename(part_path, final_path)?;
+        return Ok(());
+    }
+
+    // 显式覆盖模式：先把旧文件移至同目录临时备份，替换失败时自动恢复旧文件，确保绝不丢失已有数据。
+    let backup_path = final_path.with_extension(format!("gh-bak-{}", new_id()));
+    fs::rename(final_path, &backup_path)?;
+    match fs::rename(part_path, final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = fs::rename(&backup_path, final_path);
+            Err(DownloadError::Io(err))
+        }
     }
 }
 

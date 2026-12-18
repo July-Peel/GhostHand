@@ -83,7 +83,7 @@ export function SettingsPage({
               <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
             )}
             {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
-            {section === 'audio' && <AudioSettings csrf={session.csrf_token} />}
+            {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}
             {section === 'probe' && <ProbeGlobalSettings onToggleMock={onToggleMock} />}
             {(section === 'storage' || section === 'model') && !query.data && (
               query.isPending

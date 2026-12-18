@@ -93,10 +93,19 @@ export function WorkspaceShell({
       ? route.deviceId
       : null
 
-  // Shared core events + scoped single probe SSE (never per-card, closes outside Overview/Probe).
+  const probeTargetDevice = route.kind === 'device_probe'
+    ? devices.find(d => d.id === route.deviceId)
+    : undefined
+  const probeStreamActive =
+    route.kind === 'overview' ||
+    (route.kind === 'device_probe' &&
+      probeTargetDevice !== undefined &&
+      isDeviceProbeEligibleClient(probeTargetDevice).eligible)
+
+  // Shared core events + scoped single probe SSE (never per-card, closes outside Overview/Probe, gated for ineligible devices).
   useCoreEvents(true)
   useProbeLiveStream({
-    active: route.kind === 'overview' || route.kind === 'device_probe',
+    active: probeStreamActive,
     deviceId: route.kind === 'device_probe' ? route.deviceId : undefined,
     devices,
   })
@@ -253,7 +262,15 @@ export function WorkspaceShell({
           />
         )
       }
-      return <ChatPage device={freeChatDevice} devices={devices} commands={commands} session={session} />
+      return (
+        <ChatPage
+          device={freeChatDevice}
+          devices={devices}
+          commands={commands}
+          session={session}
+          onBack={() => goWithTransition('/', null)}
+        />
+      )
     }
 
     if (route.kind === 'not_found') {
@@ -278,7 +295,15 @@ export function WorkspaceShell({
       case 'device':
         return <DevicePage device={targetDevice} devices={devices} session={session} notice={deviceNotice} />
       case 'device_chat':
-        return <ChatPage device={targetDevice} devices={devices} commands={commands} session={session} />
+        return (
+          <ChatPage
+            device={targetDevice}
+            devices={devices}
+            commands={commands}
+            session={session}
+            onBack={() => goWithTransition('/', `device/${targetDevice.id}`)}
+          />
+        )
       case 'device_probe':
         return <ProbePage device={targetDevice} session={session} />
       case 'device_terminal':

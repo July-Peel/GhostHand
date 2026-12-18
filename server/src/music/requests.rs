@@ -379,6 +379,71 @@ impl MusicRequestService {
         Ok(rows)
     }
 
+    /// 将设备下载请求映射为 Web 端 `MusicDownloadJob` 视图格式（统一字段名与状态转换，M2 修复）。
+    pub async fn list_download_jobs_for_web(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>, MusicRequestError> {
+        let rows = self
+            .list_requests(user_id, device_id, Some("music.download"), limit)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let res = r.result.unwrap_or_else(|| serde_json::json!({}));
+            let state = match r.state.as_str() {
+                "accepted" | "sent" => "queued",
+                "running" => "downloading",
+                "succeeded" => "succeeded",
+                other => other,
+            };
+            let saved_path = res
+                .get("saved_path")
+                .or_else(|| res.get("final_path"))
+                .or_else(|| res.get("file_path"))
+                .and_then(|v| v.as_str());
+            let filename = res
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    saved_path.and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
+                })
+                .unwrap_or("");
+            let save_dir = res
+                .get("save_dir")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    saved_path.and_then(|p| std::path::Path::new(p).parent().and_then(|d| d.to_str()))
+                })
+                .unwrap_or("");
+            out.push(serde_json::json!({
+                "job_id": r.job_id.unwrap_or_else(|| r.request_id.clone()),
+                "request_id": r.request_id,
+                "device_id": r.device_id,
+                "track_id": res.get("track_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "title": res.get("title").and_then(|v| v.as_str()).unwrap_or("音乐下载任务"),
+                "artist": res.get("artist").and_then(|v| v.as_str()).unwrap_or(""),
+                "save_dir": save_dir,
+                "filename": filename,
+                "overwrite": res.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false),
+                "requested_quality": res.get("requested_quality").and_then(|v| v.as_str()).unwrap_or("flac"),
+                "actual_quality": res.get("actual_quality").and_then(|v| v.as_str()),
+                "format": res.get("format").and_then(|v| v.as_str()),
+                "include_lyric": res.get("include_lyric").and_then(|v| v.as_bool()).unwrap_or(true),
+                "state": state,
+                "received_bytes": res.get("received_bytes").or_else(|| res.get("offset_bytes")).and_then(|v| v.as_u64()).unwrap_or(0),
+                "total_bytes": res.get("size_bytes").or_else(|| res.get("total_bytes")).and_then(|v| v.as_u64()),
+                "saved_path": saved_path,
+                "verified_sha256": res.get("verified_sha256").or_else(|| res.get("sha256")).and_then(|v| v.as_str()),
+                "lyric_warning": res.get("lyric_warning").and_then(|v| v.as_str()),
+                "error_reason": res.get("error_reason").and_then(|v| v.as_str()).or(r.error_code.as_deref()),
+                "updated_at": r.updated_at,
+            }));
+        }
+        Ok(out)
+    }
+
     /// Process `music.accepted`, `music.progress`, and `music.result` from Core (Stage 3 D07.2).
     /// Terminal states (`succeeded`, `failed`, `cancelled`) are never overwritten by late progress.
     pub async fn handle_agent_event(
@@ -398,9 +463,10 @@ impl MusicRequestService {
                 let dev = device_id.to_owned();
                 let jid = payload.get("job_id").and_then(|v| v.as_str()).map(str::to_owned);
                 let sid = payload.get("session_id").and_then(|v| v.as_str()).map(str::to_owned);
-                self.main
+                let updated = self
+                    .main
                     .write(move |tx| {
-                        tx.execute(
+                        let n = tx.execute(
                             "UPDATE music_requests
                              SET state = 'running',
                                  job_id = COALESCE(?1, job_id),
@@ -410,28 +476,56 @@ impl MusicRequestService {
                                AND state IN ('accepted', 'sent')",
                             params![jid, sid, now, rid, dev],
                         )?;
-                        Ok(())
+                        Ok(n)
                     })
                     .await?;
-                let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.events.music_request_changed(request_id, device_id, "running", ver);
+                // 仅在合法状态迁移真实生效时发通知（M2 修复）。
+                if updated > 0 {
+                    let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.events.music_request_changed(request_id, device_id, "running", ver);
+                }
             }
             MessageType::MusicProgress => {
-                // High-frequency progress stays strictly in memory (never hits browser_events!).
-                self.progress_cache
-                    .write()
-                    .expect("progress cache lock")
-                    .insert(request_id.to_owned(), payload.clone());
-                let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.events.music_request_changed(request_id, device_id, "running", ver);
+                // 核验请求仍处于非终态后再更新内存进度并推送 SSE，防止完成后迟到进度覆写页面（M2 修复）。
+                let rid = request_id.to_owned();
+                let dev = device_id.to_owned();
+                let active: bool = self
+                    .main
+                    .read(move |conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM music_requests
+                                WHERE request_id = ?1 AND device_id = ?2
+                                  AND state IN ('accepted', 'sent', 'running')
+                             )",
+                            params![rid, dev],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                    })
+                    .await?;
+                if active {
+                    self.progress_cache
+                        .write()
+                        .expect("progress cache lock")
+                        .insert(request_id.to_owned(), payload.clone());
+                    let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.events.music_request_changed(request_id, device_id, "running", ver);
+                }
             }
             MessageType::MusicResult => {
-                let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                // 严格校验 ok == Some(true) 且携带非空结果，缺 ok 一律判失败，杜绝空成功（M1 修复）。
+                let raw_result = payload.get("result").filter(|v| !v.is_null()).cloned();
+                let ok = payload.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                    && raw_result.is_some();
                 let next_state = if ok { "succeeded" } else { "failed" };
-                let err_code = payload.get("error_code").and_then(|v| v.as_str()).map(str::to_owned);
+                let err_code = payload
+                    .get("error_code")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| if !ok { Some("E_MUSIC_RESOLVE_FAILED".into()) } else { None });
                 let sid = payload.get("session_id").and_then(|v| v.as_str()).map(str::to_owned);
                 let jid = payload.get("job_id").and_then(|v| v.as_str()).map(str::to_owned);
-                let raw_result = payload.get("result").cloned();
 
                 let rid = request_id.to_owned();
                 let dev = device_id.to_owned();
@@ -439,10 +533,11 @@ impl MusicRequestService {
                     .main
                     .read({
                         let r = rid.clone();
+                        let d = dev.clone();
                         move |conn| {
                             conn.query_row(
-                                "SELECT action FROM music_requests WHERE request_id = ?1",
-                                params![r],
+                                "SELECT action FROM music_requests WHERE request_id = ?1 AND device_id = ?2",
+                                params![r, d],
                                 |row| row.get(0),
                             )
                             .optional()
@@ -450,16 +545,17 @@ impl MusicRequestService {
                     })
                     .await?;
 
-                // For music.search, keep result only in 5-min ephemeral memory (never persist URLs).
                 let persisted_json = if action_opt.as_deref() == Some("music.search") {
-                    if let Some(res_val) = raw_result {
-                        self.search_cache.write().expect("search cache lock").insert(
-                            request_id.to_owned(),
-                            EphemeralSearchEntry {
-                                result: res_val,
-                                expires_at: now + SEARCH_CACHE_TTL_MS,
-                            },
-                        );
+                    if ok {
+                        if let Some(res_val) = raw_result {
+                            self.search_cache.write().expect("search cache lock").insert(
+                                request_id.to_owned(),
+                                EphemeralSearchEntry {
+                                    result: res_val,
+                                    expires_at: now + SEARCH_CACHE_TTL_MS,
+                                },
+                            );
+                        }
                     }
                     None
                 } else {
@@ -472,9 +568,10 @@ impl MusicRequestService {
                     .remove(request_id);
 
                 let st_owned = next_state.to_owned();
-                self.main
+                let updated = self
+                    .main
                     .write(move |tx| {
-                        tx.execute(
+                        let n = tx.execute(
                             "UPDATE music_requests
                              SET state = ?1,
                                  job_id = COALESCE(?2, job_id),
@@ -486,11 +583,14 @@ impl MusicRequestService {
                                AND state NOT IN ('succeeded', 'failed', 'cancelled')",
                             params![st_owned, jid, sid, persisted_json, err_code, now, rid, dev],
                         )?;
-                        Ok(())
+                        Ok(n)
                     })
                     .await?;
-                let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.events.music_request_changed(request_id, device_id, next_state, ver);
+                // 仅当终态变更真实落库时才广播 SSE（M2 修复）。
+                if updated > 0 {
+                    let ver = self.version_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.events.music_request_changed(request_id, device_id, next_state, ver);
+                }
             }
             _ => {}
         }

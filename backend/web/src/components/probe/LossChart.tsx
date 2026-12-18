@@ -6,12 +6,29 @@ const PAD_RIGHT = 16
 const PAD_TOP = 10
 const PAD_BOTTOM = 24
 
+/** 计算丢包参考图的时间轴起止区间，使柱状图位置与延迟图严格对齐真实时间。 */
+function resolveLossTimeRange(points: TcpHistoryPoint[], from?: number, to?: number): [number, number] {
+  const start = typeof from === 'number' && Number.isFinite(from)
+    ? from
+    : (points[0]?.ts ?? 0)
+  const end = typeof to === 'number' && Number.isFinite(to)
+    ? to
+    : (points[points.length - 1]?.ts ?? start + 1)
+  return end > start ? [start, end] : [start, start + 1]
+}
+
 export function LossChart({
   points,
+  from,
+  to,
+  step = 'raw',
   activeIndex,
   onHoverIndex,
 }: {
   points: TcpHistoryPoint[]
+  from?: number
+  to?: number
+  step?: 'raw' | '1m' | '1h'
   activeIndex: number | null
   onHoverIndex: (index: number | null) => void
 }) {
@@ -55,16 +72,22 @@ export function LossChart({
     }
 
     if (points.length === 0) return
-    const xAt = (i: number) =>
-      points.length === 1 ? PAD_LEFT + plotW / 2 : PAD_LEFT + (i / (points.length - 1)) * plotW
-    const barW = Math.max(4, Math.min(18, (plotW / Math.max(1, points.length)) * 0.6))
+    const [minTs, maxTs] = resolveLossTimeRange(points, from, to)
+    const spanMs = Math.max(1, maxTs - minTs)
+    const xAtTs = (ts: number) => {
+      const clamped = Math.max(0, Math.min(1, (ts - minTs) / spanMs))
+      return PAD_LEFT + clamped * plotW
+    }
+    const bucketMs = step === '1h' ? 3_600_000 : step === '1m' ? 60_000 : 15_000
+    const approxSlots = Math.max(1, Math.round(spanMs / bucketMs))
+    const barW = Math.max(3, Math.min(16, (plotW / Math.max(approxSlots, points.length)) * 0.65))
 
-    points.forEach((p, i) => {
+    points.forEach(p => {
       // No-observation / sleep gaps have connection_n === 0 and timeout_rate_pct === null: leave blank!
       if (p.timeout_rate_pct === null || p.connection_n === 0) return
       const pct = Math.max(0, Math.min(100, p.timeout_rate_pct))
       if (pct <= 0) return
-      const x = xAt(i) - barW / 2
+      const x = xAtTs(p.ts) - barW / 2
       const barH = Math.max(2, (pct / 100) * plotH)
       const y = PAD_TOP + plotH - barH
       ctx.fillStyle = pct >= 50 ? dangerColor : warnColor
@@ -72,7 +95,7 @@ export function LossChart({
     })
 
     if (activeIndex !== null && activeIndex >= 0 && activeIndex < points.length) {
-      const x = xAt(activeIndex)
+      const x = xAtTs(points[activeIndex].ts)
       ctx.strokeStyle = textColor
       ctx.lineWidth = 1
       ctx.setLineDash([3, 3])
@@ -82,14 +105,24 @@ export function LossChart({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [points, activeIndex])
+  }, [points, from, to, step, activeIndex])
 
   function handlePointer(clientX: number, rect: DOMRect) {
     if (points.length === 0) return
     const rel = clientX - rect.left - PAD_LEFT
     const plotW = Math.max(10, rect.width - PAD_LEFT - PAD_RIGHT)
-    const idx = Math.round((rel / plotW) * (points.length - 1))
-    onHoverIndex(Math.max(0, Math.min(points.length - 1, idx)))
+    const [minTs, maxTs] = resolveLossTimeRange(points, from, to)
+    const targetTs = minTs + Math.max(0, Math.min(1, rel / plotW)) * (maxTs - minTs)
+    let bestIdx = 0
+    let bestDist = Infinity
+    for (let i = 0; i < points.length; i++) {
+      const dist = Math.abs(points[i].ts - targetTs)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIdx = i
+      }
+    }
+    onHoverIndex(bestIdx)
   }
 
   return (

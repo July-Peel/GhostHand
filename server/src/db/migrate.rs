@@ -33,6 +33,8 @@ pub enum MigrateError {
     DirtyVersionZero(Vec<String>),
     #[error("database schema structure verification failed; missing tables: {0:?}")]
     MissingTables(Vec<String>),
+    #[error("database schema structure verification failed; missing columns: {0:?}")]
+    MissingColumns(Vec<String>),
     #[error("foreign key integrity check failed with {0} violation(s)")]
     ForeignKeyViolations(usize),
 }
@@ -101,6 +103,36 @@ fn check_foreign_keys(conn: &Connection) -> Result<(), MigrateError> {
     Ok(())
 }
 
+/// 校验核心表必须包含的关键列，避免同名缺列表被误判为有效结构（D2 修复）。
+pub fn verify_critical_columns(conn: &Connection) -> Result<(), MigrateError> {
+    const CHECKS: &[(&str, &[&str])] = &[
+        ("devices", &["id", "machine_id", "conn_gen", "agent_ack", "controller_ack", "auto_approve"]),
+        ("device_credentials", &["device_id", "token_hash", "pending_hash", "revoked_at"]),
+        ("device_ssh_credentials", &["device_id", "secret_ciphertext", "host_agent_id", "enabled"]),
+        ("device_probe_config", &["device_id", "enabled", "host_enabled", "period_ms", "revision", "applied_revision"]),
+        ("probe_targets", &["target_id", "device_id", "host", "port", "family", "interval_ms", "timeout_ms", "retired_at"]),
+        ("music_requests", &["request_id", "user_id", "device_id", "idempotency_key", "request_hash", "state"]),
+    ];
+    let mut missing = Vec::new();
+    for (table, cols) in CHECKS {
+        let pragma = format!("PRAGMA table_info(\"{table}\");");
+        let mut stmt = conn.prepare(&pragma)?;
+        let actual: BTreeSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        for col in *cols {
+            if !actual.contains(*col) {
+                missing.push(format!("{table}.{col}"));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(MigrateError::MissingColumns(missing));
+    }
+    Ok(())
+}
+
 fn verify_expected_tables(conn: &Connection, expected: &[&str]) -> Result<(), MigrateError> {
     let actual = list_user_tables(conn)?;
     let missing: Vec<String> = expected
@@ -159,6 +191,7 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     all_v16_tables.extend_from_slice(LEGACY_V15_TABLES);
     all_v16_tables.extend_from_slice(MAIN_V16_NEW_TABLES);
     verify_expected_tables(&tx, &all_v16_tables)?;
+    verify_critical_columns(&tx)?;
     check_foreign_keys(&tx)?;
     tx.commit()?;
     Ok(MAIN_TARGET_VERSION)

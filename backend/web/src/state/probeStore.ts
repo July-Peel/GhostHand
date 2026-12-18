@@ -37,8 +37,10 @@ type ProbeStoreState = {
   hostSnapshots: Record<string, HostSnapshot>
   tcpCursors: Record<string, DedupCursor>
   hostCursors: Record<string, { conn_gen: number; sample_no: number }>
+  deltaVersion: number
+  deviceDeltaVersion: Record<string, number>
   setStreamStatus: (status: ProbeStoreState['streamStatus']) => void
-  applySnapshot: (entries: Record<string, DeviceProbeSummary>) => void
+  applySnapshot: (entries: Record<string, DeviceProbeSummary>, scopedDeviceId?: string) => void
   applyTcpDelta: (delta: ProbeLiveDelta) => boolean
   applyHostDelta: (delta: ProbeHostDelta) => boolean
   resetDevice: (deviceId: string) => void
@@ -54,18 +56,32 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
   hostSnapshots: {},
   tcpCursors: {},
   hostCursors: {},
+  deltaVersion: 0,
+  deviceDeltaVersion: {},
 
   setStreamStatus: streamStatus => set({ streamStatus }),
 
-  applySnapshot: entries => set(state => {
-    const merged: Record<string, DeviceProbeSummary> = { ...state.summaries }
+  applySnapshot: (entries, scopedDeviceId) => set(state => {
+    const merged: Record<string, DeviceProbeSummary> = scopedDeviceId
+      ? { ...state.summaries }
+      : {}
+    // 单设备流快照若不再包含目标设备，清理其旧摘要；全局流快照自动裁剪已删除或已吊销设备（W1 修复）。
+    if (scopedDeviceId && !(scopedDeviceId in entries)) {
+      delete merged[scopedDeviceId]
+    }
     for (const [deviceId, incoming] of Object.entries(entries)) {
-      const existing = merged[deviceId]
+      const existing = state.summaries[deviceId]
       // Old snapshot revision must never overwrite a newer configuration revision (Stage 2 B04).
-      if (existing && incoming.revision < existing.revision) continue
+      if (existing && incoming.revision < existing.revision) {
+        merged[deviceId] = existing
+        continue
+      }
       merged[deviceId] = incoming
     }
-    return { summaries: merged }
+    return {
+      summaries: merged,
+      deltaVersion: state.deltaVersion + 1,
+    }
   }),
 
   applyTcpDelta: delta => {
@@ -95,6 +111,11 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
         [key]: delta,
       },
       ...(nextSummary ? { summaries: { ...state.summaries, [delta.device_id]: nextSummary } } : {}),
+      deltaVersion: state.deltaVersion + 1,
+      deviceDeltaVersion: {
+        ...state.deviceDeltaVersion,
+        [delta.device_id]: (state.deviceDeltaVersion[delta.device_id] ?? 0) + 1,
+      },
     })
     return true
   },
@@ -115,6 +136,11 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
         ...state.hostSnapshots,
         [delta.device_id]: delta.sample,
       },
+      deltaVersion: state.deltaVersion + 1,
+      deviceDeltaVersion: {
+        ...state.deviceDeltaVersion,
+        [delta.device_id]: (state.deviceDeltaVersion[delta.device_id] ?? 0) + 1,
+      },
     })
     return true
   },
@@ -133,7 +159,18 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
     const tcpCursors = Object.fromEntries(
       Object.entries(state.tcpCursors).filter(([k]) => !k.startsWith(prefix)),
     )
-    return { summaries, hostSnapshots, hostCursors, latestSamples, tcpCursors }
+    return {
+      summaries,
+      hostSnapshots,
+      hostCursors,
+      latestSamples,
+      tcpCursors,
+      deltaVersion: state.deltaVersion + 1,
+      deviceDeltaVersion: {
+        ...state.deviceDeltaVersion,
+        [deviceId]: (state.deviceDeltaVersion[deviceId] ?? 0) + 1,
+      },
+    }
   }),
 
   clearAll: () => set({
@@ -143,5 +180,7 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
     hostSnapshots: {},
     tcpCursors: {},
     hostCursors: {},
+    deltaVersion: 0,
+    deviceDeltaVersion: {},
   }),
 }))

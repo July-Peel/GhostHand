@@ -83,6 +83,7 @@ export type DeviceProbeDetail = {
   host_running: boolean
   last_sample_at: number | null
   sync_stage: 'saved' | 'awaiting_apply' | 'awaiting_first_sample' | 'measuring' | 'stale' | 'disabled' | 'error'
+  active_target_id?: string | null
   targets: ProbeTarget[]
   latest_host: HostSnapshot | null
 }

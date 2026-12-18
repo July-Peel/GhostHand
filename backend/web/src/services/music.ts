@@ -143,6 +143,91 @@ function makeIdempotencyKey(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
 }
 
+/** 判断音乐请求状态是否已进入终态。 */
+function isTerminalMusicState(state: MusicRequestResponse['state']): boolean {
+  return state === 'succeeded' || state === 'failed' || state === 'cancelled' || state === 'unknown'
+}
+
+/** 构造可被 AbortSignal 或 SSE 唤醒事件提前打断的短暂等待。 */
+function waitForWakeupOrDelay(
+  requestId: string,
+  delayMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    let settled = false
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      window.removeEventListener('ghosthand:music-request', onEvent)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const onEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ request_id?: string }>).detail
+      if (detail?.request_id === requestId) finish()
+    }
+    const timer = window.setTimeout(finish, delayMs)
+    window.addEventListener('ghosthand:music-request', onEvent)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/** 查询单条设备音乐请求的最新状态与执行结果。 */
+async function fetchMusicRequest(
+  deviceId: string,
+  requestId: string,
+  signal?: AbortSignal,
+): Promise<MusicRequestResponse> {
+  return request<MusicRequestResponse>(
+    `/api/devices/${encodeURIComponent(deviceId)}/music/requests/${encodeURIComponent(requestId)}`,
+    { signal },
+  )
+}
+
+/** 等待异步 202 音乐请求到达终态（结合 SSE 唤醒事件与退避轮询，避免把受理态当空结果）。 */
+async function waitForMusicRequest(
+  deviceId: string,
+  initial: MusicRequestResponse,
+  signal?: AbortSignal,
+  timeoutMs = 20_000,
+): Promise<MusicRequestResponse> {
+  let current = initial
+  const deadline = Date.now() + timeoutMs
+  let attempt = 0
+
+  while (!isTerminalMusicState(current.state)) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new ApiError(504, '等待设备返回音乐结果超时，请确认节点在线后重试。')
+    }
+    const waitMs = Math.min(remaining, attempt < 2 ? 250 : attempt < 6 ? 500 : 800)
+    await waitForWakeupOrDelay(current.request_id, waitMs, signal)
+    current = await fetchMusicRequest(deviceId, current.request_id, signal)
+    attempt += 1
+  }
+
+  if (current.state !== 'succeeded') {
+    const detail = current.error_message || current.error_code || '设备音乐请求执行失败。'
+    throw new ApiError(502, detail)
+  }
+  return current
+}
+
 async function submitRequest(
   deviceId: string,
   action: string,
@@ -151,13 +236,14 @@ async function submitRequest(
   signal?: AbortSignal,
 ): Promise<MusicRequestResponse> {
   try {
-    return await request<MusicRequestResponse>(
+    const accepted = await request<MusicRequestResponse>(
       `/api/devices/${encodeURIComponent(deviceId)}/music/requests`,
       {
         ...post({ action, idempotency_key: makeIdempotencyKey(action), params }, csrf),
         signal,
       },
     )
+    return await waitForMusicRequest(deviceId, accepted, signal)
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) {
       throw new MusicApiUnavailableError()

@@ -8,11 +8,13 @@ export function ChatPage({
   devices,
   commands,
   session,
+  onBack,
 }: {
   device: Device
   devices: Device[]
   commands: Command[]
   session: Session
+  onBack?: () => void
 }) {
   const { navigate } = useRouter()
   const isFreeChat = device.id === FREE_CHAT_ID
@@ -26,7 +28,7 @@ export function ChatPage({
         commands={commands}
         session={session}
         opened
-        back={() => navigate('/')}
+        back={() => (onBack ? onBack() : navigate('/'))}
         onOpenDetails={isFreeChat ? undefined : () => navigate(deviceDetailPath(device.id))}
         onOpenProbe={isFreeChat ? undefined : () => navigate(deviceProbePath(device.id))}
         onOpenMusic={isFreeChat ? undefined : () => navigate(deviceMusicPath(device.id))}

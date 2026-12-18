@@ -113,6 +113,18 @@ async fn probe_supervisor_gates_on_negotiation_reconciles_revisions_and_stops_cl
     let disabled = sup.apply_configure(disable_cfg).await;
     assert!(!disabled.running);
     assert_eq!(sup.active_target_count().await, 0);
+
+    // 租约过期 stop_all 清空状态后，再次下发同 revision 全量配置可重新拉起（T1 修复）。
+    let mut cfg_v3 = cfg;
+    cfg_v3.revision = 3;
+    let reenabled = sup.apply_configure(cfg_v3.clone()).await;
+    assert!(reenabled.running);
+    sup.stop_all().await;
+    assert_eq!(sup.active_target_count().await, 0);
+    let restarted = sup.apply_configure(cfg_v3).await;
+    assert!(restarted.running);
+    assert_eq!(sup.active_target_count().await, 1);
+    sup.stop_all().await;
 }
 
 #[tokio::test]
@@ -237,8 +249,45 @@ async fn persistent_download_verifies_flac_writes_lrc_prevents_overwrite_and_rec
         .await;
     assert!(err.is_err());
 
+    // 截断下载（written < total_bytes）必须拒绝落盘，不可误标成功（M5 修复）。
+    let trunc_path = dir.path().join("truncated.flac");
+    let (job_trunc, _) = dm
+        .enqueue_job(
+            "mreq_003",
+            "dev_1:default",
+            "trk_wy_2",
+            r#"{"title":"截断校验","artist":"测试"}"#.into(),
+            r#"{"overwrite":false}"#.into(),
+            "flac",
+            &trunc_path,
+            false,
+        )
+        .unwrap();
+    let trunc_err = dm
+        .execute_chunks_download(
+            &job_trunc.job_id,
+            vec![b"fLaC".to_vec()],
+            1024,
+            None,
+            QualityTier::Flac,
+            None,
+            false,
+            None,
+        )
+        .await;
+    assert!(trunc_err.is_err());
+    assert!(!trunc_path.exists());
+
     // Verify search generation race protection on CoreAudioRuntime
     let runtime = CoreAudioRuntime::open(Platform::Windows, dir.path().join("audio"), true);
+    // 未接入真实音源执行的 music.search / music.play 必须明确返回 ok=false，禁止假成功（M1 修复）。
+    let search_res = runtime.handle_web_music_request(&serde_json::json!({
+        "request_id": "mreq_search_1",
+        "action": "music.search",
+        "args": { "keyword": "春三月" }
+    }));
+    assert_eq!(search_res.get("ok").and_then(|v| v.as_bool()), Some(false));
+    assert!(search_res.get("error_code").and_then(|v| v.as_str()).is_some());
     let g1 = runtime.next_search_generation();
     let g2 = runtime.next_search_generation();
     assert!(g2 > g1);

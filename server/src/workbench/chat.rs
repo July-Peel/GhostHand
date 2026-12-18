@@ -151,11 +151,27 @@ pub async fn send_text_message(
     device_id: &str,
     raw_text: &str,
 ) -> Result<i64, ChatError> {
+    send_chat_message_with_payload(main, device_id, raw_text, None).await
+}
+
+/// 发送文本或带图片附件负载的聊天消息，并写入浏览器变更事件。
+pub async fn send_chat_message_with_payload(
+    main: &SqliteStore,
+    device_id: &str,
+    raw_text: &str,
+    payload: Option<serde_json::Value>,
+) -> Result<i64, ChatError> {
     let text = raw_text.trim().to_owned();
     let chars = text.chars().count();
-    if chars == 0 || chars > 2000 {
+    let has_attachments = payload
+        .as_ref()
+        .and_then(|v| v.get("attachments"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty());
+    if (!has_attachments && chars == 0) || chars > 2000 {
         return Err(ChatError::InvalidMessage);
     }
+    let payload_json = payload.map(|v| v.to_string());
     let dev = device_id.to_owned();
     let now = now_unix_ms();
 
@@ -173,9 +189,9 @@ pub async fn send_text_message(
                 return Err(ChatError::DeviceNotFound);
             }
             tx.execute(
-                "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
-                 VALUES (?1, 'user', 'text', ?2, ?3)",
-                params![dev, text, now],
+                "INSERT INTO chat_messages(device_id, sender, type, text, payload_json, created_at)
+                 VALUES (?1, 'user', 'text', ?2, ?3, ?4)",
+                params![dev, text, payload_json, now],
             )
             .map_err(DbError::Sqlite)?;
             let id = tx.last_insert_rowid();

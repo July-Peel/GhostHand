@@ -276,7 +276,7 @@ impl MessageType {
         }
     }
 
-    /// Returns true if this message type is allowed to carry `seq == 0`.
+    /// 判断该消息类型是否允许携带 `seq == 0`（严格对齐旧版 Go `hub.go` 与 2.0 探针/音乐扩展）。
     pub fn allows_zero_seq(&self) -> bool {
         matches!(
             self,
@@ -284,7 +284,21 @@ impl MessageType {
                 | Self::Welcome
                 | Self::Ping
                 | Self::Pong
+                | Self::StateUpdate
+                | Self::StateSleeping
                 | Self::TaskHeartbeat
+                | Self::BrowserExtStatus
+                | Self::BrowserExtStatusResult
+                | Self::RdpPreflight
+                | Self::RdpUnlock
+                | Self::RdpLock
+                | Self::RdpResult
+                | Self::MusicSourceSync
+                | Self::MusicSourceSyncResult
+                | Self::MusicSourceVerify
+                | Self::MusicSourceVerifyResult
+                | Self::TtsConfigSync
+                | Self::TtsConfigSyncResult
                 | Self::TerminalOpen
                 | Self::TerminalInput
                 | Self::TerminalResize
@@ -300,6 +314,23 @@ impl MessageType {
                 | Self::MusicAccepted
                 | Self::MusicProgress
                 | Self::MusicResult
+        )
+    }
+
+    /// 判断节点发往服务端的该消息是否允许携带正序号 `seq > 0`（对齐 Go `hub.go` 接收校验）。
+    pub fn allows_positive_seq_from_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::CapsReport
+                | Self::OperationResult
+                | Self::AgentUpdateResult
+                | Self::LogReady
+                | Self::TaskAccepted
+                | Self::TaskProgress
+                | Self::TaskHeartbeat
+                | Self::TaskResult
+                | Self::UploadRequest
+                | Self::McpToolResult
         )
     }
 
@@ -371,7 +402,7 @@ impl Envelope {
         })
     }
 
-    /// Validate version, ID format, and seq=0 constraints.
+    /// 校验协议版本、26 字符 ULID 与序号约束。
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if self.version != PROTOCOL_VERSION {
             return Err(ProtocolError::UnsupportedVersion(self.version));
@@ -385,6 +416,21 @@ impl Envelope {
             ));
         }
         Ok(())
+    }
+
+    /// 按 Go `deriveDeviceID` 算法从平台与 `machine_id` 派生 26 字符纯 ULID 设备主键（不带前缀）。
+    pub fn derive_device_id(platform: &Platform, machine_id: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"ghosthand-device-v1\n");
+        hasher.update(platform.as_str().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(machine_id.as_bytes());
+        let sum = hasher.finalize();
+        let mut b = [0u8; 16];
+        b.copy_from_slice(&sum[..16]);
+        b[0] &= 0x7f;
+        encode_ulid_bytes(b)
     }
 
     /// Deserialize the raw JSON payload into a typed struct.

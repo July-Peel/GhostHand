@@ -222,7 +222,7 @@ impl CoreAudioRuntime {
             .map(|e| e.candidate.clone())
     }
 
-    /// Handle a 2.0 Web `music.request` WSS payload and return a structured `music.result` payload.
+    /// 处理 2.0 Web `music.request` 帧并返回真实结果；严禁对未接通动作误报成功（M1 修复）。
     pub fn handle_web_music_request(&self, payload: &Value) -> Value {
         let request_id = payload
             .get("request_id")
@@ -233,11 +233,15 @@ impl CoreAudioRuntime {
 
         match action {
             "download.status" => {
-                let jobs = self
-                    .downloads
-                    .as_ref()
-                    .and_then(|d| d.store().list_jobs(50).ok())
-                    .unwrap_or_default();
+                let Some(dm) = &self.downloads else {
+                    return json!({
+                        "request_id": request_id,
+                        "ok": false,
+                        "error_code": "E_CAP_UNSUPPORTED",
+                        "detail": "当前设备未启用持久化下载作业库"
+                    });
+                };
+                let jobs = dm.store().list_jobs(50).unwrap_or_default();
                 json!({
                     "request_id": request_id,
                     "ok": true,
@@ -281,30 +285,86 @@ impl CoreAudioRuntime {
                     .pointer("/args/action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("status");
-                if sub == "stop" {
-                    self.player.stop();
+                let pos = payload.pointer("/args/position_ms").and_then(|v| v.as_i64());
+                let vol = payload
+                    .pointer("/args/volume_pct")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32);
+                match self.player.control_action(sub, pos, vol) {
+                    Ok(snap) => json!({
+                        "request_id": request_id,
+                        "ok": true,
+                        "session_id": snap.as_ref().map(|s| s.session_id.clone()),
+                        "result": {
+                            "status": snap.as_ref().map(|s| s.state.as_str()).unwrap_or("stopped"),
+                            "engine": self.player.engine_name(),
+                            "playback": snap
+                        }
+                    }),
+                    Err(reason) => json!({
+                        "request_id": request_id,
+                        "ok": false,
+                        "error_code": "E_PLAYER_UNAVAILABLE",
+                        "detail": reason
+                    }),
                 }
-                let snap = self.player.snapshot();
+            }
+            "music.search" => {
+                if self.registry.snapshot().sources.is_empty() {
+                    return json!({
+                        "request_id": request_id,
+                        "ok": false,
+                        "error_code": "E_MUSIC_NO_SOURCE",
+                        "detail": "节点尚未加载可用音源"
+                    });
+                }
                 json!({
                     "request_id": request_id,
-                    "ok": true,
-                    "session_id": snap.as_ref().map(|s| s.session_id.clone()),
-                    "result": {
-                        "status": snap.as_ref().map(|s| s.state.as_str()).unwrap_or("stopped"),
-                        "engine": self.player.engine_name(),
-                        "session": snap
-                    }
+                    "ok": false,
+                    "error_code": "E_CAP_UNSUPPORTED",
+                    "detail": "当前 Rust Core 尚未接入在线曲库搜索执行器"
+                })
+            }
+            "music.play" => {
+                if self.registry.snapshot().sources.is_empty() {
+                    return json!({
+                        "request_id": request_id,
+                        "ok": false,
+                        "error_code": "E_MUSIC_NO_SOURCE",
+                        "detail": "节点尚未加载可用音源"
+                    });
+                }
+                json!({
+                    "request_id": request_id,
+                    "ok": false,
+                    "error_code": "E_PLAYER_UNAVAILABLE",
+                    "detail": "原生音频播放器 IPC 尚未就绪，拒绝伪报播放成功"
+                })
+            }
+            "music.download" | "download.resume" => {
+                if self.downloads.is_none() {
+                    return json!({
+                        "request_id": request_id,
+                        "job_id": job_id,
+                        "ok": false,
+                        "error_code": "E_CAP_UNSUPPORTED",
+                        "detail": "当前设备未启用持久化下载功能"
+                    });
+                }
+                json!({
+                    "request_id": request_id,
+                    "job_id": job_id,
+                    "ok": false,
+                    "error_code": "E_MUSIC_DOWNLOAD_FAILED",
+                    "detail": "在线音源流下载传输通道尚未接通，拒绝伪报下载成功"
                 })
             }
             _ => json!({
                 "request_id": request_id,
                 "job_id": job_id,
-                "ok": true,
-                "result": {
-                    "action": action,
-                    "engine": self.player.engine_name(),
-                    "sources_loaded": self.registry.snapshot().sources.len()
-                }
+                "ok": false,
+                "error_code": "E_TOOL_ARGUMENTS",
+                "detail": format!("不支持的音乐动作 `{action}`")
             }),
         }
     }

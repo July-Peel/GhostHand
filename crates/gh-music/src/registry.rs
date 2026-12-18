@@ -48,7 +48,7 @@ impl Default for RegistrySnapshot {
 
 pub struct MusicSourceRegistry {
     current: RwLock<Arc<RegistrySnapshot>>,
-    js_host: Arc<SandboxJsHost>,
+    js_host: RwLock<Arc<SandboxJsHost>>,
     gen_counter: AtomicU64,
 }
 
@@ -62,7 +62,7 @@ impl MusicSourceRegistry {
     pub fn new() -> Self {
         Self {
             current: RwLock::new(Arc::new(RegistrySnapshot::default())),
-            js_host: Arc::new(SandboxJsHost::new()),
+            js_host: RwLock::new(Arc::new(SandboxJsHost::new())),
             gen_counter: AtomicU64::new(1),
         }
     }
@@ -72,10 +72,10 @@ impl MusicSourceRegistry {
     }
 
     pub fn js_host(&self) -> Arc<SandboxJsHost> {
-        Arc::clone(&self.js_host)
+        Arc::clone(&self.js_host.read().expect("registry js_host lock"))
     }
 
-    /// Atomically apply a `music.source_sync` bundle with SHA-256 verification and rollback safety.
+    /// 原子应用 `music.source_sync` 音源包：先校验整包 `bundle_hash` 与单项摘要，再在独立新宿主中加载并原子切换（M3 修复）。
     pub fn apply_sync_bundle(
         &self,
         payload: &MusicSourceSyncPayload,
@@ -83,10 +83,10 @@ impl MusicSourceRegistry {
     ) -> MusicSourceSyncResultPayload {
         let now = now_unix_ms();
 
-        // Explicit empty bundle => clear all loaded scripts and caches (Stage 4 M01).
+        // 显式空包 => 彻底清空已加载音源与新代次宿主（M01）。
         if payload.sources.is_empty() {
-            self.js_host.unload_all();
             let next_gen = self.gen_counter.fetch_add(1, Ordering::SeqCst);
+            *self.js_host.write().expect("registry js_host lock") = Arc::new(SandboxJsHost::new());
             *self.current.write().expect("registry lock") = Arc::new(RegistrySnapshot {
                 generation: next_gen,
                 bundle_hash: String::new(),
@@ -116,6 +116,24 @@ impl MusicSourceRegistry {
             };
         }
 
+        // 校验下发包声明的完整 `bundle_hash` 是否与实际条目摘要一致（M3 修复）。
+        if !payload.bundle_hash.is_empty() {
+            let expected_bundle = music_bundle_hash(&payload.sources);
+            if expected_bundle != payload.bundle_hash {
+                let prev_hash = self.snapshot().bundle_hash.clone();
+                return MusicSourceSyncResultPayload {
+                    operation_id: payload.operation_id.clone(),
+                    applied_bundle_hash: prev_hash,
+                    state: "failed".into(),
+                    detail: "bundle_hash mismatch; kept previous snapshot".into(),
+                    loaded_sources: Vec::new(),
+                    applied_at: now,
+                };
+            }
+        }
+
+        // 在独立的新 SandboxJsHost 实例中装载，失败时不污染正在运行的旧代次（M3 修复）。
+        let staged_host = Arc::new(SandboxJsHost::new());
         let mut loaded_items: Vec<ActiveMusicSource> = Vec::new();
         let mut statuses: Vec<LoadedMusicSourceStatus> = Vec::new();
         let mut applied_wire_items: Vec<MusicSourceItem> = Vec::new();
@@ -151,9 +169,8 @@ impl MusicSourceRegistry {
                 });
                 continue;
             }
-            match self.js_host.init_source(&item.script, limits) {
+            match staged_host.load_source(&item.id, &item.script, limits) {
                 Ok(report) => {
-                    let _ = self.js_host.load_source(&item.id, &item.script, limits);
                     statuses.push(LoadedMusicSourceStatus {
                         id: item.id.clone(),
                         name: item.name.clone(),
@@ -191,7 +208,7 @@ impl MusicSourceRegistry {
             }
         }
 
-        // Total failure preserves previous valid registry snapshot (Stage 4 M01).
+        // 全部失败时保留旧快照与旧宿主（Stage 4 M01/M3）。
         if loaded_items.is_empty() {
             let prev_hash = self.snapshot().bundle_hash.clone();
             return MusicSourceSyncResultPayload {
@@ -207,6 +224,7 @@ impl MusicSourceRegistry {
         loaded_items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         let applied_hash = music_bundle_hash(&applied_wire_items);
         let next_gen = self.gen_counter.fetch_add(1, Ordering::SeqCst);
+        *self.js_host.write().expect("registry js_host lock") = staged_host;
         *self.current.write().expect("registry lock") = Arc::new(RegistrySnapshot {
             generation: next_gen,
             bundle_hash: applied_hash.clone(),

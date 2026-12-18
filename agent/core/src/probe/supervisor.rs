@@ -3,7 +3,7 @@
 //! (Stage 4 C03.1 & C04).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,11 @@ struct SupervisorInner {
     lease_deadline: Option<Instant>,
     lease_watchdog: Option<JoinHandle<()>>,
     targets: HashMap<String, TargetTaskHandle>,
+    /// 连接级逐目标单调 `sample_no` 计数器（跨周期变化、停开与功耗降频持续递增，T2 修复）。
+    target_counters: HashMap<String, Arc<AtomicU64>>,
     host_sampler: Option<HostSamplerHandle>,
+    /// 连接级主机采样单调 `sample_no` 计数器（T2 修复）。
+    host_sample_counter: Arc<AtomicU64>,
     heartbeat_policy: HeartbeatPolicy,
 }
 
@@ -61,7 +65,9 @@ impl ProbeSupervisor {
                 lease_deadline: None,
                 lease_watchdog: None,
                 targets: HashMap::new(),
+                target_counters: HashMap::new(),
                 host_sampler: None,
+                host_sample_counter: Arc::new(AtomicU64::new(0)),
                 heartbeat_policy: HeartbeatPolicy::default(),
             })),
             reporter,
@@ -222,6 +228,11 @@ impl ProbeSupervisor {
                 if let Some(old) = st.targets.remove(&spec.target_id) {
                     old.cancel();
                 }
+                let counter = Arc::clone(
+                    st.target_counters
+                        .entry(spec.target_id.clone())
+                        .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+                );
                 let stagger = compute_stagger(&spec.target_id, eff_ms);
                 let handle = spawn_target_scheduler(
                     spec.clone(),
@@ -229,6 +240,7 @@ impl ProbeSupervisor {
                     eff_ms,
                     stagger,
                     self.allow_private,
+                    counter,
                     Arc::clone(&self.concurrency),
                     self.reporter.clone(),
                 );
@@ -242,17 +254,31 @@ impl ProbeSupervisor {
             });
         }
 
-        // Reconcile optional host sampler independently of TCPing.
-        if let Some(old_host) = st.host_sampler.take() {
-            old_host.stop();
-        }
+        // 按需对账可选主机采样器：不相关的 TCP 目标修改不重启主机采样器，且保留单调序号（T2 修复）。
         if cfg.host_enabled {
-            st.host_sampler = Some(spawn_host_sampler(
-                Arc::clone(&self.host_collector),
-                cfg.revision,
-                cfg.period_ms,
-                self.reporter.clone(),
-            ));
+            let clamped = cfg.period_ms.clamp(1_000, 3_600_000);
+            let keep_existing = st
+                .host_sampler
+                .as_ref()
+                .is_some_and(|h| h.period_ms == clamped);
+            if keep_existing {
+                if let Some(ref h) = st.host_sampler {
+                    h.revision.store(cfg.revision, Ordering::Release);
+                }
+            } else {
+                if let Some(old_host) = st.host_sampler.take() {
+                    old_host.stop();
+                }
+                st.host_sampler = Some(spawn_host_sampler(
+                    Arc::clone(&self.host_collector),
+                    cfg.revision,
+                    clamped,
+                    Arc::clone(&st.host_sample_counter),
+                    self.reporter.clone(),
+                ));
+            }
+        } else if let Some(old_host) = st.host_sampler.take() {
+            old_host.stop();
         }
 
         let running = !st.targets.is_empty() || st.host_sampler.is_some();
@@ -290,12 +316,18 @@ impl ProbeSupervisor {
                 if let Some(old) = st.targets.remove(&spec.target_id) {
                     old.cancel();
                 }
+                let counter = Arc::clone(
+                    st.target_counters
+                        .entry(spec.target_id.clone())
+                        .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+                );
                 let handle = spawn_target_scheduler(
                     spec.clone(),
                     revision,
                     new_eff,
                     compute_stagger(&spec.target_id, new_eff),
                     self.allow_private,
+                    counter,
                     Arc::clone(&self.concurrency),
                     self.reporter.clone(),
                 );
@@ -351,6 +383,8 @@ impl ProbeSupervisor {
 
     async fn stop_locked(&self, st: &mut SupervisorInner) {
         st.enabled = false;
+        // 停止或租约到期时清除 last_config，保证后续收到有效全量快照可完整重启，而不会误入同版本续租空转（T1 修复）。
+        st.last_config = None;
         st.lease_deadline = None;
         if let Some(w) = st.lease_watchdog.take() {
             w.abort();

@@ -29,6 +29,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const client = useQueryClient()
   const streamStatus = useProbeStore(s => s.streamStatus)
   const liveHost = useProbeStore(s => s.hostSnapshots[device.id] ?? null)
+  const deviceDeltaVersion = useProbeStore(s => s.deviceDeltaVersion[device.id] ?? 0)
 
   const eligibility = isDeviceProbeEligibleClient(device)
   const [tab, setTab] = useState<'network' | 'host'>('network')
@@ -86,6 +87,22 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     retry: false,
   })
 
+  // 收到当前设备的实时探针增量后，节流刷新目标配置与活动图表曲线，保证探针页实时更新（W1 修复）。
+  useEffect(() => {
+    if (!eligibility.eligible || deviceDeltaVersion === 0) return
+    const timer = window.setTimeout(() => {
+      void client.invalidateQueries({ queryKey: probeConfigKey(device.id) })
+      if (tab === 'network' && selectedTarget) {
+        void client.invalidateQueries({
+          queryKey: probeTargetHistoryKey(device.id, selectedTarget.target_id, windowKey),
+        })
+      } else if (tab === 'host') {
+        void client.invalidateQueries({ queryKey: probeHostHistoryKey(device.id, windowKey) })
+      }
+    }, 1000)
+    return () => window.clearTimeout(timer)
+  }, [client, device.id, deviceDeltaVersion, eligibility.eligible, selectedTarget, tab, windowKey])
+
   function handleMutationError(err: unknown) {
     if (err instanceof ApiError && err.status === 409) {
       setConflictBanner('检测到配置版本冲突（409）：已有更新的配置提交。已重新读取最新配置，请核对后再保存。')
@@ -115,8 +132,8 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
       setEditorMode('closed')
       client.setQueryData(probeConfigKey(device.id), updated)
       void client.invalidateQueries({ queryKey: devicesKey })
-      const newest = updated.targets.at(-1)
-      if (newest) setSearchParams(p => { p.set('target', newest.target_id) }, true)
+      const newestId = updated.active_target_id ?? updated.targets.at(-1)?.target_id
+      if (newestId) setSearchParams(p => { p.set('target', newestId) }, true)
     },
     onError: handleMutationError,
   })

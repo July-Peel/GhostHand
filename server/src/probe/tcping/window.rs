@@ -12,9 +12,11 @@ use crate::db::{DbError, SqliteStore};
 pub const WINDOW_5M_MS: i64 = 5 * 60 * 1000;
 const MAX_WINDOW_SAMPLES: usize = 128;
 
+/// 每 `(device_id, target_id)` 的 5 分钟滑动窗口缓存及独立最后观测时间表（T4 修复：超 5 分钟断流仍可判 stale）。
 #[derive(Default)]
 pub struct TcpWindowCache {
     windows: RwLock<HashMap<(String, String), VecDeque<TcpSample>>>,
+    last_observed: RwLock<HashMap<(String, String), i64>>,
 }
 
 impl TcpWindowCache {
@@ -25,6 +27,12 @@ impl TcpWindowCache {
     pub fn push_sample(&self, sample: TcpSample) {
         let key = (sample.device_id.clone(), sample.target_id.clone());
         let cutoff = sample.received_at - WINDOW_5M_MS;
+        self.last_observed
+            .write()
+            .expect("tcp last_observed lock")
+            .entry(key.clone())
+            .and_modify(|ts| *ts = (*ts).max(sample.received_at))
+            .or_insert(sample.received_at);
         let mut map = self.windows.write().expect("tcp window lock");
         let dq = map.entry(key).or_default();
         dq.push_back(sample);
@@ -33,6 +41,15 @@ impl TcpWindowCache {
         {
             dq.pop_front();
         }
+    }
+
+    /// 读取该目标独立保存的最近一次观测时间戳（即使 5 分钟滑动窗口已滑空仍可保留，T4 修复）。
+    pub fn last_observed_at(&self, device_id: &str, target_id: &str) -> Option<i64> {
+        self.last_observed
+            .read()
+            .expect("tcp last_observed lock")
+            .get(&(device_id.to_owned(), target_id.to_owned()))
+            .copied()
     }
 
     pub fn snapshot_samples(&self, device_id: &str, target_id: &str, now_ms: i64) -> Vec<TcpSample> {
@@ -66,6 +83,10 @@ impl TcpWindowCache {
     pub fn clear_device(&self, device_id: &str) {
         let mut map = self.windows.write().expect("tcp window lock");
         map.retain(|(dev, _), _| dev != device_id);
+        self.last_observed
+            .write()
+            .expect("tcp last_observed lock")
+            .retain(|(dev, _), _| dev != device_id);
     }
 
     /// Rehydrate recent 5-minute windows from `metrics.db` on server startup (Stage 3 §3.4 #5).

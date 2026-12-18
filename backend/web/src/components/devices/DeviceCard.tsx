@@ -141,6 +141,11 @@ export function DeviceCard({
                 )}
                 <span className="probe-sub-metric">
                   5分超时率 {formatRatePct(tcp.timeout_rate_pct, tcp.timeout_n, tcp.connection_n)}
+                  {tcp.failure_rate_pct !== null &&
+                    tcp.failure_rate_pct !== undefined &&
+                    tcp.failure_rate_pct !== tcp.timeout_rate_pct && (
+                      <> · 失败率 {formatRatePct(tcp.failure_rate_pct)}</>
+                    )}
                 </span>
               </div>
               {!isStale && <MiniSparkline values={tcp.sparkline_ms} tone={sparkTone} />}

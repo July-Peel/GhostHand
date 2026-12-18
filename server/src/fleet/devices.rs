@@ -150,6 +150,14 @@ pub async fn list_devices_with_probes(
             .map(|p| p.music_download_manage)
             .unwrap_or(false);
 
+        let platform_enum = match platform.as_str() {
+            "windows" => gh_protocol::Platform::Windows,
+            "linux" => gh_protocol::Platform::Linux,
+            "android" => gh_protocol::Platform::Android,
+            _ => gh_protocol::Platform::Unknown,
+        };
+        let task_protocol = gh_protocol::supports_tasks(&platform_enum, &caps_hash) || ssh_managed;
+
         out.push(DeviceDto {
             id,
             name,
@@ -164,7 +172,7 @@ pub async fn list_devices_with_probes(
             battery_pct,
             charging,
             last_seen_at,
-            task_protocol: !caps_hash.is_empty() || ssh_managed,
+            task_protocol,
             is_demo,
             auto_approve,
             ssh_managed,

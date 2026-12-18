@@ -7,7 +7,6 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::db::{DbError, SqliteStore};
-use crate::probe::config::disable_probe_on_revoke;
 use crate::probe::retention::enqueue_device_purge_in_tx;
 
 #[derive(Debug, Error)]
@@ -106,9 +105,16 @@ pub async fn revoke_device(
                 params![now, dev],
             )?;
             if n > 0 {
+                // 在同一主库事务中同步关闭探针开关、提升 revision、离线设备并写审计日志（T3 修复）。
                 tx.execute(
-                    "UPDATE devices SET conn_state = 'offline' WHERE id = ?1",
+                    "UPDATE devices SET conn_state = 'offline', conn_gen = conn_gen + 1 WHERE id = ?1",
                     params![dev],
+                )?;
+                tx.execute(
+                    "UPDATE device_probe_config
+                     SET enabled = 0, host_enabled = 0, revision = revision + 1, updated_at = ?1
+                     WHERE device_id = ?2 AND (enabled = 1 OR host_enabled = 1)",
+                    params![now, dev],
                 )?;
                 tx.execute(
                     "INSERT INTO audit_logs(user_id, device_id, action, created_at)
@@ -123,7 +129,6 @@ pub async fn revoke_device(
     if changed == 0 {
         return Err(DeviceOpError::NotFound);
     }
-    let _ = disable_probe_on_revoke(main, device_id).await;
     Ok(())
 }
 
@@ -296,7 +301,8 @@ pub async fn queue_operation(
     if !valid {
         return Err(DeviceOpError::Invalid("不支持的运维操作类型"));
     }
-    let op_id = format!("op_{}", new_id());
+    // 对齐旧版 Go 契约：使用纯 26 字符 ULID 作为运维操作 ID。
+    let op_id = new_id();
     let op_ret = op_id.clone();
     let dev = device_id.to_owned();
     let kind_owned = kind.to_owned();

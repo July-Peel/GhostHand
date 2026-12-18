@@ -140,6 +140,7 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
       setActionError('')
       setDownloadTarget(null)
       if (res.result?.download) upsertDownload(device.id, res.result.download)
+      void downloadsQuery.refetch()
     },
     onError: err => setActionError(err instanceof MusicApiUnavailableError ? err.message : errorText(err)),
   })

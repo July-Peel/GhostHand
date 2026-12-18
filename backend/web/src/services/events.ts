@@ -4,6 +4,7 @@ import { devicesKey, messagesKey, sessionKey } from '../api'
 import type { Device, DeviceProbeSummary } from '../api'
 import { connectionKey, rdpKey, sshKey } from '../agent-api'
 import { musicDownloadsKey } from './music'
+import { isDeviceProbeEligibleClient, probeConfigKey } from './probes'
 import { useProbeStore } from '../state/probeStore'
 import type { ProbeHostDelta, ProbeLiveDelta } from '../state/probeStore'
 import { isDevMockEnabled } from '../mocks/probes'
@@ -30,12 +31,14 @@ export function useCoreEvents(enabled: boolean) {
           void client.invalidateQueries({ queryKey: ['connection'] })
           void client.invalidateQueries({ queryKey: ['rdp'] })
           void client.invalidateQueries({ queryKey: ['ssh'] })
+          void client.invalidateQueries({ queryKey: ['probe-config'] })
         } else {
           for (const id of changedDevices) {
             void client.invalidateQueries({ queryKey: messagesKey(id) })
             void client.invalidateQueries({ queryKey: connectionKey(id) })
             void client.invalidateQueries({ queryKey: rdpKey(id) })
             void client.invalidateQueries({ queryKey: sshKey(id) })
+            void client.invalidateQueries({ queryKey: probeConfigKey(id) })
           }
         }
         refreshAll = false
@@ -66,9 +69,18 @@ export function useCoreEvents(enabled: boolean) {
     stream.addEventListener('music.request', event => {
       if (!(event instanceof MessageEvent)) return
       try {
-        const { device_id: id } = JSON.parse(event.data) as { device_id?: string }
-        if (id) {
-          void client.invalidateQueries({ queryKey: musicDownloadsKey(id) })
+        const payload = JSON.parse(event.data) as {
+          request_id?: string
+          device_id?: string
+          state?: string
+          version?: number
+        }
+        if (payload.device_id) {
+          void client.invalidateQueries({ queryKey: musicDownloadsKey(payload.device_id) })
+        }
+        // 派发浏览器内事件以立即唤醒正在等待该请求终态的音乐服务调用（M2 修复）。
+        if (payload.request_id) {
+          window.dispatchEvent(new CustomEvent('ghosthand:music-request', { detail: payload }))
         }
       } catch {
         // Ignore malformed payloads.
@@ -95,10 +107,12 @@ export function useProbeLiveStream(options: {
   const { active, deviceId, devices } = options
   const hasServerProbe = devices.some(d => d.probe !== undefined)
   const devMock = isDevMockEnabled()
+  const scopedDevice = deviceId ? devices.find(d => d.id === deviceId) : undefined
+  const scopedEligible = !deviceId || (scopedDevice !== undefined && isDeviceProbeEligibleClient(scopedDevice).eligible)
 
   useEffect(() => {
     const store = useProbeStore.getState()
-    if (!active) {
+    if (!active || !scopedEligible) {
       store.setStreamStatus('idle')
       return
     }
@@ -106,9 +120,9 @@ export function useProbeLiveStream(options: {
       store.setStreamStatus('live')
       const initial: Record<string, DeviceProbeSummary> = {}
       for (const d of devices) {
-        if (d.probe) initial[d.id] = d.probe
+        if (d.probe && (!deviceId || d.id === deviceId)) initial[d.id] = d.probe
       }
-      store.applySnapshot(initial)
+      store.applySnapshot(initial, deviceId)
       return startMockProbeStream(delta => {
         if (!deviceId || delta.device_id === deviceId) {
           useProbeStore.getState().applyTcpDelta(delta)
@@ -138,7 +152,7 @@ export function useProbeLiveStream(options: {
       try {
         const data = JSON.parse(event.data) as { devices?: Record<string, DeviceProbeSummary> }
         if (data.devices) {
-          useProbeStore.getState().applySnapshot(data.devices)
+          useProbeStore.getState().applySnapshot(data.devices, deviceId)
         }
         useProbeStore.getState().setStreamStatus('live')
       } catch {
@@ -179,5 +193,5 @@ export function useProbeLiveStream(options: {
       stream.close()
       useProbeStore.getState().setStreamStatus('idle')
     }
-  }, [active, deviceId, devMock, hasServerProbe])
+  }, [active, deviceId, devMock, hasServerProbe, scopedEligible])
 }

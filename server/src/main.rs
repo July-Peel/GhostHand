@@ -30,8 +30,27 @@ async fn main() -> ExitCode {
     if args.len() == 2 && args[1] == "health" {
         return run_healthcheck(&config.listen_addr).await;
     }
+    if args.len() == 2 && args[1] == "verify-db" {
+        return match ghosthand_server::db::verify_readonly_data_dir(&config.data_dir) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+                if report.main_integrity_ok && report.main_fk_violations == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("verify-db failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.len() != 1 {
-        eprintln!("usage: ghosthand-server [health]");
+        eprintln!("usage: ghosthand-server [health|verify-db]");
         return ExitCode::FAILURE;
     }
 

@@ -69,8 +69,22 @@ export function HistoryChart({
         <span className="probe-step-badge">粒度：{history.step}</span>
       </div>
 
-      <LatencyChart points={history.points} activeIndex={hoverIdx} onHoverIndex={setHoverIdx} />
-      <LossChart points={history.points} activeIndex={hoverIdx} onHoverIndex={setHoverIdx} />
+      <LatencyChart
+        points={history.points}
+        from={history.from}
+        to={history.to}
+        step={history.step}
+        activeIndex={hoverIdx}
+        onHoverIndex={setHoverIdx}
+      />
+      <LossChart
+        points={history.points}
+        from={history.from}
+        to={history.to}
+        step={history.step}
+        activeIndex={hoverIdx}
+        onHoverIndex={setHoverIdx}
+      />
 
       <div className="probe-bucket-inspector" role="status" aria-live="polite">
         {inspected ? (

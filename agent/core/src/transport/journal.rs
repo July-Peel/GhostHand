@@ -46,11 +46,16 @@ impl ConnectionJournal {
             .collect()
     }
 
+    /// 严格按连续序号接收服务端可靠消息：重复或乱序缺口均拒绝，不越过缺失序号推进 ACK（A3 修复）。
     pub fn accept_inbound(&mut self, env: &Envelope) -> bool {
         if env.seq == 0 {
             return true;
         }
         if env.seq <= self.peer_ack || self.seen_ids.iter().any(|id| id == &env.id) {
+            return false;
+        }
+        if env.seq != self.peer_ack + 1 {
+            // 出现乱序缺口，不推进 peer_ack，等待重传补齐。
             return false;
         }
         self.peer_ack = env.seq;

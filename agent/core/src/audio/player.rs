@@ -137,10 +137,59 @@ impl AudioPlayerCoordinator {
         true
     }
 
-    /// Stop active playback and bump generation so any pending async failover is immediately discarded.
+    /// 停止当前播放会话并递增代号，使所有在途异步回调失效。
     pub fn stop(&self) -> Option<PlaybackSession> {
         self.gen_counter.fetch_add(1, Ordering::SeqCst);
         self.current.write().expect("player lock").take()
+    }
+
+    /// 执行真实播放控制动作（status/pause/resume/stop/seek/volume），无活跃会话时返回明确错误（M1 修复）。
+    pub fn control_action(
+        &self,
+        action: &str,
+        position_ms: Option<i64>,
+        volume_pct: Option<i32>,
+    ) -> Result<Option<PlaybackSession>, &'static str> {
+        match action {
+            "status" => Ok(self.snapshot()),
+            "stop" => Ok(self.stop()),
+            "pause" => {
+                let mut guard = self.current.write().expect("player lock");
+                let cur = guard.as_mut().ok_or("no active playback session")?;
+                cur.state = "paused".into();
+                cur.paused_by_tts = false;
+                cur.revision += 1;
+                Ok(Some(cur.clone()))
+            }
+            "resume" => {
+                let mut guard = self.current.write().expect("player lock");
+                let cur = guard.as_mut().ok_or("no active playback session")?;
+                cur.state = "playing".into();
+                cur.paused_by_tts = false;
+                cur.revision += 1;
+                Ok(Some(cur.clone()))
+            }
+            "seek" => {
+                let pos = position_ms.ok_or("seek requires position_ms")?;
+                if pos < 0 {
+                    return Err("position_ms must be >= 0");
+                }
+                let mut guard = self.current.write().expect("player lock");
+                let cur = guard.as_mut().ok_or("no active playback session")?;
+                cur.position_ms = pos;
+                cur.revision += 1;
+                Ok(Some(cur.clone()))
+            }
+            "volume" => {
+                let vol = volume_pct.ok_or("volume requires volume_pct")?;
+                let mut guard = self.current.write().expect("player lock");
+                let cur = guard.as_mut().ok_or("no active playback session")?;
+                cur.volume_pct = vol.clamp(0, 100);
+                cur.revision += 1;
+                Ok(Some(cur.clone()))
+            }
+            _ => Err("unsupported music.control action"),
+        }
     }
 
     pub fn snapshot(&self) -> Option<PlaybackSession> {

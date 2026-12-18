@@ -30,9 +30,8 @@ impl TargetTaskHandle {
     }
 }
 
-/// Spawn a non-overlapping staggered periodic TCPing task for a single target.
-/// Preserves monotonic `sample_no` (starting at 1), respects the shared concurrency semaphore,
-/// and drops any in-flight result if cancelled or superseded before reporting.
+/// 为单个监测目标启动错峰、非重叠周期 TCPing 调度任务。
+/// 使用连接级共享单调递增 `sample_counter`（跨改周期/启停/功耗降频绝不归零，防止主键冲突吞样，T2 修复）。
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_target_scheduler(
     spec: ProbeTargetSpec,
@@ -40,6 +39,7 @@ pub fn spawn_target_scheduler(
     effective_interval_ms: u32,
     initial_stagger: Duration,
     allow_private: bool,
+    sample_counter: Arc<AtomicU64>,
     concurrency: Arc<Semaphore>,
     reporter: ProbeReporter,
 ) -> TargetTaskHandle {
@@ -51,10 +51,8 @@ pub fn spawn_target_scheduler(
     let handle = tokio::spawn(async move {
         let period = Duration::from_millis(effective_interval_ms.max(5_000) as u64);
         let mut ticker = interval_at(Instant::now() + initial_stagger, period);
-        // Never burst catch-up missed rounds after sleep or contention (Stage 4 C03.1 #4).
+        // 休眠或拥塞错过的轮次直接跳过，禁止堆积补发（C03.1 #4）。
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-        let mut sample_no: u64 = 0;
 
         loop {
             tokio::select! {
@@ -68,13 +66,13 @@ pub fn spawn_target_scheduler(
                     if *cancel_rx.borrow() {
                         break;
                     }
-                    // Acquire concurrency slot; skip this round if saturated rather than queueing up.
+                    // 获取并发槽位；满载时跳过本轮而非排队积压。
                     let Ok(_permit) = Arc::clone(&concurrency).try_acquire_owned() else {
                         tracing::debug!(target_id = %spec_worker.target_id, "skipping tcping round due to concurrency cap");
                         continue;
                     };
                     let snap_rev = rev_worker.load(Ordering::Acquire);
-                    sample_no = sample_no.saturating_add(1);
+                    let sample_no = sample_counter.fetch_add(1, Ordering::SeqCst) + 1;
 
                     let result = tokio::select! {
                         biased;
@@ -93,7 +91,7 @@ pub fn spawn_target_scheduler(
                         ) => res,
                     };
 
-                    // Discard in-flight result if cancelled or revision changed mid-flight (Stage 4 C03.1 #3).
+                    // 若在途期间被取消或版本已切换，立即丢弃旧结果（C03.1 #3）。
                     if *cancel_rx.borrow() || rev_worker.load(Ordering::Acquire) != snap_rev {
                         continue;
                     }

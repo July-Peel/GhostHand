@@ -347,6 +347,68 @@ pub async fn query_host_history(
     })
 }
 
+/// 幂等重算 `[from_hour_ms, to_hour_ms)` 区间内所有已关闭小时的主机资源小时桶（`step_ms = 3600000`，T4 修复）。
+pub async fn recompute_closed_host_hours(
+    metrics: &SqliteStore,
+    from_hour_ms: i64,
+    to_hour_ms: i64,
+) -> Result<usize, DbError> {
+    let start = align_bucket(from_hour_ms, STEP_1H_MS);
+    let end = align_bucket(to_hour_ms, STEP_1H_MS);
+    if end <= start {
+        return Ok(0);
+    }
+    metrics
+        .write(move |tx| {
+            let changed = tx.execute(
+                "INSERT INTO metric_buckets(
+                    device_id, step_ms, bucket_ms, samples, covered_ms,
+                    cpu_pct_ms, cpu_valid_ms, cpu_peak_pct,
+                    mem_pct_ms, mem_valid_ms,
+                    disk_used_bytes, disk_total_bytes, disk_seen_ms,
+                    rx_bytes, tx_bytes, net_valid_ms
+                 )
+                 SELECT
+                    device_id,
+                    ?1 AS step_ms,
+                    (bucket_ms / ?1) * ?1 AS hour_bucket_ms,
+                    SUM(samples),
+                    MIN(?1, SUM(covered_ms)),
+                    SUM(cpu_pct_ms),
+                    MIN(?1, SUM(cpu_valid_ms)),
+                    MAX(cpu_peak_pct),
+                    SUM(mem_pct_ms),
+                    MIN(?1, SUM(mem_valid_ms)),
+                    MAX(disk_used_bytes),
+                    MAX(disk_total_bytes),
+                    MAX(disk_seen_ms),
+                    SUM(rx_bytes),
+                    SUM(tx_bytes),
+                    MIN(?1, SUM(net_valid_ms))
+                 FROM metric_buckets
+                 WHERE step_ms = ?2 AND bucket_ms >= ?3 AND bucket_ms < ?4
+                 GROUP BY device_id, hour_bucket_ms
+                 ON CONFLICT(device_id, step_ms, bucket_ms) DO UPDATE SET
+                    samples = excluded.samples,
+                    covered_ms = excluded.covered_ms,
+                    cpu_pct_ms = excluded.cpu_pct_ms,
+                    cpu_valid_ms = excluded.cpu_valid_ms,
+                    cpu_peak_pct = excluded.cpu_peak_pct,
+                    mem_pct_ms = excluded.mem_pct_ms,
+                    mem_valid_ms = excluded.mem_valid_ms,
+                    disk_used_bytes = excluded.disk_used_bytes,
+                    disk_total_bytes = excluded.disk_total_bytes,
+                    disk_seen_ms = excluded.disk_seen_ms,
+                    rx_bytes = excluded.rx_bytes,
+                    tx_bytes = excluded.tx_bytes,
+                    net_valid_ms = excluded.net_valid_ms",
+                params![STEP_1H_MS, STEP_1M_MS, start, end],
+            )?;
+            Ok(changed)
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

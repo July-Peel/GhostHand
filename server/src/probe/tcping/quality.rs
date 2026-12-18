@@ -28,8 +28,10 @@ pub struct DeviceTcpSummaryDto {
     pub last_ok_at: Option<i64>,
     pub last_ok_latency_us: Option<u64>,
     pub timeout_rate_pct: Option<f64>,
+    pub failure_rate_pct: Option<f64>,
     pub timeout_n: u64,
     pub connection_n: u64,
+    pub window_ms: i64,
     pub sparkline_ms: Vec<Option<f64>>,
 }
 
@@ -138,8 +140,13 @@ pub async fn build_device_probe_detail(
 
     for t in &targets {
         let (stats, sparkline) = windows.stats_5m(&auth_dev.device_id, &t.target_id);
-        if let Some(ts) = stats.latest_at {
-            last_sample_at = Some(last_sample_at.map_or(ts, |prev| prev.max(ts)));
+        let observed_ts = stats
+            .latest_at
+            .or_else(|| windows.last_observed_at(&auth_dev.device_id, &t.target_id));
+        if let Some(ts) = observed_ts {
+            if t.enabled && t.retired_at.is_none() {
+                last_sample_at = Some(last_sample_at.map_or(ts, |prev| prev.max(ts)));
+            }
         }
         let eff_interval = rt
             .as_ref()
@@ -148,7 +155,7 @@ pub async fn build_device_probe_detail(
             .unwrap_or(t.interval_ms);
         if auth_dev.enabled && t.enabled && t.retired_at.is_none() {
             let stale_threshold_ms = (eff_interval as i64) * 2 + 15_000;
-            if let Some(latest_ts) = stats.latest_at {
+            if let Some(latest_ts) = observed_ts {
                 if now - latest_ts > stale_threshold_ms {
                     any_stale = true;
                 }
@@ -266,8 +273,10 @@ pub fn summarize_probe_detail(detail: &DeviceProbeDetailDto) -> DeviceProbeSumma
         last_ok_at: rep.stats_5m.last_ok_at,
         last_ok_latency_us: rep.stats_5m.last_ok_latency_us,
         timeout_rate_pct: rep.stats_5m.timeout_rate_pct,
+        failure_rate_pct: rep.stats_5m.failure_rate_pct,
         timeout_n: rep.stats_5m.timeout_n,
         connection_n: rep.stats_5m.connection_n,
+        window_ms: crate::probe::tcping::window::WINDOW_5M_MS,
         sparkline_ms: rep.sparkline_ms.clone(),
     });
 
@@ -284,7 +293,7 @@ pub fn summarize_probe_detail(detail: &DeviceProbeDetailDto) -> DeviceProbeSumma
     }
 }
 
-/// Query historical TCPing samples or buckets for `[from, to)` (left-closed, right-open).
+/// 查询 `[from, to)` 区间内的 TCPing 原始样本或聚合桶历史；支持游标翻页（T4 修复）。
 pub async fn query_target_history(
     metrics: &SqliteStore,
     device_id: &str,
@@ -292,6 +301,7 @@ pub async fn query_target_history(
     from: i64,
     to: i64,
     requested_step: &str,
+    cursor: Option<&str>,
 ) -> Result<TcpTargetHistoryDto, DbError> {
     let span = (to - from).max(0);
     let step: &'static str = match requested_step {
@@ -311,41 +321,59 @@ pub async fn query_target_history(
 
     let dev = device_id.to_owned();
     let tid = target_id.to_owned();
+    let cursor_pair: Option<(i64, i64)> = cursor.and_then(|raw| {
+        let (ts_s, sno_s) = raw.split_once(':')?;
+        Some((ts_s.parse().ok()?, sno_s.parse().ok()?))
+    });
 
     if step == "raw" {
         let samples: Vec<TcpSample> = metrics
             .read(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT device_id, target_id, conn_gen, revision, sample_no,
-                            sampled_at, received_at, family, effective_interval_ms,
-                            outcome, latency_us, dns_us
-                     FROM tcping_samples
-                     WHERE device_id = ?1 AND target_id = ?2 AND received_at >= ?3 AND received_at < ?4
-                     ORDER BY received_at ASC, conn_gen ASC, sample_no ASC
-                     LIMIT ?5",
-                )?;
-                let rows = stmt.query_map(
-                    params![dev, tid, from, to, (MAX_HISTORY_POINTS + 1) as i64],
-                    |r| {
-                        Ok(TcpSample {
-                            device_id: r.get(0)?,
-                            target_id: r.get(1)?,
-                            conn_gen: r.get::<_, i64>(2)? as u64,
-                            revision: r.get::<_, i64>(3)? as u64,
-                            sample_no: r.get::<_, i64>(4)? as u64,
-                            sampled_at: r.get(5)?,
-                            received_at: r.get(6)?,
-                            family: parse_actual_family(&r.get::<_, String>(7)?),
-                            effective_interval_ms: r.get::<_, i64>(8)? as u32,
-                            outcome: parse_outcome(&r.get::<_, String>(9)?),
-                            latency_us: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
-                            dns_us: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-                        })
-                    },
-                )?;
                 let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
+                if let Some((c_ts, c_sno)) = cursor_pair {
+                    let mut stmt = conn.prepare(
+                        "SELECT device_id, target_id, conn_gen, revision, sample_no,
+                                sampled_at, received_at, family, effective_interval_ms,
+                                outcome, latency_us, dns_us
+                         FROM tcping_samples
+                         WHERE device_id = ?1 AND target_id = ?2
+                           AND received_at >= ?3 AND received_at < ?4
+                           AND (received_at > ?5 OR (received_at = ?5 AND sample_no > ?6))
+                         ORDER BY received_at ASC, conn_gen ASC, sample_no ASC
+                         LIMIT ?7",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![
+                            dev,
+                            tid,
+                            from,
+                            to,
+                            c_ts,
+                            c_sno,
+                            (MAX_HISTORY_POINTS + 1) as i64
+                        ],
+                        map_raw_sample_row,
+                    )?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                } else {
+                    let mut stmt = conn.prepare(
+                        "SELECT device_id, target_id, conn_gen, revision, sample_no,
+                                sampled_at, received_at, family, effective_interval_ms,
+                                outcome, latency_us, dns_us
+                         FROM tcping_samples
+                         WHERE device_id = ?1 AND target_id = ?2 AND received_at >= ?3 AND received_at < ?4
+                         ORDER BY received_at ASC, conn_gen ASC, sample_no ASC
+                         LIMIT ?5",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![dev, tid, from, to, (MAX_HISTORY_POINTS + 1) as i64],
+                        map_raw_sample_row,
+                    )?;
+                    for row in rows {
+                        out.push(row?);
+                    }
                 }
                 Ok(out)
             })
@@ -528,6 +556,24 @@ pub async fn query_target_history(
         summary,
         points,
         next_cursor: None,
+    })
+}
+
+/// 将 `tcping_samples` 查询行映射为 `TcpSample`。
+fn map_raw_sample_row(r: &rusqlite::Row<'_>) -> Result<TcpSample, rusqlite::Error> {
+    Ok(TcpSample {
+        device_id: r.get(0)?,
+        target_id: r.get(1)?,
+        conn_gen: r.get::<_, i64>(2)? as u64,
+        revision: r.get::<_, i64>(3)? as u64,
+        sample_no: r.get::<_, i64>(4)? as u64,
+        sampled_at: r.get(5)?,
+        received_at: r.get(6)?,
+        family: parse_actual_family(&r.get::<_, String>(7)?),
+        effective_interval_ms: r.get::<_, i64>(8)? as u32,
+        outcome: parse_outcome(&r.get::<_, String>(9)?),
+        latency_us: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+        dns_us: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
     })
 }
 

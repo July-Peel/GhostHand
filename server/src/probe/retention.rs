@@ -6,7 +6,7 @@ use rusqlite::params;
 
 use crate::db::{DbError, DbStores, SqliteStore};
 use crate::probe::dispatch::ProbeRuntimeRegistry;
-use crate::probe::host::HostStateCache;
+use crate::probe::host::{recompute_closed_host_hours, HostStateCache};
 use crate::probe::live::ProbeLiveHub;
 use crate::probe::tcping::rollup::{recompute_closed_tcping_hours, STEP_1H_MS, STEP_1M_MS};
 use crate::probe::tcping::window::TcpWindowCache;
@@ -111,13 +111,14 @@ pub async fn process_purge_queue(
     Ok(purged)
 }
 
-/// Run periodic hourly rollup followed by retention pruning (rollup first, prune second).
+/// 执行周期小时聚合与留存清理：先补算最近 24 小时已关闭的 TCP 与主机小时桶，确认汇总后再按保留期清理分钟/原始数据（T4 修复）。
 pub async fn run_retention_sweep(metrics: &SqliteStore) -> Result<(), DbError> {
     let now = now_unix_ms();
-    // Roll up last 3 closed hours before pruning old minute/raw rows.
+    // 覆盖最近 24 个已关闭小时，防止停机超过 3 小时导致小时桶永久断档。
     let to_hour = (now / STEP_1H_MS) * STEP_1H_MS;
-    let from_hour = to_hour - 3 * STEP_1H_MS;
+    let from_hour = to_hour - 24 * STEP_1H_MS;
     let _ = recompute_closed_tcping_hours(metrics, from_hour, to_hour).await?;
+    let _ = recompute_closed_host_hours(metrics, from_hour, to_hour).await?;
 
     let raw_cutoff = now - RAW_RETENTION_MS;
     let min_cutoff = now - MINUTE_RETENTION_MS;

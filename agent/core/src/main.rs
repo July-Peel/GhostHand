@@ -43,16 +43,13 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        CoreCommand::InstallService(cfg) => {
-            eprintln!(
-                "systemd/service install configured for server={} (use platform service unit)",
-                cfg.server
-            );
-            ExitCode::SUCCESS
+        CoreCommand::InstallService(_cfg) => {
+            eprintln!("error: --install is not yet supported by Rust Core; use the platform service installer script");
+            ExitCode::FAILURE
         }
         CoreCommand::UninstallService => {
-            eprintln!("service uninstall requested");
-            ExitCode::SUCCESS
+            eprintln!("error: --uninstall is not yet supported by Rust Core; use the platform service uninstaller");
+            ExitCode::FAILURE
         }
         CoreCommand::Run(mut cfg) => {
             tracing_subscriber::fmt()

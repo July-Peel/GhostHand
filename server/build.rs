@@ -35,6 +35,16 @@ fn main() {
     if dist_dir.is_dir() {
         collect_files(&dist_dir, &dist_dir, &mut files);
     }
+    // 发布构建设置 GH_REQUIRE_WEB_DIST=1 时，缺失 index.html 立即报错，防止发布空页面产物（C2 修复）。
+    println!("cargo:rerun-if-env-changed=GH_REQUIRE_WEB_DIST");
+    if env::var("GH_REQUIRE_WEB_DIST").ok().as_deref() == Some("1")
+        && !files.iter().any(|(rel, _)| rel == "index.html")
+    {
+        panic!(
+            "GH_REQUIRE_WEB_DIST=1 requires built frontend assets at {}",
+            dist_dir.join("index.html").display()
+        );
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let dest = out_dir.join("embedded_web.rs");

@@ -43,7 +43,8 @@ pub async fn ingest_tcp_result(
 
     let now = now_unix_ms();
     let state = runtime.get(device_id).ok_or(TcpIngestError::NotActive)?;
-    if state.conn_gen != conn_gen || payload.revision < state.revision {
+    // 严格校验当前连接代与精确配置版本，同时拦截过旧与超前的 revision（T3 修复）。
+    if !state.enabled || state.conn_gen != conn_gen || payload.revision != state.revision {
         return Err(TcpIngestError::StaleGenerationOrRevision);
     }
     if now > state.lease_expires_at {

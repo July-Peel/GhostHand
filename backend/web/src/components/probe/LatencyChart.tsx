@@ -6,12 +6,40 @@ const PAD_RIGHT = 16
 const PAD_TOP = 14
 const PAD_BOTTOM = 24
 
+/** 根据采样粒度计算判定“时间断档”的最大允许间隔毫秒数（超过该阈值即断开折线，不跨离线区间连线）。 */
+function resolveMaxGapMs(points: TcpHistoryPoint[], step: 'raw' | '1m' | '1h'): number {
+  if (step === '1h') return Math.round(2.5 * 3_600_000)
+  if (step === '1m') return Math.round(2.5 * 60_000)
+  const declared = points
+    .map(p => p.effective_interval_ms)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
+  const baseMs = declared.length > 0 ? Math.max(...declared) : 15_000
+  return Math.max(45_000, Math.round(baseMs * 2.5))
+}
+
+/** 计算当前时间轴的起止毫秒区间，用于按真实时间戳映射横坐标。 */
+function resolveTimeRange(points: TcpHistoryPoint[], from?: number, to?: number): [number, number] {
+  const start = typeof from === 'number' && Number.isFinite(from)
+    ? from
+    : (points[0]?.ts ?? 0)
+  const end = typeof to === 'number' && Number.isFinite(to)
+    ? to
+    : (points[points.length - 1]?.ts ?? start + 1)
+  return end > start ? [start, end] : [start, start + 1]
+}
+
 export function LatencyChart({
   points,
+  from,
+  to,
+  step = 'raw',
   activeIndex,
   onHoverIndex,
 }: {
   points: TcpHistoryPoint[]
+  from?: number
+  to?: number
+  step?: 'raw' | '1m' | '1h'
   activeIndex: number | null
   onHoverIndex: (index: number | null) => void
 }) {
@@ -62,21 +90,31 @@ export function LatencyChart({
     }
 
     if (points.length === 0) return
-    const xAt = (i: number) =>
-      points.length === 1 ? PAD_LEFT + plotW / 2 : PAD_LEFT + (i / (points.length - 1)) * plotW
+    const [minTs, maxTs] = resolveTimeRange(points, from, to)
+    const spanMs = Math.max(1, maxTs - minTs)
+    const maxGapMs = resolveMaxGapMs(points, step)
+    const xAtTs = (ts: number) => {
+      const clamped = Math.max(0, Math.min(1, (ts - minTs) / spanMs))
+      return PAD_LEFT + clamped * plotW
+    }
     const yAt = (ms: number) => PAD_TOP + plotH * (1 - Math.min(1, ms / maxMs))
 
-    // Draw connected line segments; break immediately on failures or no-observation gaps.
+    // 按真实时间戳绘制折线；遇到失败点或离线断档（相邻点时间差 > maxGapMs）立即断笔留白（W1 修复）。
     ctx.strokeStyle = lineColor
     ctx.lineWidth = 2
     ctx.beginPath()
     let drawing = false
-    points.forEach((p, i) => {
+    let prevOkTs: number | null = null
+    points.forEach(p => {
       if (p.avg_latency_us === null) {
         drawing = false
+        prevOkTs = null
         return
       }
-      const x = xAt(i)
+      if (prevOkTs !== null && p.ts - prevOkTs > maxGapMs) {
+        drawing = false
+      }
+      const x = xAtTs(p.ts)
       const y = yAt(p.avg_latency_us / 1000)
       if (!drawing) {
         ctx.moveTo(x, y)
@@ -84,12 +122,13 @@ export function LatencyChart({
       } else {
         ctx.lineTo(x, y)
       }
+      prevOkTs = p.ts
     })
     ctx.stroke()
 
     // Draw points & explicit failure markers (excluding blank sleep/no-observation gaps).
     points.forEach((p, i) => {
-      const x = xAt(i)
+      const x = xAtTs(p.ts)
       const hasAnyError = p.timeout_n + p.refused_n + p.connect_error_n + p.dns_error_n + p.local_error_n > 0
       if (p.avg_latency_us !== null) {
         const y = yAt(p.avg_latency_us / 1000)
@@ -112,7 +151,7 @@ export function LatencyChart({
     })
 
     if (activeIndex !== null && activeIndex >= 0 && activeIndex < points.length) {
-      const x = xAt(activeIndex)
+      const x = xAtTs(points[activeIndex].ts)
       ctx.strokeStyle = textColor
       ctx.lineWidth = 1
       ctx.setLineDash([3, 3])
@@ -122,14 +161,24 @@ export function LatencyChart({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [points, activeIndex])
+  }, [points, from, to, step, activeIndex])
 
   function handlePointer(clientX: number, rect: DOMRect) {
     if (points.length === 0) return
     const rel = clientX - rect.left - PAD_LEFT
     const plotW = Math.max(10, rect.width - PAD_LEFT - PAD_RIGHT)
-    const idx = Math.round((rel / plotW) * (points.length - 1))
-    onHoverIndex(Math.max(0, Math.min(points.length - 1, idx)))
+    const [minTs, maxTs] = resolveTimeRange(points, from, to)
+    const targetTs = minTs + Math.max(0, Math.min(1, rel / plotW)) * (maxTs - minTs)
+    let bestIdx = 0
+    let bestDist = Infinity
+    for (let i = 0; i < points.length; i++) {
+      const dist = Math.abs(points[i].ts - targetTs)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIdx = i
+      }
+    }
+    onHoverIndex(bestIdx)
   }
 
   return (
