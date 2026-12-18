@@ -53,6 +53,7 @@ where
     T: Default + serde::Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
+    use serde::Deserialize;
     let opt = Option::deserialize(deserializer)?;
     Ok(opt.unwrap_or_default())
 }
