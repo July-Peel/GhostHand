@@ -4,7 +4,7 @@
 use std::sync::RwLock;
 
 use gh_protocol::{new_id, TtsConfigSyncPayload};
-use gh_tts::{build_ssml, builtin_voices, split_speech_chunks, TtsVoiceInfo};
+use gh_tts::{build_ssml, builtin_voices, split_tts_chunks, TtsVoiceInfo};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,7 +72,7 @@ impl TtsRuntime {
         voice_override: Option<&str>,
         policy_override: Option<&str>,
     ) -> Result<TtsSpeechPlan, &'static str> {
-        let chunks = split_speech_chunks(text, 240);
+        let chunks = split_tts_chunks(text, 240);
         if chunks.is_empty() {
             return Err("speech text is empty");
         }
