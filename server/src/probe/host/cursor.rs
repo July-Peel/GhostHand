@@ -1,0 +1,112 @@
+//! Monotonic host sample cursor & decimal-string u64 counter delta (Stage 3 §3.5 #2).
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use serde::Serialize;
+
+/// Latest host snapshot formatted with decimal strings for u64 cumulative counters (Stage 1 §4.5).
+#[derive(Debug, Clone, Serialize)]
+pub struct HostSnapshotDto {
+    pub revision: u64,
+    pub sample_no: u64,
+    pub sampled_at: i64,
+    pub received_at: i64,
+    pub period_ms: u32,
+    pub counter_epoch: String,
+    pub cpu_pct: Option<f64>,
+    pub mem_used_bytes: Option<String>,
+    pub mem_total_bytes: Option<String>,
+    pub disk_used_bytes: Option<String>,
+    pub disk_total_bytes: Option<String>,
+    pub rx_total_bytes: Option<String>,
+    pub tx_total_bytes: Option<String>,
+    pub rx_bps: Option<u64>,
+    pub tx_bps: Option<u64>,
+    pub uptime_s: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostCursorState {
+    pub conn_gen: u64,
+    pub revision: u64,
+    pub sample_no: u64,
+    pub counter_epoch: String,
+    pub rx_total_bytes: Option<u64>,
+    pub tx_total_bytes: Option<u64>,
+    pub cpu_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
+    pub seen_at: i64,
+    pub period_ms: u32,
+}
+
+/// Compute non-negative counter delta respecting epoch changes and counter resets.
+/// Hand-check from Stage 3 §3.5: `1000 -> 1600 -> 200 (reset) -> 300 => 600 + 0 + 100 = 700`.
+pub fn bounded_counter_delta(
+    same_epoch: bool,
+    prev: Option<u64>,
+    curr: Option<u64>,
+) -> Option<u64> {
+    if !same_epoch {
+        return None;
+    }
+    match (prev, curr) {
+        (Some(p), Some(c)) if c >= p => Some(c - p),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub struct HostStateCache {
+    cursors: RwLock<HashMap<String, HostCursorState>>,
+    latest: RwLock<HashMap<String, HostSnapshotDto>>,
+}
+
+impl HostStateCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get_cursor(&self, device_id: &str) -> Option<HostCursorState> {
+        self.cursors.read().expect("host cursor lock").get(device_id).cloned()
+    }
+
+    pub fn set_cursor_and_latest(
+        &self,
+        device_id: &str,
+        cursor: HostCursorState,
+        latest: HostSnapshotDto,
+    ) {
+        self.cursors
+            .write()
+            .expect("host cursor lock")
+            .insert(device_id.to_owned(), cursor);
+        self.latest
+            .write()
+            .expect("host latest lock")
+            .insert(device_id.to_owned(), latest);
+    }
+
+    pub fn latest_snapshot(&self, device_id: &str) -> Option<HostSnapshotDto> {
+        self.latest.read().expect("host latest lock").get(device_id).cloned()
+    }
+
+    pub fn clear_device(&self, device_id: &str) {
+        self.cursors.write().expect("host cursor lock").remove(device_id);
+        self.latest.write().expect("host latest lock").remove(device_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage3_hand_check_traffic_counter_reset() {
+        // 1000 -> 1600 (+600) -> 200 (reset => None/0) -> 300 (+100) => total 700
+        let d1 = bounded_counter_delta(true, Some(1000), Some(1600)).unwrap_or(0);
+        let d2 = bounded_counter_delta(true, Some(1600), Some(200)).unwrap_or(0);
+        let d3 = bounded_counter_delta(true, Some(200), Some(300)).unwrap_or(0);
+        assert_eq!(d1 + d2 + d3, 700);
+    }
+}

@@ -1,0 +1,151 @@
+//! Environment-variable configuration compatible with Go `backend/cmd/server/main.go`.
+
+use std::env;
+use std::path::PathBuf;
+
+use thiserror::Error;
+use url::Url;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("GH_PUBLIC_URL must be a valid HTTP or HTTPS origin (no path/query/credentials)")]
+    InvalidPublicUrl,
+    #[error("GH_TLS_FINGERPRINT must be a 64-char hex SHA-256 fingerprint for an HTTPS origin")]
+    InvalidTlsFingerprint,
+    #[error("invalid boolean environment variable `{name}`: `{value}`")]
+    InvalidBool { name: &'static str, value: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub listen_addr: String,
+    pub public_origin: String,
+    pub secure_origin: bool,
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub admin_user: String,
+    pub admin_password: String,
+    pub tls_fingerprint: String,
+    pub demo_devices: bool,
+    pub behind_cloudflare: bool,
+    pub node_key_env: Option<String>,
+    /// Allowed probe destination CIDR/host policy override (empty = default public-safe policy).
+    pub probe_allow_private: bool,
+    pub read_only_verify: bool,
+}
+
+impl ServerConfig {
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let raw_addr = env_or("GH_ADDR", "0.0.0.0:8080");
+        let listen_addr = if raw_addr.starts_with(':') {
+            format!("0.0.0.0{raw_addr}")
+        } else {
+            raw_addr
+        };
+
+        let (public_origin, secure_origin) = parse_public_origin(&env_or("GH_PUBLIC_URL", ""))?;
+        let data_dir = PathBuf::from(env_or("GH_DATA_DIR", "data"));
+        let web_dir = env::var("GH_WEB_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let admin_user = env_or("GH_ADMIN_USER", "admin").trim().to_owned();
+        let admin_password = env_or("GH_ADMIN_PASSWORD", "");
+        let demo_devices = parse_bool_env("GH_DEMO_DEVICES", true)?;
+        let behind_cloudflare = parse_bool_env("GH_BEHIND_CLOUDFLARE", false)?;
+        let probe_allow_private = parse_bool_env("GH_PROBE_ALLOW_PRIVATE", false)?;
+        let node_key_env = env::var("GH_NODE_KEY")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let fingerprint = env_or("GH_TLS_FINGERPRINT", "")
+            .trim()
+            .replace(':', "")
+            .to_ascii_lowercase();
+        if !fingerprint.is_empty() {
+            let valid_hex = fingerprint.len() == 64 && hex::decode(&fingerprint).is_ok();
+            if !valid_hex || (!public_origin.is_empty() && !secure_origin) {
+                return Err(ConfigError::InvalidTlsFingerprint);
+            }
+        }
+
+        Ok(Self {
+            listen_addr,
+            public_origin,
+            secure_origin,
+            data_dir,
+            web_dir,
+            admin_user,
+            admin_password,
+            tls_fingerprint: fingerprint,
+            demo_devices,
+            behind_cloudflare,
+            node_key_env,
+            probe_allow_private,
+            read_only_verify: false,
+        })
+    }
+
+    /// Construct a deterministic test config rooted at `data_dir`.
+    pub fn for_test(data_dir: PathBuf) -> Self {
+        Self {
+            listen_addr: "127.0.0.1:0".to_owned(),
+            public_origin: String::new(),
+            secure_origin: false,
+            data_dir,
+            web_dir: None,
+            admin_user: "admin".to_owned(),
+            admin_password: "test-admin-password-123".to_owned(),
+            tls_fingerprint: String::new(),
+            demo_devices: false,
+            behind_cloudflare: false,
+            node_key_env: Some("test-fixed-node-key-0123456789".to_owned()),
+            probe_allow_private: true,
+            read_only_verify: false,
+        }
+    }
+}
+
+fn env_or(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn parse_bool_env(name: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(ConfigError::InvalidBool { name, value: raw }),
+        },
+        _ => Ok(default),
+    }
+}
+
+pub fn parse_public_origin(raw: &str) -> Result<(String, bool), ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((String::new(), false));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| ConfigError::InvalidPublicUrl)?;
+    let scheme = parsed.scheme();
+    if (scheme != "http" && scheme != "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(ConfigError::InvalidPublicUrl);
+    }
+    let host = parsed.host_str().unwrap().to_ascii_lowercase();
+    let origin = match parsed.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    Ok((origin, scheme == "https"))
+}

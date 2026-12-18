@@ -112,6 +112,11 @@ pub enum MessageType {
     ProbeTcpResult,
     ProbeFacts,
     ProbeSample,
+    // 2.0 Web Music Job extensions (always seq=0, Stage 3 D07.2)
+    MusicRequest,
+    MusicAccepted,
+    MusicProgress,
+    MusicResult,
     /// Unknown forward-compatible message type.
     Other(String),
 }
@@ -186,6 +191,10 @@ impl MessageType {
             Self::ProbeTcpResult => "probe.tcp_result",
             Self::ProbeFacts => "probe.facts",
             Self::ProbeSample => "probe.sample",
+            Self::MusicRequest => "music.request",
+            Self::MusicAccepted => "music.accepted",
+            Self::MusicProgress => "music.progress",
+            Self::MusicResult => "music.result",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -259,6 +268,10 @@ impl MessageType {
             "probe.tcp_result" => Self::ProbeTcpResult,
             "probe.facts" => Self::ProbeFacts,
             "probe.sample" => Self::ProbeSample,
+            "music.request" => Self::MusicRequest,
+            "music.accepted" => Self::MusicAccepted,
+            "music.progress" => Self::MusicProgress,
+            "music.result" => Self::MusicResult,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -283,6 +296,10 @@ impl MessageType {
                 | Self::ProbeTcpResult
                 | Self::ProbeFacts
                 | Self::ProbeSample
+                | Self::MusicRequest
+                | Self::MusicAccepted
+                | Self::MusicProgress
+                | Self::MusicResult
         )
     }
 
@@ -295,6 +312,14 @@ impl MessageType {
                 | Self::ProbeTcpResult
                 | Self::ProbeFacts
                 | Self::ProbeSample
+        )
+    }
+
+    /// Returns true if this is a 2.0 web music job frame (`music_jobs_v1`).
+    pub fn is_music_job_message(&self) -> bool {
+        matches!(
+            self,
+            Self::MusicRequest | Self::MusicAccepted | Self::MusicProgress | Self::MusicResult
         )
     }
 }
@@ -598,6 +623,9 @@ pub struct HelloPayload {
     /// 2.0 extension: optional music download management capability flag.
     #[serde(rename = "music_download_manage", default, skip_serializing_if = "is_false")]
     pub music_download_manage: bool,
+    /// 2.0 extension: web music jobs capability (`music_jobs_v1`, Stage 3 D07.2).
+    #[serde(rename = "music_jobs_v1", default, skip_serializing_if = "is_false")]
+    pub music_jobs_v1: bool,
 }
 
 impl HelloPayload {
@@ -635,6 +663,9 @@ pub struct WelcomePayload {
     /// 2.0 extension: negotiated probe protocol version (1). Omitted when disabled or unsupported.
     #[serde(rename = "probe_version", default, skip_serializing_if = "Option::is_none")]
     pub probe_version: Option<u32>,
+    /// 2.0 extension: accepted web music jobs capability (`music_jobs_v1`).
+    #[serde(rename = "music_jobs_v1", default, skip_serializing_if = "is_false")]
+    pub music_jobs_v1: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

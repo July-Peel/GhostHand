@@ -6,6 +6,7 @@ members = [
     "crates/gh-music",
     "crates/gh-js-host",
     "crates/gh-tts",
+    "server",
 ]
 
 [workspace.package]

@@ -3,8 +3,10 @@
 示范文件/
 .vscode/
 
-# 本地构建脚本
+# 本地构建脚本与根目录容器编排
 /scripts/
+/Dockerfile
+/docker-compose.yml
 
 # 各个构建输出与依赖目录
 /target/

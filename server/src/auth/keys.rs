@@ -1,0 +1,251 @@
+//! Go-compatible key loaders:
+//! - `GH_DATA_DIR/settings.key` (32-byte AES-256-GCM key, `[12B nonce][ciphertext+16B tag]`)
+//! - `GH_DATA_DIR/agents/ed25519.key` (32-byte Ed25519 seed)
+//! - `GH_DATA_DIR/agents/node.key` (or `GH_NODE_KEY` env var)
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
+use rand::RngCore;
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+use crate::db::SqliteStore;
+
+#[derive(Debug, Error)]
+pub enum KeyError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Db(#[from] crate::db::DbError),
+    #[error("missing settings.key for existing encrypted credentials")]
+    MissingSettingsKey,
+    #[error("settings.key must contain exactly 32 bytes")]
+    InvalidSettingsKeyLength,
+    #[error("invalid encrypted credential payload")]
+    DecryptFailed,
+    #[error("encryption failed")]
+    EncryptFailed,
+    #[error("agents/ed25519.key must contain exactly 32 bytes")]
+    InvalidSigningKey,
+    #[error("node key is managed by GH_NODE_KEY and cannot be rotated via API")]
+    NodeKeyManagedByEnv,
+}
+
+#[derive(Clone)]
+pub struct SettingsCipher {
+    cipher: Aes256Gcm,
+}
+
+impl SettingsCipher {
+    pub async fn load_or_create(main: &SqliteStore, data_dir: &Path) -> Result<Self, KeyError> {
+        let key_path = data_dir.join("settings.key");
+        let raw_key = match fs::read(&key_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Mirror Go `settings.loadKey`: refuse to create a fresh key if encrypted rows exist!
+                let has_credentials: bool = main
+                    .read(|conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM integration_settings WHERE secret IS NOT NULL)
+                             OR EXISTS(SELECT 1 FROM attachments WHERE storage_ref IS NOT NULL)
+                             OR EXISTS(SELECT 1 FROM chat_attachment_deletions WHERE storage_ref IS NOT NULL)
+                             OR EXISTS(SELECT 1 FROM device_rdp_credentials)
+                             OR EXISTS(SELECT 1 FROM device_ssh_credentials)",
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                    })
+                    .await?;
+                if has_credentials {
+                    return Err(KeyError::MissingSettingsKey);
+                }
+                let mut key = vec![0u8; 32];
+                rand::thread_rng().fill_bytes(&mut key);
+                write_secret_file(&key_path, &key)?;
+                key
+            }
+            Err(err) => return Err(KeyError::Io(err)),
+        };
+
+        if raw_key.len() != 32 {
+            return Err(KeyError::InvalidSettingsKeyLength);
+        }
+        let cipher = Aes256Gcm::new_from_slice(&raw_key)
+            .map_err(|_| KeyError::InvalidSettingsKeyLength)?;
+        Ok(Self { cipher })
+    }
+
+    pub fn seal(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, KeyError> {
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = self
+            .cipher
+            .encrypt(nonce, Payload { msg: plain, aad })
+            .map_err(|_| KeyError::EncryptFailed)?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KeyError> {
+        if sealed.len() < 12 + 16 {
+            return Err(KeyError::DecryptFailed);
+        }
+        let (nonce_bytes, ct) = sealed.split_at(12);
+        let nonce = Nonce::from_slice(nonce_bytes);
+        self.cipher
+            .decrypt(nonce, Payload { msg: ct, aad })
+            .map_err(|_| KeyError::DecryptFailed)
+    }
+}
+
+pub struct AgentKeys {
+    agents_dir: PathBuf,
+    signing_key: SigningKey,
+    node_key: RwLock<String>,
+    node_key_managed_by_env: bool,
+}
+
+impl AgentKeys {
+    pub fn load_or_create(data_dir: &Path, node_key_env: Option<String>) -> Result<Self, KeyError> {
+        let agents_dir = data_dir.join("agents");
+        for sub in [
+            "",
+            "logs",
+            "windows-install",
+            "linux-install",
+            "android-install",
+            "core-updates",
+        ] {
+            fs::create_dir_all(agents_dir.join(sub))?;
+        }
+
+        let ed_path = agents_dir.join("ed25519.key");
+        let signing_key = match fs::read(&ed_path) {
+            Ok(bytes) => {
+                let seed: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| KeyError::InvalidSigningKey)?;
+                SigningKey::from_bytes(&seed)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut seed = [0u8; 32];
+                rand::thread_rng().fill_bytes(&mut seed);
+                write_secret_file(&ed_path, &seed)?;
+                SigningKey::from_bytes(&seed)
+            }
+            Err(err) => return Err(KeyError::Io(err)),
+        };
+
+        let (node_key, managed_by_env) = if let Some(env_val) = node_key_env {
+            (env_val, true)
+        } else {
+            let node_path = agents_dir.join("node.key");
+            let key = match fs::read_to_string(&node_path) {
+                Ok(text) if !text.trim().is_empty() => text.trim().to_owned(),
+                _ => {
+                    let generated = generate_node_key();
+                    write_secret_file(&node_path, generated.as_bytes())?;
+                    generated
+                }
+            };
+            (key, false)
+        };
+
+        Ok(Self {
+            agents_dir,
+            signing_key,
+            node_key: RwLock::new(node_key),
+            node_key_managed_by_env: managed_by_env,
+        })
+    }
+
+    pub fn agents_dir(&self) -> &Path {
+        &self.agents_dir
+    }
+
+    pub fn update_public_key_b64(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.signing_key.verifying_key().to_bytes())
+    }
+
+    pub fn sign_bytes(&self, payload: &[u8]) -> String {
+        let sig = self.signing_key.sign(payload);
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    }
+
+    pub fn node_key(&self) -> String {
+        self.node_key.read().expect("node_key lock").clone()
+    }
+
+    pub fn node_key_managed_by_env(&self) -> bool {
+        self.node_key_managed_by_env
+    }
+
+    pub fn verify_node_key(&self, candidate: &str) -> bool {
+        let current = self.node_key();
+        current.len() == candidate.len()
+            && bool::from(current.as_bytes().ct_eq(candidate.as_bytes()))
+    }
+
+    pub fn rotate_node_key(&self) -> Result<String, KeyError> {
+        if self.node_key_managed_by_env {
+            return Err(KeyError::NodeKeyManagedByEnv);
+        }
+        let next = generate_node_key();
+        let node_path = self.agents_dir.join("node.key");
+        let tmp_path = self.agents_dir.join("node.key.tmp");
+        write_secret_file(&tmp_path, next.as_bytes())?;
+        fs::rename(&tmp_path, &node_path)?;
+        *self.node_key.write().expect("node_key lock") = next.clone();
+        Ok(next)
+    }
+}
+
+fn generate_node_key() -> String {
+    let mut b = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+fn write_secret_file(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aes_gcm_seal_and_open_roundtrip() {
+        let key = [7u8; 32];
+        let cipher = SettingsCipher {
+            cipher: Aes256Gcm::new_from_slice(&key).unwrap(),
+        };
+        let sealed = cipher.seal(b"aad-test", b"secret-value").unwrap();
+        assert_eq!(sealed.len(), 12 + 12 + 16);
+        let plain = cipher.open(b"aad-test", &sealed).unwrap();
+        assert_eq!(plain, b"secret-value");
+        assert!(cipher.open(b"wrong-aad", &sealed).is_err());
+    }
+}
