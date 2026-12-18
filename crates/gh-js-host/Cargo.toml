@@ -1,0 +1,12 @@
+[package]
+name = "gh-js-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 replaceable restricted JS runtime interface for LX music sources"
+
+[dependencies]
+gh-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

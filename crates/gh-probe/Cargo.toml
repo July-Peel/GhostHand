@@ -1,0 +1,14 @@
+[package]
+name = "gh-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 TCPing target normalization, network quality statistics, host metric deltas, and device eligibility"
+
+[dependencies]
+gh-protocol.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

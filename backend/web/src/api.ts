@@ -7,6 +7,32 @@ export type SystemSettings = {
 export const FREE_CHAT_ID = '__chat__'
 
 export type Command = { slash: string; title: string; capability: 'device.info' | 'device.battery' | 'screen.capture' }
+export type DeviceProbeSummary = {
+  supported: boolean
+  host_supported?: boolean
+  enabled: boolean
+  status: 'unsupported' | 'disabled' | 'pending' | 'running' | 'stale' | 'error'
+  reason?: string | null
+  revision: number
+  applied_revision: number | null
+  last_sample_at: number | null
+  tcp_summary?: {
+    enabled_target_count: number
+    abnormal_target_count: number
+    representative_target_id: string | null
+    representative_label: string | null
+    representative_endpoint: string | null
+    latest_outcome: 'ok' | 'timeout' | 'refused' | 'connect_error' | 'dns_error' | 'local_error' | null
+    current_latency_us: number | null
+    last_ok_at: number | null
+    last_ok_latency_us: number | null
+    timeout_rate_pct: number | null
+    timeout_n: number
+    connection_n: number
+    sparkline_ms: (number | null)[]
+  } | null
+}
+
 export type Device = {
   id: string
   name: string
@@ -26,6 +52,8 @@ export type Device = {
   auto_approve: boolean
   ssh_managed?: boolean
   revoked?: boolean
+  probe?: DeviceProbeSummary
+  music_download_manage?: boolean
 }
 
 export type TaskCard = {

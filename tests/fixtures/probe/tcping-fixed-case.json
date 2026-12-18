@@ -1,0 +1,40 @@
+{
+  "description": "Stage 1 §4.4 canonical fixed worked example shared across Rust unit tests, Web mocks, and Stage 2-5 verification",
+  "target": {
+    "target_id": "t_fixed_example",
+    "label": "标准校验目标",
+    "host": "service.example",
+    "port": 443,
+    "family": "ipv4",
+    "interval_ms": 15000,
+    "timeout_ms": 2000,
+    "enabled": true
+  },
+  "samples": [
+    {"device_id": "dev_a", "target_id": "t_fixed_example", "conn_gen": 3, "revision": 7, "sample_no": 1, "sampled_at": 1800000000000, "received_at": 1800000000000, "family": "ipv4", "effective_interval_ms": 15000, "outcome": "ok", "latency_us": 20000, "dns_us": 2100},
+    {"device_id": "dev_a", "target_id": "t_fixed_example", "conn_gen": 3, "revision": 7, "sample_no": 2, "sampled_at": 1800000015000, "received_at": 1800000015000, "family": "ipv4", "effective_interval_ms": 15000, "outcome": "ok", "latency_us": 40000, "dns_us": 2300},
+    {"device_id": "dev_a", "target_id": "t_fixed_example", "conn_gen": 3, "revision": 7, "sample_no": 3, "sampled_at": 1800000030000, "received_at": 1800000030000, "family": "ipv4", "effective_interval_ms": 15000, "outcome": "timeout", "latency_us": null, "dns_us": 2000},
+    {"device_id": "dev_a", "target_id": "t_fixed_example", "conn_gen": 3, "revision": 7, "sample_no": 4, "sampled_at": 1800000045000, "received_at": 1800000045000, "family": "ipv4", "effective_interval_ms": 15000, "outcome": "refused", "latency_us": null, "dns_us": 1900},
+    {"device_id": "dev_a", "target_id": "t_fixed_example", "conn_gen": 3, "revision": 7, "sample_no": 5, "sampled_at": 1800000060000, "received_at": 1800000060000, "family": "ipv4", "effective_interval_ms": 15000, "outcome": "dns_error", "latency_us": null, "dns_us": 2000000}
+  ],
+  "expected": {
+    "connection_n": 4,
+    "ok_n": 2,
+    "timeout_n": 1,
+    "refused_n": 1,
+    "connect_error_n": 0,
+    "dns_error_n": 1,
+    "local_error_n": 0,
+    "timeout_rate_pct": 25.0,
+    "failure_rate_pct": 50.0,
+    "success_rate_pct": 50.0,
+    "min_latency_us": 20000,
+    "avg_latency_us": 30000.0,
+    "max_latency_us": 40000,
+    "p95_latency_us": 40000,
+    "jitter_us": 20000.0,
+    "latest_outcome": "dns_error",
+    "current_latency_us": null,
+    "last_ok_latency_us": 40000
+  }
+}

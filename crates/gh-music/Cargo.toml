@@ -1,0 +1,12 @@
+[package]
+name = "gh-music"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 shared music track normalization, version matching, quality ranking, and audio integrity rules"
+
+[dependencies]
+gh-protocol.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true

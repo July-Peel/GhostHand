@@ -5,7 +5,13 @@ import { QueryClient, QueryClientProvider, useMutation, useQuery, useQueryClient
 import { ArrowRight, Hand, LoaderCircle, Moon, Sun } from 'lucide-react'
 import { api, errorText, sessionKey } from './api'
 import type { Session } from './api'
-import { Workspace } from './workspace'
+import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
+import { WorkspaceShell } from './app/WorkspaceShell'
+import { useDraftsStore } from './state/drafts'
+import { useOverviewStore } from './state/overview'
+import { usePlayerStore } from './state/player'
+import { useProbeStore } from './state/probeStore'
+import { cancelLiquidTransition } from './motion/coordinator'
 import './styles.css'
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
@@ -79,8 +85,10 @@ function Login({ onLogin, theme, toggle, notice }: {
 
 function App() {
   const client = useQueryClient()
+  const { pathname, search, navigate } = useRouter()
   const [theme, setTheme] = useState(initialTheme)
   const [loginNotice, setLoginNotice] = useState('')
+  const [deepLinkTarget] = useState(() => sanitizeRedirectTarget(pathname + search))
   const session = useQuery({ queryKey: sessionKey, queryFn: ({ signal }) => api.session(signal) })
   const toggle = () => setTheme(value => value === 'light' ? 'dark' : 'light')
 
@@ -91,6 +99,11 @@ function App() {
 
   useEffect(() => {
     function clearSession() {
+      cancelLiquidTransition()
+      useDraftsStore.getState().clearAll()
+      useOverviewStore.getState().reset()
+      usePlayerStore.getState().clearAll()
+      useProbeStore.getState().clearAll()
       void client.cancelQueries({ queryKey: sessionKey })
       client.setQueryData(sessionKey, null)
       client.removeQueries({ predicate: query => query.queryKey[0] !== sessionKey[0] })
@@ -116,6 +129,8 @@ function App() {
         onLogin={value => {
           setLoginNotice('')
           client.setQueryData(sessionKey, value)
+          // Restore whitelisted same-origin deep link; normal login at `/` stays on Overview.
+          navigate(deepLinkTarget, { replace: true })
         }}
         theme={theme}
         toggle={toggle}
@@ -124,7 +139,7 @@ function App() {
     )
   }
   return (
-    <Workspace
+    <WorkspaceShell
       session={session.data}
       brand={<Brand />}
       themeButton={<ThemeButton theme={theme} toggle={toggle} />}
@@ -137,5 +152,11 @@ function App() {
 }
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode><QueryClientProvider client={queryClient}><App /></QueryClientProvider></StrictMode>,
+  <StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider>
+        <App />
+      </RouterProvider>
+    </QueryClientProvider>
+  </StrictMode>,
 )

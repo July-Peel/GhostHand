@@ -1,0 +1,82 @@
+{
+  "description": "Stage 1 §4.3 & §4.5 probe wire payload vectors",
+  "create_target_http_request": {
+    "expected_revision": 6,
+    "label": "业务服务",
+    "host": "service.example",
+    "port": 443,
+    "family": "ipv4",
+    "interval_ms": 15000,
+    "timeout_ms": 2000,
+    "enabled": true
+  },
+  "probe_configure": {
+    "revision": 7,
+    "enabled": true,
+    "lease_ms": 900000,
+    "host_enabled": false,
+    "period_ms": 15000,
+    "targets": [
+      {
+        "target_id": "t1",
+        "host": "service.example",
+        "port": 443,
+        "family": "ipv4",
+        "interval_ms": 15000,
+        "timeout_ms": 2000
+      }
+    ]
+  },
+  "probe_applied": {
+    "revision": 7,
+    "running": true,
+    "host_running": false,
+    "targets": [
+      {
+        "target_id": "t1",
+        "effective_interval_ms": 15000,
+        "error_code": null
+      }
+    ],
+    "error_code": null
+  },
+  "probe_tcp_result_ok": {
+    "target_id": "t1",
+    "revision": 7,
+    "sample_no": 1,
+    "sampled_at": 1800000000000,
+    "outcome": "ok",
+    "latency_us": 23400,
+    "dns_us": 2500,
+    "family": "ipv4",
+    "effective_interval_ms": 15000
+  },
+  "probe_tcp_result_timeout": {
+    "target_id": "t1",
+    "revision": 7,
+    "sample_no": 2,
+    "sampled_at": 1800000015000,
+    "outcome": "timeout",
+    "latency_us": null,
+    "dns_us": 2200,
+    "family": "ipv4",
+    "effective_interval_ms": 15000
+  },
+  "probe_host_sample": {
+    "revision": 7,
+    "sample_no": 42,
+    "sampled_at": 1800000000000,
+    "period_ms": 5000,
+    "counter_epoch": "boot-a/netset-2",
+    "cpu_pct": 24.7,
+    "mem_used_bytes": 2147483648,
+    "mem_total_bytes": 8589934592,
+    "disk_used_bytes": 32000000000,
+    "disk_total_bytes": 128000000000,
+    "rx_total_bytes": 8032000,
+    "tx_total_bytes": 470100,
+    "rx_bps": 80000,
+    "tx_bps": 16000,
+    "uptime_s": 5017
+  }
+}

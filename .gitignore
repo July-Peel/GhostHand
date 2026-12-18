@@ -7,6 +7,7 @@
 /scripts/
 
 # 各个构建输出与依赖目录
+/target/
 **/dist/
 **/node_modules/
 backend/out/

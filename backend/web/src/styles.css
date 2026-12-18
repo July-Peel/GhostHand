@@ -1,4 +1,8 @@
 @import "tailwindcss";
+@import "./styles/tokens.css";
+@import "./styles/overview.css";
+@import "./styles/workspace.css";
+@import "./styles/motion.css";
 
 :root {
   font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;

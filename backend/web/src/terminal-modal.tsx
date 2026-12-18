@@ -7,9 +7,10 @@ export type TerminalShell = 'cmd' | 'powershell' | 'sh'
 export const terminalShellNames: Record<TerminalShell, string> = { cmd: 'CMD', powershell: 'PowerShell', sh: 'Shell' }
 
 type Selection = { start: TerminalPosition; end: TerminalPosition }
-type Status = { text: string; state: 'connecting' | 'connected' | 'closed' }
+export type TerminalStatus = { text: string; state: 'connecting' | 'connected' | 'closed' }
+type Status = TerminalStatus
 type TerminalElements = {
-  dialog: HTMLDialogElement
+  dialog: HTMLElement
   surface: HTMLDivElement
   canvas: HTMLCanvasElement
   input: HTMLTextAreaElement
@@ -454,6 +455,80 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     window.clearTimeout(compositionTimer)
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
   }
+}
+
+export function TerminalSurface({
+  deviceID,
+  deviceName,
+  shell,
+  onStatusChange,
+  onClose,
+}: {
+  deviceID: string
+  deviceName: string
+  shell: TerminalShell
+  onStatusChange?: (status: TerminalStatus) => void
+  onClose?: () => void
+}) {
+  const headingID = useId()
+  const container = useRef<HTMLDivElement>(null)
+  const surface = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const input = useRef<HTMLTextAreaElement>(null)
+  const scrollbar = useRef<HTMLDivElement>(null)
+  const scrollTrack = useRef<HTMLDivElement>(null)
+  const [status, setStatus] = useState<Status>({ state: 'connecting', text: '正在连接…' })
+  const [title, updateTitle] = useState('')
+  const [notice, setNotice] = useState('')
+
+  useLayoutEffect(() => {
+    const containerElement = container.current!
+    const inputElement = input.current!
+    const handleStatus = (next: Status) => {
+      setStatus(next)
+      onStatusChange?.(next)
+    }
+    handleStatus({ state: 'connecting', text: '正在连接…' })
+    const cleanup = attachTerminal({
+      dialog: containerElement,
+      input: inputElement,
+      surface: surface.current!,
+      canvas: canvas.current!,
+      scrollbar: scrollbar.current!,
+      scrollTrack: scrollTrack.current!,
+    }, deviceID, shell, handleStatus, updateTitle, setNotice)
+    inputElement.focus({ preventScroll: true })
+    return () => {
+      cleanup?.()
+    }
+  }, [deviceID, shell, onStatusChange])
+
+  return (
+    <div
+      ref={container}
+      className="terminal-standalone-box"
+      aria-labelledby={headingID}
+      onClick={event => { if (event.target === event.currentTarget) input.current?.focus({ preventScroll: true }) }}
+    >
+      <header className="terminal-header">
+        <Terminal size={17} aria-hidden="true" />
+        <h2 id={headingID} title={title || deviceName}>{terminalShellNames[shell]} · {deviceName}</h2>
+        {onClose && (
+          <button type="button" className="icon-button terminal-close" title="断开并关闭终端" aria-label="断开并关闭终端" onClick={onClose}>
+            <X size={19} />
+          </button>
+        )}
+      </header>
+      <div className="terminal-viewport">
+        <div ref={surface} className="terminal-surface">
+          <canvas ref={canvas} aria-hidden="true" />
+          <textarea ref={input} className="terminal-input" aria-label={`${terminalShellNames[shell]} 终端输入`} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" />
+        </div>
+        <div ref={scrollbar} className="terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
+      </div>
+      <div role="status" className={`terminal-status ${status.state}`}>{notice || status.text}</div>
+    </div>
+  )
 }
 
 export function TerminalModal({ deviceID, deviceName, shell, onClose }: { deviceID: string; deviceName: string; shell: TerminalShell; onClose: () => void }) {

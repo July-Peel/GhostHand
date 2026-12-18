@@ -305,33 +305,96 @@ func (s *Server) clearMessages(w http.ResponseWriter, r *http.Request, session a
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func isRegisteredSPARoute(path string) bool {
+	if path == "" || path == "chat" || path == "settings" || path == "devices/new" {
+		return true
+	}
+	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
+	if len(parts) == 2 && parts[0] == "settings" {
+		switch parts[1] {
+		case "model", "storage", "account", "mcp", "audio", "probe":
+			return true
+		}
+		return false
+	}
+	if len(parts) == 2 && parts[0] == "devices" && parts[1] != "" {
+		return true
+	}
+	if len(parts) == 3 && parts[0] == "devices" && parts[1] != "" && parts[1] != "new" {
+		switch parts[2] {
+		case "chat", "probe", "terminal", "music":
+			return true
+		}
+	}
+	return false
+}
+
+func acceptsHTMLNavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	accept := r.Header.Get("Accept")
+	if accept == "" {
+		return true
+	}
+	return strings.Contains(accept, "text/html") || strings.Contains(accept, "*/*")
+}
+
 func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
+	if strings.HasPrefix(path, "api/") || path == "api" {
+		http.NotFound(w, r)
+		return
+	}
 	pwa := path == "manifest.webmanifest" || path == "sw.js" || path == "icon.svg"
-	if path != "" && !pwa && !strings.HasPrefix(path, "assets/") {
+	isAsset := strings.HasPrefix(path, "assets/")
+	isSPA := !pwa && !isAsset && isRegisteredSPARoute(path)
+	if !pwa && !isAsset && !isSPA {
+		http.NotFound(w, r)
+		return
+	}
+	if isSPA && path != "" && !acceptsHTMLNavigation(r) {
 		http.NotFound(w, r)
 		return
 	}
 	name := path
-	if name == "" {
+	if isSPA {
 		name = "index.html"
 	}
 	info, err := fs.Stat(s.web, name)
 	if err != nil || info.IsDir() {
-		if path == "" {
+		if isSPA {
 			fail(w, http.StatusServiceUnavailable, "Web 产物尚未嵌入，请使用 Compose 构建。")
 			return
 		}
 		http.NotFound(w, r)
 		return
 	}
-	if path == "" || pwa {
+	if isSPA || pwa {
 		w.Header().Set("Cache-Control", "no-cache")
 	} else {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	if path == "manifest.webmanifest" {
 		w.Header().Set("Content-Type", "application/manifest+json")
+	}
+	if isSPA && path != "" {
+		file, openErr := s.web.Open("index.html")
+		if openErr != nil {
+			fail(w, http.StatusServiceUnavailable, "Web 产物尚未嵌入，请使用 Compose 构建。")
+			return
+		}
+		defer file.Close()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = io.Copy(w, file)
+		return
 	}
 	http.FileServerFS(s.web).ServeHTTP(w, r)
 }

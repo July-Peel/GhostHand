@@ -1,0 +1,115 @@
+{
+  "description": "Stage 1 A03 Go <-> Rust wire parity vectors (v1 envelope, hello/welcome, Release.SignedBytes, MusicBundleHash, TTSConfig.Hash)",
+  "hello_legacy": {
+    "v": 1,
+    "type": "hello",
+    "id": "01JZZZZZZZZZZZZZZZZZZZZZZZ",
+    "seq": 0,
+    "ack": 0,
+    "ts": 1800000000000,
+    "payload": {
+      "device_id": "dev_test_win_01",
+      "token": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "agent_ver": "1.9.0",
+      "platform": "windows",
+      "last_ack": 12,
+      "fresh": false,
+      "caps_hash": "m5-tasks-v2-windows-browser-uninstall-update",
+      "running_tasks": [],
+      "task_inventory": true,
+      "desktop_operations": true,
+      "terminal_operations": true,
+      "state": {
+        "helper_state": "ready",
+        "desktop_state": "unlocked",
+        "heartbeat_sec": 30
+      }
+    }
+  },
+  "hello_v2_probe": {
+    "v": 1,
+    "type": "hello",
+    "id": "01JZZZZZZZZZZZZZZZZZZZZZZY",
+    "seq": 0,
+    "ack": 0,
+    "ts": 1800000001000,
+    "payload": {
+      "device_id": "dev_test_linux_02",
+      "token": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      "agent_ver": "2.0.0-alpha.1",
+      "platform": "linux",
+      "last_ack": 0,
+      "fresh": true,
+      "caps_hash": "m5-tasks-v2-linux-uninstall-update",
+      "running_tasks": [],
+      "state": {
+        "helper_state": "none",
+        "desktop_state": "headless"
+      },
+      "probe_versions": [1],
+      "probe_fields": ["tcping_v1", "host_v1"]
+    }
+  },
+  "welcome_v2_probe": {
+    "v": 1,
+    "type": "welcome",
+    "id": "01JZZZZZZZZZZZZZZZZZZZZZZX",
+    "seq": 0,
+    "ack": 0,
+    "ts": 1800000001050,
+    "payload": {
+      "conn_gen": 4,
+      "heartbeat_max_sec": 180,
+      "heartbeat_sec": 30,
+      "server_time": 1800000001050,
+      "last_ack": 0,
+      "need_caps": false,
+      "probe_version": 1
+    }
+  },
+  "release_signing": {
+    "input": {
+      "id": "rel_test_01",
+      "version": "2.0.0-beta<1>&test",
+      "platform": "windows",
+      "arch": "amd64",
+      "component": "core-binary",
+      "size": 1048576,
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "signature": "should_be_cleared_before_signing"
+    },
+    "expected_signed_bytes_utf8": "ghosthand-release-v1\n{\"id\":\"rel_test_01\",\"version\":\"2.0.0-beta\\u003c1\\u003e\\u0026test\",\"platform\":\"windows\",\"arch\":\"amd64\",\"component\":\"core-binary\",\"size\":1048576,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"signature\":\"\"}"
+  },
+  "music_bundle_hash": {
+    "empty_expected": "",
+    "items": [
+      {"id": "src_b", "name": "B源", "version": "1.0", "priority": 100, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      {"id": "src_a", "name": "A源", "version": "1.0", "priority": 100, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      {"id": "src_top", "name": "首选源", "version": "2.0", "priority": 10, "sha256": "0000000000000000000000000000000000000000000000000000000000000001"}
+    ],
+    "canonical_lines": "src_top:0000000000000000000000000000000000000000000000000000000000000001:10\nsrc_a:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:100\nsrc_b:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:100\n"
+  },
+  "tts_config_hash": {
+    "input": {
+      "config_sha256": "ignored_stale_digest",
+      "provider": "edge_tts",
+      "voice": "zh-CN-XiaoxiaoNeural",
+      "rate": "+0%",
+      "pitch": "+0Hz",
+      "volume_pct": 85,
+      "music_policy": "duck",
+      "marquee_mode": "flash_then_banner",
+      "edge_endpoint": "wss://speech.example/tts?k=1&v=<zh>",
+      "edge_client_token": "test-token",
+      "edge_chromium_ver": "130.0.0.0",
+      "edge_sec_gec_ver": "1-130.0.0.0",
+      "proxy_url": ""
+    },
+    "canonical_json": "{\"config_sha256\":\"\",\"provider\":\"edge_tts\",\"voice\":\"zh-CN-XiaoxiaoNeural\",\"rate\":\"+0%\",\"pitch\":\"+0Hz\",\"volume_pct\":85,\"music_policy\":\"duck\",\"marquee_mode\":\"flash_then_banner\",\"edge_endpoint\":\"wss://speech.example/tts?k=1\\u0026v=\\u003czh\\u003e\",\"edge_client_token\":\"test-token\",\"edge_chromium_ver\":\"130.0.0.0\",\"edge_sec_gec_ver\":\"1-130.0.0.0\"}"
+  },
+  "negative_cases": [
+    {"name": "unsupported_version", "json": "{\"v\":2,\"type\":\"ping\",\"id\":\"01JZZZZZZZZZZZZZZZZZZZZZZZ\",\"seq\":0,\"ack\":0,\"ts\":1800000000000,\"payload\":{}}"},
+    {"name": "invalid_ulid_length", "json": "{\"v\":1,\"type\":\"ping\",\"id\":\"short\",\"seq\":0,\"ack\":0,\"ts\":1800000000000,\"payload\":{}}"},
+    {"name": "reliable_type_with_zero_seq", "json": "{\"v\":1,\"type\":\"task.assign\",\"id\":\"01JZZZZZZZZZZZZZZZZZZZZZZZ\",\"seq\":0,\"ack\":0,\"ts\":1800000000000,\"payload\":{}}"}
+  ]
+}

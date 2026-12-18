@@ -1,0 +1,37 @@
+import type { Command, Device, Session } from '../api'
+import { FREE_CHAT_ID } from '../api'
+import { Conversation } from '../conversation'
+import { deviceDetailPath, deviceMusicPath, deviceProbePath, deviceTerminalPath, useRouter } from '../app/router'
+
+export function ChatPage({
+  device,
+  devices,
+  commands,
+  session,
+}: {
+  device: Device
+  devices: Device[]
+  commands: Command[]
+  session: Session
+}) {
+  const { navigate } = useRouter()
+  const isFreeChat = device.id === FREE_CHAT_ID
+
+  return (
+    <div className="chat-pane">
+      <Conversation
+        key={device.id}
+        device={device}
+        devices={devices}
+        commands={commands}
+        session={session}
+        opened
+        back={() => navigate('/')}
+        onOpenDetails={isFreeChat ? undefined : () => navigate(deviceDetailPath(device.id))}
+        onOpenProbe={isFreeChat ? undefined : () => navigate(deviceProbePath(device.id))}
+        onOpenMusic={isFreeChat ? undefined : () => navigate(deviceMusicPath(device.id))}
+        onOpenTerminal={isFreeChat ? undefined : shell => navigate(deviceTerminalPath(device.id, shell))}
+      />
+    </div>
+  )
+}

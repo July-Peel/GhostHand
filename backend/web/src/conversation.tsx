@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Activity, ArrowLeft, ArrowUp, BatteryCharging, Camera, Check, ChevronDown, CircleAlert, Copy, Download, Info, LoaderCircle, Plug, PlugZap, Plus, Send, Shield, Terminal, Trash2, X, Zap } from 'lucide-react'
+import { Activity, ArrowLeft, ArrowUp, BatteryCharging, Camera, Check, ChevronDown, CircleAlert, Copy, Download, Info, LoaderCircle, Music2, Plug, PlugZap, Plus, Send, Shield, Terminal, Trash2, X, Zap } from 'lucide-react'
 import { api, devicesKey, errorText, FREE_CHAT_ID, messagesKey } from './api'
 import type { Command, ConfirmCard, Device, MediaCard, Message, Session, StatusCard, TaskAction, TaskCard } from './api'
 import { Battery, Connection, Details, DeviceIcon, Panel, desktops, helpers } from './device-ui'
@@ -14,6 +14,8 @@ import { acceptedChatImages, maxChatImages, prepareChatImage } from './chat-imag
 import type { PendingImage } from './chat-images'
 import { TerminalModal, terminalShellNames } from './terminal-modal'
 import type { TerminalShell } from './terminal-modal'
+import { useDraftsStore } from './state/drafts'
+import type { DraftAttachment } from './state/drafts'
 
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const stateText: Record<TaskCard['state'], string> = {
@@ -33,15 +35,19 @@ const taskErrors: Record<string, string> = {
   E_INTERNAL: '任务执行时发生错误。',
 }
 const commandIcons = { 'device.battery': Zap, 'device.info': Info, 'screen.capture': Camera }
-type PendingAttachment = PendingImage & { id: number }
+type PendingAttachment = DraftAttachment
 
-export function Conversation({ device, devices, commands, session, opened, back }: {
+export function Conversation({ device, devices, commands, session, opened, back, onOpenDetails, onOpenProbe, onOpenMusic, onOpenTerminal }: {
   device: Device
   devices: Device[]
   commands: Command[]
   session: Session
   opened: boolean
   back: () => void
+  onOpenDetails?: () => void
+  onOpenProbe?: () => void
+  onOpenMusic?: () => void
+  onOpenTerminal?: (shell: TerminalShell) => void
 }) {
   const isFreeChat = device.id === FREE_CHAT_ID
   const isWindowsDevice = !isFreeChat && !device.is_demo && device.platform === 'windows'
@@ -49,11 +55,25 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const isAndroidDevice = !isFreeChat && !device.is_demo && device.platform === 'android'
   const isSSHDevice = isLinuxDevice && device.ssh_managed
   const isAgentAICapable = isWindowsDevice || isLinuxDevice || isAndroidDevice
+  const isMusicCapable = (isWindowsDevice || isAndroidDevice) && !device.revoked
+  const isProbeCapable = !isFreeChat && !device.is_demo && !device.revoked && !isSSHDevice
   const terminalOnline = device.conn_state === 'online' || device.conn_state === 'unstable'
   const [activeTerminal, setActiveTerminal] = useState<TerminalShell | null>(null)
   const [details, setDetails] = useState(false)
   const [confirmClear, setConfirmClear] = useState(false)
-  const [draft, setDraft] = useState('')
+  const storedDraft = useDraftsStore(state => state.byDevice[device.id])
+  const setStoredText = useDraftsStore(state => state.setText)
+  const addStoredImages = useDraftsStore(state => state.addImages)
+  const removeStoredImage = useDraftsStore(state => state.removeImage)
+  const removeSentStoredImages = useDraftsStore(state => state.removeSentImages)
+  const setStoredScrollTop = useDraftsStore(state => state.setScrollTop)
+  const clearStoredDraft = useDraftsStore(state => state.clearDevice)
+  const draft = storedDraft?.text ?? ''
+  const pendingImages = storedDraft?.images ?? []
+  const setDraft = (next: string | ((current: string) => string)) => {
+    const current = useDraftsStore.getState().getDraft(device.id).text
+    setStoredText(device.id, typeof next === 'function' ? next(current) : next)
+  }
   const [slashDismissed, dismissSlash] = useState(false)
   const [mentionCursor, setMentionCursor] = useState<number | null>(null)
   const [mentionIndex, setMentionIndex] = useState(0)
@@ -61,8 +81,6 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const mentionListID = useId()
   const activeMentionRef = useRef<HTMLButtonElement>(null)
   const mentionCaret = useRef<number | null>(null)
-  const [pendingImages, setPendingImages] = useState<PendingAttachment[]>([])
-  const nextImageID = useRef(0)
   const [imagePreview, setImagePreview] = useState<PendingImage | null>(null)
   const [imageError, setImageError] = useState('')
   const [preparing, setPreparing] = useState(false)
@@ -71,7 +89,8 @@ export function Conversation({ device, devices, commands, session, opened, back 
   const scroller = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const pinned = useRef(true)
+  const restoredScroll = useRef(false)
+  const pinned = useRef(storedDraft?.scrollTop === null || storedDraft?.scrollTop === undefined)
   const olderPosition = useRef<{ height: number; top: number } | null>(null)
   const client = useQueryClient()
   const key = messagesKey(device.id)
@@ -112,7 +131,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
       api.send(device.id, text, session.csrf_token, images.map(image => image.file)),
     onSuccess: async (_, { text, images }) => {
       setDraft(current => current.trim() === text ? '' : current)
-      setPendingImages(current => current.filter(image => !images.includes(image)))
+      removeSentStoredImages(device.id, new Set(images.map(image => image.id)))
       pinned.current = true
       void client.invalidateQueries({ queryKey: key })
       if (isFreeChat) await client.invalidateQueries({ queryKey: devicesKey })
@@ -142,10 +161,9 @@ export function Conversation({ device, devices, commands, session, opened, back 
     onSuccess: async () => {
       setConfirmClear(false)
       if (isFreeChat) {
-        setDraft('')
+        clearStoredDraft(device.id)
         setMentionCursor(null)
         dismissMention(true)
-        setPendingImages([])
         setImagePreview(null)
         setImageError('')
         send.reset()
@@ -192,6 +210,15 @@ export function Conversation({ device, devices, commands, session, opened, back 
   useLayoutEffect(() => {
     const node = scroller.current
     if (!node) return
+    if (!restoredScroll.current && history.isSuccess) {
+      restoredScroll.current = true
+      const savedTop = useDraftsStore.getState().getDraft(device.id).scrollTop
+      if (savedTop !== null) {
+        node.scrollTop = savedTop
+        pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 56
+        return
+      }
+    }
     if (olderPosition.current) {
       if (history.isFetchingNextPage) return
       node.scrollTop = olderPosition.current.top + node.scrollHeight - olderPosition.current.height
@@ -199,7 +226,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
     } else if (pinned.current) {
       node.scrollTop = node.scrollHeight
     }
-  }, [history.data, history.isFetchingNextPage, opened, pendingImages.length])
+  }, [device.id, history.data, history.isFetchingNextPage, history.isSuccess, opened, pendingImages.length])
 
   function submit(text: string) {
     const value = text.trim()
@@ -223,7 +250,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
     preparingRef.current = true
     setPreparing(true)
     setImageError('')
-    const added: PendingAttachment[] = []
+    const added: PendingImage[] = []
     const errors = new Set<string>()
     try {
       for (const file of files) {
@@ -232,12 +259,12 @@ export function Conversation({ device, devices, commands, session, opened, back 
           break
         }
         try {
-          added.push({ ...await prepareChatImage(file), id: nextImageID.current++ })
+          added.push(await prepareChatImage(file))
         } catch (error) {
           errors.add(error instanceof Error ? error.message : '无法读取这张图片。')
         }
       }
-      setPendingImages(current => [...current, ...added])
+      if (added.length > 0) addStoredImages(device.id, added)
       if (errors.size > 0) setImageError(Array.from(errors).join(' '))
     } finally {
       preparingRef.current = false
@@ -374,7 +401,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
               className="terminal-launch-button"
               disabled={!terminalOnline}
               title={terminalOnline ? `打开远程 ${terminalShellNames[shell]} 终端` : `设备离线，无法打开 ${terminalShellNames[shell]} 终端`}
-              onClick={() => setActiveTerminal(shell)}
+              onClick={() => onOpenTerminal ? onOpenTerminal(shell) : setActiveTerminal(shell)}
             >
               <Terminal size={13} aria-hidden="true" />
               <span>{terminalShellNames[shell]}</span>
@@ -386,10 +413,32 @@ export function Conversation({ device, devices, commands, session, opened, back 
               className="terminal-launch-button"
               disabled={!terminalOnline}
               title={terminalOnline ? isAndroidDevice ? '打开 Android Root Shell' : '打开远程 Shell 终端' : '设备离线，无法打开 Shell 终端'}
-              onClick={() => setActiveTerminal('sh')}
+              onClick={() => onOpenTerminal ? onOpenTerminal('sh') : setActiveTerminal('sh')}
             >
               <Terminal size={13} aria-hidden="true" />
               <span>Shell</span>
+            </button>
+          )}
+          {isProbeCapable && onOpenProbe && (
+            <button
+              type="button"
+              className="terminal-launch-button"
+              title="查看该设备的网络探针"
+              onClick={onOpenProbe}
+            >
+              <Activity size={13} aria-hidden="true" />
+              <span>探针</span>
+            </button>
+          )}
+          {isMusicCapable && onOpenMusic && (
+            <button
+              type="button"
+              className="terminal-launch-button"
+              title="在该设备搜索、播放或下载音乐"
+              onClick={onOpenMusic}
+            >
+              <Music2 size={13} aria-hidden="true" />
+              <span>音乐</span>
             </button>
           )}
           {isAgentAICapable && (
@@ -418,9 +467,21 @@ export function Conversation({ device, devices, commands, session, opened, back 
             <Trash2 size={14} />
             <span>清空记录</span>
           </button>
-          {!isFreeChat && <button type="button" className="icon-button" title="设备详情" aria-label="设备详情" onClick={() => setDetails(true)}><Info size={19} /></button>}
+          {!isFreeChat && <button type="button" className="icon-button" title="设备详情" aria-label="设备详情" onClick={() => onOpenDetails ? onOpenDetails() : setDetails(true)}><Info size={19} /></button>}
         </div>
       </header>
+      {confirmClear && (
+        <div className="inline-confirm-bar" role="region" aria-label="确认清空聊天记录">
+          <span>确定清空「{device.name}」的所有聊天记录、附件和大模型会话吗？清空后无法恢复。</span>
+          {clear.isError && <span className="inline-error" role="alert"><CircleAlert size={14} />{errorText(clear.error)}</span>}
+          <div className="agent-actions">
+            <button type="button" className="secondary-button" disabled={clear.isPending} onClick={() => setConfirmClear(false)}>取消</button>
+            <button type="button" className="danger-button" disabled={clear.isPending || (isFreeChat && (send.isPending || preparing))} onClick={() => clear.mutate()}>
+              {clear.isPending ? <><LoaderCircle size={14} className="spin" /> 正在清空…</> : <><Trash2 size={14} /> 确认清空</>}
+            </button>
+          </div>
+        </div>
+      )}
       {isSSHDevice && sshConnection.isError && <p className="inline-error ssh-connection-error" role="alert"><CircleAlert size={15} />{errorText(sshConnection.error)}</p>}
       <div
         className="conversation-scroll"
@@ -428,6 +489,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
         onScroll={event => {
           const node = event.currentTarget
           pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 56
+          setStoredScrollTop(device.id, node.scrollTop)
         }}
       >
         <div className="message-list" aria-label="对话记录">
@@ -509,7 +571,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
                     </button>
                     <button
                       type="button" className="composer-thumb-remove" disabled={send.isPending} aria-label={'移除 ' + image.file.name}
-                      onClick={() => { setPendingImages(current => current.filter(item => item !== image)); setImageError('') }}
+                      onClick={() => { removeStoredImage(device.id, image.id); setImageError('') }}
                     ><X size={13} /></button>
                   </div>
                 ))}
@@ -557,26 +619,7 @@ export function Conversation({ device, devices, commands, session, opened, back 
         </div>
       </form>
       {imagePreview && <ImagePreview src={imagePreview.preview} name={imagePreview.file.name} close={() => setImagePreview(null)} />}
-      {confirmClear && (
-        <Panel
-          title="清空聊天记录"
-          className="confirm-panel"
-          close={() => { if (!clear.isPending) setConfirmClear(false) }}
-        >
-          <div className="confirm-panel-body">
-            <p>确定要清空「{device.name}」的所有聊天记录吗？</p>
-            <p className="confirm-panel-note">图片附件和大模型会话会一并删除，进行中的 AI 任务会停止。清空后无法恢复。</p>
-            {clear.isError && <p className="inline-error" role="alert"><CircleAlert size={15} />{errorText(clear.error)}</p>}
-            <div className="confirm-panel-actions">
-              <button type="button" className="secondary-button" disabled={clear.isPending} onClick={() => setConfirmClear(false)}>取消</button>
-              <button type="button" className="danger-button" disabled={clear.isPending || (isFreeChat && (send.isPending || preparing))} onClick={() => clear.mutate()}>
-                {clear.isPending ? <><LoaderCircle size={15} className="spin" /> 正在清空…</> : <><Trash2 size={15} /> 确认清空</>}
-              </button>
-            </div>
-          </div>
-        </Panel>
-      )}
-      {!isFreeChat && details && <Details
+      {!isFreeChat && !onOpenDetails && details && <Details
         key={device.id}
         device={device}
         csrf={session.csrf_token}

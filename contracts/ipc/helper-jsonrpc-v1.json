@@ -1,0 +1,32 @@
+{
+  "description": "Stage 1 §4.1 line-delimited JSON-RPC 2.0 Helper IPC test vectors (Windows Named Pipe & Android LocalSocket)",
+  "android_max_frame_bytes": 327680,
+  "windows_max_frame_bytes": 4194304,
+  "valid_frames": [
+    {
+      "name": "helper_heartbeat_request",
+      "line": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"helper.heartbeat\",\"params\":{\"desktop_state\":\"unlocked\",\"accessibility_ready\":true}}"
+    },
+    {
+      "name": "helper_heartbeat_response",
+      "line": "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":true}"
+    },
+    {
+      "name": "audio_state_notification",
+      "line": "{\"jsonrpc\":\"2.0\",\"method\":\"audio.state_changed\",\"params\":{\"channel\":\"music\",\"session_id\":\"s1\",\"chunk_index\":0,\"state\":\"playing\",\"reason\":\"started\",\"position_ms\":1200,\"duration_ms\":240000,\"volume_pct\":80,\"error\":\"\"}}"
+    },
+    {
+      "name": "task_overlay_notification",
+      "line": "{\"jsonrpc\":\"2.0\",\"method\":\"task.overlay\",\"params\":{\"task_id\":\"t_0123456789abcdef0123456789abcdef\",\"title\":\"截屏\",\"step_index\":1,\"step_total\":2,\"step_name\":\"捕获桌面\",\"state\":\"running\",\"visible\":true}}"
+    },
+    {
+      "name": "task_control_notification",
+      "line": "{\"jsonrpc\":\"2.0\",\"method\":\"task.control\",\"params\":{\"task_id\":\"t_0123456789abcdef0123456789abcdef\",\"action\":\"pause\"}}"
+    }
+  ],
+  "negative_cases": [
+    {"name": "wrong_jsonrpc_version", "line": "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"helper.heartbeat\"}"},
+    {"name": "malformed_json", "line": "{\"jsonrpc\":\"2.0\",\"id\":1"},
+    {"name": "oversized_android_frame", "exceeds_bytes": 327680}
+  ]
+}

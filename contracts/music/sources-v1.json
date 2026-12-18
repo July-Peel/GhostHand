@@ -1,0 +1,26 @@
+{
+  "description": "Stage 1 & Stage 2 music source and playback/download API contract summary",
+  "limits": {
+    "max_music_script_bytes": 1048576,
+    "max_music_sources": 16,
+    "max_music_frame_bytes": 7340032,
+    "max_music_verify_report_bytes": 262144,
+    "keyword_max_chars": 200,
+    "page_range": [1, 20],
+    "limit_range": [1, 30]
+  },
+  "platforms": ["wy", "tx", "kg", "kw", "mg"],
+  "qualities": ["128k", "192k", "320k", "flac", "hires", "atmos", "atmos_plus", "master"],
+  "version_tags": ["original", "live", "dj", "remix", "cover", "accompaniment"],
+  "request_actions": [
+    "music.search",
+    "music.play",
+    "music.control",
+    "music.download",
+    "download.pause",
+    "download.resume",
+    "download.cancel",
+    "download.status"
+  ],
+  "request_states": ["accepted", "sent", "running", "succeeded", "failed", "cancelled", "unknown"]
+}

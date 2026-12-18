@@ -1,0 +1,11 @@
+[package]
+name = "gh-tts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 shared TTS configuration validation and text chunking"
+
+[dependencies]
+gh-protocol.workspace = true
+serde.workspace = true
+thiserror.workspace = true

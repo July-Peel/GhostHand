@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gh-protocol",
+    "crates/gh-probe",
+    "crates/gh-music",
+    "crates/gh-js-host",
+    "crates/gh-tts",
+]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
+edition = "2021"
+rust-version = "1.80"
+license = "UNLICENSED"
+
+[workspace.dependencies]
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+thiserror = "1"
+tracing = "0.1"
+unicode-normalization = "0.1"
+
+gh-protocol = { path = "crates/gh-protocol" }
+gh-probe = { path = "crates/gh-probe" }
+gh-music = { path = "crates/gh-music" }
+gh-js-host = { path = "crates/gh-js-host" }
+gh-tts = { path = "crates/gh-tts" }
