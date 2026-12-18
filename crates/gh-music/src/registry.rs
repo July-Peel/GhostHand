@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use gh_js_host::{JsExecutionLimits, JsHostEngine, SandboxJsHost};
+use gh_js_host::{JsExecutionLimits, SandboxJsHost};
 use gh_protocol::{
     music_bundle_hash, now_unix_ms, sha256_hex, LoadedMusicSourceStatus, MusicPlatformCaps,
     MusicSourceItem, MusicSourceSyncPayload, MusicSourceSyncResultPayload, MAX_MUSIC_SCRIPT,

@@ -134,7 +134,7 @@ impl AgentHub {
             Some(Ok(Message::Text(text))) => text,
             _ => return,
         };
-        let hello_env: Envelope = match serde_json::from_str(&first_text) {
+        let hello_env: Envelope = match serde_json::from_str::<Envelope>(&first_text) {
             Ok(env) if env.version == PROTOCOL_VERSION && env.msg_type == MessageType::Hello => env,
             _ => {
                 let _ = ws_tx.close().await;

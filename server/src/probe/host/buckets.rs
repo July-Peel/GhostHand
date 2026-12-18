@@ -411,7 +411,6 @@ pub async fn recompute_closed_host_hours(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn stage3_hand_check_time_weighted_cpu() {
@@ -419,6 +418,7 @@ mod tests {
         let cpu_pct_ms = 90.0 * 10_000.0 + 30.0 * 50_000.0;
         let cpu_valid_ms = 60_000.0;
         let avg = cpu_pct_ms / cpu_valid_ms;
-        assert!((avg - 40.0).abs() < 1e-9);
+        assert!((avg - 40.0_f64).abs() < 1e-9);
+
     }
 }

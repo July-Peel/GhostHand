@@ -354,7 +354,7 @@ mod tests {
         // Valid search
         let s = validate_audio_args(
             TOOL_MUSIC_SEARCH,
-            br#"{"keyword":"示例歌手 海岸","platform":"all","page":1,"limit":10}"#,
+            r#"{"keyword":"示例歌手 海岸","platform":"all","page":1,"limit":10}"#.as_bytes(),
         )
         .unwrap();
         assert_eq!(s.limit, 10);
@@ -362,12 +362,12 @@ mod tests {
         // Catalog play requires title
         assert!(validate_audio_args(
             TOOL_MUSIC_PLAY,
-            br#"{"platform":"wy","song_id":"12345","artist":"示例歌手"}"#
+            r#"{"platform":"wy","song_id":"12345","artist":"示例歌手"}"#.as_bytes(),
         )
         .is_err());
         assert!(validate_audio_args(
             TOOL_MUSIC_PLAY,
-            br#"{"platform":"wy","song_id":"12345","title":"海岸","artist":"示例歌手","quality":"320k"}"#
+            r#"{"platform":"wy","song_id":"12345","title":"海岸","artist":"示例歌手","quality":"320k"}"#.as_bytes(),
         )
         .is_ok());
 
