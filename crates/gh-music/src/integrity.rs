@@ -1,6 +1,9 @@
-//! Magic-byte container detection and bitrate/integrity checks (Stage 4 M04).
+//! Magic-byte container detection, bitrate/size thresholds, fake-FLAC/corrupt-tail checks,
+//! and explicit `QualityEvidence` reporting (Stage 4 M04).
 
 use serde::{Deserialize, Serialize};
+
+use crate::quality::QualityTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -14,7 +17,54 @@ pub enum AudioFormat {
     Unknown,
 }
 
-/// Detect audio container purely from leading file header bytes (never trusting URL suffix).
+impl AudioFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+            Self::Ogg => "ogg",
+            Self::Wav => "wav",
+            Self::Aac => "aac",
+            Self::Unknown => "bin",
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Flac => "audio/flac",
+            Self::Mp3 => "audio/mpeg",
+            Self::M4a => "audio/mp4",
+            Self::Ogg => "audio/ogg",
+            Self::Wav => "audio/wav",
+            Self::Aac => "audio/aac",
+            Self::Unknown => "application/octet-stream",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityEvidence {
+    VerifiedLossless,
+    VerifiedLossy,
+    SuspectedPreview,
+    FakeLossless,
+    CorruptPayload,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioIntegrityVerdict {
+    pub valid: bool,
+    pub format: AudioFormat,
+    pub bitrate_kbps: Option<u32>,
+    pub actual_quality: Option<String>,
+    pub quality_evidence: QualityEvidence,
+    pub reason: Option<String>,
+}
+
+/// Detect audio container purely from leading file header bytes (never trusting URL suffix or MIME).
 pub fn detect_audio_format(header: &[u8]) -> AudioFormat {
     if header.len() >= 4 && &header[0..4] == b"fLaC" {
         return AudioFormat::Flac;
@@ -62,15 +112,142 @@ pub fn estimate_bitrate_kbps(bytes: u64, duration_ms: u64) -> Option<u32> {
     Some(((bytes as u128 * 8) / (duration_ms as u128)) as u32)
 }
 
+/// Evaluate audio payload integrity combining magic bytes, expected duration, received byte count,
+/// requested quality, and optional actual decoded duration (Stage 4 M04).
+pub fn verify_audio_integrity(
+    header: &[u8],
+    size_bytes: u64,
+    expected_duration_ms: Option<u64>,
+    actual_duration_ms: Option<u64>,
+    requested_quality: QualityTier,
+) -> AudioIntegrityVerdict {
+    if size_bytes < 1024 || looks_like_text_error_body(header) {
+        return AudioIntegrityVerdict {
+            valid: false,
+            format: AudioFormat::Unknown,
+            bitrate_kbps: None,
+            actual_quality: None,
+            quality_evidence: QualityEvidence::CorruptPayload,
+            reason: Some("body is empty, truncated, or an HTML/JSON error page".into()),
+        };
+    }
+
+    let format = detect_audio_format(header);
+    if format == AudioFormat::Unknown {
+        return AudioIntegrityVerdict {
+            valid: false,
+            format,
+            bitrate_kbps: None,
+            actual_quality: None,
+            quality_evidence: QualityEvidence::CorruptPayload,
+            reason: Some("unrecognized audio container magic header".into()),
+        };
+    }
+
+    // Check preview truncation against expected long-track duration (never penalize genuinely short songs).
+    if let (Some(exp), Some(act)) = (expected_duration_ms, actual_duration_ms) {
+        if exp >= 120_000 && act <= 65_000 {
+            return AudioIntegrityVerdict {
+                valid: false,
+                format,
+                bitrate_kbps: estimate_bitrate_kbps(size_bytes, act),
+                actual_quality: None,
+                quality_evidence: QualityEvidence::SuspectedPreview,
+                reason: Some(format!(
+                    "decoded duration {act}ms is a preview clip for expected {exp}ms track"
+                )),
+            };
+        }
+    }
+
+    let ref_duration = actual_duration_ms.or(expected_duration_ms);
+    let bitrate_kbps = ref_duration.and_then(|d| estimate_bitrate_kbps(size_bytes, d));
+
+    // Average bitrate sanity floor (e.g. 240s track with 192KB => 6kbps -> suspected preview/corrupt).
+    if let (Some(dur), Some(kbps)) = (ref_duration, bitrate_kbps) {
+        if dur >= 90_000 && kbps < 32 {
+            return AudioIntegrityVerdict {
+                valid: false,
+                format,
+                bitrate_kbps: Some(kbps),
+                actual_quality: None,
+                quality_evidence: QualityEvidence::SuspectedPreview,
+                reason: Some(format!("average bitrate {kbps}kbps too low for {dur}ms track")),
+            };
+        }
+    }
+
+    // Never treat M4A or MP3 blindly as lossless; detect fake FLAC when lossless requested.
+    let is_lossless_container = matches!(format, AudioFormat::Flac | AudioFormat::Wav);
+    if requested_quality.is_lossless_or_above() && format == AudioFormat::Flac {
+        if let Some(kbps) = bitrate_kbps {
+            if kbps < 400 {
+                return AudioIntegrityVerdict {
+                    valid: true,
+                    format,
+                    bitrate_kbps: Some(kbps),
+                    actual_quality: Some("unknown".into()),
+                    quality_evidence: QualityEvidence::FakeLossless,
+                    reason: Some("FLAC bitrate below lossless threshold".into()),
+                };
+            }
+        }
+    }
+
+    let (actual_quality, evidence) = if is_lossless_container {
+        (Some("flac".to_owned()), QualityEvidence::VerifiedLossless)
+    } else if let Some(kbps) = bitrate_kbps {
+        let q = if kbps >= 260 {
+            "320k"
+        } else if kbps >= 160 {
+            "192k"
+        } else {
+            "128k"
+        };
+        (Some(q.to_owned()), QualityEvidence::VerifiedLossy)
+    } else {
+        (None, QualityEvidence::Unknown)
+    };
+
+    AudioIntegrityVerdict {
+        valid: true,
+        format,
+        bitrate_kbps,
+        actual_quality,
+        quality_evidence: evidence,
+        reason: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn detects_magic_headers_and_rejects_html_error() {
+    fn detects_magic_headers_rejects_html_and_flags_6kbps_preview() {
         assert_eq!(detect_audio_format(b"fLaC\x00\x00\x00\x22"), AudioFormat::Flac);
         assert_eq!(detect_audio_format(b"ID3\x04\x00\x00"), AudioFormat::Mp3);
         assert!(looks_like_text_error_body(b"  <html>403 Forbidden</html>"));
         assert_eq!(estimate_bitrate_kbps(192_000, 240_000), Some(6));
+
+        let v = verify_audio_integrity(
+            b"ID3\x04\x00\x00\x00\x00",
+            192_000,
+            Some(240_000),
+            None,
+            QualityTier::K128,
+        );
+        assert!(!v.valid);
+        assert_eq!(v.quality_evidence, QualityEvidence::SuspectedPreview);
+
+        let flac_ok = verify_audio_integrity(
+            b"fLaC\x00\x00\x00\x22",
+            28_000_000,
+            Some(240_000),
+            Some(240_000),
+            QualityTier::Flac,
+        );
+        assert!(flac_ok.valid);
+        assert_eq!(flac_ok.quality_evidence, QualityEvidence::VerifiedLossless);
     }
 }

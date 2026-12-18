@@ -1,0 +1,17 @@
+{
+  "schema": "ghosthand.ipc.android-handshake.v1",
+  "description": "Android APK LocalSocket / loopback fallback helper.register bidirectional HMAC-SHA256 vector (Stage 4 C02)",
+  "max_frame_bytes": 327680,
+  "local_socket_name": "ghosthand-core",
+  "descriptor_file": "ghosthand-ipc.json",
+  "nonce": "stage4-android-ipc-nonce-0123456789",
+  "challenge": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "expected_helper_message": "helper:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "expected_core_message": "core:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "expected_reply_fields": {
+    "ok": true,
+    "idle_heartbeat_sec": 45,
+    "screen_off_heartbeat_sec": 90,
+    "accessibility_heartbeat": true
+  }
+}

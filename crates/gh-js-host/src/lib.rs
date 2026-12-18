@@ -4,7 +4,13 @@
 //! or interruption-safety fallbacks never leak into `gh-music`, `server`, or `agent/core`.
 
 pub mod limits;
+pub mod lx;
+pub mod network;
+pub mod polyfill;
 pub mod runtime;
 
 pub use limits::*;
+pub use lx::*;
+pub use network::*;
+pub use polyfill::*;
 pub use runtime::*;

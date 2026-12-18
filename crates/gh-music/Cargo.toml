@@ -6,7 +6,9 @@ rust-version.workspace = true
 description = "GhostHand 2.0 shared music track normalization, version matching, quality ranking, and audio integrity rules"
 
 [dependencies]
+gh-js-host.workspace = true
 gh-protocol.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true

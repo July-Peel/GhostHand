@@ -1,0 +1,43 @@
+[package]
+name = "ghosthand-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 Rust Core agent with built-in TCPing probe, optional host sampling, native IPC, and audio engine"
+
+[lib]
+name = "ghosthand_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ghosthand-core"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+base64.workspace = true
+ed25519-dalek = "2"
+futures-util = "0.3"
+gh-js-host.workspace = true
+gh-music.workspace = true
+gh-probe.workspace = true
+gh-protocol.workspace = true
+gh-tts.workspace = true
+hex.workspace = true
+hmac = "0.12"
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2"
+thiserror.workspace = true
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
