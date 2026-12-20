@@ -1,0 +1,602 @@
+//! SSH 受管设备完整认证、规范化 HostKey 核验、宿主节点代理中转与断连清理实现（对齐 Doc 08 §3）。
+
+use std::fs;
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use base64::Engine as _;
+use gh_protocol::{
+    new_id, normalize_host_key_fingerprint, now_unix_ms, MessageType, SshConnectPayload,
+    SshDisconnectPayload, SshSessionPhase, SshStatePayload, E_SSH_AUTH_FAILED, E_SSH_DISCONNECTED,
+    E_SSH_HOST_KEY_MISMATCH, E_SSH_KEEPALIVE_TIMEOUT, E_SSH_PRIVATE_KEY_INVALID, SSH_AUTH_PASSWORD,
+    SSH_AUTH_PRIVATE_KEY,
+};
+use rusqlite::{params, OptionalExtension};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+
+use crate::fleet::ssh::{disconnect_ssh_device, SshError};
+use crate::fleet::ssh_session_models::{
+    ServerSshTempDir, SshReconnectOutcome, SshSessionManager, SshSessionRecord, SshTransportMode,
+};
+use crate::http::session::AppState;
+
+impl Drop for ServerSshTempDir {
+    fn drop(&mut self) {
+        if let Some(ref k) = self.key_file {
+            let _ = fs::write(k, vec![0u8; 64]);
+            let _ = fs::remove_file(k);
+        }
+        if let Some(ref a) = self.askpass_file {
+            let _ = fs::write(a, vec![0u8; 64]);
+            let _ = fs::remove_file(a);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl SshSessionManager {
+    /// 创建新的 SSH 会话管理器实例。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 分配新的单调递增连接代号。
+    pub fn alloc_generation(&self) -> u64 {
+        self.next_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 登记或覆盖一条活跃 SSH 会话记录。
+    pub fn insert(&self, record: SshSessionRecord) {
+        self.sessions
+            .write()
+            .expect("ssh sessions lock")
+            .insert(record.device_id.clone(), record);
+    }
+
+    /// 移除并返回指定设备的 SSH 会话记录。
+    pub fn remove(&self, device_id: &str) -> Option<SshSessionRecord> {
+        self.sessions
+            .write()
+            .expect("ssh sessions lock")
+            .remove(device_id)
+    }
+
+    /// 查询指定设备当前是否已建立活跃 SSH 会话。
+    pub fn get(&self, device_id: &str) -> Option<SshSessionRecord> {
+        self.sessions
+            .read()
+            .expect("ssh sessions lock")
+            .get(device_id)
+            .cloned()
+    }
+
+    /// 按连接代安全更新代理 SSH 会话阶段，自动丢弃旧代迟到状态。
+    pub fn apply_agent_state(&self, payload: &SshStatePayload) -> bool {
+        let mut map = self.sessions.write().expect("ssh sessions lock");
+        let Some(rec) = map.get_mut(&payload.ssh_device_id) else {
+            return false;
+        };
+        if payload.generation > 0 && payload.generation < rec.generation {
+            return false;
+        }
+        rec.phase = match payload.phase.as_str() {
+            "ready" => SshSessionPhase::Ready,
+            "awaiting_host_key" => SshSessionPhase::AwaitingHostKey,
+            "authenticating" => SshSessionPhase::Authenticating,
+            "reconnecting" => SshSessionPhase::Reconnecting,
+            "closed" => SshSessionPhase::Closed,
+            "failed" => SshSessionPhase::Failed,
+            _ => SshSessionPhase::Connecting,
+        };
+        if !payload.host_key_fp.is_empty() {
+            rec.host_key_fp = normalize_host_key_fingerprint(&payload.host_key_fp);
+        }
+        if !payload.os_version.is_empty() {
+            rec.os_version = payload.os_version.clone();
+        }
+        if !payload.arch.is_empty() {
+            rec.arch = payload.arch.clone();
+        }
+        true
+    }
+
+    /// 清空全部内存 SSH 会话（停服或批量回收时调用）。
+    pub fn clear_all(&self) {
+        self.sessions.write().expect("ssh sessions lock").clear();
+    }
+}
+
+/// 建立或重连指定的 SSH 受管设备：直连执行真实主机公钥校验 + 密码/私钥认证 + `uname` 探测；代理模式向宿主节点下发完整 `SshConnectPayload`（Doc 08 §3）。
+pub async fn reconnect_ssh_device(
+    state: &AppState,
+    device_id: &str,
+    user_id: i64,
+) -> Result<SshReconnectOutcome, SshError> {
+    let dev = device_id.to_owned();
+    let row: Option<(String, i64, String, String, Vec<u8>, String, String)> = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT host, port, username, auth_kind, secret_ciphertext,
+                        COALESCE(host_agent_id, ''), COALESCE(host_key_fp, '')
+                 FROM device_ssh_credentials WHERE device_id = ?1",
+                params![dev],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+        })
+        .await?;
+
+    let Some((host, port_i64, username, auth_kind, ciphertext, host_agent_id, stored_fp_raw)) = row
+    else {
+        return Err(SshError::NotFound);
+    };
+    let port = port_i64 as u16;
+    let stored_fp = normalize_host_key_fingerprint(&stored_fp_raw);
+
+    // 仅在内存解密凭据，严禁写入日志或错误消息。
+    let aad = format!("device-ssh-v1:{device_id}");
+    let secret_bytes = state
+        .cipher
+        .open(aad.as_bytes(), &ciphertext)
+        .map_err(|_| SshError::Cipher)?;
+    let secret = String::from_utf8(secret_bytes).map_err(|_| SshError::Cipher)?;
+    if secret.is_empty() {
+        return Err(SshError::Invalid("SSH 凭据为空，无法建立连接"));
+    }
+    if auth_kind == SSH_AUTH_PRIVATE_KEY
+        && !(secret.contains("-----BEGIN ")
+            && secret.contains("PRIVATE KEY-----")
+            && secret.contains("-----END "))
+    {
+        persist_ssh_error(state, device_id, E_SSH_PRIVATE_KEY_INVALID, user_id).await;
+        return Err(SshError::Invalid("SSH 私钥格式无效（E_SSH_PRIVATE_KEY_INVALID）"));
+    }
+
+    let generation = state.ssh_sessions.alloc_generation();
+    let now = now_unix_ms();
+
+    if !host_agent_id.is_empty() {
+        // 1. 宿主节点代理模式：下发完整类型化 `SshConnectPayload` 由在线宿主节点完成认证与回报 `SshState`。
+        let Some(host_peer) = state.hub.get_peer(&host_agent_id) else {
+            persist_ssh_error(state, device_id, "托管宿主节点当前离线，无法建立代理 SSH 会话。", user_id)
+                .await;
+            return Err(SshError::Invalid("托管宿主节点当前离线"));
+        };
+        let connect_payload = SshConnectPayload {
+            ssh_device_id: device_id.to_owned(),
+            attempt_id: new_id(),
+            generation,
+            host: host.clone(),
+            port,
+            username: username.clone(),
+            auth_kind: auth_kind.clone(),
+            secret,
+            host_key_fp: stored_fp.clone(),
+            // A first-seen key is an observation only. The host agent must
+            // return awaiting_host_key until an operator confirms this exact
+            // host, port and user scope.
+            confirm_host_key: !stored_fp.is_empty(),
+        };
+        if let Err(err) = host_peer
+            .send_zero_seq(MessageType::SshConnect, &connect_payload)
+            .await
+        {
+            let msg = format!("向宿主节点下发 SSH 连接失败：{err}");
+            persist_ssh_error(state, device_id, &msg, user_id).await;
+            return Err(SshError::Invalid("向宿主节点下发 SSH 连接失败"));
+        }
+
+        state.ssh_sessions.insert(SshSessionRecord {
+            device_id: device_id.to_owned(),
+            generation,
+            phase: SshSessionPhase::Connecting,
+            host,
+            port,
+            username,
+            auth_kind,
+            known_host_line: String::new(),
+            mode: SshTransportMode::HostAgent {
+                host_agent_id: host_agent_id.clone(),
+            },
+            host_key_fp: stored_fp.clone(),
+            os_version: String::new(),
+            arch: String::new(),
+            connected_at: now,
+        });
+        state.events.device_changed(device_id.to_owned());
+        return Ok(SshReconnectOutcome {
+            device_id: device_id.to_owned(),
+            generation,
+            mode: "host_agent".into(),
+            conn_state: "offline".into(),
+            phase: SshSessionPhase::Connecting.as_str().into(),
+            host_key_fp: stored_fp,
+            os_version: String::new(),
+            arch: String::new(),
+            message: format!("已向宿主节点 {host_agent_id} 下发 SSH 建连请求，等待认证完成回报。"),
+        });
+    }
+
+    // 2. 直连模式：采集真实远端公钥指纹、校验 HostKey 不漂移、真实认证并执行 `uname` 探测。
+    let (known_host_line, observed_fp) = match scan_direct_host_key(&host, port).await {
+        Ok(pair) => pair,
+        Err(code) => {
+            persist_ssh_error(state, device_id, code, user_id).await;
+            return Err(SshError::Invalid("无法获取目标 SSH 主机公钥或连接不可达"));
+        }
+    };
+    if !stored_fp.is_empty() && stored_fp != observed_fp {
+        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_MISMATCH, user_id).await;
+        return Err(SshError::Invalid("SSH 主机指纹发生变化，已阻断连接并记录安全审计"));
+    }
+    if stored_fp.is_empty() {
+        state.ssh_sessions.insert(SshSessionRecord {
+            device_id: device_id.to_owned(), generation, phase: SshSessionPhase::AwaitingHostKey,
+            host: host.clone(), port, username: username.clone(), auth_kind: auth_kind.clone(),
+            known_host_line: known_host_line.clone(), mode: SshTransportMode::Direct,
+            host_key_fp: observed_fp.clone(), os_version: String::new(), arch: String::new(), connected_at: now,
+        });
+        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_UNCONFIRMED, user_id).await;
+        return Ok(SshReconnectOutcome { device_id: device_id.to_owned(), generation, mode: "direct".into(), conn_state: "offline".into(), phase: SshSessionPhase::AwaitingHostKey.as_str().into(), host_key_fp: observed_fp, os_version: String::new(), arch: String::new(), message: "首次发现 SSH 主机指纹，等待管理员确认。".into() });
+    }
+
+    let (os_version, arch) = match authenticate_direct_ssh(
+        &host,
+        port,
+        &username,
+        &auth_kind,
+        &secret,
+        &known_host_line,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err(code) => {
+            persist_ssh_error(state, device_id, code, user_id).await;
+            return Err(SshError::Invalid(match code {
+                E_SSH_AUTH_FAILED => "SSH 用户名/密码或私钥认证被远端拒绝（E_SSH_AUTH_FAILED）",
+                E_SSH_HOST_KEY_MISMATCH => "SSH 主机公钥校验失败（E_SSH_HOST_KEY_MISMATCH）",
+                E_SSH_KEEPALIVE_TIMEOUT => "SSH 认证或握手超时（E_SSH_KEEPALIVE_TIMEOUT）",
+                _ => "SSH 建连认证失败",
+            }));
+        }
+    };
+
+    state.ssh_sessions.insert(SshSessionRecord {
+        device_id: device_id.to_owned(),
+        generation,
+        phase: SshSessionPhase::Ready,
+        host,
+        port,
+        username,
+        auth_kind,
+        known_host_line,
+        mode: SshTransportMode::Direct,
+        host_key_fp: observed_fp.clone(),
+        os_version: os_version.clone(),
+        arch: arch.clone(),
+        connected_at: now,
+    });
+    persist_ssh_connected(
+        state,
+        device_id,
+        user_id,
+        &observed_fp,
+        &os_version,
+        &arch,
+        "direct",
+        now,
+    )
+    .await?;
+    state.events.device_changed(device_id.to_owned());
+
+    Ok(SshReconnectOutcome {
+        device_id: device_id.to_owned(),
+        generation,
+        mode: "direct".into(),
+        conn_state: "online".into(),
+        phase: SshSessionPhase::Ready.as_str().into(),
+        host_key_fp: observed_fp,
+        os_version,
+        arch,
+        message: "SSH 主机指纹校验与真实用户认证均已通过。".into(),
+    })
+}
+
+/// 断开 SSH 受管会话并同步通知代理宿主节点（若有）与持久化数据库状态。
+pub async fn disconnect_ssh_session(
+    state: &AppState,
+    device_id: &str,
+    user_id: i64,
+) -> Result<bool, SshError> {
+    if let Some(record) = state.ssh_sessions.remove(device_id) {
+        if let SshTransportMode::HostAgent { host_agent_id } = record.mode {
+            if let Some(peer) = state.hub.get_peer(&host_agent_id) {
+                let _ = peer
+                    .send_zero_seq(
+                        MessageType::SshDisconnect,
+                        &SshDisconnectPayload {
+                            ssh_device_id: device_id.to_owned(),
+                            generation: record.generation,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+    let changed = disconnect_ssh_device(&state.stores.main, device_id, user_id).await?;
+    if changed {
+        state.events.device_changed(device_id.to_owned());
+    }
+    Ok(changed)
+}
+
+/// 采集远端真实 SSH 主机公钥并计算规范化 `SHA256:<base64>` 指纹。
+async fn scan_direct_host_key(host: &str, port: u16) -> Result<(String, String), &'static str> {
+    let port_s = port.to_string();
+    let mut cmd = Command::new("ssh-keyscan");
+    cmd.args(["-T", "5", "-p", &port_s, host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let out = tokio::time::timeout(Duration::from_secs(7), cmd.output())
+        .await
+        .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT)?
+        .map_err(|_| E_SSH_DISCONNECTED)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 3 {
+            if let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(parts[2]) {
+                let digest = Sha256::digest(&blob);
+                let fp = format!(
+                    "SHA256:{}",
+                    base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+                );
+                return Ok((trimmed.to_owned(), normalize_host_key_fingerprint(&fp)));
+            }
+        }
+    }
+    Err(E_SSH_DISCONNECTED)
+}
+
+/// 使用隔离临时 `known_hosts` 与私钥/askpass 完成真实 SSH 认证与远端 `uname` 探测。
+async fn authenticate_direct_ssh(
+    host: &str,
+    port: u16,
+    username: &str,
+    auth_kind: &str,
+    secret: &str,
+    known_host_line: &str,
+) -> Result<(String, String), &'static str> {
+    let dir = std::env::temp_dir().join(format!("gh-srv-ssh-{}", new_id()));
+    fs::create_dir_all(&dir).map_err(|_| E_SSH_DISCONNECTED)?;
+    let known_hosts = dir.join("known_hosts");
+    fs::write(&known_hosts, format!("{known_host_line}\n")).map_err(|_| E_SSH_DISCONNECTED)?;
+
+    let (key_file, askpass_file) = if auth_kind == SSH_AUTH_PRIVATE_KEY {
+        let kf = dir.join("id_key");
+        fs::write(&kf, secret.as_bytes()).map_err(|_| E_SSH_PRIVATE_KEY_INVALID)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&kf, fs::Permissions::from_mode(0o600));
+        }
+        (Some(kf), None)
+    } else if auth_kind == SSH_AUTH_PASSWORD {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+        let af = if cfg!(windows) {
+            let p = dir.join("askpass.cmd");
+            let body = format!(
+                "@echo off\r\npowershell -NoProfile -Command \"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))\"\r\n"
+            );
+            fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED)?;
+            p
+        } else {
+            let p = dir.join("askpass.sh");
+            let body = format!("#!/bin/sh\nprintf '%s' '{b64}' | base64 -d\n");
+            fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+            }
+            p
+        };
+        (None, Some(af))
+    } else {
+        return Err(E_SSH_AUTH_FAILED);
+    };
+
+    let _guard = ServerSshTempDir {
+        dir,
+        key_file: key_file.clone(),
+        askpass_file: askpass_file.clone(),
+    };
+
+    let port_s = port.to_string();
+    let target = format!("{username}@{host}");
+    let kh_opt = format!("UserKnownHostsFile={}", known_hosts.to_string_lossy());
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-p",
+        &port_s,
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        &kh_opt,
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "LogLevel=ERROR",
+    ]);
+    if let Some(ref kf) = key_file {
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            &kf.to_string_lossy(),
+        ]);
+    } else if let Some(ref af) = askpass_file {
+        cmd.args([
+            "-o",
+            "BatchMode=no",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "NumberOfPasswordPrompts=1",
+        ]);
+        cmd.env("SSH_ASKPASS", af);
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("DISPLAY", "ghosthand:0");
+    }
+    cmd.arg(&target)
+        .arg("--")
+        .arg("uname -s && uname -m && uname -r")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT)?
+        .map_err(|_| E_SSH_DISCONNECTED)?;
+
+    if !out.status.success() {
+        let err_low = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if err_low.contains("host key verification failed") {
+            return Err(E_SSH_HOST_KEY_MISMATCH);
+        }
+        if err_low.contains("permission denied") || err_low.contains("authentication failed") {
+            return Err(E_SSH_AUTH_FAILED);
+        }
+        return Err(E_SSH_DISCONNECTED);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let sys = lines.next().unwrap_or("Linux");
+    let mach = lines.next().unwrap_or("amd64");
+    let rel = lines.next().unwrap_or("");
+    let arch = match mach {
+        "x86_64" => "amd64",
+        "aarch64" | "arm64" => "arm64",
+        other => other,
+    };
+    let os_ver = if rel.is_empty() {
+        format!("{sys} (SSH)")
+    } else {
+        format!("{sys} {rel}")
+    };
+    Ok((os_ver, arch.to_owned()))
+}
+
+/// 持久化 SSH 连接成功状态、登记指纹、真实 OS/架构并写入审计日志。
+#[allow(clippy::too_many_arguments)]
+async fn persist_ssh_connected(
+    state: &AppState,
+    device_id: &str,
+    user_id: i64,
+    fp: &str,
+    os_version: &str,
+    arch: &str,
+    mode: &str,
+    now: i64,
+) -> Result<(), SshError> {
+    let dev = device_id.to_owned();
+    let fp_db = fp.to_owned();
+    let os_db = os_version.to_owned();
+    let arch_db = arch.to_owned();
+    let mode_db = mode.to_owned();
+    state
+        .stores
+        .main
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE device_ssh_credentials
+                 SET enabled = 1, host_key_fp = ?1, last_error = '', updated_at = ?2
+                 WHERE device_id = ?3",
+                params![fp_db, now, dev],
+            )?;
+            tx.execute(
+                "UPDATE devices SET conn_state = 'online', os_version = ?1, arch = ?2, last_seen_at = ?3 WHERE id = ?4",
+                params![os_db, arch_db, now, dev],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, 'ssh.connect', ?3, ?4)",
+                params![
+                    user_id,
+                    dev,
+                    json!({ "mode": mode_db, "host_key_fp": fp_db }).to_string(),
+                    now
+                ],
+            )?;
+            crate::workbench::events::record_change_in_tx(tx, &dev)?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}
+
+/// 持久化 SSH 连接失败或安全阻断原因、写入安全审计日志并保持设备离线。
+async fn persist_ssh_error(state: &AppState, device_id: &str, err_msg: &str, user_id: i64) {
+    let dev = device_id.to_owned();
+    let err = err_msg.to_owned();
+    let now = now_unix_ms();
+    let _ = state
+        .stores
+        .main
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE device_ssh_credentials SET enabled = 0, last_error = ?1, updated_at = ?2 WHERE device_id = ?3",
+                params![err, now, dev],
+            )?;
+            tx.execute(
+                "UPDATE devices SET conn_state = 'offline' WHERE id = ?1",
+                params![dev],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, 'ssh.connect_failed', ?3, ?4)",
+                params![user_id, dev, json!({ "error": err }).to_string(), now],
+            )?;
+            crate::workbench::events::record_change_in_tx(tx, &dev)?;
+            Ok(())
+        })
+        .await;
+    state.events.device_changed(device_id.to_owned());
+}

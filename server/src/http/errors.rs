@@ -52,6 +52,15 @@ impl ApiError {
         Self::new(StatusCode::GONE, msg)
     }
 
+    /// 构造带 60 秒重试提示的 429 限流错误响应。
+    pub fn too_many_requests(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            retry_after: Some(60),
+        }
+    }
+
     pub fn service_unavailable(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, msg)
     }

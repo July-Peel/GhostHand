@@ -285,7 +285,7 @@ async fn persistent_download_verifies_flac_writes_lrc_prevents_overwrite_and_rec
         "request_id": "mreq_search_1",
         "action": "music.search",
         "args": { "keyword": "春三月" }
-    }));
+    })).await;
     assert_eq!(search_res.get("ok").and_then(|v| v.as_bool()), Some(false));
     assert!(search_res.get("error_code").and_then(|v| v.as_str()).is_some());
     let g1 = runtime.next_search_generation();
@@ -310,7 +310,69 @@ async fn persistent_download_verifies_flac_writes_lrc_prevents_overwrite_and_rec
         audio: true,
         audio_queue: true,
         accessibility_ready: true,
+        version: "2.0.0".into(),
+        methods: Vec::new(),
+        tools: Vec::new(),
     };
     let reply = verify_android_registration(nonce, &reg).unwrap();
     assert_eq!(reply.proof, android_proof(nonce, "core", challenge));
+}
+
+/// 验证本机回环音频代理支持真正的边下边播：客户端在下载尚未完成时即可读到首包字节，随后收到剩余分段（H02.5）。
+#[tokio::test]
+async fn progressive_audio_proxy_streams_first_chunk_before_download_completes() {
+    use std::io::Write;
+
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("progressive.flac");
+    let first_half = vec![b'A'; 4096];
+    let second_half = vec![b'B'; 4096];
+    let total = (first_half.len() + second_half.len()) as u64;
+
+    // 先仅写入前一半，保持流处于未完成状态。
+    let mut f = std::fs::File::create(&cache_path).unwrap();
+    f.write_all(&first_half).unwrap();
+    f.flush().unwrap();
+
+    let proxy = RunningAudioProxy::start().await.unwrap();
+    let (token, _) = proxy
+        .state
+        .register_progressive_file(cache_path.clone(), "audio/flac", total, 60_000)
+        .unwrap();
+    proxy.state.publish_progress(&token, first_half.len() as u64);
+
+    let url = proxy.stream_url(&token);
+    let proxy_state = proxy.state.clone();
+    let tok_writer = token.clone();
+    let writer_path = cache_path.clone();
+
+    let mut resp = reqwest::Client::new().get(&url).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // 在第二段尚未落盘之前，客户端必须已经能够立刻读到第一段数据（证明不等待整曲下完）。
+    let chunk1 = resp.chunk().await.unwrap().expect("expected first chunk before EOF");
+    assert!(!chunk1.is_empty());
+    assert!(chunk1.iter().all(|&b| b == b'A'));
+
+    // 随后后台写入第二段并标记结束，客户端应无缝读完整曲。
+    tokio::spawn(async move {
+        let mut wf = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&writer_path)
+            .unwrap();
+        wf.write_all(&second_half).unwrap();
+        wf.flush().unwrap();
+        proxy_state.publish_progress(&tok_writer, total);
+        proxy_state.mark_stream_ended(&tok_writer, total, true);
+    });
+
+    let mut collected = chunk1.to_vec();
+    while let Some(c) = resp.chunk().await.unwrap() {
+        collected.extend_from_slice(&c);
+    }
+    assert_eq!(collected.len(), total as usize);
+    assert!(collected[..4096].iter().all(|&b| b == b'A'));
+    assert!(collected[4096..].iter().all(|&b| b == b'B'));
+
+    proxy.stop();
 }

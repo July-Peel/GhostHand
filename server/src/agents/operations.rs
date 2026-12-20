@@ -119,6 +119,7 @@ pub async fn revoke_device(
                 params![now, dev],
             )?;
             if n > 0 {
+                crate::music::MusicRequestService::interrupt_in_tx(tx, Some(&dev), now)?;
                 // 在同一主库事务中同步关闭探针开关、提升 revision、离线设备并写审计日志（T3 修复）。
                 tx.execute(
                     "UPDATE devices SET conn_state = 'offline', conn_gen = conn_gen + 1 WHERE id = ?1",
@@ -131,10 +132,18 @@ pub async fn revoke_device(
                     params![now, dev],
                 )?;
                 tx.execute(
+                    "UPDATE device_operations
+                     SET state = 'failed', detail = '设备凭证已吊销', finished_at = ?1,
+                         ticket_hash = NULL, ticket_expiry = NULL
+                     WHERE device_id = ?2 AND state = 'queued'",
+                    params![now, dev],
+                )?;
+                tx.execute(
                     "INSERT INTO audit_logs(user_id, device_id, action, created_at)
                      VALUES (?1, ?2, 'device.revoke', ?3)",
                     params![user_id, dev, now],
                 )?;
+                crate::workbench::events::record_change_in_tx(tx, &dev)?;
             }
             Ok(n)
         })
@@ -202,6 +211,7 @@ pub async fn delete_device(
             }
             // Enqueue cross-DB metrics cleanup in the same transaction before deleting the device.
             enqueue_device_purge_in_tx(tx, &dev, now).map_err(DbError::Sqlite)?;
+            crate::workbench::attachments::queue_device(tx,&dev).map_err(DbError::Sqlite)?;
             tx.execute("DELETE FROM devices WHERE id = ?1", params![dev])
                 .map_err(DbError::Sqlite)?;
             let detail = serde_json::json!({ "deleted_device_id": dev }).to_string();
@@ -316,11 +326,10 @@ pub async fn queue_operation(
         _ => return Err(DeviceOpError::Invalid("不支持的运维操作类型")),
     };
     let hours = if msg_type == MessageType::LogCollect {
-        let h = if raw_hours == 0 { 24 } else { raw_hours };
-        if !(1..=168).contains(&h) {
+        if !(1..=168).contains(&raw_hours) {
             return Err(DeviceOpError::Invalid("日志收集时间范围须为 1–168 小时"));
         }
-        h
+        raw_hours
     } else if raw_hours != 0 {
         return Err(DeviceOpError::Invalid("该操作不接受 hours 参数"));
     } else {
@@ -519,11 +528,8 @@ pub async fn queue_operation(
                 params![user_id, dev, kind_owned, audit_detail, now],
             )
             .map_err(DbError::Sqlite)?;
-            tx.execute(
-                "INSERT INTO browser_events(device_id) VALUES (?1)",
-                params![dev],
-            )
-            .map_err(DbError::Sqlite)?;
+            crate::workbench::events::record_change_in_tx(tx, &dev)
+                .map_err(DbError::Sqlite)?;
             Ok(op_ret)
         })
         .await?;
@@ -544,6 +550,22 @@ fn stage_signed_release(
     })?;
     if bytes.is_empty() || bytes.len() > MAX_CORE_UPDATE_SIZE {
         return Err(DeviceOpError::Invalid("安装包大小无效或超过 256 MiB 上限"));
+    }
+    let validator = match (&platform, component) {
+        (Platform::Windows, _) => crate::agents::install_models::InstallFileValidator::WindowsAmd64Pe,
+        (Platform::Linux, _) => crate::agents::install_models::InstallFileValidator::LinuxElf64Any,
+        (Platform::Android, "android-apk") => {
+            crate::agents::install_models::InstallFileValidator::AndroidApk
+        }
+        (Platform::Android, _) => {
+            crate::agents::install_models::InstallFileValidator::AndroidElf64Arm64
+        }
+        _ => return Err(DeviceOpError::Invalid("不支持的更新目标平台")),
+    };
+    if crate::agents::install::validate_installer_bytes(validator, &bytes).is_err() {
+        return Err(DeviceOpError::Invalid(
+            "更新包二进制格式校验失败，请重新上传合法平台安装包",
+        ));
     }
     let digest = sha256_hex(&bytes);
     let dest_dir = keys.core_updates_dir();

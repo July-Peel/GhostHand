@@ -43,13 +43,29 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        CoreCommand::InstallService(_cfg) => {
-            eprintln!("error: --install is not yet supported by Rust Core; use the platform service installer script");
-            ExitCode::FAILURE
+        CoreCommand::InstallService(cfg) => {
+            match ghosthand_core::platform::linux::install_linux_service(&cfg) {
+                Ok(()) => {
+                    println!("GhostHand Linux service installed and started.");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         CoreCommand::UninstallService => {
-            eprintln!("error: --uninstall is not yet supported by Rust Core; use the platform service uninstaller");
-            ExitCode::FAILURE
+            match ghosthand_core::platform::linux::uninstall_linux_service() {
+                Ok(()) => {
+                    println!("GhostHand Linux service uninstalled.");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         CoreCommand::Run(mut cfg) => {
             tracing_subscriber::fmt()
@@ -76,14 +92,23 @@ async fn main() -> ExitCode {
             let ctx = Arc::new(CoreSessionContext {
                 audio,
                 tasks: Arc::new(TaskInventory::new()),
+                native_helper: Arc::new(ghosthand_core::ipc::NativeHelperBridge::new(&platform)),
             });
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+            // 启动与当前平台匹配的原生 Helper/APK 生产 IPC 服务（Windows Named Pipe / Android 回环套接字）。
+            let _native_ipc_handle = ghosthand_core::ipc::spawn_native_ipc_server(
+                platform.clone(),
+                Arc::clone(&ctx.native_helper),
+                shutdown_rx.clone(),
+            );
+
             // In `--service` mode (launched by Go or Rust Launcher), closing stdin signals graceful exit
-            // and JSON lines carry Windows SCM `ServiceEvent` notifications (Stage 4 C02).
+            // and JSON lines carry Windows SCM `ServiceEvent` notifications (Stage 4 C02 / F03).
             if cfg.service_mode {
                 let tx_stdin = shutdown_tx.clone();
+                let helper_bridge = Arc::clone(&ctx.native_helper);
                 tokio::spawn(async move {
                     let stdin = tokio::io::stdin();
                     let mut lines = BufReader::new(stdin).lines();
@@ -93,6 +118,7 @@ async fn main() -> ExitCode {
                         >(&line)
                         {
                             tracing::info!(kind = %ev.kind, code = ev.code, "received launcher service event");
+                            helper_bridge.on_service_event(&ev);
                         }
                     }
                     let _ = tx_stdin.send(true);

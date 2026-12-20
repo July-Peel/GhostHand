@@ -7,10 +7,14 @@ description = "GhostHand 2.0 replaceable restricted JS runtime interface for LX 
 
 [dependencies]
 base64.workspace = true
+flate2 = "1"
 gh-protocol.workspace = true
 hex.workspace = true
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", features = ["net", "time", "rt"] }
 url = "2"

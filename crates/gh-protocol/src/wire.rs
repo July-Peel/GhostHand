@@ -23,6 +23,46 @@ pub const MAX_RELEASE_SIZE: usize = 96 << 20;
 pub const MAX_LOG_SIZE: usize = 8 << 20;
 pub const MAX_CORE_UPDATE_SIZE: usize = 256 << 20;
 
+/// Screenshot upload request sent by an agent before it captures a frame.
+/// `upload_id` is stable across retries and prevents duplicate attachments.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadRequestPayload {
+    pub task_id: String,
+    pub request_id: String,
+    pub upload_id: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// Ticket returned by the controller for one screenshot upload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadTicketPayload {
+    pub task_id: String,
+    pub request_id: String,
+    pub upload_id: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub attachment_id: String,
+}
+
+/// Controller response after an upload has been committed or deduplicated.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UploadResultPayload {
+    pub task_id: String,
+    pub upload_id: String,
+    pub attachment_id: String,
+    pub mime: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// Errors returned during wire encoding, decoding, or token/ID validation.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -740,12 +780,41 @@ pub struct CapsReportPayload {
     pub resources: Vec<MCPResource>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CapabilitiesReport {
     #[serde(flatten)]
     pub report: CapsReportPayload,
     #[serde(rename = "hash")]
     pub hash: String,
+}
+
+// A flattened derive buffers nested JSON as Serde Content, losing the raw
+// schema fragments expected by Capability and MCPTool. Decode directly.
+impl<'de> Deserialize<'de> for CapabilitiesReport {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            hash: String,
+            #[serde(default, deserialize_with = "crate::deserialize_null_default")]
+            capabilities: Vec<Capability>,
+            #[serde(default, deserialize_with = "crate::deserialize_null_default")]
+            flows_cached: Vec<String>,
+            #[serde(default, deserialize_with = "crate::deserialize_null_default")]
+            tools: Vec<MCPTool>,
+            #[serde(default, deserialize_with = "crate::deserialize_null_default")]
+            resources: Vec<MCPResource>,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Ok(Self {
+            hash: fields.hash,
+            report: CapsReportPayload {
+                capabilities: fields.capabilities,
+                flows_cached: fields.flows_cached,
+                tools: fields.tools,
+                resources: fields.resources,
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -828,6 +897,10 @@ pub struct TaskResultPayload {
     pub result: Option<Box<RawValue>>,
     #[serde(rename = "error_code", default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
+    /// Optional first-class attachment reference for media-producing tasks.
+    /// The result JSON still carries the detailed upload metadata for old peers.
+    #[serde(rename = "attachment_id", default, skip_serializing_if = "String::is_empty")]
+    pub attachment_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 
-use crate::db::migrate::{list_user_tables, verify_critical_columns};
+use crate::db::migrate::{list_user_tables, verify_main_schema, verify_metrics_schema, check_integrity};
 use crate::db::open::{DbError, DbStores, SqliteStore};
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,7 +45,7 @@ pub async fn inspect_health(stores: &DbStores) -> Result<DbHealthReport, DbError
             let tables = list_user_tables(conn).unwrap_or_default();
             let mut counts = BTreeMap::new();
             for table in tables {
-                let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
+                let sql = format!("SELECT COUNT(*) FROM \"{}\"", table.replace('"', "\"\""));
                 let count: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
                 counts.insert(table, count);
             }
@@ -95,14 +95,12 @@ pub fn verify_readonly_data_dir(data_dir: &Path) -> Result<DbHealthReport, Strin
         .map_err(|e| e.to_string())?
         .count();
 
-    if main_user_version == 16 {
-        verify_critical_columns(&conn).map_err(|e| e.to_string())?;
-    }
+    verify_main_schema(&conn, main_user_version).map_err(|e| e.to_string())?;
 
     let tables = list_user_tables(&conn).map_err(|e| e.to_string())?;
     let mut main_table_counts = BTreeMap::new();
     for table in tables {
-        let sql = format!("SELECT COUNT(*) FROM \"{table}\"");
+        let sql = format!("SELECT COUNT(*) FROM \"{}\"", table.replace('"', "\"\""));
         let count: i64 = conn
             .query_row(&sql, [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -115,9 +113,8 @@ pub fn verify_readonly_data_dir(data_dir: &Path) -> Result<DbHealthReport, Strin
             &metrics_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
-            Ok(mc) => match mc.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)) {
-                Ok(1) => (true, None),
-                Ok(v) => (false, Some(format!("unexpected metrics user_version {v}"))),
+            Ok(mc) => match verify_metrics_schema(&mc).and_then(|_| check_integrity(&mc)) {
+                Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             },
             Err(e) => (false, Some(e.to_string())),

@@ -111,18 +111,20 @@ pub async fn process_purge_queue(
     Ok(purged)
 }
 
-/// 执行周期小时聚合与留存清理：先补算最近 24 小时已关闭的 TCP 与主机小时桶，确认汇总后再按保留期清理分钟/原始数据（T4 修复）。
+/// Keep the entire hour at the retention boundary. Never recompute an hour
+/// from the remaining fraction of its minutes after pruning.
 pub async fn run_retention_sweep(metrics: &SqliteStore) -> Result<(), DbError> {
     let now = now_unix_ms();
-    // 覆盖最近 24 个已关闭小时，防止停机超过 3 小时导致小时桶永久断档。
-    let to_hour = (now / STEP_1H_MS) * STEP_1H_MS;
-    let from_hour = to_hour - 24 * STEP_1H_MS;
-    let _ = recompute_closed_tcping_hours(metrics, from_hour, to_hour).await?;
-    let _ = recompute_closed_host_hours(metrics, from_hour, to_hour).await?;
-
+    let to_hour = now / STEP_1H_MS * STEP_1H_MS;
+    let min_cutoff = to_hour - MINUTE_RETENTION_MS;
+    let hour_cutoff = to_hour - HOUR_RETENTION_MS;
     let raw_cutoff = now - RAW_RETENTION_MS;
-    let min_cutoff = now - MINUTE_RETENTION_MS;
-    let hour_cutoff = now - HOUR_RETENTION_MS;
+    // Catch up after long outages before deleting the source rows. Normally
+    // this range contains just the hour about to expire, or no rows at all.
+    for (start, end) in [(hour_cutoff, min_cutoff), (to_hour - 4 * STEP_1H_MS, to_hour)] {
+        recompute_closed_tcping_hours(metrics, start, end).await?;
+        recompute_closed_host_hours(metrics, start, end).await?;
+    }
 
     metrics
         .write(move |tx| {
@@ -149,4 +151,13 @@ pub async fn run_retention_sweep(metrics: &SqliteStore) -> Result<(), DbError> {
             Ok(())
         })
         .await
+}
+
+/// Retired identifiers remain queryable until their final possible hour expires.
+pub async fn prune_retired_targets(main: &SqliteStore) -> Result<(), DbError> {
+    let cutoff = now_unix_ms() / STEP_1H_MS * STEP_1H_MS - HOUR_RETENTION_MS;
+    main.write(move |tx| {
+        tx.execute("DELETE FROM probe_targets WHERE enabled=0 AND retired_at < ?1", [cutoff])?;
+        Ok(())
+    }).await
 }

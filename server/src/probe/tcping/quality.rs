@@ -11,7 +11,8 @@ use crate::probe::access::AuthorizedProbeDevice;
 use crate::probe::dispatch::ProbeRuntimeRegistry;
 use crate::probe::host::HostSnapshotDto;
 use crate::probe::targets::{list_device_targets, StoredProbeTarget};
-use crate::probe::tcping::rollup::{STEP_1H_MS, STEP_1M_MS};
+use crate::probe::retention::{MINUTE_RETENTION_MS, RAW_RETENTION_MS};
+use crate::probe::tcping::rollup::{align_bucket, history_step_ms, STEP_1H_MS, STEP_1M_MS};
 use crate::probe::tcping::window::{parse_actual_family, parse_outcome, TcpWindowCache};
 
 pub const MAX_HISTORY_POINTS: usize = 1_440;
@@ -115,7 +116,9 @@ pub struct TcpTargetHistoryDto {
     pub from: i64,
     pub to: i64,
     pub step: &'static str,
+    pub step_ms: Option<i64>,
     pub full_raw_window: bool,
+    pub unavailable_reason: Option<&'static str>,
     pub summary: TcpWindowStats,
     pub points: Vec<TcpHistoryPointDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,7 +134,8 @@ pub async fn build_device_probe_detail(
     latest_host: Option<HostSnapshotDto>,
 ) -> Result<DeviceProbeDetailDto, DbError> {
     let targets = list_device_targets(main, &auth_dev.device_id, true).await?;
-    let rt = runtime.get(&auth_dev.device_id);
+    let rt = runtime.get(&auth_dev.device_id)
+        .filter(|rt| rt.conn_gen == auth_dev.conn_gen && rt.revision == auth_dev.revision);
     let now = now_unix_ms();
 
     let mut target_dtos = Vec::with_capacity(targets.len());
@@ -139,7 +143,7 @@ pub async fn build_device_probe_detail(
     let mut any_stale = false;
 
     for t in &targets {
-        let (stats, sparkline) = windows.stats_5m(&auth_dev.device_id, &t.target_id);
+        let (mut stats, sparkline) = windows.stats_5m(&auth_dev.device_id, &t.target_id);
         let observed_ts = stats
             .latest_at
             .or_else(|| windows.last_observed_at(&auth_dev.device_id, &t.target_id));
@@ -153,13 +157,20 @@ pub async fn build_device_probe_detail(
             .and_then(|r| r.target_effective_intervals.get(&t.target_id).copied())
             .or(stats.effective_interval_ms)
             .unwrap_or(t.interval_ms);
-        if auth_dev.enabled && t.enabled && t.retired_at.is_none() {
-            let stale_threshold_ms = (eff_interval as i64) * 2 + 15_000;
-            if let Some(latest_ts) = observed_ts {
-                if now - latest_ts > stale_threshold_ms {
-                    any_stale = true;
-                }
-            }
+        let active = auth_dev.enabled && t.enabled && t.retired_at.is_none();
+        let stale_after = i64::from(eff_interval) * 2 + 15_000;
+        let stale = active && rt.as_ref().is_some_and(|r| {
+            let since = observed_ts.unwrap_or(r.configured_at).max(r.configured_at);
+            r.enabled && (now > r.lease_expires_at || now - since > stale_after)
+        });
+        any_stale |= stale;
+        // A previous connection still contributes to the historical window,
+        // but cannot supply the current latency on a new lease.
+        if !active || stale || !rt.as_ref().is_some_and(|r| {
+            r.running && !r.target_errors.contains_key(&t.target_id)
+                && observed_ts.is_some_and(|ts| ts >= r.configured_at)
+        }) {
+            stats.current_latency_us = None;
         }
         let err_code = rt
             .as_ref()
@@ -184,7 +195,12 @@ pub async fn build_device_probe_detail(
     let has_enabled_targets = targets.iter().any(|t| t.enabled && t.retired_at.is_none());
     let running = rt.as_ref().map(|r| r.running).unwrap_or(false);
     let host_running = rt.as_ref().map(|r| r.host_running).unwrap_or(false);
-    let err_code = rt.as_ref().and_then(|r| r.error_code.as_deref());
+    let err_code = rt.as_ref().and_then(|r| {
+        if r.degraded { Some("metrics_unavailable") } else {
+            r.error_code.as_deref().or_else(|| r.target_errors.values().next().map(String::as_str))
+        }
+    });
+    let latest_host = latest_host.filter(|h| host_running && h.revision == auth_dev.revision);
 
     let supported = auth_dev.protocol_version >= 1
         && auth_dev.fields.iter().any(|f| f == "tcping_v1");
@@ -212,7 +228,7 @@ pub async fn build_device_probe_detail(
         "error"
     } else if any_stale {
         "stale"
-    } else if auth_dev.applied_revision != Some(auth_dev.revision) {
+    } else if auth_dev.applied_revision != Some(auth_dev.revision) || !rt.as_ref().is_some_and(|r| r.acknowledged) {
         "awaiting_apply"
     } else if last_sample_at.is_none() && has_enabled_targets {
         "awaiting_first_sample"
@@ -293,6 +309,15 @@ pub fn summarize_probe_detail(detail: &DeviceProbeDetailDto) -> DeviceProbeSumma
     }
 }
 
+pub(crate) fn parse_raw_cursor(raw: &str) -> Option<(i64, i64, i64)> {
+    let mut fields = raw.split(':');
+    let ts = fields.next()?.parse().ok()?;
+    let generation = fields.next()?.parse().ok()?;
+    let number = fields.next()?.parse().ok()?;
+    (ts >= 0 && generation >= 0 && number > 0 && fields.next().is_none())
+        .then_some((ts, generation, number))
+}
+
 /// 查询 `[from, to)` 区间内的 TCPing 原始样本或聚合桶历史；支持游标翻页（T4 修复）。
 pub async fn query_target_history(
     metrics: &SqliteStore,
@@ -303,79 +328,43 @@ pub async fn query_target_history(
     requested_step: &str,
     cursor: Option<&str>,
 ) -> Result<TcpTargetHistoryDto, DbError> {
-    let span = (to - from).max(0);
-    let step: &'static str = match requested_step {
+    let span = to.saturating_sub(from);
+    let now = now_unix_ms();
+    let raw_cutoff = now - RAW_RETENTION_MS;
+    let minute_cutoff = align_bucket(now - MINUTE_RETENTION_MS, STEP_1H_MS);
+    let step = match requested_step {
         "raw" => "raw",
-        "1m" => "1m",
         "1h" => "1h",
-        _ => {
-            if span <= 60 * 60 * 1000 {
-                "raw"
-            } else if span <= 24 * 60 * 60 * 1000 {
-                "1m"
-            } else {
-                "1h"
-            }
-        }
+        _ if from < minute_cutoff => "1h",
+        "1m" => "1m",
+        _ if span <= STEP_1H_MS && from >= raw_cutoff => "raw",
+        _ if span <= RAW_RETENTION_MS => "1m",
+        _ => "1h",
     };
-
     let dev = device_id.to_owned();
     let tid = target_id.to_owned();
-    let cursor_pair: Option<(i64, i64)> = cursor.and_then(|raw| {
-        let (ts_s, sno_s) = raw.split_once(':')?;
-        Some((ts_s.parse().ok()?, sno_s.parse().ok()?))
-    });
-
     if step == "raw" {
+        let (ts, generation, number) = match cursor {
+            Some(raw) => parse_raw_cursor(raw).ok_or(rusqlite::Error::InvalidQuery)?,
+            None => (-1, -1, -1),
+        };
         let samples: Vec<TcpSample> = metrics
             .read(move |conn| {
-                let mut out = Vec::new();
-                if let Some((c_ts, c_sno)) = cursor_pair {
-                    let mut stmt = conn.prepare(
-                        "SELECT device_id, target_id, conn_gen, revision, sample_no,
-                                sampled_at, received_at, family, effective_interval_ms,
-                                outcome, latency_us, dns_us
-                         FROM tcping_samples
-                         WHERE device_id = ?1 AND target_id = ?2
-                           AND received_at >= ?3 AND received_at < ?4
-                           AND (received_at > ?5 OR (received_at = ?5 AND sample_no > ?6))
-                         ORDER BY received_at ASC, conn_gen ASC, sample_no ASC
-                         LIMIT ?7",
-                    )?;
-                    let rows = stmt.query_map(
-                        params![
-                            dev,
-                            tid,
-                            from,
-                            to,
-                            c_ts,
-                            c_sno,
-                            (MAX_HISTORY_POINTS + 1) as i64
-                        ],
-                        map_raw_sample_row,
-                    )?;
-                    for row in rows {
-                        out.push(row?);
-                    }
-                } else {
-                    let mut stmt = conn.prepare(
-                        "SELECT device_id, target_id, conn_gen, revision, sample_no,
-                                sampled_at, received_at, family, effective_interval_ms,
-                                outcome, latency_us, dns_us
-                         FROM tcping_samples
-                         WHERE device_id = ?1 AND target_id = ?2 AND received_at >= ?3 AND received_at < ?4
-                         ORDER BY received_at ASC, conn_gen ASC, sample_no ASC
-                         LIMIT ?5",
-                    )?;
-                    let rows = stmt.query_map(
-                        params![dev, tid, from, to, (MAX_HISTORY_POINTS + 1) as i64],
-                        map_raw_sample_row,
-                    )?;
-                    for row in rows {
-                        out.push(row?);
-                    }
-                }
-                Ok(out)
+                let mut stmt = conn.prepare(
+                    "SELECT device_id, target_id, conn_gen, revision, sample_no,
+                            sampled_at, received_at, family, effective_interval_ms,
+                            outcome, latency_us, dns_us
+                     FROM tcping_samples
+                     WHERE device_id = ?1 AND target_id = ?2
+                       AND received_at >= ?3 AND received_at < ?4
+                       AND (received_at, conn_gen, sample_no) > (?5, ?6, ?7)
+                     ORDER BY received_at, conn_gen, sample_no LIMIT ?8",
+                )?;
+                let rows = stmt.query_map(
+                    params![dev, tid, from, to, ts, generation, number, (MAX_HISTORY_POINTS + 1) as i64],
+                    map_raw_sample_row,
+                )?;
+                rows.collect()
             })
             .await?;
 
@@ -386,12 +375,18 @@ pub async fn query_target_history(
             &samples[..]
         };
         let next_cursor = if truncated {
-            trimmed.last().map(|s| format!("{}:{}", s.received_at, s.sample_no))
+            trimmed.last().map(|s| format!("{}:{}:{}", s.received_at, s.conn_gen, s.sample_no))
         } else {
             None
         };
 
-        let summary = compute_window_stats(trimmed);
+        let mut summary = compute_window_stats(trimmed);
+        let full_raw_window = !truncated && cursor.is_none() && from >= raw_cutoff;
+        if !full_raw_window {
+            summary.p95_latency_us = None;
+            summary.jitter_us = None;
+            summary.jitter_pair_n = 0;
+        }
         let points: Vec<TcpHistoryPointDto> = trimmed
             .iter()
             .map(|s| {
@@ -429,27 +424,60 @@ pub async fn query_target_history(
             from,
             to,
             step: "raw",
-            full_raw_window: !truncated,
+            step_ms: None,
+            full_raw_window,
+            unavailable_reason: if from < raw_cutoff {
+                Some("raw_retention")
+            } else if !full_raw_window {
+                Some("paginated")
+            } else {
+                None
+            },
             summary,
             points,
             next_cursor,
         });
     }
 
-    let step_ms = if step == "1m" { STEP_1M_MS } else { STEP_1H_MS };
+    let base = if step == "1m" { STEP_1M_MS } else { STEP_1H_MS };
+    let step_ms = history_step_ms(from, to, base);
+    // Whole minutes use the transactional aggregates. For partial minutes
+    // inside raw retention, take only the actual samples within [from, to).
+    let left = if from >= raw_cutoff && from % STEP_1M_MS != 0 {
+        align_bucket(from, STEP_1M_MS).saturating_add(STEP_1M_MS)
+    } else {
+        from
+    };
+    let right = if align_bucket(to, STEP_1M_MS) >= raw_cutoff {
+        align_bucket(to, STEP_1M_MS)
+    } else {
+        to
+    };
     let points: Vec<TcpHistoryPointDto> = metrics
         .read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT bucket_ms, ok_n, timeout_n, refused_n, connect_error_n,
-                        dns_error_n, local_error_n, latency_sum_us, latency_min_us, latency_max_us
-                 FROM tcping_buckets
-                 WHERE device_id = ?1 AND target_id = ?2 AND step_ms = ?3
-                   AND bucket_ms >= ?4 AND bucket_ms < ?5
-                 ORDER BY bucket_ms ASC
-                 LIMIT ?6",
+                "WITH source AS (
+                    SELECT bucket_ms, ok_n, timeout_n, refused_n, connect_error_n,
+                           dns_error_n, local_error_n, latency_sum_us, latency_min_us, latency_max_us
+                    FROM tcping_buckets
+                    WHERE device_id = ?1 AND target_id = ?2 AND bucket_ms >= ?4 AND bucket_ms < ?5
+                      AND ((step_ms = 3600000 AND bucket_ms < ?6)
+                        OR (step_ms = 60000 AND bucket_ms >= ?6))
+                    UNION ALL
+                    SELECT received_at, outcome='ok', outcome='timeout', outcome='refused',
+                           outcome='connect_error', outcome='dns_error', outcome='local_error',
+                           COALESCE(latency_us, 0), latency_us, latency_us
+                    FROM tcping_samples
+                    WHERE device_id = ?1 AND target_id = ?2 AND received_at >= ?7 AND received_at < ?8
+                      AND (received_at < ?4 OR received_at >= ?5)
+                 )
+                 SELECT (bucket_ms / ?3) * ?3 AS ts, SUM(ok_n), SUM(timeout_n), SUM(refused_n),
+                        SUM(connect_error_n), SUM(dns_error_n), SUM(local_error_n),
+                        SUM(latency_sum_us), MIN(latency_min_us), MAX(latency_max_us)
+                 FROM source GROUP BY ts ORDER BY ts",
             )?;
             let rows = stmt.query_map(
-                params![dev, tid, step_ms, from, to, MAX_HISTORY_POINTS as i64],
+                params![dev, tid, step_ms, left, right, minute_cutoff, from, to],
                 |r| {
                     let ts: i64 = r.get(0)?;
                     let ok_n = r.get::<_, i64>(1)? as u64;
@@ -552,7 +580,9 @@ pub async fn query_target_history(
         from,
         to,
         step,
+        step_ms: Some(step_ms),
         full_raw_window: false,
+        unavailable_reason: Some("aggregated"),
         summary,
         points,
         next_cursor: None,

@@ -7,11 +7,19 @@ const WIN_EPOCH_SECS: u64 = 11_644_473_600;
 
 /// Compute Edge-TTS `Sec-MS-GEC` digest from Unix epoch seconds and hot-configured client token.
 pub fn compute_sec_ms_gec(unix_secs: u64, client_token: &str) -> String {
+    speech_signature(unix_secs, client_token, "1-")
+}
+
+pub fn speech_signature(unix_secs: u64, client_token: &str, version: &str) -> String {
     let mut ticks = unix_secs.saturating_add(WIN_EPOCH_SECS);
     ticks -= ticks % 300;
     let filetime = (ticks as u128) * 10_000_000;
     let material = format!("{filetime}{client_token}");
-    sha256_hex(material.as_bytes()).to_ascii_uppercase()
+    if version.starts_with("2-") {
+        super::gec::signature(material.as_bytes())
+    } else {
+        sha256_hex(material.as_bytes()).to_ascii_uppercase()
+    }
 }
 
 /// Escape XML entities for SSML body safety.
@@ -33,9 +41,14 @@ pub fn escape_ssml_text(input: &str) -> String {
 /// Build an Edge-TTS SSML document using the active `TtsConfigSyncPayload` voice/rate/pitch.
 pub fn build_ssml(cfg: &TtsConfigSyncPayload, text: &str) -> String {
     let escaped = escape_ssml_text(text);
+    let mut parts = cfg.voice.split('-');
+    let locale = match (parts.next(), parts.next()) {
+        (Some(lang), Some(region)) => escape_ssml_text(&format!("{lang}-{region}")),
+        _ => "en-US".to_owned(),
+    };
     format!(
-        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>\
-         <voice name='{}'><prosody pitch='{}' rate='{}'>{}</prosody></voice></speak>",
+        "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='{locale}'>\
+         <voice name='{}'><prosody pitch='{}' rate='{}' volume='+0%'>{}</prosody></voice></speak>",
         escape_ssml_text(&cfg.voice),
         escape_ssml_text(&cfg.pitch),
         escape_ssml_text(&cfg.rate),
@@ -51,7 +64,9 @@ mod tests {
     fn sec_ms_gec_is_64_uppercase_hex_and_ssml_escapes_xml() {
         let token = compute_sec_ms_gec(1_800_000_000, "6A5AA1D4EAFF4E9FB37E23D68491D6F4");
         assert_eq!(token.len(), 64);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+        assert!(token
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
 
         let cfg = TtsConfigSyncPayload {
             config_sha256: String::new(),

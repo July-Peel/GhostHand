@@ -8,7 +8,12 @@ description = "GhostHand 2.0 shared music track normalization, version matching,
 [dependencies]
 gh-js-host.workspace = true
 gh-protocol.workspace = true
+hex.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
+tokio = { version = "1", features = ["fs", "sync", "io-util", "time", "macros", "rt"] }
+url = "2"

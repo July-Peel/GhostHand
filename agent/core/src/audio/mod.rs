@@ -8,6 +8,8 @@ pub mod runtime;
 pub mod storage;
 pub mod sync;
 pub mod tts;
+pub mod tts_prep;
+pub mod tts_prep_models;
 
 pub use downloads::*;
 pub use local_proxy::*;
@@ -16,3 +18,10 @@ pub use runtime::*;
 pub use storage::*;
 pub use sync::*;
 pub use tts::*;
+pub use tts_prep::*;
+pub use tts_prep_models::*;
+mod catalog;
+#[cfg(windows)]
+mod narration;
+#[cfg(windows)]
+mod native;

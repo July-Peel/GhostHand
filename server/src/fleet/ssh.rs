@@ -85,14 +85,39 @@ pub async fn create_ssh_device(
     let dev_ret = device_id.clone();
     let name_ret = name.clone();
 
-    main.write(move |tx| {
+    main.write_result(move |tx| -> Result<(), SshError> {
+        if !host_agent_id.is_empty() {
+            let valid_host: bool = tx
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM devices d
+                        WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                          AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
+                    )",
+                    params![host_agent_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(DbError::Sqlite)?
+                != 0;
+            if !valid_host {
+                return Err(SshError::Invalid("指定的托管宿主节点不存在或不可用"));
+            }
+        }
         tx.execute(
             "INSERT INTO devices(
                 id, name, platform, arch, os_version, group_name,
-                conn_state, helper_state, desktop_state, last_seen_at, is_demo
-             ) VALUES (?1, ?2, 'linux', 'amd64', 'Linux (SSH)', ?3, 'offline', 'none', 'headless', ?4, 0)",
+                conn_state, helper_state, desktop_state, last_seen_at, is_demo, task_protocol
+             ) VALUES (?1, ?2, 'linux', 'amd64', 'Linux (SSH)', ?3, 'offline', 'none', 'headless', ?4, 0, 2)",
             params![device_id, name, group_name, now],
-        )?;
+        )
+        .map_err(DbError::Sqlite)?;
+        let cred_marker = format!("ssh-managed:{device_id}");
+        tx.execute(
+            "INSERT INTO device_credentials(device_id, token_hash, pending_hash, rotated_at)
+             VALUES (?1, ?2, NULL, ?3)",
+            params![device_id, cred_marker, now],
+        )
+        .map_err(DbError::Sqlite)?;
         tx.execute(
             "INSERT INTO device_ssh_credentials(
                 device_id, host, port, username, auth_kind, secret_ciphertext, host_agent_id, enabled, updated_at
@@ -107,10 +132,12 @@ pub async fn create_ssh_device(
                 if host_agent_id.is_empty() { None } else { Some(host_agent_id) },
                 now
             ],
-        )?;
+        )
+        .map_err(DbError::Sqlite)?;
+        crate::workbench::events::record_change_in_tx(tx, &device_id).map_err(DbError::Sqlite)?;
         Ok(())
     })
-    .await?;
+    .await??;
 
     Ok(CreateSshResultDto {
         device_id: dev_ret,
@@ -148,4 +175,37 @@ pub async fn get_ssh_status(main: &SqliteStore, device_id: &str) -> Result<SshSt
         })
         .await?;
     row.ok_or(SshError::NotFound)
+}
+
+/// 幂等断开 SSH 受管设备：将其标记为离线与禁用状态，并记录审计日志与浏览器变更事件。
+pub async fn disconnect_ssh_device(
+    main: &SqliteStore,
+    device_id: &str,
+    user_id: i64,
+) -> Result<bool, SshError> {
+    let dev = device_id.to_owned();
+    let now = now_unix_ms();
+    let changed = main
+        .write(move |tx| {
+            let n = tx.execute(
+                "UPDATE device_ssh_credentials SET enabled = 0, last_error = '', updated_at = ?1 WHERE device_id = ?2",
+                params![now, dev],
+            )?;
+            if n == 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE devices SET conn_state = 'offline' WHERE id = ?1",
+                params![dev],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, 'ssh.disconnect', '{}', ?3)",
+                params![user_id, dev, now],
+            )?;
+            crate::workbench::events::record_change_in_tx(tx, &dev)?;
+            Ok(true)
+        })
+        .await?;
+    Ok(changed)
 }

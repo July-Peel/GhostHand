@@ -35,6 +35,10 @@ pub enum MigrateError {
     MissingTables(Vec<String>),
     #[error("database schema structure verification failed; missing columns: {0:?}")]
     MissingColumns(Vec<String>),
+    #[error("schema does not match the migration manifest: {0:?}")]
+    SchemaMismatch(Vec<String>),
+    #[error("database integrity check failed")]
+    Integrity,
     #[error("foreign key integrity check failed with {0} violation(s)")]
     ForeignKeyViolations(usize),
 }
@@ -103,34 +107,72 @@ fn check_foreign_keys(conn: &Connection) -> Result<(), MigrateError> {
     Ok(())
 }
 
-/// 校验核心表必须包含的关键列，避免同名缺列表被误判为有效结构（D2 修复）。
-pub fn verify_critical_columns(conn: &Connection) -> Result<(), MigrateError> {
-    const CHECKS: &[(&str, &[&str])] = &[
-        ("devices", &["id", "machine_id", "conn_gen", "agent_ack", "controller_ack", "auto_approve"]),
-        ("device_credentials", &["device_id", "token_hash", "pending_hash", "revoked_at"]),
-        ("device_ssh_credentials", &["device_id", "secret_ciphertext", "host_agent_id", "enabled"]),
-        ("device_probe_config", &["device_id", "enabled", "host_enabled", "period_ms", "revision", "applied_revision"]),
-        ("probe_targets", &["target_id", "device_id", "host", "port", "family", "interval_ms", "timeout_ms", "retired_at"]),
-        ("music_requests", &["request_id", "user_id", "device_id", "idempotency_key", "request_hash", "state"]),
-    ];
-    let mut missing = Vec::new();
-    for (table, cols) in CHECKS {
-        let pragma = format!("PRAGMA table_info(\"{table}\");");
-        let mut stmt = conn.prepare(&pragma)?;
-        let actual: BTreeSet<String> = stmt
-            .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .collect();
-        for col in *cols {
-            if !actual.contains(*col) {
-                missing.push(format!("{table}.{col}"));
-            }
-        }
+/// Build the reference in memory only. Compare metadata rather than raw CREATE TABLE
+/// text so whitespace and SQLite's ALTER TABLE formatting do not affect upgrades.
+fn verify_manifest(conn: &Connection, scripts: &[&str]) -> Result<(), MigrateError> {
+    let reference = Connection::open_in_memory()?;
+    for script in scripts {
+        reference.execute_batch(script)?;
     }
+    fn objects(db: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+        let mut stmt = db.prepare(
+            r#"SELECT printf('column %s.%s %s %d %d', m.name, c.name, upper(c.type), c."notnull", c.pk)
+                 FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type='table'
+               UNION ALL
+               SELECT printf('foreign key %s.%s -> %s.%s %s %s', m.name, f."from", f."table", f."to", f.on_update, f.on_delete)
+                 FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f WHERE m.type='table'
+               UNION ALL
+               SELECT printf('index %s.%s %d %d %d %s %d', m.name,
+                        CASE WHEN i.origin='c' THEN i.name ELSE i.origin END,
+                        i."unique", i.partial, x.seqno, x.name, x."desc")
+                 FROM sqlite_master m JOIN pragma_index_list(m.name) i JOIN pragma_index_xinfo(i.name) x
+                WHERE m.type='table' AND x."key"=1
+               UNION ALL
+               SELECT 'trigger ' || name FROM sqlite_master WHERE type='trigger'"#,
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    }
+    let expected = objects(&reference)?;
+    let actual = objects(conn)?;
+    let missing: Vec<_> = expected.difference(&actual).cloned().collect();
     if !missing.is_empty() {
-        return Err(MigrateError::MissingColumns(missing));
+        return Err(MigrateError::SchemaMismatch(missing));
     }
     Ok(())
+}
+
+pub fn verify_main_schema(conn: &Connection, version: i32) -> Result<(), MigrateError> {
+    if !matches!(version, MAIN_LEGACY_VERSION | MAIN_TARGET_VERSION) {
+        return Err(MigrateError::UnsupportedMainVersion(version));
+    }
+    verify_expected_tables(conn, LEGACY_V15_TABLES)?;
+    let mut scripts: Vec<_> = LEGACY_MAIN_MIGRATIONS.iter().map(|step| step.2).collect();
+    if version == MAIN_TARGET_VERSION {
+        verify_expected_tables(conn, MAIN_V16_NEW_TABLES)?;
+        scripts.push(MAIN_V16_MIGRATION);
+    }
+    verify_manifest(conn, &scripts)
+}
+
+pub fn verify_critical_columns(conn: &Connection) -> Result<(), MigrateError> {
+    verify_main_schema(conn, MAIN_TARGET_VERSION)
+}
+
+pub fn verify_metrics_schema(conn: &Connection) -> Result<(), MigrateError> {
+    let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != METRICS_TARGET_VERSION {
+        return Err(MigrateError::UnsupportedMetricsVersion(version));
+    }
+    verify_expected_tables(conn, METRICS_V1_TABLES)?;
+    verify_manifest(conn, &[METRICS_V1_MIGRATION])
+}
+
+pub fn check_integrity(conn: &Connection) -> Result<(), MigrateError> {
+    if conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
+        return Err(MigrateError::Integrity);
+    }
+    check_foreign_keys(conn)
 }
 
 fn verify_expected_tables(conn: &Connection, expected: &[&str]) -> Result<(), MigrateError> {
@@ -187,10 +229,6 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
         }
     }
 
-    let mut all_v16_tables: Vec<&str> = Vec::with_capacity(34);
-    all_v16_tables.extend_from_slice(LEGACY_V15_TABLES);
-    all_v16_tables.extend_from_slice(MAIN_V16_NEW_TABLES);
-    verify_expected_tables(&tx, &all_v16_tables)?;
     verify_critical_columns(&tx)?;
     check_foreign_keys(&tx)?;
     tx.commit()?;
@@ -221,7 +259,7 @@ pub fn migrate_metrics_db(conn: &mut Connection) -> Result<i32, MigrateError> {
         }
     }
 
-    verify_expected_tables(&tx, METRICS_V1_TABLES)?;
+    verify_metrics_schema(&tx)?;
     tx.commit()?;
     Ok(METRICS_TARGET_VERSION)
 }

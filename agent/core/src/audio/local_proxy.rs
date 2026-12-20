@@ -3,11 +3,11 @@
 //! (Stage 4 M05). Never acts as an open URL forwarder; signed upstream URLs never leave Core.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
@@ -16,7 +16,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use gh_protocol::{new_token, now_unix_ms};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 pub const MAX_PROXY_CACHE_BYTES: u64 = 512 << 20;
 
@@ -26,6 +28,14 @@ pub struct ProxySessionEntry {
     pub mime_type: String,
     pub total_bytes: u64,
     pub expires_at_ms: i64,
+    /// 已安全落盘可供读取的字节进度（用于 G05 边缓存边播放）。
+    pub published_bytes: Arc<AtomicU64>,
+    /// 写入端是否已完成全部字节落盘。
+    pub finished: Arc<AtomicBool>,
+    /// 写入端是否因截断、错误或用户停止而中止。
+    pub failed: Arc<AtomicBool>,
+    /// 写入端推进进度或结束时唤醒全部等待读取者的通知器。
+    pub progress_notify: Arc<Notify>,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +60,10 @@ impl LocalAudioProxyState {
             mime_type: mime_type.into(),
             total_bytes,
             expires_at_ms: now_unix_ms() + ttl_ms.max(60_000),
+            published_bytes: Arc::new(AtomicU64::new(total_bytes)),
+            finished: Arc::new(AtomicBool::new(true)),
+            failed: Arc::new(AtomicBool::new(false)),
+            progress_notify: Arc::new(Notify::new()),
         };
         self.entries
             .write()
@@ -58,12 +72,69 @@ impl LocalAudioProxyState {
         Ok(token)
     }
 
+    /// 注册支持边下载边播放的渐进式音频缓存会话，返回 `(token, 会话句柄)` 供写入端推进进度。
+    pub fn register_progressive_file(
+        &self,
+        file_path: PathBuf,
+        mime_type: impl Into<String>,
+        expected_total_bytes: u64,
+        ttl_ms: i64,
+    ) -> Result<(String, ProxySessionEntry), &'static str> {
+        if expected_total_bytes > MAX_PROXY_CACHE_BYTES {
+            return Err("audio payload exceeds 512 MiB local proxy ceiling");
+        }
+        let token = new_token();
+        let entry = ProxySessionEntry {
+            file_path,
+            mime_type: mime_type.into(),
+            total_bytes: expected_total_bytes,
+            expires_at_ms: now_unix_ms() + ttl_ms.max(60_000),
+            published_bytes: Arc::new(AtomicU64::new(0)),
+            finished: Arc::new(AtomicBool::new(false)),
+            failed: Arc::new(AtomicBool::new(false)),
+            progress_notify: Arc::new(Notify::new()),
+        };
+        self.entries
+            .write()
+            .expect("audio proxy lock")
+            .insert(token.clone(), entry.clone());
+        Ok((token, entry))
+    }
+
+    /// 写入端通知新增已落盘字节，唤醒阻塞等待未来区段的播放器读取协程。
+    pub fn publish_progress(&self, token: &str, bytes_on_disk: u64) {
+        if let Some(entry) = self.get_active(token) {
+            entry.published_bytes.fetch_max(bytes_on_disk, Ordering::AcqRel);
+            entry.progress_notify.notify_waiters();
+        }
+    }
+
+    /// 写入端标记渐进缓存完成或失败并立即唤醒全部等待读取者。
+    pub fn mark_stream_ended(&self, token: &str, final_bytes: u64, ok: bool) {
+        if let Some(entry) = self.get_active(token) {
+            entry.published_bytes.store(final_bytes, Ordering::Release);
+            if ok {
+                entry.finished.store(true, Ordering::Release);
+            } else {
+                entry.failed.store(true, Ordering::Release);
+            }
+            entry.progress_notify.notify_waiters();
+        }
+    }
+
     pub fn revoke(&self, token: &str) {
-        self.entries.write().expect("audio proxy lock").remove(token);
+        if let Some(entry) = self.entries.write().expect("audio proxy lock").remove(token) {
+            entry.failed.store(true, Ordering::Release);
+            entry.progress_notify.notify_waiters();
+        }
     }
 
     pub fn revoke_all(&self) {
-        self.entries.write().expect("audio proxy lock").clear();
+        let mut map = self.entries.write().expect("audio proxy lock");
+        for (_, entry) in map.drain() {
+            entry.failed.store(true, Ordering::Release);
+            entry.progress_notify.notify_waiters();
+        }
     }
 
     pub fn get_active(&self, token: &str) -> Option<ProxySessionEntry> {
@@ -123,13 +194,21 @@ async fn handle_stream(
     let total = entry.total_bytes;
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
-    let (status, start, end) = match range_hdr {
-        None => (StatusCode::OK, 0u64, total.saturating_sub(1)),
-        Some(raw) => match parse_byte_range(raw, total) {
-            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+    let (status, start, end_opt) = match (range_hdr, total) {
+        (None, 0) => (StatusCode::OK, 0u64, None),
+        (None, t) => (StatusCode::OK, 0u64, Some(t.saturating_sub(1))),
+        (Some(_), 0) => {
+            // 未知总长流不支持随机 Range 定位，返回 416 以促使播放器顺序拉流。
+            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes */*"));
+            return resp;
+        }
+        (Some(raw), t) => match parse_byte_range(raw, t) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, Some(e)),
             None => {
                 let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{t}")) {
                     resp.headers_mut().insert(header::CONTENT_RANGE, val);
                 }
                 return resp;
@@ -137,31 +216,106 @@ async fn handle_stream(
         },
     };
 
-    let len = if total == 0 { 0 } else { end - start + 1 };
-    let body = if method == Method::HEAD || len == 0 {
+    let known_len = end_opt.map(|e| if total == 0 { 0 } else { e - start + 1 });
+    let body = if method == Method::HEAD || known_len == Some(0) {
         Body::empty()
     } else {
-        let path = entry.file_path.clone();
-        match tokio::task::spawn_blocking(move || read_file_slice(&path, start, len as usize)).await
-        {
-            Ok(Ok(bytes)) => Body::from(bytes),
-            _ => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        // 仅等待起点处首个可读字节，绝不等待整曲下完；随后按 64 KiB 渐进流式推送（H02.5）。
+        if !wait_for_progress(&entry, start.saturating_add(1), Duration::from_secs(15)).await {
+            return StatusCode::GATEWAY_TIMEOUT.into_response();
         }
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let entry_clone = entry.clone();
+        tokio::spawn(async move {
+            let Ok(mut file) = tokio::fs::File::open(&entry_clone.file_path).await else {
+                return;
+            };
+            if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                return;
+            }
+            let mut pos = start;
+            let limit_end = end_opt.map(|e| e.saturating_add(1));
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                if let Some(end_excl) = limit_end {
+                    if pos >= end_excl {
+                        break;
+                    }
+                }
+                let published = entry_clone.published_bytes.load(Ordering::Acquire);
+                let finished = entry_clone.finished.load(Ordering::Acquire);
+                let failed = entry_clone.failed.load(Ordering::Acquire);
+                if failed {
+                    break;
+                }
+                let avail = published.saturating_sub(pos);
+                if avail == 0 {
+                    if finished {
+                        break;
+                    }
+                    if !wait_for_progress(
+                        &entry_clone,
+                        pos.saturating_add(1),
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                let max_by_end = limit_end
+                    .map(|end_excl| end_excl.saturating_sub(pos))
+                    .unwrap_or(u64::MAX);
+                let to_read = (avail.min(max_by_end).min(buf.len() as u64)) as usize;
+                if to_read == 0 {
+                    break;
+                }
+                match file.read(&mut buf[..to_read]).await {
+                    Ok(0) => {
+                        if finished {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(n) => {
+                        pos = pos.saturating_add(n as u64);
+                        if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Body::from_stream(stream)
     };
 
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     let h = resp.headers_mut();
-    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if total > 0 {
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
     if let Ok(ct) = HeaderValue::from_str(&entry.mime_type) {
         h.insert(header::CONTENT_TYPE, ct);
     }
-    if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
-        h.insert(header::CONTENT_LENGTH, cl);
+    if let Some(len) = known_len {
+        if let Ok(cl) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, cl);
+        }
     }
     if status == StatusCode::PARTIAL_CONTENT {
-        if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-            h.insert(header::CONTENT_RANGE, cr);
+        if let Some(end) = end_opt {
+            if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                h.insert(header::CONTENT_RANGE, cr);
+            }
         }
     }
     resp
@@ -199,12 +353,30 @@ pub fn parse_byte_range(header_val: &str, total: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-fn read_file_slice(path: &PathBuf, start: u64, len: usize) -> Result<Vec<u8>, std::io::Error> {
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; len];
-    f.read_exact(&mut buf)?;
-    Ok(buf)
+/// 等待渐进式缓存落盘进度达到目标区段末端（超时或写入端中止时立即返回 `false`）。
+pub async fn wait_for_progress(
+    entry: &ProxySessionEntry,
+    needed_end: u64,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if entry.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let published = entry.published_bytes.load(Ordering::Acquire);
+        if published >= needed_end || entry.finished.load(Ordering::Acquire) {
+            return published >= needed_end;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let notified = entry.progress_notify.notified();
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            return false;
+        }
+    }
 }
 
 #[cfg(test)]

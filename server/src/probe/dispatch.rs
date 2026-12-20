@@ -18,6 +18,9 @@ pub struct RuntimeProbeState {
     pub enabled: bool,
     pub host_enabled: bool,
     pub lease_expires_at: i64,
+    pub configured_at: i64,
+    pub acknowledged: bool,
+    pub degraded: bool,
     pub running: bool,
     pub host_running: bool,
     pub error_code: Option<String>,
@@ -117,6 +120,10 @@ impl ProbeRuntimeRegistry {
                 revision,
                 enabled,
                 host_enabled,
+                configured_at: prev.as_ref().filter(|_| same_rev_renewal)
+                    .map(|p| p.configured_at).unwrap_or_else(now_unix_ms),
+                acknowledged: same_rev_renewal && prev.as_ref().is_some_and(|p| p.acknowledged),
+                degraded: force_pause_degraded,
                 lease_expires_at: if enabled {
                     now_unix_ms() + lease_ms as i64
                 } else {
@@ -126,7 +133,7 @@ impl ProbeRuntimeRegistry {
                 host_running: host_enabled
                     && same_rev_renewal
                     && prev.as_ref().is_some_and(|p| p.host_running),
-                error_code: None,
+                error_code: prev.as_ref().filter(|_| same_rev_renewal).and_then(|p| p.error_code.clone()),
                 target_effective_intervals: if enabled && same_rev_renewal {
                     prev.as_ref()
                         .map(|p| p.target_effective_intervals.clone())
@@ -134,7 +141,8 @@ impl ProbeRuntimeRegistry {
                 } else {
                     HashMap::new()
                 },
-                target_errors: HashMap::new(),
+                target_errors: prev.as_ref().filter(|_| same_rev_renewal)
+                    .map(|p| p.target_errors.clone()).unwrap_or_default(),
                 allowed_targets: allowed_map,
             },
         );
@@ -162,6 +170,17 @@ impl ProbeRuntimeRegistry {
         if state.conn_gen != conn_gen || ack.revision != state.revision {
             return None;
         }
+        let mut seen = std::collections::HashSet::new();
+        if (ack.running && !state.enabled) || (ack.host_running && !state.host_enabled)
+            || ack.targets.iter().any(|t| {
+                !state.allowed_targets.contains_key(&t.target_id)
+                    || !seen.insert(&t.target_id)
+                    || (t.error_code.is_none() && !(5000..=3_600_000).contains(&t.effective_interval_ms))
+            }) {
+            return None;
+        }
+        state.acknowledged = ack.error_code.is_none();
+        state.target_effective_intervals.clear();
         state.running = ack.running && ack.error_code.is_none();
         state.host_running = ack.host_running && ack.error_code.is_none();
         state.error_code = ack.error_code.clone();
@@ -174,6 +193,6 @@ impl ProbeRuntimeRegistry {
                 state.target_errors.insert(t.target_id.clone(), err.clone());
             }
         }
-        Some(ack.error_code.is_none())
+        Some(state.acknowledged && !state.degraded && state.target_errors.is_empty())
     }
 }

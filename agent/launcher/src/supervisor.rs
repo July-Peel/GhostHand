@@ -10,7 +10,11 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::events::ServiceEvent;
-use crate::service::{read_versions, write_versions, LauncherLayout};
+use crate::service::{
+    clear_health_confirm, matches_trial_health_confirm, read_health_confirm, read_versions,
+    write_versions, LauncherLayout,
+};
+use crate::service_models::VersionLifecycleState;
 
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
@@ -27,9 +31,47 @@ pub async fn run_supervisor(
     let mut delay = Duration::from_secs(1);
 
     while !*shutdown_rx.borrow() {
-        let mut versions = read_versions(&cfg.layout).unwrap_or_default();
+        // 严格区分首次不存在与状态文件损坏：损坏时绝不静默覆盖 `versions.json`，仅安全以 `base` 只读降级启动。
+        let (mut versions, state_corrupted) = match read_versions(&cfg.layout) {
+            Ok(v) => (v, false),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "versions.json is corrupted or unreadable; falling back to base version without overwriting state file"
+                );
+                (crate::service::VersionsState::default(), true)
+            }
+        };
+        if !state_corrupted {
+            let now = gh_protocol::now_unix_ms();
+            if versions
+                .trial
+                .as_ref()
+                .is_some_and(|t| t.deadline > 0 && now > t.deadline)
+            {
+                versions.rollback_trial("stage=rolled_back: trial version confirmation deadline expired");
+                if let Err(err) = write_versions(&cfg.layout, &versions) {
+                    tracing::error!(error = %err, "failed to persist expired trial rollback");
+                }
+            } else if versions.trial.is_some() {
+                // 启动候选版本前清理旧健康确认文件，并标记进入 trial_running 阶段。
+                clear_health_confirm(&cfg.layout);
+                versions.lifecycle_state = VersionLifecycleState::TrialRunning;
+                if let Err(err) = write_versions(&cfg.layout, &versions) {
+                    tracing::error!(error = %err, "failed to persist trial_running state");
+                }
+            }
+        }
+        let is_trial = !state_corrupted && versions.trial.is_some();
         let started = Instant::now();
-        let res = run_single_child(&cfg, &versions.active, &mut events_rx, shutdown_rx.clone()).await;
+        let res = run_single_child(
+            &cfg,
+            &versions.active,
+            is_trial,
+            &mut events_rx,
+            shutdown_rx.clone(),
+        )
+        .await;
 
         if *shutdown_rx.borrow() {
             break;
@@ -44,12 +86,16 @@ pub async fn run_supervisor(
                 tracing::warn!(active = %versions.active, error = %err, "core child exited unexpectedly");
                 if started.elapsed() >= Duration::from_secs(60) {
                     delay = Duration::from_secs(1);
-                } else if let Some(ref mut trial) = versions.trial {
-                    trial.failures = trial.failures.saturating_add(1);
-                    if trial.failures >= 3 {
-                        versions.rollback_trial("trial core crashed 3 times within 60s");
+                } else if !state_corrupted {
+                    if let Some(ref mut trial) = versions.trial {
+                        trial.failures = trial.failures.saturating_add(1);
+                        if trial.failures >= 3 {
+                            versions.rollback_trial("trial core crashed 3 times within 60s");
+                        }
+                        if let Err(werr) = write_versions(&cfg.layout, &versions) {
+                            tracing::error!(error = %werr, "failed to persist trial failure count");
+                        }
                     }
-                    let _ = write_versions(&cfg.layout, &versions);
                 }
             }
         }
@@ -62,9 +108,20 @@ pub async fn run_supervisor(
     }
 }
 
+/// 读取试用版本健康确认稳定观察期时长（默认 15 秒，可通过 `GH_TRIAL_CONFIRM_SECS` 配置）。
+fn trial_confirm_window() -> Duration {
+    let secs = std::env::var("GH_TRIAL_CONFIRM_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(1, 300);
+    Duration::from_secs(secs)
+}
+
 async fn run_single_child(
     cfg: &SupervisorConfig,
     active_version: &str,
+    is_trial: bool,
     events_rx: &mut mpsc::Receiver<ServiceEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -76,16 +133,25 @@ async fn run_single_child(
         cmd.arg("--helper").arg(cfg.layout.helper_binary_path());
     }
     cmd.arg("--service");
+    cmd.env("GH_ACTIVE_VERSION", active_version);
+    cmd.env("GH_LAUNCHER_ROOT", &cfg.layout.root);
     cmd.current_dir(&cfg.layout.bootstrap);
     cmd.stdin(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
+    let child_pid = child.id().unwrap_or(0);
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| "child stdin pipe unavailable".to_owned())?;
+
+    let spawned_at = Instant::now();
+    let confirm_window = trial_confirm_window();
+    let mut trial_pending = is_trial;
+    let mut confirm_tick = tokio::time::interval(Duration::from_secs(2));
+    confirm_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -108,6 +174,34 @@ async fn run_single_child(
                     Ok(st) => Err(format!("child exited with status {st}")),
                     Err(e) => Err(format!("child wait failed: {e}")),
                 };
+            }
+            _ = confirm_tick.tick(), if trial_pending => {
+                if spawned_at.elapsed() >= confirm_window && child_pid != 0 {
+                    if let Some(sig) = read_health_confirm(&cfg.layout) {
+                        if matches_trial_health_confirm(&sig, active_version, child_pid) {
+                            match read_versions(&cfg.layout) {
+                                Ok(mut latest) => {
+                                    if latest.confirm_trial(
+                                        active_version,
+                                        "stage=confirmed: core health signal verified after stability window",
+                                    ) {
+                                        if let Err(err) = write_versions(&cfg.layout, &latest) {
+                                            tracing::error!(error = %err, "failed to persist confirmed trial state");
+                                        } else {
+                                            tracing::info!(version = %active_version, pid = child_pid, "trial version confirmed");
+                                            trial_pending = false;
+                                        }
+                                    } else {
+                                        trial_pending = false;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!(error = %err, "failed to read versions.json during trial confirm");
+                                }
+                            }
+                        }
+                    }
+                }
             }
             maybe_ev = events_rx.recv() => {
                 if let Some(ev) = maybe_ev {

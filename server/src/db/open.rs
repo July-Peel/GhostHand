@@ -15,6 +15,8 @@ use crate::db::writer::{DbWriter, WriterError};
 
 #[derive(Debug, Error)]
 pub enum DbError {
+    #[error("无法解密集成配置凭证。")]
+    InvalidCredential,
     #[error("migration failed: {0}")]
     Migrate(#[from] MigrateError),
     #[error("sqlite error: {0}")]
@@ -169,6 +171,7 @@ impl DbStores {
 
         let main_path = data_dir.join("ghosthand.db");
         let mut main_conn = Connection::open(&main_path)?;
+        super::backup::backup_before_upgrade(&main_conn, data_dir)?;
         migrate_main_db(&mut main_conn)?;
         let main = SqliteStore::open_with_writer(main_path, "gh-main-writer", main_conn, 512);
 

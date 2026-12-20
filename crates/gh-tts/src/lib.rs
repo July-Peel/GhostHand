@@ -9,3 +9,6 @@ pub use chunks::*;
 pub use client::*;
 pub use config::*;
 pub use voices::*;
+mod gec;
+pub mod speech;
+mod speech_transport;

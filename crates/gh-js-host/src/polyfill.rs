@@ -34,3 +34,31 @@ pub fn sha256_hex_bytes(data: &[u8]) -> String {
     h.update(data);
     hex::encode(h.finalize())
 }
+
+/// 受限 zlib 压缩辅助函数（对应 `lx.utils.zlib.deflate`，单次上限 2 MiB）。
+pub fn zlib_deflate(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    const MAX_BUF: usize = 2 << 20;
+    if input.len() > MAX_BUF {
+        return Err("zlib deflate input exceeds 2 MiB limit".into());
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(input).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
+}
+
+/// 受限 zlib 解压辅助函数（对应 `lx.utils.zlib.inflate`，严格限制解压输出上限 2 MiB 防炸弹）。
+pub fn zlib_inflate(input: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX_BUF: usize = 2 << 20;
+    let decoder = flate2::read::ZlibDecoder::new(input);
+    let mut out = Vec::new();
+    decoder
+        .take((MAX_BUF + 1) as u64)
+        .read_to_end(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() > MAX_BUF {
+        return Err("zlib inflate output exceeds 2 MiB limit".into());
+    }
+    Ok(out)
+}

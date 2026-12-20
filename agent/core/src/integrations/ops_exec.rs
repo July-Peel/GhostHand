@@ -1,0 +1,532 @@
+//! Core 十类运维操作的真实执行引擎：涵盖日志采集脱敏上传、签名验证热更新、回滚、APK 升级、卸载与原生设备控制（对齐 H02.3）。
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use gh_protocol::{now_unix_ms, sha256_hex, Operation, Platform, Release};
+use serde_json::{json, Value};
+
+use crate::config::{CoreConfig, CORE_VERSION};
+use crate::integrations::ops_models::{
+    CoreHealthConfirmSignal, CoreTrialState, CoreVersionsState, DurableOpIntent,
+};
+use crate::integrations::update::verify_release_signature;
+use crate::ipc::NativeHelperBridge;
+use crate::transport::connect::build_controller_http_client;
+
+/// 采集日志原始文本上限（6 MiB），保证压缩后始终远小于服务端 8 MiB 上限。
+const MAX_RAW_LOG_BYTES: usize = 6 << 20;
+
+/// 采集指定小时窗口内的本地脱敏日志、gzip 压缩并通过固定 TLS HTTP 客户端换票上传（仅在 HTTP 204 后返回成功）。
+pub async fn execute_log_collect(cfg: &CoreConfig, op: &Operation) -> Result<String, String> {
+    if !(1..=168).contains(&op.hours) {
+        return Err("日志收集时间范围非法（须为 1-168 小时）".into());
+    }
+    if cfg.device_id.is_empty() || cfg.token.is_empty() {
+        return Err("节点凭据未就绪，无法申请日志上传票据".into());
+    }
+
+    let raw_jsonl = collect_redacted_logs(cfg, op.hours);
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(raw_jsonl.as_bytes())
+        .map_err(|e| format!("压缩日志失败：{e}"))?;
+    let gz_bytes = encoder
+        .finish()
+        .map_err(|e| format!("完成日志压缩失败：{e}"))?;
+    if gz_bytes.is_empty() || gz_bytes.len() > gh_protocol::MAX_LOG_SIZE {
+        return Err("压缩后的日志大小超出协议限制（8 MiB）".into());
+    }
+
+    let client = build_controller_http_client(cfg)
+        .map_err(|e| format!("构造控制端安全 HTTP 客户端失败：{e}"))?;
+
+    // 1. 申请一次性日志上传票据。
+    let ticket_url = format!("{}/api/agent/logs/{}/ticket", cfg.server, op.id);
+    let ticket_resp = client
+        .post(&ticket_url)
+        .header("X-GhostHand-Device", &cfg.device_id)
+        .header("X-GhostHand-Token", &cfg.token)
+        .send()
+        .await
+        .map_err(|e| format!("申请日志上传票据失败：{e}"))?;
+    if !ticket_resp.status().is_success() {
+        return Err(format!(
+            "申请日志上传票据被拒绝：HTTP {}",
+            ticket_resp.status().as_u16()
+        ));
+    }
+    let ticket_json: Value = ticket_resp
+        .json()
+        .await
+        .map_err(|e| format!("解析日志上传票据失败：{e}"))?;
+    let ticket = ticket_json
+        .get("ticket")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "控制端未返回有效的一次性日志上传票据".to_owned())?;
+
+    // 2. 携带 Bearer 票据上传 gzip 日志，严格要求 HTTP 204 No Content 才视为上传完成。
+    let upload_url = format!("{}/api/agent/logs/{}/upload", cfg.server, op.id);
+    let upload_resp = client
+        .post(&upload_url)
+        .header("Authorization", format!("Bearer {ticket}"))
+        .header("Content-Type", "application/gzip")
+        .body(gz_bytes.clone())
+        .send()
+        .await
+        .map_err(|e| format!("上传日志压缩包失败：{e}"))?;
+    if upload_resp.status().as_u16() != 204 {
+        return Err(format!(
+            "日志上传未确认（预期 HTTP 204，实际 {}）",
+            upload_resp.status().as_u16()
+        ));
+    }
+
+    Ok(format!("已安全上传脱敏日志（{} 字节）", gz_bytes.len()))
+}
+
+/// 验证签名、下载校验核心二进制包并按平台暂存切换（Windows 写入 Launcher `versions/{id}` 与试用状态；Linux 原子替换二进制）。
+pub async fn execute_agent_update(
+    cfg: &CoreConfig,
+    platform: &Platform,
+    op: &Operation,
+) -> Result<String, String> {
+    let release = verify_signed_release(cfg, op)?;
+    let bytes = download_and_verify_release_bytes(cfg, release).await?;
+
+    match platform {
+        Platform::Windows => {
+            let root = resolve_launcher_root();
+            let ver_dir = root.join("versions").join(&release.id);
+            fs::create_dir_all(&ver_dir)
+                .map_err(|e| format!("创建候选版本目录失败：{e}"))?;
+            let target = ver_dir.join("ghosthand-core.exe");
+            atomic_write_file(&target, &bytes)?;
+
+            let versions_path = root.join("runtime").join("versions.json");
+            let mut state = read_core_versions(&versions_path)?;
+            let old_active = if state.active.is_empty() {
+                "base".to_owned()
+            } else {
+                state.active.clone()
+            };
+            state.previous = old_active.clone();
+            state.active = release.id.clone();
+            state.lifecycle_state = "staged".into();
+            state.trial = Some(CoreTrialState {
+                id: op.id.clone(),
+                candidate: release.id.clone(),
+                rollback: false,
+                fallback: old_active,
+                deadline: now_unix_ms() + 180_000,
+                failures: 0,
+            });
+            write_core_versions(&versions_path, &state)?;
+            Ok(format!(
+                "stage=staged: 已验证并暂存候选核心版本 {}，即将重启进入 Launcher 试用校验",
+                release.id
+            ))
+        }
+        Platform::Linux => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取当前 Core 可执行文件路径：{e}"))?;
+            atomic_write_executable(&exe, &bytes)?;
+            Ok(format!(
+                "stage=staged: 已验证并原子替换 Linux Core 二进制（{}），即将重启由服务管理器恢复生效",
+                release.id
+            ))
+        }
+        _ => Err("当前平台不支持核心二进制原地热更新".into()),
+    }
+}
+
+/// 验证签名、下载并校验 Android APK 升级包后，经原生 IPC 交由 Android 客户端触发安装流程。
+pub async fn execute_android_apk_update(
+    cfg: &CoreConfig,
+    platform: &Platform,
+    native: &Arc<NativeHelperBridge>,
+    op: &Operation,
+) -> Result<String, String> {
+    if !matches!(platform, Platform::Android) {
+        return Err("仅 Android 节点支持 APK 升级操作".into());
+    }
+    let release = verify_signed_release(cfg, op)?;
+    if native.snapshot().helper_state != "ready" {
+        return Err("Android 原生客户端 IPC 尚未就绪，无法移交 APK 安装".into());
+    }
+    let bytes = download_and_verify_release_bytes(cfg, release).await?;
+    let update_dir = cfg.audio_root.join("updates");
+    fs::create_dir_all(&update_dir).map_err(|e| format!("创建 APK 暂存目录失败：{e}"))?;
+    let apk_path = update_dir.join(format!("{}.apk", release.id));
+    atomic_write_file(&apk_path, &bytes)?;
+
+    let reply = native
+        .call_method(
+            "apk.update",
+            json!({
+                "operation_id": op.id,
+                "release_id": release.id,
+                "version": release.version,
+                "sha256": release.sha256,
+                "path": apk_path.to_string_lossy(),
+            }),
+            Duration::from_secs(60),
+        )
+        .await?;
+    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if !ok {
+        return Err(reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Android 客户端拒绝或取消了 APK 安装")
+            .to_owned());
+    }
+    Ok(format!("已验证并移交 Android APK 升级包 {}", release.version))
+}
+
+/// 执行 Windows Launcher 版本回滚：将 `versions.json` 的 `active` 原子切换回已存在的 `previous` 版本。
+pub fn execute_agent_rollback(platform: &Platform, op: &Operation) -> Result<String, String> {
+    if !matches!(platform, Platform::Windows) {
+        return Err("仅 Windows 节点支持版本回滚操作".into());
+    }
+    let root = resolve_launcher_root();
+    let versions_path = root.join("runtime").join("versions.json");
+    let mut state = read_core_versions(&versions_path)?;
+    let target_ver = state.previous.trim().to_owned();
+    if target_ver.is_empty() || target_ver == state.active {
+        return Err("未发现可回退的已确认历史版本记录，保持当前版本运行".into());
+    }
+    if target_ver != "base" {
+        let bin = root
+            .join("versions")
+            .join(&target_ver)
+            .join("ghosthand-core.exe");
+        if !bin.is_file() {
+            return Err(format!("历史版本 {} 二进制文件已缺失，无法回滚", target_ver));
+        }
+    }
+    let old_active = state.active.clone();
+    state.active = target_ver.clone();
+    state.previous = old_active.clone();
+    state.lifecycle_state = "rollback_requested".into();
+    state.trial = Some(CoreTrialState {
+        id: op.id.clone(),
+        candidate: target_ver.clone(),
+        rollback: true,
+        fallback: old_active,
+        deadline: now_unix_ms() + 180_000,
+        failures: 0,
+    });
+    write_core_versions(&versions_path, &state)?;
+    Ok(format!(
+        "stage=rollback_requested: 已将活跃版本回滚至 {}，即将重启恢复",
+        target_ver
+    ))
+}
+
+/// 通过原生 IPC 请求重启 Helper 或执行 Android 设备电源操作（`device.reboot`/`wake`/`screen_off`）。
+pub async fn execute_native_rpc_op(
+    native: &Arc<NativeHelperBridge>,
+    method: &str,
+    op_id: &str,
+) -> Result<String, String> {
+    if native.snapshot().helper_state != "ready" {
+        return Err("原生 Helper/APK 客户端尚未注册就绪，无法执行该操作".into());
+    }
+    let res = native
+        .call_method(
+            method,
+            json!({ "operation_id": op_id }),
+            Duration::from_secs(15),
+        )
+        .await?;
+    if res.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(res
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("原生客户端拒绝了该运维操作")
+            .to_owned());
+    }
+    Ok(res
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("原生客户端已确认执行该运维操作")
+        .to_owned())
+}
+
+/// 在发送重启、升级、回滚或卸载 ACK 之前原子落盘本地持久化操作意图 `runtime/op_intent.json`。
+pub fn write_durable_op_intent(op_id: &str, kind: &str, stage: &str) -> Result<PathBuf, String> {
+    let path = resolve_launcher_root().join("runtime").join("op_intent.json");
+    let intent = DurableOpIntent {
+        operation_id: op_id.to_owned(),
+        kind: kind.to_owned(),
+        stage: stage.to_owned(),
+        created_at: now_unix_ms(),
+    };
+    let raw = serde_json::to_vec_pretty(&intent)
+        .map_err(|e| format!("序列化持久化操作意图失败：{e}"))?;
+    atomic_write_file(&path, &raw)?;
+    Ok(path)
+}
+
+/// 清理已执行完毕的本地持久化操作意图文件 `runtime/op_intent.json`。
+pub fn clear_durable_op_intent() {
+    let path = resolve_launcher_root().join("runtime").join("op_intent.json");
+    let _ = fs::remove_file(&path);
+}
+
+/// 在完成配置加载与控制端 `welcome` 握手后原子写入健康确认信号 `runtime/health_confirm.json`，供 Launcher 确认试用版本。
+pub fn write_core_health_confirm(core_sha256: &str) {
+    let root = resolve_launcher_root();
+    let path = root.join("runtime").join("health_confirm.json");
+    let active_version = std::env::var("GH_ACTIVE_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "base".to_owned());
+    let signal = CoreHealthConfirmSignal {
+        active_version,
+        core_version: CORE_VERSION.to_owned(),
+        core_sha256: core_sha256.to_owned(),
+        pid: std::process::id(),
+        confirmed_at: now_unix_ms(),
+        ws_welcomed: true,
+        storage_ok: true,
+        config_ok: true,
+    };
+    if let Ok(raw) = serde_json::to_vec_pretty(&signal) {
+        if let Err(err) = atomic_write_file(&path, &raw) {
+            tracing::debug!(error = %err, "skipped writing runtime/health_confirm.json");
+        }
+    }
+}
+
+/// 在已向控制端发送 ACK 之后执行平台服务卸载（仅服务模式下调用）。
+pub fn run_post_ack_uninstall(platform: &Platform) {
+    match platform {
+        Platform::Linux => {
+            if let Err(err) = crate::platform::linux::uninstall_linux_service() {
+                tracing::warn!(error = %err, "linux service uninstall failed");
+            }
+        }
+        Platform::Windows => {
+            let _ = std::process::Command::new("sc.exe")
+                .args(["delete", "GhostHandAgent"])
+                .status();
+        }
+        _ => {}
+    }
+}
+
+/// 校验运维指令附带的发行清单与 Ed25519 签名。
+fn verify_signed_release<'a>(cfg: &CoreConfig, op: &'a Operation) -> Result<&'a Release, String> {
+    let release = op
+        .release
+        .as_ref()
+        .ok_or_else(|| "更新指令缺少签名发行清单".to_owned())?;
+    if cfg.update_key.trim().is_empty() {
+        return Err("节点未保存控制端更新公钥，拒绝执行更新".into());
+    }
+    verify_release_signature(&cfg.update_key, release)
+        .map_err(|err| format!("更新包 Ed25519 签名验证失败，已保留原版本：{err}"))?;
+    Ok(release)
+}
+
+/// 通过安全固定 TLS 客户端下载发行包并逐字节校验 SHA-256 摘要与大小。
+async fn download_and_verify_release_bytes(
+    cfg: &CoreConfig,
+    release: &Release,
+) -> Result<Vec<u8>, String> {
+    let client = build_controller_http_client(cfg)
+        .map_err(|e| format!("构造控制端安全 HTTP 客户端失败：{e}"))?;
+    let url = format!("{}/api/agent/core-updates/{}", cfg.server, release.id);
+    let resp = client
+        .get(&url)
+        .header("X-GhostHand-Device", &cfg.device_id)
+        .header("X-GhostHand-Token", &cfg.token)
+        .send()
+        .await
+        .map_err(|e| format!("下载更新包失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载更新包失败：HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取更新包数据失败：{e}"))?
+        .to_vec();
+    if release.size > 0 && bytes.len() as i64 != release.size {
+        return Err(format!(
+            "更新包大小不匹配（预期 {}，实际 {}）",
+            release.size,
+            bytes.len()
+        ));
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&release.sha256) {
+        return Err("更新包 SHA-256 摘要校验失败，已丢弃损坏文件".into());
+    }
+    Ok(bytes)
+}
+
+/// 收集指定小时窗口内的本地脱敏诊断日志行（若本地目录无文件则输出结构化节点诊断快照行）。
+fn collect_redacted_logs(cfg: &CoreConfig, hours: i32) -> String {
+    let mut out = String::new();
+    let header = json!({
+        "ts": now_unix_ms(),
+        "level": "info",
+        "event": "log.collect",
+        "agent_version": CORE_VERSION,
+        "device_id": cfg.device_id,
+        "hours": hours,
+        "service_mode": cfg.service_mode,
+    });
+    out.push_str(&header.to_string());
+    out.push('\n');
+
+    let log_dir = std::env::var("GH_LOG_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_launcher_root().join("logs"));
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs((hours as u64) * 3600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    if let Ok(entries) = fs::read_dir(&log_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(ext, "log" | "jsonl" | "txt") {
+                    return None;
+                }
+                let modified = e.metadata().ok()?.modified().ok()?;
+                (modified >= cutoff).then_some(p)
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            if out.len() >= MAX_RAW_LOG_BYTES {
+                break;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                for line in text.lines() {
+                    if out.len() >= MAX_RAW_LOG_BYTES {
+                        break;
+                    }
+                    let safe = redact_sensitive_line(line);
+                    out.push_str(&safe);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 对日志行中的明文令牌、密码和 Authorization 头部执行强制脱敏，避免凭据泄露。
+pub fn redact_sensitive_line(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("x-ghosthand-token")
+        || lower.contains("\"token\"")
+        || lower.contains("\"password\"")
+        || lower.contains("secret")
+    {
+        return json!({
+            "redacted": true,
+            "reason": "sensitive_credential_filtered",
+            "len": line.len()
+        })
+        .to_string();
+    }
+    line.to_owned()
+}
+
+/// 推导 Launcher 数据根目录（优先 `GH_LAUNCHER_ROOT`，Windows 回退 `%ProgramData%\GhostHand`）。
+fn resolve_launcher_root() -> PathBuf {
+    if let Ok(v) = std::env::var("GH_LAUNCHER_ROOT") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let pd = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_owned());
+        PathBuf::from(pd).join("GhostHand")
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("/var/lib/ghosthand"))
+    }
+}
+
+/// 读取 Launcher `versions.json`（文件不存在时返回默认 `base` 状态，损坏时明确报错绝不覆盖）。
+fn read_core_versions(path: &Path) -> Result<CoreVersionsState, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("versions.json 已损坏，拒绝覆盖：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CoreVersionsState {
+            active: "base".into(),
+            previous: String::new(),
+            lifecycle_state: "confirmed".into(),
+            trial: None,
+            outcomes: Vec::new(),
+        }),
+        Err(e) => Err(format!("读取 versions.json 失败：{e}")),
+    }
+}
+
+/// 原子写入 Launcher `versions.json`（先写同目录临时文件再替换）。
+fn write_core_versions(path: &Path, state: &CoreVersionsState) -> Result<(), String> {
+    let raw = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("序列化 versions.json 失败：{e}"))?;
+    atomic_write_file(path, &raw)
+}
+
+/// 通过同目录唯一临时文件与重命名原子落盘普通文件。
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    let tmp = target.with_extension(format!("tmp.{}", gh_protocol::new_id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
+    if let Err(err) = fs::rename(&tmp, target) {
+        // Windows 覆盖已存在目标时先尝试删除旧目标再重命名。
+        let _ = fs::remove_file(target);
+        if let Err(err2) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("原子替换目标文件失败：{err} / {err2}"));
+        }
+    }
+    Ok(())
+}
+
+/// 在 Unix 平台上写入可执行权限后原子替换目标二进制。
+fn atomic_write_executable(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+    }
+    let tmp = target.with_extension(format!("tmp.{}", gh_protocol::new_id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时二进制失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("原子替换二进制失败：{err}"));
+    }
+    Ok(())
+}

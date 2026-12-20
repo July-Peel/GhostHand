@@ -137,6 +137,7 @@ pub async fn record_probe_applied_revision(
     main: &SqliteStore,
     device_id: &str,
     applied_revision: u64,
+    conn_gen: u64,
 ) -> Result<(), DbError> {
     let dev = device_id.to_owned();
     let now = now_unix_ms();
@@ -144,8 +145,9 @@ pub async fn record_probe_applied_revision(
         tx.execute(
             "UPDATE device_probe_config
              SET applied_revision = ?1, applied_at = ?2
-             WHERE device_id = ?3 AND revision >= ?1 AND (applied_revision IS NULL OR applied_revision <= ?1)",
-            params![applied_revision as i64, now, dev],
+             WHERE device_id = ?3 AND revision = ?1
+                 AND EXISTS(SELECT 1 FROM devices WHERE id = ?3 AND conn_gen = ?4)",
+            params![applied_revision as i64, now, dev, conn_gen],
         )?;
         Ok(())
     })

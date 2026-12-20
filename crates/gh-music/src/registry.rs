@@ -81,6 +81,15 @@ impl MusicSourceRegistry {
         payload: &MusicSourceSyncPayload,
         limits: &JsExecutionLimits,
     ) -> MusicSourceSyncResultPayload {
+        self.apply_verified_bundle(payload, limits, None)
+    }
+
+    pub fn apply_verified_bundle(
+        &self,
+        payload: &MusicSourceSyncPayload,
+        limits: &JsExecutionLimits,
+        reports: Option<&[LoadedMusicSourceStatus]>,
+    ) -> MusicSourceSyncResultPayload {
         let now = now_unix_ms();
 
         // 显式空包 => 彻底清空已加载音源与新代次宿主（M01）。
@@ -167,6 +176,31 @@ impl MusicSourceRegistry {
                     update_alert: None,
                     error: "sha256 checksum mismatch".into(),
                 });
+                continue;
+            }
+            if let Some(reports) = reports {
+                let Some(report) = reports
+                    .iter()
+                    .find(|r| r.id == item.id && r.sha256 == actual_sha)
+                else {
+                    failed_count += 1;
+                    continue;
+                };
+                statuses.push(report.clone());
+                if report.state != "loaded" {
+                    failed_count += 1;
+                    continue;
+                }
+                loaded_items.push(ActiveMusicSource {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    version: item.version.clone(),
+                    priority: item.priority,
+                    sha256: actual_sha,
+                    script: item.script.clone(),
+                    capabilities: report.sources.clone(),
+                });
+                applied_wire_items.push(item.clone());
                 continue;
             }
             match staged_host.load_source(&item.id, &item.script, limits) {

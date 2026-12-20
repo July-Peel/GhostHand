@@ -57,7 +57,17 @@ pub fn build_response_tools(tools: &[MCPTool]) -> (Vec<Value>, HashMap<String, S
     let mut out = Vec::with_capacity(tools.len());
     let mut reverse_map = HashMap::with_capacity(tools.len());
     for tool in tools {
-        let api_name = sanitize_tool_name(&tool.name);
+        let mut api_name: String = sanitize_tool_name(&tool.name).chars().take(64).collect();
+        if api_name.is_empty() {
+            continue;
+        }
+        if reverse_map.contains_key(&api_name) {
+            let hash = gh_protocol::sha256_hex(tool.name.as_bytes());
+            api_name = format!("{}_{}", &api_name[..api_name.len().min(53)], &hash[..10]);
+            if reverse_map.contains_key(&api_name) {
+                continue;
+            }
+        }
         let schema: Value = serde_json::from_str(tool.input_schema.get())
             .unwrap_or_else(|_| json!({ "type": "object", "properties": {} }));
         reverse_map.insert(api_name.clone(), tool.name.clone());
@@ -82,47 +92,31 @@ pub async fn call_openai_responses(
     input_items: &[Value],
     tools: &[Value],
     name_map: &HashMap<String, String>,
+    session_id: &str,
 ) -> Result<BrainTurnOutcome, String> {
     let url = resolve_responses_url(base_url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(45))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
-
     let mut body = json!({
         "model": model,
         "instructions": instructions,
         "input": input_items,
-        "store": false
+        "store": false, "include":["reasoning.encrypted_content"]
     });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
     }
 
-    let mut req = client.post(&url).json(&body);
-    if !api_key.trim().is_empty() {
-        req = req.bearer_auth(api_key.trim());
+    let parsed = request(&url, api_key, &body, session_id).await?;
+    if parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "completed")
+    {
+        return Err("模型未完成本轮请求。".into());
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("调用模型接口失败：{e}"))?;
-    let status = resp.status();
-    let text_body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取模型响应失败：{e}"))?;
-    if !status.is_success() {
-        let brief: String = text_body.chars().take(240).collect();
-        return Err(format!("模型接口返回 HTTP {}：{}", status.as_u16(), brief));
-    }
-
-    let parsed: Value =
-        serde_json::from_str(&text_body).map_err(|_| "模型接口返回了无法解析的 JSON。".to_owned())?;
 
     let mut reply_parts = Vec::new();
     let mut calls = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if let Some(outputs) = parsed.get("output").and_then(|v| v.as_array()) {
         for item in outputs {
             match item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -159,12 +153,17 @@ pub async fn call_openai_responses(
                         .and_then(|v| v.as_str())
                         .unwrap_or("{}");
                     let arguments = serde_json::from_str::<Value>(raw_args)
-                        .unwrap_or_else(|_| json!({}));
-                    if !call_id.is_empty() && !api_name.is_empty() {
+                        .ok()
+                        .filter(Value::is_object)
+                        .ok_or("模型返回了无效的工具参数。")?;
+                    if call_id.is_empty() || api_name.is_empty() || !seen.insert(call_id.clone()) {
+                        return Err("模型工具调用标识无效或重复。".into());
+                    }
+                    {
                         let tool_name = name_map
                             .get(&api_name)
                             .cloned()
-                            .unwrap_or_else(|| api_name.replace('_', "."));
+                            .ok_or("模型返回了未授权的工具名称。")?;
                         calls.push(BrainToolCall {
                             call_id,
                             api_name,
@@ -186,6 +185,9 @@ pub async fn call_openai_responses(
         }
     }
 
+    if calls.is_empty() && reply_parts.iter().all(|v| v.trim().is_empty()) {
+        return Err("模型没有返回有效内容。".into());
+    }
     let usage = parsed.get("usage");
     let input_tokens = usage
         .and_then(|u| u.get("input_tokens"))
@@ -207,4 +209,65 @@ pub async fn call_openai_responses(
         cached_tokens,
         output_tokens,
     })
+}
+
+pub(super) const OVERFLOW: &str = "模型上下文长度超出限制。";
+pub(super) const NO_VISION: &str = "当前模型不支持图片输入。";
+pub(super) async fn request(
+    url: &str,
+    key: &str,
+    body: &Value,
+    session_id: &str,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "初始化模型客户端失败。")?;
+    let mut req = client.post(url).json(body);
+    if !session_id.is_empty() {
+        req = req
+            .header("X-Session-ID", session_id)
+            .header("Session_id", session_id)
+            .header("X-Session-Affinity", session_id);
+    }
+    if !key.trim().is_empty() {
+        req = req.bearer_auth(key.trim())
+    }
+    let mut res = req
+        .send()
+        .await
+        .map_err(|_| "调用模型接口失败，请检查服务地址及网络连接。")?;
+    let status = res.status();
+    let mut data = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|_| "读取模型响应失败。")? {
+        if data.len() + chunk.len() > 8 << 20 {
+            return Err("模型响应过大。".into());
+        }
+        data.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        let detail = String::from_utf8_lossy(&data).to_ascii_lowercase();
+        if matches!(status.as_u16(), 400 | 413)
+            && [
+                "context_length_exceeded",
+                "maximum context length",
+                "too many tokens",
+                "context window",
+            ]
+            .iter()
+            .any(|s| detail.contains(s))
+        {
+            return Err(OVERFLOW.into());
+        }
+        if matches!(status.as_u16(), 400 | 422)
+            && ["input_image", "image_url", "vision", "image input"]
+                .iter()
+                .any(|s| detail.contains(s))
+        {
+            return Err(NO_VISION.into());
+        }
+        return Err(format!("模型接口返回 HTTP {status}。"));
+    }
+    serde_json::from_slice(&data).map_err(|_| "模型接口返回了无法解析的 JSON。".into())
 }

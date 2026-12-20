@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{FromRequest, Multipart, Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{
+    ConnectInfo, FromRequest, Multipart, Path, Query, Request, State, WebSocketUpgrade,
+};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -13,7 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream, StreamExt};
 use gh_probe::TargetInput;
-use gh_protocol::{now_unix_ms, Enrollment, MessageType, TtsConfigSyncPayload};
+use gh_protocol::{now_unix_ms, Enrollment};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
@@ -38,16 +40,16 @@ use crate::integrations::{
     save_webdav_settings, SaveLlmInput, SaveWebDavInput,
 };
 use crate::music::{
-    builtin_zh_voices, create_music_source, get_music_source, list_music_sources,
-    load_global_tts_config, save_tts_config, CreateMusicRequestInput, MusicRequestError,
-    MusicSourceError,
+    create_music_source, get_music_source, list_music_sources, load_global_tts_config,
+    save_tts_config, CreateMusicRequestInput, MusicRequestError, MusicSourceError,
 };
 use crate::probe::{
-    build_device_probe_detail, check_probe_access, create_probe_target, process_purge_queue,
-    query_host_history, query_target_history, retire_probe_target, summarize_probe_detail,
+    build_device_probe_detail, check_probe_access, create_probe_target, parse_raw_cursor,
+    process_purge_queue, query_host_history, query_target_history, retire_probe_target,
     target_belongs_to_device, update_device_probe_config, update_probe_target, ProbeAccessError,
     ProbeConfigError, ProbeLiveEvent, TargetPatch, TargetRepoError,
 };
+use crate::workbench::attachments;
 use crate::workbench::{
     clear_device_messages, control_task, decide_confirmation, get_messages_page,
     set_device_auto_approve, submit_user_message, ChatError,
@@ -68,7 +70,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings/password", post(change_password))
         .route("/api/settings/webdav", post(save_webdav))
         .route("/api/settings/llm", post(save_llm))
-        .route("/api/settings/mcp", get(get_mcp_status).post(change_mcp_token))
+        .route(
+            "/api/settings/mcp",
+            get(get_mcp_status).post(change_mcp_token),
+        )
         .route(
             "/api/mcp",
             get(crate::http::legacy_routes::get_mcp_stream)
@@ -87,8 +92,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/devices", get(get_devices))
         .route("/api/devices/:device/rename", post(post_rename_device))
         .route("/api/devices/:device/policy", post(post_device_policy))
-        .route("/api/devices/:device/connection", get(get_device_connection))
-        .route("/api/devices/:device/operations", post(post_device_operation))
+        .route(
+            "/api/devices/:device/connection",
+            get(get_device_connection),
+        )
+        .route(
+            "/api/devices/:device/operations",
+            post(post_device_operation),
+        )
         .route("/api/devices/:device/revoke", post(post_revoke_device))
         .route("/api/devices/:device/restore", post(post_restore_device))
         .route("/api/devices/:device/delete", post(post_delete_device))
@@ -96,29 +107,75 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agents/ssh", post(post_create_ssh))
         .route("/api/devices/:device/ssh", get(get_device_ssh))
         // Chat, Tasks & Confirmations
-        .route("/api/devices/:device/messages", get(get_device_messages).post(post_device_message))
-        .route("/api/devices/:device/messages/clear", post(post_clear_messages))
-        .route("/api/devices/:device/tasks/:task/:action", post(post_task_control))
-        .route("/api/devices/:device/confirmations/:confirmation/decision", post(post_confirm_decision))
+        .route(
+            "/api/devices/:device/messages",
+            get(get_device_messages).post(post_device_message).layer(
+                axum::extract::DefaultBodyLimit::max(4 * attachments::MAX_IMAGE + (1 << 20)),
+            ),
+        )
+        .route(
+            "/api/devices/:device/messages/clear",
+            post(post_clear_messages),
+        )
+        .route(
+            "/api/devices/:device/tasks/:task/:action",
+            post(post_task_control),
+        )
+        .route(
+            "/api/devices/:device/confirmations/:confirmation/decision",
+            post(post_confirm_decision),
+        )
         // 2.0 TCPing & Host Probe APIs
-        .route("/api/devices/:device/probe", get(get_device_probe).post(post_device_probe))
-        .route("/api/devices/:device/probe/targets", post(post_create_probe_target))
-        .route("/api/devices/:device/probe/targets/:target/update", post(post_update_probe_target))
-        .route("/api/devices/:device/probe/targets/:target/delete", post(post_delete_probe_target))
-        .route("/api/devices/:device/probe/targets/:target/history", get(get_probe_target_history))
-        .route("/api/devices/:device/probe/history", get(get_probe_host_history))
+        .route(
+            "/api/devices/:device/probe",
+            get(get_device_probe).post(post_device_probe),
+        )
+        .route(
+            "/api/devices/:device/probe/targets",
+            post(post_create_probe_target),
+        )
+        .route(
+            "/api/devices/:device/probe/targets/:target/update",
+            post(post_update_probe_target),
+        )
+        .route(
+            "/api/devices/:device/probe/targets/:target/delete",
+            post(post_delete_probe_target),
+        )
+        .route(
+            "/api/devices/:device/probe/targets/:target/history",
+            get(get_probe_target_history),
+        )
+        .route(
+            "/api/devices/:device/probe/history",
+            get(get_probe_host_history),
+        )
         // Music Sources, TTS & 2.0 Web Music Requests
-        .route("/api/music/sources", get(get_music_sources).post(post_create_music_source))
+        .route(
+            "/api/music/sources",
+            get(get_music_sources).post(post_create_music_source).layer(
+                axum::extract::DefaultBodyLimit::max(crate::http::limits::MAX_MUSIC_JSON_LIMIT),
+            ),
+        )
         .route("/api/music/sources/:id", get(get_music_source_detail))
         .route("/api/tts/voices", get(get_tts_voices))
         .route("/api/tts/config", get(get_tts_config).post(post_tts_config))
-        .route("/api/devices/:device/tts/config", post(post_device_tts_config))
+        .route(
+            "/api/devices/:device/tts/config",
+            post(post_device_tts_config),
+        )
         .route(
             "/api/devices/:device/music/requests",
             get(get_device_music_requests).post(post_device_music_request),
         )
-        .route("/api/devices/:device/music/requests/:request", get(get_device_music_request_one))
-        .route("/api/devices/:device/music/downloads", get(get_device_music_downloads))
+        .route(
+            "/api/devices/:device/music/requests/:request",
+            get(get_device_music_request_one),
+        )
+        .route(
+            "/api/devices/:device/music/downloads",
+            get(get_device_music_downloads),
+        )
         // 附录 A 全部 49 条旧版 v1 兼容路由
         .merge(crate::http::legacy_routes::build_legacy_v1_router())
         // SPA static fallback
@@ -244,22 +301,22 @@ async fn change_password(
 }
 
 async fn save_webdav(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Json(input): Json<SaveWebDavInput>,
 ) -> Result<StatusCode, ApiError> {
-    save_webdav_settings(&state.stores.main, &state.cipher, input)
+    save_webdav_settings(&state.stores.main, &state.cipher, session.user_id, input)
         .await
         .map_err(ApiError::bad_request)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn save_llm(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Json(input): Json<SaveLlmInput>,
 ) -> Result<StatusCode, ApiError> {
-    save_llm_settings(&state.stores.main, &state.cipher, input)
+    save_llm_settings(&state.stores.main, &state.cipher, session.user_id, input)
         .await
         .map_err(ApiError::bad_request)?;
     Ok(StatusCode::NO_CONTENT)
@@ -286,10 +343,12 @@ async fn change_mcp_token(
     match input.action.as_str() {
         "issue" => {
             let (created_at, token) = state.auth.issue_mcp_token(session.user_id).await?;
+            state.mcp_streams.close_user(session.user_id).await;
             Ok(Json(json!({ "created_at": created_at, "token": token })))
         }
         "revoke" => {
             state.auth.revoke_mcp_token(session.user_id).await?;
+            state.mcp_streams.close_user(session.user_id).await;
             Ok(Json(json!({ "created_at": 0 })))
         }
         _ => Err(ApiError::bad_request("无效的 MCP 令牌操作。")),
@@ -297,79 +356,344 @@ async fn change_mcp_token(
 }
 
 async fn mcp_http(
-    McpAuth { .. }: McpAuth,
+    McpAuth { user_id }: McpAuth,
     State(state): State<AppState>,
+    Query(query): Query<crate::integrations::McpQuery>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    Json(handle_mcp_jsonrpc(&state.stores.main, body).await)
+) -> Response {
+    match handle_mcp_jsonrpc(&state, user_id, body, &query.device).await {
+        Some(reply) => Json(reply).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn session_ended(state: AppState, session: crate::auth::SessionInfo) {
+    loop {
+        let left = session.expires_at_ms.saturating_sub(now_unix_ms());
+        if left <= 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(left.min(15_000) as u64)).await;
+        if state.auth.verify_session(&session.token).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 提取客户端来源 IP：优先采用真实套接字地址，仅在显式开启 Cloudflare 代理模式时信任转发头。
+fn extract_client_ip(
+    connect_info: Option<&ConnectInfo<std::net::SocketAddr>>,
+    headers: &HeaderMap,
+    behind_cloudflare: bool,
+) -> String {
+    if behind_cloudflare {
+        if let Some(ip) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_owned();
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_owned();
+        }
+    }
+    if let Some(ConnectInfo(addr)) = connect_info {
+        return addr.ip().to_string();
+    }
+    "127.0.0.1".to_owned()
+}
+
+/// 当未显式配置 `GH_PUBLIC_URL` 时，从当前请求的 Host 与协议推导配对展示 origin。
+fn resolve_pairing_origin(state: &AppState, headers: &HeaderMap) -> String {
+    if !state.config.public_origin.is_empty() {
+        return state.config.public_origin.clone();
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(host) = host else {
+        return String::new();
+    };
+    let scheme = if is_https_request(headers, state.config.secure_origin) {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{host}")
+}
+
+/// 将数据库中的一条 `browser_events` 记录转换为标准 SSE `Event`。
+fn browser_row_to_sse(row: crate::workbench::BrowserEventRow) -> Event {
+    let data = if row.event_type == "device.changed" {
+        json!({ "device_id": row.device_id }).to_string()
+    } else if row.payload_json.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        row.payload_json
+    };
+    Event::default()
+        .id(row.id.to_string())
+        .event(row.event_type)
+        .data(data)
 }
 
 async fn core_events_sse(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.events.subscribe();
-    let has_last_id = headers.contains_key("last-event-id");
-    let seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-        now_unix_ms().max(1) as u64,
-    ));
-
-    // 携带 Last-Event-ID 重连时立即下发 refresh 事件触发前端补同步（D3 修复）。
-    let initial_events: Vec<Result<Event, Infallible>> = if has_last_id {
-        let id = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        vec![Ok(Event::default()
-            .id(id.to_string())
-            .event("refresh")
-            .data("{}"))]
-    } else {
-        Vec::new()
+) -> Response {
+    use crate::workbench::events::{
+        event_window, events_after, resume_cursor, EVENT_PAGE_LIMIT, SSE_HEARTBEAT_SECS,
+        SSE_RETRY_MS,
     };
-    let initial = stream::iter(initial_events);
 
-    let seq_stream = std::sync::Arc::clone(&seq);
-    let updates = BroadcastStream::new(rx).filter_map(move |msg| {
-        let s = std::sync::Arc::clone(&seq_stream);
-        async move {
-            let id = s.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string();
-            let ev = match msg {
-                Ok(CoreSseEvent::Refresh {}) => Event::default().id(id).event("refresh").data("{}"),
-                Ok(CoreSseEvent::DeviceChanged { device_id }) => Event::default()
-                    .id(id)
-                    .event("device.changed")
-                    .data(json!({ "device_id": device_id }).to_string()),
-                Ok(CoreSseEvent::MusicSourceVerified { source_id }) => Event::default()
-                    .id(id)
-                    .event("music.source.verified")
-                    .data(json!({ "source_id": source_id }).to_string()),
-                Ok(CoreSseEvent::MusicDeviceSync { device_id }) => Event::default()
-                    .id(id)
-                    .event("music.device.sync")
-                    .data(json!({ "device_id": device_id }).to_string()),
-                Ok(CoreSseEvent::TtsDeviceSync { device_id }) => Event::default()
-                    .id(id)
-                    .event("tts.device.sync")
-                    .data(json!({ "device_id": device_id }).to_string()),
-                Ok(CoreSseEvent::MusicRequest {
-                    request_id,
-                    device_id,
-                    state,
-                    version,
-                }) => Event::default().id(id).event("music.request").data(
-                    json!({
-                        "request_id": request_id,
-                        "device_id": device_id,
-                        "state": state,
-                        "version": version
-                    })
-                    .to_string(),
-                ),
-                Err(_) => Event::default().id(id).event("refresh").data("{}"),
-            };
-            Some(Ok(ev))
+    // 先订阅变更与事件总线，再读取游标窗口，消除订阅与查询之间的事件空窗。
+    let mut db_rx = state.stores.main.subscribe_changes();
+    let mut bus_rx = state.events.subscribe();
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let include_demo = state.config.demo_devices;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let win = event_window(&task_state.stores.main).await.unwrap_or(
+            crate::workbench::EventWindow {
+                oldest: 0,
+                latest: 0,
+            },
+        );
+        let mut cursor = match resume_cursor(last_event_id.as_deref(), win.oldest, win.latest) {
+            Some(c) => {
+                if tx
+                    .send(Ok(Event::default()
+                        .retry(Duration::from_millis(SSE_RETRY_MS))
+                        .comment("connected")))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                c
+            }
+            None => {
+                if tx
+                    .send(Ok(Event::default()
+                        .retry(Duration::from_millis(SSE_RETRY_MS))
+                        .id(win.latest.to_string())
+                        .event("refresh")
+                        .data("{}")))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                win.latest
+            }
+        };
+
+        // 首次连接或合法游标续传时，按 100 条分页补齐历史窗口内所有事件。
+        loop {
+            match events_after(&task_state.stores.main, cursor, include_demo).await {
+                Ok(batch) if !batch.is_empty() => {
+                    let count = batch.len() as i64;
+                    for row in batch {
+                        cursor = cursor.max(row.id);
+                        if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
+                            return;
+                        }
+                    }
+                    if count < EVENT_PAGE_LIMIT {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        let mut last_refresh_seq = task_state.events.refresh_seq();
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(SSE_HEARTBEAT_SECS));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = heartbeat.tick() => {
+                    if now_unix_ms() >= session.expires_at_ms
+                        || task_state.auth.verify_session(&session.token).await.is_err()
+                    {
+                        break;
+                    }
+                    if tx.send(Ok(Event::default().comment("heartbeat"))).await.is_err() {
+                        break;
+                    }
+                }
+                recv = db_rx.recv() => {
+                    if now_unix_ms() >= session.expires_at_ms
+                        || task_state.auth.verify_session(&session.token).await.is_err()
+                    {
+                        break;
+                    }
+                    let _ = recv;
+                    if let Ok(cur_win) = event_window(&task_state.stores.main).await {
+                        if cur_win.oldest > 0 && cursor < cur_win.oldest.saturating_sub(1) {
+                            cursor = cur_win.latest;
+                            if tx
+                                .send(Ok(Event::default()
+                                    .id(cursor.to_string())
+                                    .event("refresh")
+                                    .data("{}")))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    loop {
+                        match events_after(&task_state.stores.main, cursor, include_demo).await {
+                            Ok(batch) if !batch.is_empty() => {
+                                let count = batch.len() as i64;
+                                for row in batch {
+                                    cursor = cursor.max(row.id);
+                                    if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                if count < EVENT_PAGE_LIMIT {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                bus = bus_rx.recv() => {
+                    if now_unix_ms() >= session.expires_at_ms
+                        || task_state.auth.verify_session(&session.token).await.is_err()
+                    {
+                        break;
+                    }
+                    match bus {
+                        Ok(CoreSseEvent::DeviceChanged { .. }) => {
+                            // `device.changed` 由 `browser_events` 表统一按游标补发，避免重复发送。
+                            loop {
+                                match events_after(&task_state.stores.main, cursor, include_demo).await {
+                                    Ok(batch) if !batch.is_empty() => {
+                                        let count = batch.len() as i64;
+                                        for row in batch {
+                                            cursor = cursor.max(row.id);
+                                            if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                        if count < EVENT_PAGE_LIMIT {
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                        Ok(CoreSseEvent::Refresh {}) | Err(_) => {
+                            let cur_seq = task_state.events.refresh_seq();
+                            if cur_seq != last_refresh_seq || bus.is_err() {
+                                last_refresh_seq = cur_seq;
+                                if let Ok(cur_win) = event_window(&task_state.stores.main).await {
+                                    cursor = cursor.max(cur_win.latest);
+                                }
+                                if tx
+                                    .send(Ok(Event::default()
+                                        .id(cursor.to_string())
+                                        .event("refresh")
+                                        .data("{}")))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(CoreSseEvent::MusicSourceVerified { source_id }) => {
+                            if tx
+                                .send(Ok(Event::default()
+                                    .event("music.source.verified")
+                                    .data(json!({ "source_id": source_id }).to_string())))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(CoreSseEvent::MusicDeviceSync { device_id }) => {
+                            if tx
+                                .send(Ok(Event::default()
+                                    .event("music.device.sync")
+                                    .data(json!({ "device_id": device_id }).to_string())))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(CoreSseEvent::TtsDeviceSync { device_id }) => {
+                            if tx
+                                .send(Ok(Event::default()
+                                    .event("tts.device.sync")
+                                    .data(json!({ "device_id": device_id }).to_string())))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(CoreSseEvent::MusicRequest {
+                            request_id,
+                            device_id,
+                            state: req_state,
+                            version,
+                        }) => {
+                            if tx
+                                .send(Ok(Event::default().event("music.request").data(
+                                    json!({
+                                        "request_id": request_id,
+                                        "device_id": device_id,
+                                        "state": req_state,
+                                        "version": version
+                                    })
+                                    .to_string(),
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
-    Sse::new(initial.chain(updates)).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut resp = Sse::new(stream).into_response();
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -378,7 +702,7 @@ struct ProbeLiveQuery {
 }
 
 async fn probes_live_sse(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Query(query): Query<ProbeLiveQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
@@ -396,6 +720,7 @@ async fn probes_live_sse(
         &state.probe_runtime,
         &state.probe_windows,
         &state.probe_host_cache,
+        state.config.demo_devices,
     )
     .await?;
     let mut snapshot_map = BTreeMap::new();
@@ -430,6 +755,7 @@ async fn probes_live_sse(
                         &st.probe_runtime,
                         &st.probe_windows,
                         &st.probe_host_cache,
+                        st.config.demo_devices,
                     )
                     .await
                     {
@@ -474,75 +800,109 @@ async fn probes_live_sse(
                         .event("probe.reset")
                         .data(json!({ "device_id": device_id }).to_string())))
                 }
-                Ok(ProbeLiveEvent::Snapshot { devices }) => Some(Ok(Event::default()
-                    .event("snapshot")
-                    .data(json!({ "devices": devices }).to_string()))),
+                Ok(ProbeLiveEvent::Snapshot { mut devices }) => {
+                    if let Some(id) = filter {
+                        devices.retain(|key, _| key == &id);
+                    }
+                    Some(Ok(Event::default()
+                        .event("snapshot")
+                        .data(json!({ "devices": devices }).to_string())))
+                }
             }
         }
     });
 
-    Ok(Sse::new(initial.chain(updates))
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
+    Ok(Sse::new(
+        initial
+            .chain(updates)
+            .take_until(session_ended(state, session)),
+    )
+    .keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
 }
 
 async fn get_pairing(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Json<Value> {
-    let info = build_pairing_info(
-        &state.agent_keys,
-        &state.config.public_origin,
-        &state.config.tls_fingerprint,
-    );
+    let origin = resolve_pairing_origin(&state, &headers);
+    let info = build_pairing_info(&state.agent_keys, &origin, &state.config.tls_fingerprint);
     Json(serde_json::to_value(info).unwrap_or_default())
 }
 
 async fn rotate_pairing(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     state
         .agent_keys
         .rotate_node_key()
         .map_err(|e| ApiError::conflict(e.to_string()))?;
-    let info = build_pairing_info(
-        &state.agent_keys,
-        &state.config.public_origin,
-        &state.config.tls_fingerprint,
-    );
+    let origin = resolve_pairing_origin(&state, &headers);
+    let info = build_pairing_info(&state.agent_keys, &origin, &state.config.tls_fingerprint);
     Ok(Json(serde_json::to_value(info).unwrap_or_default()))
 }
 
 async fn agent_pair(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Json(input): Json<Enrollment>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
+    let client_ip = extract_client_ip(
+        connect_info.as_ref(),
+        &headers,
+        state.config.behind_cloudflare,
+    );
+    if state.pair_limiter.is_blocked(&client_ip) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": PairError::RateLimited.to_string() })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return Ok(resp);
+    }
+
     let res = redeem_pairing(&state.stores.main, &state.agent_keys, input)
         .await
         .map_err(|e| match e {
-            PairError::InvalidKey => ApiError::unauthorized(e.to_string()),
+            PairError::InvalidKey => {
+                state.pair_limiter.record_failure(&client_ip);
+                ApiError::unauthorized(e.to_string())
+            }
+            PairError::RateLimited => ApiError::too_many_requests(e.to_string()),
             PairError::Revoked => ApiError::forbidden(e.to_string()),
             PairError::InvalidInput(_) => ApiError::bad_request(e.to_string()),
             PairError::Db(db) => ApiError::from(db),
         })?;
     state.events.device_changed(res.device_id.clone());
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(res).unwrap_or_default()),
+    )
+        .into_response())
 }
 
 async fn agent_connect_ws(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
-) -> Response {
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .unwrap_or("127.0.0.1")
-        .trim()
-        .to_owned();
+) -> Result<Response, ApiError> {
+    // 对齐 Go `hub.go`：拒绝带浏览器 Origin 头的 WebSocket 升级请求。
+    if headers.contains_key(header::ORIGIN) {
+        return Err(ApiError::forbidden("禁止浏览器直接建立节点连接。"));
+    }
+    let ip = extract_client_ip(
+        connect_info.as_ref(),
+        &headers,
+        state.config.behind_cloudflare,
+    );
     let hub = state.hub.clone();
-    ws.on_upgrade(move |socket| hub.handle_socket(socket, ip))
+    Ok(ws.on_upgrade(move |socket| hub.handle_socket(socket, ip)))
 }
 
 async fn get_devices(
@@ -555,6 +915,7 @@ async fn get_devices(
         &state.probe_runtime,
         &state.probe_windows,
         &state.probe_host_cache,
+        state.config.demo_devices,
     )
     .await?;
     let free_chat = free_chat_status(&state.stores.main, &state.cipher).await?;
@@ -594,7 +955,13 @@ async fn post_device_policy(
     Path(device): Path<String>,
     Json(input): Json<PolicyInput>,
 ) -> Result<StatusCode, ApiError> {
-    let ok = set_device_auto_approve(&state.stores.main, &device, session.user_id, input.auto_approve).await?;
+    let ok = set_device_auto_approve(
+        &state.stores.main,
+        &device,
+        session.user_id,
+        input.auto_approve,
+    )
+    .await?;
     if !ok {
         return Err(ApiError::not_found("设备不存在。"));
     }
@@ -760,13 +1127,12 @@ async fn post_device_message(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
 
-    let (text, payload) = if is_multipart {
+    let (text, uploads) = if is_multipart {
         let mut multipart = Multipart::from_request(req, &state)
             .await
             .map_err(|_| ApiError::bad_request("无法解析 multipart 表单请求。"))?;
         let mut text = String::new();
         let mut attachments = Vec::new();
-        let dir = state.config.data_dir.join("attachments");
         while let Some(field) = multipart
             .next_field()
             .await
@@ -789,45 +1155,72 @@ async fn post_device_message(
                     .bytes()
                     .await
                     .map_err(|_| ApiError::bad_request("读取图片内容失败。"))?;
-                if bytes.is_empty() || bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE {
-                    return Err(ApiError::bad_request("图片大小无效或超过 2 MiB 限制。"));
+                if bytes.is_empty() || bytes.len() > attachments::MAX_IMAGE {
+                    return Err(ApiError::bad_request("图片大小无效或超过 5 MiB 限制。"));
                 }
-                std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-                let att_id = gh_protocol::new_id();
-                std::fs::write(dir.join(format!("{att_id}.bin")), &bytes)
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
-                attachments.push(json!({
-                    "id": att_id,
-                    "name": file_name,
-                    "size": bytes.len()
-                }));
+                attachments.push((file_name, bytes));
             }
         }
-        let payload = if attachments.is_empty() {
-            None
-        } else {
-            Some(json!({ "attachments": attachments }))
-        };
-        (text, payload)
+        (text, attachments)
     } else {
         let Json(input) = Json::<SendMessageInput>::from_request(req, &state)
             .await
             .map_err(|_| ApiError::bad_request("消息请求 JSON 格式无效。"))?;
-        (input.text, None)
+        (input.text, Vec::new())
     };
 
+    let mut images = Vec::new();
+    if !uploads.is_empty() {
+        if device != "__chat__" && crate::workbench::match_quick_command(&text).is_some() {
+            return Err(ApiError::bad_request("快捷指令不支持携带图片。"));
+        }
+        if text.trim().chars().count() > 2000 {
+            return Err(ApiError::bad_request("消息最多 2000 个字符。"));
+        }
+        let config = read_system_settings(&state.stores.main, &state.cipher)
+            .await?
+            .webdav;
+        for (name, bytes) in uploads {
+            match attachments::store(&state, &config, Some(name), bytes.to_vec()).await {
+                Ok(image) => images.push(image),
+                Err(e) => {
+                    attachments::rollback(&state, &images).await;
+                    return Err(ApiError::bad_request(e));
+                }
+            }
+        }
+    }
+
+    submit_chat(state, device, session.user_id, text, images, None).await
+}
+
+async fn submit_chat(
+    state: AppState,
+    device: String,
+    user: i64,
+    text: String,
+    images: Vec<attachments::StoredImage>,
+    retry: Option<String>,
+) -> Result<StatusCode, ApiError> {
     let online = state.hub.get_peer(&device).is_some();
     let outcome = submit_user_message(
         &state.stores.main,
         &state.cipher,
-        session.user_id,
+        user,
         &device,
         &text,
-        payload,
+        images.clone(),
         online,
+        retry,
     )
-    .await
-    .map_err(map_chat_err)?;
+    .await;
+    let outcome = match outcome {
+        Ok(v) => v,
+        Err(e) => {
+            attachments::rollback(&state, &images).await;
+            return Err(map_chat_err(e));
+        }
+    };
 
     if outcome.wake_outbox {
         state.hub.wake_outbox(&device);
@@ -847,16 +1240,58 @@ async fn post_clear_messages(
     clear_device_messages(&state.stores.main, &device, session.user_id)
         .await
         .map_err(map_chat_err)?;
+    state.hub.wake_outbox(&device);
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn post_task_control(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Path((device, task, action)): Path<(String, String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    let ok = control_task(&state.stores.main, &device, &task, &action).await?;
+    if action == "retry" {
+        use rusqlite::OptionalExtension;
+        let (dev, tid) = (device.clone(), task.clone());
+        let (text,expected,files)=state.stores.main.read(move|db|{
+            let row=db.query_row("SELECT t.prompt,m.payload_json FROM tasks t LEFT JOIN chat_messages m ON m.task_id=t.id AND m.sender='user'
+                WHERE t.id=?1 AND t.device_id=?2 AND t.state IN ('failed','expired') AND t.source IN ('brain','quick','chat')",
+                rusqlite::params![tid,dev],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+            let Some((text,payload))=row else{return Ok(None)};
+            let expected=payload.and_then(|s|serde_json::from_str::<Value>(&s).ok()).and_then(|v|v["attachments"].as_array().map(Vec::len));
+            let mut stmt=db.prepare("SELECT id,name,sha256 FROM attachments WHERE task_id=?1 AND upload_id GLOB 'user_*' ORDER BY upload_id LIMIT 5")?;
+            let rows=stmt.query_map([tid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+            Ok(Some((text,expected,rows)))
+        }).await?.ok_or_else(||ApiError::conflict("任务不存在或不允许重试。"))?;
+        if expected.is_some_and(|n| n == 0 || n != files.len()) || files.len() > 4 {
+            return Err(ApiError::gone("原消息图片已过期，请重新添加图片。"));
+        }
+        let config = read_system_settings(&state.stores.main, &state.cipher)
+            .await?
+            .webdav;
+        let mut images = Vec::new();
+        for (id, name, digest) in files {
+            let result = async {
+                let data = attachments::read(&state, &id, false)
+                    .await?
+                    .ok_or("原消息图片已过期，请重新添加图片。")?;
+                if gh_protocol::sha256_hex(&data) != digest {
+                    return Err("原消息图片校验失败。".to_owned());
+                }
+                attachments::store(&state, &config, Some(name), data).await
+            }
+            .await;
+            match result {
+                Ok(img) => images.push(img),
+                Err(e) => {
+                    attachments::rollback(&state, &images).await;
+                    return Err(ApiError::bad_request(e));
+                }
+            }
+        }
+        return submit_chat(state, device, session.user_id, text, images, Some(task)).await;
+    }
+    let ok = control_task(&state.stores.main, session.user_id, &device, &task, &action).await?;
     if !ok {
         return Err(ApiError::not_found("任务不存在或操作无效。"));
     }
@@ -871,12 +1306,19 @@ struct ConfirmDecisionInput {
 }
 
 async fn post_confirm_decision(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Path((device, confirmation)): Path<(String, String)>,
     Json(input): Json<ConfirmDecisionInput>,
 ) -> Result<StatusCode, ApiError> {
-    let ok = decide_confirmation(&state.stores.main, &device, &confirmation, input.approve).await?;
+    let ok = decide_confirmation(
+        &state.stores.main,
+        &device,
+        &confirmation,
+        session.user_id,
+        input.approve,
+    )
+    .await?;
     if !ok {
         return Err(ApiError::not_found("待确认项不存在或已处理。"));
     }
@@ -893,7 +1335,8 @@ async fn get_device_probe(
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let detail = build_device_probe_detail(
         &state.stores.main,
         &state.probe_runtime,
@@ -919,9 +1362,8 @@ async fn post_device_probe(
     Path(device): Path<String>,
     Json(input): Json<ProbeConfigUpdateInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let auth_dev = map_probe_access_err(
-        check_probe_access(&state.stores.main, &device, input.enabled).await,
-    )?;
+    let auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, input.enabled).await)?;
     if input.enabled && state.stores.metrics.is_none() {
         return Err(ApiError::service_unavailable(
             "指标库不可用，当前禁止开启探针采集。",
@@ -961,7 +1403,8 @@ async fn post_device_probe(
     state.hub.push_probe_config(&device).await;
     state.events.device_changed(device.clone());
 
-    let updated_auth = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let detail = build_device_probe_detail(
         &state.stores.main,
         &state.probe_runtime,
@@ -991,7 +1434,8 @@ async fn post_create_probe_target(
     Path(device): Path<String>,
     Json(input): Json<CreateTargetHttpInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let target_input = TargetInput {
         label: input.label,
         host: input.host,
@@ -1015,7 +1459,8 @@ async fn post_create_probe_target(
     state.hub.push_probe_config(&device).await;
     state.events.device_changed(device.clone());
 
-    let updated_auth = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let detail = build_device_probe_detail(
         &state.stores.main,
         &state.probe_runtime,
@@ -1037,7 +1482,8 @@ async fn post_update_probe_target(
     Path((device, target)): Path<(String, String)>,
     Json(patch): Json<TargetPatch>,
 ) -> Result<Json<Value>, ApiError> {
-    let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let (active_target_id, _) = update_probe_target(
         &state.stores.main,
         &device,
@@ -1052,7 +1498,8 @@ async fn post_update_probe_target(
     state.hub.push_probe_config(&device).await;
     state.events.device_changed(device.clone());
 
-    let updated_auth = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let detail = build_device_probe_detail(
         &state.stores.main,
         &state.probe_runtime,
@@ -1079,7 +1526,8 @@ async fn post_delete_probe_target(
     Path((device, target)): Path<(String, String)>,
     Json(input): Json<DeleteTargetInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     retire_probe_target(
         &state.stores.main,
         &device,
@@ -1093,7 +1541,8 @@ async fn post_delete_probe_target(
     state.hub.push_probe_config(&device).await;
     state.events.device_changed(device.clone());
 
-    let updated_auth = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let detail = build_device_probe_detail(
         &state.stores.main,
         &state.probe_runtime,
@@ -1124,10 +1573,13 @@ async fn get_probe_target_history(
     Path((device, target)): Path<(String, String)>,
     Query(q): Query<HistoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if q.to <= q.from {
-        return Err(ApiError::bad_request("历史查询区间必须满足 from < to。"));
+    if q.from < 0 || q.to <= q.from || !matches!(q.step.as_str(), "auto" | "raw" | "1m" | "1h") {
+        return Err(ApiError::bad_request(
+            "历史查询需要 0 <= from < to 和有效步长。",
+        ));
     }
-    let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     if target_belongs_to_device(&state.stores.main, &device, &target)
         .await?
         .is_none()
@@ -1135,6 +1587,14 @@ async fn get_probe_target_history(
         return Err(ApiError::not_found("监测目标不存在或不属于该设备。"));
     }
     let metrics = state.stores.metrics_store()?;
+    if q.cursor
+        .as_deref()
+        .is_some_and(|c| parse_raw_cursor(c).is_none() || q.step != "raw")
+    {
+        return Err(ApiError::bad_request(
+            "原始记录分页需要有效游标和 step=raw。",
+        ));
+    }
     let history = query_target_history(
         metrics,
         &device,
@@ -1154,10 +1614,13 @@ async fn get_probe_host_history(
     Path(device): Path<String>,
     Query(q): Query<HistoryQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if q.to <= q.from {
-        return Err(ApiError::bad_request("历史查询区间必须满足 from < to。"));
+    if q.from < 0 || q.to <= q.from || !matches!(q.step.as_str(), "auto" | "raw" | "1m" | "1h") {
+        return Err(ApiError::bad_request(
+            "历史查询需要 0 <= from < to 和有效步长。",
+        ));
     }
-    let _auth_dev = map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
     let metrics = state.stores.metrics_store()?;
     let history = query_host_history(metrics, &device, q.from, q.to, &q.step).await?;
     Ok(Json(serde_json::to_value(history).unwrap_or_default()))
@@ -1189,6 +1652,12 @@ async fn get_music_source_detail(
 #[derive(Deserialize)]
 struct CreateMusicSourceInput {
     #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    verify_device_id: String,
+    auto_verify: Option<bool>,
+    enabled: Option<bool>,
+    #[serde(default)]
     name: String,
     #[serde(default = "default_priority")]
     priority: i32,
@@ -1205,8 +1674,65 @@ fn default_priority() -> i32 {
 async fn post_create_music_source(
     AuthSession(session): AuthSession,
     State(state): State<AppState>,
-    Json(input): Json<CreateMusicSourceInput>,
-) -> Result<Json<Value>, ApiError> {
+    req: Request,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.starts_with("multipart/form-data"));
+    let mut input = if multipart {
+        let mut fields = Multipart::from_request(req, &state)
+            .await
+            .map_err(|_| ApiError::bad_request("文件表单无效。"))?;
+        let mut data = json!({"mode":"file"});
+        while let Some(field) = fields
+            .next_field()
+            .await
+            .map_err(|_| ApiError::bad_request("文件表单无效。"))?
+        {
+            let key = field.name().unwrap_or_default().to_owned();
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::bad_request("读取音源文件失败。"))?;
+            let value = std::str::from_utf8(&bytes)
+                .map_err(|_| ApiError::bad_request("音源文件须为 UTF-8。"))?;
+            match key.as_str() {
+                "file" if !data["script"].is_null() => {
+                    return Err(ApiError::bad_request("请一次上传一个音源文件。"))
+                }
+                "file" => data["script"] = json!(value),
+                "name" | "verify_device_id" => data[key] = json!(value),
+                "priority" => {
+                    data[key] = json!(value
+                        .parse::<i32>()
+                        .map_err(|_| ApiError::bad_request("优先级无效。"))?)
+                }
+                "enabled" | "auto_verify" => {
+                    data[key] = json!(value
+                        .parse::<bool>()
+                        .map_err(|_| ApiError::bad_request("音源选项无效。"))?)
+                }
+                _ => {}
+            }
+        }
+        serde_json::from_value(data).map_err(|_| ApiError::bad_request("文件表单无效。"))?
+    } else {
+        Json::<CreateMusicSourceInput>::from_request(req, &state)
+            .await
+            .map_err(|_| ApiError::bad_request("音源参数无效。"))?
+            .0
+    };
+    if input.mode == "url" || (!input.import_url.is_empty() && input.script.is_empty()) {
+        input.script = crate::music::verify::import(input.import_url.trim()).await?;
+    }
+    if !(-100000..=100000).contains(&input.priority) || input.name.chars().count() > 128 {
+        return Err(ApiError::bad_request("音源名称或优先级无效。"));
+    }
+    if input.auto_verify.unwrap_or(true) {
+        crate::music::verify::check_peer(&state, &input.verify_device_id, input.script.len())?;
+    }
     let created = create_music_source(
         &state.stores.main,
         session.user_id,
@@ -1214,14 +1740,45 @@ async fn post_create_music_source(
         input.priority,
         &input.script,
         &input.import_url,
+        input.enabled.unwrap_or(true),
     )
     .await
     .map_err(map_music_source_err)?;
-    Ok(Json(serde_json::to_value(created).unwrap_or_default()))
+    if input.auto_verify.unwrap_or(true) {
+        crate::music::verify::start(
+            &state,
+            &created.id,
+            crate::music::verify::Options {
+                device_id: input.verify_device_id,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    let item = get_music_source(&state.stores.main, &created.id)
+        .await
+        .map_err(map_music_source_err)?;
+    Ok((StatusCode::CREATED, Json(json!(item))))
 }
 
-async fn get_tts_voices(AuthSession(_): AuthSession) -> Json<Value> {
-    Json(serde_json::to_value(builtin_zh_voices()).unwrap_or_default())
+async fn get_tts_voices(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+    Query(q): Query<BTreeMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let locale = q.get("locale").map(String::as_str).unwrap_or_default();
+    let voices = if q.get("refresh").is_some_and(|s| s == "1") {
+        let cfg = load_global_tts_config(&state.stores.main).await?;
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            crate::music::speech::online_voices(&cfg, locale),
+        )
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "刷新声音列表超时。"))??
+    } else {
+        gh_tts::builtin_voices(locale)
+    };
+    Ok(Json(json!(voices)))
 }
 
 async fn get_tts_config(
@@ -1229,31 +1786,38 @@ async fn get_tts_config(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let global = load_global_tts_config(&state.stores.main).await?;
-    Ok(Json(json!({ "global": global, "devices": [] })))
+    let devices = crate::music::tts_devices(&state.stores.main).await?;
+    Ok(Json(json!({ "global": global, "devices": devices })))
 }
 
 async fn post_tts_config(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
-    Json(cfg): Json<TtsConfigSyncPayload>,
+    Json(cfg): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let saved = save_tts_config(&state.stores.main, "global", cfg)
+    let push = cfg["push_online_devices"] != false;
+    let saved = save_tts_config(&state.stores.main, "", cfg, session.user_id)
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
+    if push {
+        for device in state.hub.audio_devices() {
+            crate::music::sync::sync_tts(&state.stores.main, &state.hub, &device, None).await?;
+        }
+    }
+    Ok(Json(json!(saved)))
 }
 
 async fn post_device_tts_config(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
-    Json(cfg): Json<TtsConfigSyncPayload>,
+    Json(cfg): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let scope = format!("device:{device}");
-    let saved = save_tts_config(&state.stores.main, &scope, cfg)
+    let saved = save_tts_config(&state.stores.main, &device, cfg, session.user_id)
         .await
         .map_err(ApiError::bad_request)?;
-    Ok(Json(serde_json::to_value(saved).unwrap_or_default()))
+    crate::music::sync::sync_tts(&state.stores.main, &state.hub, &device, None).await?;
+    Ok(Json(json!(saved)))
 }
 
 async fn post_device_music_request(
@@ -1267,22 +1831,18 @@ async fn post_device_music_request(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let idem_key = header_key
-        .or(input.idempotency_key)
-        .unwrap_or_default();
-    let args = input
-        .args
-        .or(input.params)
-        .unwrap_or_else(|| json!({}));
+    let idem_key = header_key.or(input.idempotency_key).unwrap_or_default();
+    let args = input.args.or(input.params).unwrap_or_else(|| json!({}));
 
     let peer = state.hub.get_peer(&device);
-    let peer_ready = peer.as_ref().is_some_and(|p| p.music_jobs_v1);
-    if !peer_ready {
-        return Err(ApiError::unprocessable(
-            "设备当前离线或尚未协商 music_jobs_v1 音乐能力。",
-        ));
-    }
-
+    let generation = peer
+        .as_ref()
+        .filter(|p| {
+            p.music_jobs_v1
+                && (!(input.action.starts_with("download.") || input.action == "music.download")
+                    || p.music_download_manage)
+        })
+        .map(|p| p.conn_gen);
     let (dto, is_new) = state
         .music_requests
         .create_or_get_idempotent(
@@ -1292,33 +1852,18 @@ async fn post_device_music_request(
             &input.action,
             &args,
             input.options.as_ref(),
+            generation,
         )
         .await
         .map_err(map_music_req_err)?;
 
     if is_new {
-        if let Some(p) = peer {
-            let wire = json!({
-                "request_id": dto.request_id,
-                "action": dto.action,
-                "args": args,
-                "options": input.options,
-                "job_id": dto.job_id,
-                "deadline_ms": now_unix_ms() + 30_000
-            });
-            if p.send_zero_seq(MessageType::MusicRequest, &wire).await.is_err() {
-                let fail_payload = json!({
-                    "request_id": dto.request_id,
-                    "ok": false,
-                    "error_code": "E_DEVICE_OFFLINE"
-                });
-                let _ = state
-                    .music_requests
-                    .handle_agent_event(&device, &MessageType::MusicResult, &fail_payload)
-                    .await;
-                return Err(ApiError::service_unavailable("音乐指令下发失败，设备已断开连接。"));
-            }
-        }
+        let peer = peer.ok_or_else(|| ApiError::service_unavailable("设备已断开连接。"))?;
+        state
+            .music_requests
+            .dispatch(&peer, &dto, args, input.options)
+            .await
+            .map_err(map_music_req_err)?;
     }
 
     Ok((
@@ -1330,6 +1875,8 @@ async fn post_device_music_request(
 #[derive(Deserialize)]
 struct ListMusicRequestsQuery {
     action: Option<String>,
+    state: Option<String>,
+    cursor: Option<String>,
     limit: Option<usize>,
 }
 
@@ -1338,18 +1885,27 @@ async fn get_device_music_requests(
     State(state): State<AppState>,
     Path(device): Path<String>,
     Query(q): Query<ListMusicRequestsQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let list = state
+) -> Result<Response, ApiError> {
+    let (rows, next) = state
         .music_requests
         .list_requests(
             session.user_id,
             &device,
             q.action.as_deref(),
+            q.state.as_deref(),
+            q.cursor.as_deref(),
             q.limit.unwrap_or(20),
         )
         .await
         .map_err(map_music_req_err)?;
-    Ok(Json(serde_json::to_value(list).unwrap_or_default()))
+    // Preserve the array response for existing Web clients.
+    let mut response = Json(rows).into_response();
+    if let Some(cursor) = next {
+        let header =
+            HeaderValue::from_str(&cursor).map_err(|_| ApiError::bad_request("分页游标无效。"))?;
+        response.headers_mut().insert("x-next-cursor", header);
+    }
+    Ok(response)
 }
 
 async fn get_device_music_request_one(
@@ -1428,12 +1984,14 @@ fn map_device_op_err(e: DeviceOpError) -> ApiError {
 fn map_chat_err(e: ChatError) -> ApiError {
     match e {
         ChatError::DeviceNotFound => ApiError::not_found(e.to_string()),
-        ChatError::InvalidMessage => ApiError::bad_request(e.to_string()),
+        ChatError::InvalidRetry | ChatError::InvalidMessage | ChatError::Disabled => {
+            ApiError::bad_request(e.to_string())
+        }
         ChatError::Db(d) => ApiError::from(d),
     }
 }
 
-fn map_music_source_err(e: MusicSourceError) -> ApiError {
+pub(super) fn map_music_source_err(e: MusicSourceError) -> ApiError {
     match e {
         MusicSourceError::InvalidScript => ApiError::bad_request(e.to_string()),
         MusicSourceError::DuplicateSha => ApiError::conflict(e.to_string()),
@@ -1444,11 +2002,13 @@ fn map_music_source_err(e: MusicSourceError) -> ApiError {
 
 fn map_music_req_err(e: MusicRequestError) -> ApiError {
     match e {
-        MusicRequestError::InvalidAction | MusicRequestError::MissingIdempotencyKey => {
-            ApiError::bad_request(e.to_string())
-        }
+        MusicRequestError::InvalidAction
+        | MusicRequestError::InvalidArguments
+        | MusicRequestError::MissingIdempotencyKey => ApiError::bad_request(e.to_string()),
         MusicRequestError::IdempotencyConflict => ApiError::conflict(e.to_string()),
-        MusicRequestError::DeviceUnavailable => ApiError::unprocessable(e.to_string()),
+        MusicRequestError::StrictUnsupported | MusicRequestError::DeviceUnavailable => {
+            ApiError::unprocessable(e.to_string())
+        }
         MusicRequestError::NotFound => ApiError::not_found(e.to_string()),
         MusicRequestError::SearchExpired => ApiError::gone(e.to_string()),
         MusicRequestError::Db(d) => ApiError::from(d),

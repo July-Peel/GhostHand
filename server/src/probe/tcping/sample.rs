@@ -56,6 +56,17 @@ pub async fn ingest_tcp_result(
         .get(&payload.target_id)
         .ok_or(TcpIngestError::UnknownOrDisabledTarget)?;
 
+    use gh_protocol::{ProbeActualFamily, ProbeFamily};
+    if matches!((target.family, payload.family),
+        (ProbeFamily::Ipv4, ProbeActualFamily::Ipv6) | (ProbeFamily::Ipv6, ProbeActualFamily::Ipv4))
+        || (payload.family == ProbeActualFamily::Unknown && payload.outcome == TcpOutcome::Ok)
+        || state.target_errors.contains_key(&payload.target_id)
+        || payload.sample_no > i64::MAX as u64
+        || payload.dns_us.is_some_and(|v| v > i64::MAX as u64)
+    {
+        return Err(TcpIngestError::InvalidPayload("invalid target family, state or numeric range"));
+    }
+
     // Stage 3 §3.4 #1: ok latency must not exceed configured timeout_ms * 1000.
     if payload.outcome == TcpOutcome::Ok {
         let max_us = (target.timeout_ms as u64) * 1000;

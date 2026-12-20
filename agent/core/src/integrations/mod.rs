@@ -1,11 +1,23 @@
 //! External Core integrations: signed binary updates, terminal sessions, SSH guard, and browser status.
 
 pub mod browser;
+pub mod ops;
+pub mod ops_exec;
+pub mod ops_models;
 pub mod ssh;
+pub mod ssh_relay;
+pub mod ssh_relay_models;
 pub mod terminal;
+pub mod terminal_models;
 pub mod update;
 
 pub use browser::*;
+pub use ops::*;
+pub use ops_exec::*;
+pub use ops_models::*;
 pub use ssh::*;
+pub use ssh_relay::*;
+pub use ssh_relay_models::*;
 pub use terminal::*;
+pub use terminal_models::*;
 pub use update::*;

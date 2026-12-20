@@ -7,13 +7,14 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::Method;
 
-use crate::agents::AgentHub;
+use crate::agents::{AgentHub, PairRateLimiter, RdpOperationManager};
 use crate::auth::{
     extract_session_cookie, is_https_request, verify_csrf, AgentKeys, AuthService, SessionInfo,
     SettingsCipher,
 };
 use crate::config::ServerConfig;
 use crate::db::DbStores;
+use crate::fleet::SshSessionManager;
 use crate::http::errors::ApiError;
 use crate::http::sse::CoreEventBus;
 use crate::music::MusicRequestService;
@@ -21,6 +22,11 @@ use crate::probe::{HostStateCache, ProbeLiveHub, ProbeRuntimeRegistry, TcpWindow
 
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) mcp_streams: Arc<crate::integrations::McpStreams>,
+    pub(crate) session_locks: Arc<crate::brain::SessionLocks>,
+    pub(crate) pair_limiter: Arc<PairRateLimiter>,
+    pub(crate) rdp_ops: Arc<RdpOperationManager>,
+    pub(crate) ssh_sessions: Arc<SshSessionManager>,
     pub config: Arc<ServerConfig>,
     pub stores: DbStores,
     pub auth: Arc<AuthService>,
@@ -51,7 +57,7 @@ impl FromRequestParts<AppState> for AuthSession {
             .ok_or_else(|| ApiError::unauthorized("请先登录。"))?;
         let session = state.auth.verify_session(&token).await?;
 
-        if parts.method == Method::POST {
+        if matches!(parts.method, Method::POST | Method::DELETE) {
             let csrf = parts
                 .headers
                 .get("x-csrf-token")

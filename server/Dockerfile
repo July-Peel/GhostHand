@@ -6,11 +6,13 @@ RUN npm ci --no-audit --no-fund
 COPY backend/web/ ./
 RUN npm run build
 
-FROM rust:1.85-bookworm AS server
+FROM rust:bookworm AS server
 WORKDIR /src
-COPY Cargo.toml Cargo.lock* rust-toolchain.toml ./
+COPY Cargo.toml Cargo.lock* ./
 COPY crates/ ./crates/
 COPY server/ ./server/
+COPY agent/ ./agent/
+COPY xtask/ ./xtask/
 COPY --from=web /src/web/dist/ ./backend/web/dist/
 RUN cargo build --release --package ghosthand-server \
     && install -d /out/rootfs/data \

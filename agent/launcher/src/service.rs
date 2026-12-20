@@ -9,6 +9,8 @@ use gh_protocol::is_valid_ulid;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::service_models::{HealthConfirmSignal, VersionLifecycleState};
+
 pub const BASE_VERSION: &str = "base";
 pub const CORE_EXE_WINDOWS: &str = "ghosthand-core.exe";
 pub const CORE_EXE_UNIX: &str = "ghosthand-core";
@@ -31,6 +33,29 @@ pub struct LauncherLayout {
 }
 
 impl LauncherLayout {
+    /// 按平台约定推导默认 Launcher 数据根目录（Windows 优先 `%ProgramData%\GhostHand`）。
+    pub fn default_for_exe(exe_dir: PathBuf) -> Self {
+        let root = std::env::var("GH_LAUNCHER_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "windows") {
+                    std::env::var("ProgramData")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|pd| PathBuf::from(pd).join("GhostHand"))
+                        .unwrap_or_else(|| exe_dir.clone())
+                } else {
+                    exe_dir.clone()
+                }
+            });
+        Self {
+            root,
+            bootstrap: exe_dir,
+        }
+    }
+
     pub fn runtime_file(&self, name: &str) -> PathBuf {
         self.root.join("runtime").join(name)
     }
@@ -72,6 +97,8 @@ pub struct TrialState {
     #[serde(default)]
     pub rollback: bool,
     pub fallback: String,
+    #[serde(default)]
+    pub deadline: i64,
     pub failures: u32,
 }
 
@@ -80,6 +107,8 @@ pub struct VersionsState {
     pub active: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub previous: String,
+    #[serde(default)]
+    pub lifecycle_state: VersionLifecycleState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,6 +120,7 @@ impl Default for VersionsState {
         Self {
             active: BASE_VERSION.to_owned(),
             previous: String::new(),
+            lifecycle_state: VersionLifecycleState::Confirmed,
             trial: None,
             outcomes: Vec::new(),
         }
@@ -122,12 +152,32 @@ impl VersionsState {
         }
     }
 
+    /// 将健康运行且通过稳定观察期的试用版本正式确认为稳定活跃版本（清除 `trial` 字段并写入 `confirmed`）。
+    pub fn confirm_trial(&mut self, active_version: &str, detail: &str) -> bool {
+        let Some(trial) = self.trial.as_ref() else {
+            return false;
+        };
+        if !active_version.is_empty() && active_version != self.active {
+            return false;
+        }
+        let trial_id = trial.id.clone();
+        self.trial = None;
+        self.lifecycle_state = VersionLifecycleState::Confirmed;
+        self.record_outcome(UpdateOutcome {
+            id: trial_id,
+            success: true,
+            detail: detail.to_owned(),
+        });
+        true
+    }
+
     /// Roll back an unstable trial version to its recorded `fallback` version.
     pub fn rollback_trial(&mut self, reason: &str) -> bool {
         let Some(trial) = self.trial.take() else {
             return false;
         };
         self.active = trial.fallback;
+        self.lifecycle_state = VersionLifecycleState::RolledBack;
         self.record_outcome(UpdateOutcome {
             id: trial.id,
             success: false,
@@ -135,6 +185,32 @@ impl VersionsState {
         });
         true
     }
+}
+
+/// 读取 Core 原子写入的健康确认信号文件 `runtime/health_confirm.json`。
+pub fn read_health_confirm(layout: &LauncherLayout) -> Option<HealthConfirmSignal> {
+    let path = layout.runtime_file("health_confirm.json");
+    let bytes = fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// 在启动新候选 Core 进程前清理上一次运行遗留的健康确认信号文件，杜绝旧进程代确认。
+pub fn clear_health_confirm(layout: &LauncherLayout) {
+    let path = layout.runtime_file("health_confirm.json");
+    let _ = fs::remove_file(&path);
+}
+
+/// 校验健康确认信号是否严格匹配当前试用子进程 PID、活跃版本且所有就绪项均通过。
+pub fn matches_trial_health_confirm(
+    signal: &HealthConfirmSignal,
+    expected_version: &str,
+    expected_pid: u32,
+) -> bool {
+    signal.ws_welcomed
+        && signal.storage_ok
+        && signal.config_ok
+        && signal.pid == expected_pid
+        && signal.active_version == expected_version
 }
 
 pub fn read_versions(layout: &LauncherLayout) -> Result<VersionsState, LauncherStateError> {
@@ -161,9 +237,22 @@ pub fn write_versions(layout: &LauncherLayout, state: &VersionsState) -> Result<
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
+    use std::io::Write;
+    let tmp = path.with_extension(format!("json.{}.tmp", gh_protocol::new_id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -189,6 +278,7 @@ mod tests {
             candidate: trial_id.clone(),
             rollback: false,
             fallback: BASE_VERSION.into(),
+            deadline: gh_protocol::now_unix_ms() + 60_000,
             failures: 2,
         });
         write_versions(&layout, &st).unwrap();
@@ -198,5 +288,83 @@ mod tests {
         assert!(loaded.rollback_trial("exceeded crash threshold"));
         assert_eq!(loaded.active, BASE_VERSION);
         assert_eq!(loaded.outcomes.len(), 1);
+    }
+
+    /// 校验损坏的 `versions.json` 返回错误且绝不被静默覆盖，便于现场排障与安全降级启动。
+    #[test]
+    fn corrupted_versions_json_is_preserved_and_reported() {
+        let dir = TempDir::new().unwrap();
+        let layout = LauncherLayout {
+            root: dir.path().to_path_buf(),
+            bootstrap: dir.path().join("bin"),
+        };
+        let path = layout.runtime_file("versions.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = b"{ broken json !!!";
+        fs::write(&path, corrupt).unwrap();
+
+        assert!(read_versions(&layout).is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+    }
+
+    /// 验证试用版本在收到匹配 PID 与版本的健康信号后转为 `confirmed` 且清除 `trial`，重启后保持活跃；错 PID 信号被拒绝。
+    #[test]
+    fn trial_health_confirmation_transitions_to_confirmed_and_rejects_stale_pid() {
+        let dir = TempDir::new().unwrap();
+        let layout = LauncherLayout {
+            root: dir.path().to_path_buf(),
+            bootstrap: dir.path().join("bin"),
+        };
+        let trial_id = gh_protocol::new_id();
+        let mut st = VersionsState {
+            active: trial_id.clone(),
+            previous: BASE_VERSION.into(),
+            lifecycle_state: VersionLifecycleState::TrialRunning,
+            trial: Some(TrialState {
+                id: trial_id.clone(),
+                candidate: trial_id.clone(),
+                rollback: false,
+                fallback: BASE_VERSION.into(),
+                deadline: gh_protocol::now_unix_ms() + 180_000,
+                failures: 0,
+            }),
+            outcomes: Vec::new(),
+        };
+        write_versions(&layout, &st).unwrap();
+
+        // 模拟旧进程 PID 信号不应通过校验。
+        let stale = HealthConfirmSignal {
+            active_version: trial_id.clone(),
+            core_version: "2.0.0".into(),
+            core_sha256: "abc".into(),
+            pid: 1111,
+            confirmed_at: gh_protocol::now_unix_ms(),
+            ws_welcomed: true,
+            storage_ok: true,
+            config_ok: true,
+        };
+        assert!(!matches_trial_health_confirm(&stale, &trial_id, 2222));
+
+        // 写入匹配当前子进程 PID 的健康确认信号并执行确认。
+        let valid = HealthConfirmSignal {
+            pid: 2222,
+            ..stale
+        };
+        let sig_path = layout.runtime_file("health_confirm.json");
+        fs::write(&sig_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let loaded_sig = read_health_confirm(&layout).expect("health signal readable");
+        assert!(matches_trial_health_confirm(&loaded_sig, &trial_id, 2222));
+
+        assert!(st.confirm_trial(&trial_id, "stage=confirmed: verified after stability window"));
+        assert_eq!(st.trial, None);
+        assert_eq!(st.lifecycle_state, VersionLifecycleState::Confirmed);
+        write_versions(&layout, &st).unwrap();
+
+        // 重启后重新加载状态，确认仍保持新版本且不再处于试用期。
+        let reloaded = read_versions(&layout).unwrap();
+        assert_eq!(reloaded.active, trial_id);
+        assert_eq!(reloaded.trial, None);
+        assert_eq!(reloaded.lifecycle_state, VersionLifecycleState::Confirmed);
+        assert_eq!(reloaded.outcomes.last().map(|o| o.success), Some(true));
     }
 }

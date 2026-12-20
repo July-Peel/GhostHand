@@ -50,6 +50,11 @@ impl RunningServer {
 
 /// Initialize stores, keys, auth, runtime registries, and return `(AppState, axum::Router)`.
 pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), String> {
+    if config.read_only_verify {
+        return Err("只读核验请使用 verify-db，禁止启动可写服务。".into());
+    }
+    crate::auth::keys::preflight_keys(&config.data_dir, config.node_key_env.as_deref())
+        .map_err(|e| format!("validate data directory keys: {e}"))?;
     let stores = DbStores::open(&config.data_dir).map_err(|e| format!("open db: {e}"))?;
     let cipher = SettingsCipher::load_or_create(&stores.main, &config.data_dir)
         .await
@@ -60,25 +65,28 @@ pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), 
     );
 
     let auth = Arc::new(AuthService::new(stores.main.clone()));
-    if !config.read_only_verify {
-        if let Some(generated) = auth
-            .bootstrap(
-                &config.admin_user,
-                &config.admin_password,
-                !config.secure_origin,
-            )
+    if let Some(generated) = auth
+        .bootstrap(
+            &config.admin_user,
+            &config.admin_password,
+            !config.secure_origin,
+        )
+        .await
+        .map_err(|e| format!("bootstrap admin: {e}"))?
+    {
+        tracing::info!(
+            username = %config.admin_user,
+            password = %generated,
+            "generated local administrator credentials"
+        );
+    }
+    run_startup_recovery(&stores.main)
+        .await
+        .map_err(|e| format!("startup recovery: {e}"))?;
+    if config.demo_devices {
+        crate::workbench::demo::seed_demo_devices(&stores.main)
             .await
-            .map_err(|e| format!("bootstrap admin: {e}"))?
-        {
-            tracing::info!(
-                username = %config.admin_user,
-                password = %generated,
-                "generated local administrator credentials"
-            );
-        }
-        run_startup_recovery(&stores.main)
-            .await
-            .map_err(|e| format!("startup recovery: {e}"))?;
+            .map_err(|e| format!("seed demo devices: {e}"))?;
     }
 
     let events = CoreEventBus::new();
@@ -91,18 +99,28 @@ pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), 
         let _ = probe_windows.hydrate_from_metrics(metrics).await;
     }
 
-    let music_requests = Arc::new(MusicRequestService::new(stores.main.clone(), events.clone()));
+    let music_requests = Arc::new(MusicRequestService::new(
+        stores.main.clone(),
+        events.clone(),
+    ));
     let hub = AgentHub::new(
         stores.clone(),
+        agent_keys.clone(),
         events.clone(),
         Arc::clone(&probe_runtime),
         Arc::clone(&probe_windows),
         Arc::clone(&probe_host_cache),
         probe_live.clone(),
         Arc::clone(&music_requests),
+        config.behind_cloudflare,
     );
 
     let state = AppState {
+        mcp_streams: Default::default(),
+        session_locks: Default::default(),
+        pair_limiter: Arc::new(crate::agents::PairRateLimiter::new()),
+        rdp_ops: Arc::new(crate::agents::RdpOperationManager::new()),
+        ssh_sessions: Arc::new(crate::fleet::SshSessionManager::new()),
         config: Arc::new(config),
         stores,
         auth,
@@ -135,12 +153,21 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
     let maint_state = state.clone();
     let maint_shutdown = shutdown.clone();
     let maint_task = tokio::spawn(async move {
+        let mut refresh = tokio::time::interval(Duration::from_secs(15));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = maint_shutdown.wait() => break,
+                _ = refresh.tick() => {
+                    crate::workbench::tasks::maintain_tasks(&maint_state).await;
+                    maint_state.probe_live.refresh_windows(&maint_state).await;
+                },
                 _ = tick.tick() => {
+                    if let Err(err) = maint_state.music_requests.maintain().await {
+                        tracing::warn!(error = %err, "music request maintenance failed");
+                    }
                     let _ = process_purge_queue(
                         &maint_state.stores,
                         &maint_state.probe_runtime,
@@ -149,7 +176,58 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
                         &maint_state.probe_live,
                     ).await;
                     if let Some(metrics) = &maint_state.stores.metrics {
-                        let _ = run_retention_sweep(metrics).await;
+                        if let Err(err) = run_retention_sweep(metrics).await {
+                            tracing::warn!(error = %err, "metrics retention failed");
+                        } else if let Err(err) = crate::probe::prune_retired_targets(&maint_state.stores.main).await {
+                            tracing::warn!(error = %err, "retired target cleanup failed");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let demo_task = if state.config.demo_devices {
+        Some(crate::workbench::demo::spawn_demo_runner(
+            state.clone(),
+            shutdown.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let cleanup_state = state.clone();
+    let cleanup_shutdown = shutdown.clone();
+    let cleanup = tokio::spawn(async move {
+        let mut last_backup_day = None;
+        let mut last_prune_day = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = cleanup_shutdown.wait() => break,
+                _ = tick.tick() => {
+                    let day = time::OffsetDateTime::now_utc().date();
+                    if last_backup_day != Some(day) {
+                        match crate::db::daily_backup(
+                            &cleanup_state.stores.main,
+                            &cleanup_state.config.data_dir,
+                            day,
+                        )
+                        .await
+                        {
+                            Err(e) => tracing::warn!(error = %e, "daily backup failed"),
+                            Ok(()) => last_backup_day = Some(day),
+                        }
+                    }
+                    if last_prune_day != Some(day) {
+                        match crate::workbench::attachments::prune(&cleanup_state).await {
+                            Err(e) => tracing::warn!(error = %e, "chat retention failed"),
+                            Ok(()) => last_prune_day = Some(day),
+                        }
+                    }
+                    if let Err(e) = crate::workbench::attachments::retry_deletes(&cleanup_state).await {
+                        tracing::warn!(error = %e, "attachment cleanup failed");
                     }
                 }
             }
@@ -157,11 +235,20 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
     });
 
     let srv_shutdown = shutdown.clone();
+    let shutdown_ssh = Arc::clone(&state.ssh_sessions);
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
-            .with_graceful_shutdown(async move { srv_shutdown.wait().await })
-            .await;
-        maint_task.abort();
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { srv_shutdown.wait().await })
+        .await;
+        shutdown_ssh.clear_all();
+        let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), maint_task).await;
+        if let Some(demo) = demo_task {
+            let _ = tokio::time::timeout(Duration::from_secs(5), demo).await;
+        }
     });
 
     Ok(RunningServer {

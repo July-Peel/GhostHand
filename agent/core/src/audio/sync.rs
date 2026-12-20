@@ -11,7 +11,7 @@ use gh_protocol::{
     MusicSourceSyncPayload, MusicSourceSyncResultPayload, MusicSourceVerifyPayload,
     MusicSourceVerifyReply, TtsConfigSyncPayload, TtsSyncResult, MAX_MUSIC_VERIFY_REPORT,
 };
-use gh_tts::validate_tts_config;
+use gh_tts::validate_config;
 use serde_json::json;
 
 pub struct AudioConfigStore {
@@ -65,13 +65,30 @@ impl AudioConfigStore {
         result
     }
 
-    fn persist_json<T: serde::Serialize>(&self, dest: &Path, val: &T) -> Result<(), std::io::Error> {
+    pub(super) fn persist_json<T: serde::Serialize>(
+        &self,
+        dest: &Path,
+        val: &T,
+    ) -> Result<(), std::io::Error> {
         fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_vec_pretty(val)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let tmp = dest.with_extension("json.tmp");
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, dest)?;
+        let tmp = tmp.with_extension(format!("{}.tmp", gh_protocol::new_id()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        let result = std::io::Write::write_all(&mut file, &bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(e) = result.and_then(|_| fs::rename(&tmp, dest)) {
+            let _ = fs::remove_file(tmp);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -115,23 +132,30 @@ impl AudioConfigStore {
 
     pub fn load_tts_config(&self) -> Option<TtsConfigSyncPayload> {
         let raw = fs::read(self.tts_json_path()).ok()?;
-        serde_json::from_slice(&raw).ok()
+        let cfg: TtsConfigSyncPayload = serde_json::from_slice(&raw).ok()?;
+        (cfg.config_sha256 == cfg.compute_hash() && validate_config(&cfg).is_ok()).then_some(cfg)
     }
 
     pub fn handle_tts_sync(&self, cfg: &TtsConfigSyncPayload) -> TtsSyncResult {
-        if let Err(err) = validate_tts_config(cfg) {
+        if let Err(err) = validate_config(cfg) {
             return TtsSyncResult {
                 config_sha256: cfg.config_sha256.clone(),
                 error: err.to_string(),
             };
         }
         let expected = cfg.compute_hash();
-        let _ = fs::create_dir_all(&self.root);
-        if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
-            let tmp = self.root.join(".tts_config.json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = fs::rename(&tmp, self.tts_json_path());
-            }
+        let failure = if expected != cfg.config_sha256 {
+            Some("语音配置摘要校验失败。")
+        } else if self.persist_json(&self.tts_json_path(), cfg).is_err() {
+            Some("语音配置写入失败。")
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            return TtsSyncResult {
+                config_sha256: cfg.config_sha256.clone(),
+                error: reason.into(),
+            };
         }
         TtsSyncResult {
             config_sha256: expected,

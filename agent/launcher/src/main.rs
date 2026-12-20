@@ -22,26 +22,93 @@ async fn main() -> ExitCode {
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let root = env::var("GH_LAUNCHER_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| exe_dir.clone());
-    let core_args: Vec<String> = env::args().skip(1).collect();
+    let layout = LauncherLayout::default_for_exe(exe_dir.clone());
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+
+    if let Some(sub) = raw_args.first().map(String::as_str) {
+        if sub == "install" || sub == "uninstall" {
+            return handle_service_cli(sub, &layout);
+        }
+    }
 
     let cfg = SupervisorConfig {
-        layout: LauncherLayout {
-            root,
-            bootstrap: exe_dir,
-        },
-        core_args,
+        layout,
+        core_args: raw_args,
     };
 
-    let (_events_tx, events_rx) = mpsc::channel(64);
+    let (events_tx, events_rx) = mpsc::channel(64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
+        let _ = events_tx
+            .send(ghosthand_launcher::events::ServiceEvent {
+                kind: "service_stop".into(),
+                code: 0,
+            })
+            .await;
         let _ = shutdown_tx.send(true);
     });
 
     run_supervisor(cfg, events_rx, shutdown_rx).await;
     ExitCode::SUCCESS
+}
+
+/// 处理 `ghosthand-launcher install` / `uninstall` 服务管理子命令（Windows 使用 `sc.exe` 管理 `GhostHandSvc`）。
+fn handle_service_cli(action: &str, layout: &LauncherLayout) -> ExitCode {
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        if action == "install" {
+            let exe = match env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("locate launcher exe: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let _ = std::fs::create_dir_all(layout.root.join("runtime"));
+            let _ = std::fs::create_dir_all(layout.root.join("versions"));
+            let bin_path = format!("\"{}\"", exe.display());
+            let create = Command::new("sc.exe")
+                .args([
+                    "create",
+                    "GhostHandSvc",
+                    "binPath=",
+                    &bin_path,
+                    "start=",
+                    "delayed-auto",
+                    "DisplayName=",
+                    "GhostHand Agent Service",
+                ])
+                .status();
+            let start = Command::new("sc.exe")
+                .args(["start", "GhostHandSvc"])
+                .status();
+            if create.is_ok_and(|s| s.success()) && start.is_ok_and(|s| s.success()) {
+                println!("GhostHandSvc installed and started.");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("failed to install or start GhostHandSvc via sc.exe (Administrator required)");
+            return ExitCode::FAILURE;
+        }
+        let _ = Command::new("sc.exe")
+            .args(["stop", "GhostHandSvc"])
+            .status();
+        let del = Command::new("sc.exe")
+            .args(["delete", "GhostHandSvc"])
+            .status();
+        if del.is_ok_and(|s| s.success()) {
+            println!("GhostHandSvc uninstalled.");
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("failed to delete GhostHandSvc via sc.exe");
+            ExitCode::FAILURE
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (action, layout);
+        eprintln!("ghosthand-launcher install/uninstall is only supported on Windows; use ghosthand-core --install on Linux");
+        ExitCode::FAILURE
+    }
 }

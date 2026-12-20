@@ -68,6 +68,9 @@ pub struct DeviceRdpStatusResponse {
 /// 更新音源元信息或脚本内容的请求体。
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateMusicSourceRequest {
+    pub auto_verify:Option<bool>,
+    #[serde(default)] pub refetch_url:bool,
+    #[serde(default)] pub verify_device_id:String,
     pub name: Option<String>,
     pub priority: Option<i32>,
     pub enabled: Option<bool>,
@@ -90,6 +93,7 @@ pub struct PushMusicSourcesRequest {
 /// 设备级音源绑定与同步状态摘要模型。
 #[derive(Debug, Clone, Serialize)]
 pub struct MusicDeviceSyncSummary {
+    pub verify_ready:bool,
     pub device_id: String,
     pub device_name: String,
     pub name: String,
@@ -107,12 +111,17 @@ pub struct MusicDeviceSyncSummary {
 /// TTS 试听或节点合成请求体。
 #[derive(Debug, Clone, Deserialize)]
 pub struct TtsSynthesizeRequest {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default, alias="Style")]
+    pub style: String,
+    #[serde(default, alias="Text")]
     pub text: String,
-    #[serde(default)]
+    #[serde(default, alias="Voice")]
     pub voice: String,
-    #[serde(default)]
+    #[serde(default, alias="Rate")]
     pub rate: String,
-    #[serde(default)]
+    #[serde(default, alias="Pitch")]
     pub pitch: String,
 }
 

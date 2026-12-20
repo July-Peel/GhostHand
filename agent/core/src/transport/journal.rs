@@ -11,6 +11,8 @@ const MAX_INBOX_IDS: usize = 512;
 #[derive(Debug, Default)]
 pub struct ConnectionJournal {
     pub next_out_seq: u64,
+    pub outbound_ack: u64,
+    pub(crate) welcomed: bool,
     pub peer_ack: u64,
     outbox: VecDeque<(u64, Envelope)>,
     seen_ids: VecDeque<String>,
@@ -21,21 +23,86 @@ impl ConnectionJournal {
         Self::default()
     }
 
-    pub fn alloc_reliable(&mut self, mut env: Envelope) -> Envelope {
+    /// 检查可靠外发队列是否已达到容量上限。
+    pub fn is_outbox_full(&self) -> bool {
+        self.outbox.len() >= MAX_OUTBOX_ENTRIES
+    }
+
+    /// 返回当前等待对端确认的可靠外发帧数量。
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.len()
+    }
+
+    /// 校验服务端 `welcome.last_ack` 是否处于 `[outbound_ack, next_out_seq]` 合法下界与上界之间。
+    pub fn validate_welcome_ack(&self, last_ack: u64) -> Result<(), &'static str> {
+        if last_ack > self.next_out_seq || last_ack < self.outbound_ack {
+            return Err("invalid controller acknowledgement bounds");
+        }
+        Ok(())
+    }
+
+    /// 尝试分配下一个可靠外发序号；队列满时返回 `Err` 实施背压，绝不静默丢弃未确认帧。
+    pub fn try_alloc_reliable(&mut self, mut env: Envelope) -> Result<Envelope, &'static str> {
+        if self.outbox.len() >= MAX_OUTBOX_ENTRIES {
+            return Err("reliable outbox queue is full");
+        }
         self.next_out_seq += 1;
         env.seq = self.next_out_seq;
         env.ack = self.peer_ack;
         self.outbox.push_back((env.seq, env.clone()));
-        while self.outbox.len() > MAX_OUTBOX_ENTRIES {
-            self.outbox.pop_front();
+        Ok(env)
+    }
+
+    /// 分配可靠外发序号；若达软上限，优先保留已完成的 `TaskResult` 与 `OperationResult` 帧而非盲目移除最早条目。
+    pub fn alloc_reliable(&mut self, mut env: Envelope) -> Envelope {
+        self.next_out_seq += 1;
+        env.seq = self.next_out_seq;
+        env.ack = self.peer_ack;
+        if self.outbox.len() >= MAX_OUTBOX_ENTRIES {
+            if let Some(pos) = self.outbox.iter().position(|(_, e)| {
+                !matches!(
+                    e.msg_type,
+                    gh_protocol::MessageType::TaskResult
+                        | gh_protocol::MessageType::OperationResult
+                        | gh_protocol::MessageType::AgentUpdateResult
+                )
+            }) {
+                self.outbox.remove(pos);
+            }
         }
+        self.outbox.push_back((env.seq, env.clone()));
         env
     }
 
     pub fn ack_from_peer(&mut self, ack: u64) {
+        if ack > self.outbound_ack {
+            self.outbound_ack = ack;
+        }
         while self.outbox.front().is_some_and(|(seq, _)| *seq <= ack) {
             self.outbox.pop_front();
         }
+    }
+
+    /// 在收到 `1008`/`E_AUTH` 需要重新配对时重置同进程内存日志。
+    pub fn reset_for_fresh_session(&mut self) {
+        self.next_out_seq = 0;
+        self.outbound_ack = 0;
+        self.welcomed = false;
+        self.peer_ack = 0;
+        self.outbox.clear();
+        self.seen_ids.clear();
+    }
+
+    pub fn pending_results(&self) -> Vec<String> {
+        self.outbox
+            .iter()
+            .filter(|(_, e)| e.msg_type == gh_protocol::MessageType::TaskResult)
+            .filter_map(|(_, e)| {
+                e.parse_payload::<gh_protocol::TaskRef>()
+                    .ok()
+                    .map(|t| t.task_id)
+            })
+            .collect()
     }
 
     pub fn unacked_after(&self, last_ack: u64) -> Vec<Envelope> {

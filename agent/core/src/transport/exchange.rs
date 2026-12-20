@@ -7,34 +7,55 @@
 //! - Tears down all probe tasks, timers, and outbound probe queues immediately on disconnect.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use gh_protocol::{
-    now_unix_ms, DeviceState, Envelope, HelloPayload, MCPCall, MessageType,
-    MusicSourceSyncPayload, MusicSourceVerifyPayload, Platform, ProbeConfigurePayload,
-    TtsConfigSyncPayload, WelcomePayload, MAX_MUSIC_SCRIPT, PROTOCOL_VERSION,
+    now_unix_ms, DeviceState, Envelope, HelloPayload, MCPCall, MessageType, MusicSourceSyncPayload,
+    MusicSourceVerifyPayload, Platform, ProbeConfigurePayload, TtsConfigSyncPayload,
+    WelcomePayload, UploadRequestPayload, UploadTicketPayload, MAX_MUSIC_SCRIPT, PROTOCOL_VERSION,
 };
 use tokio::sync::watch;
+use tokio::sync::oneshot;
 use tokio::time::interval;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::audio::CoreAudioRuntime;
 use crate::config::{CoreConfig, CORE_VERSION};
 use crate::identity::current_platform;
-use crate::platform::{platform_caps_hash, platform_supports_audio};
+use crate::platform::platform_supports_audio;
 use crate::probe::{ProbeReporter, ProbeSupervisor};
-use crate::tasks::{build_status_result, is_status_tool, validate_mcp_call, TaskInventory};
-use crate::transport::connect::{ensure_paired, next_backoff, websocket_url};
+use crate::tasks::{session, ActiveWorkCounter, TaskInventory};
+use crate::transport::connect::{ensure_paired, next_backoff};
 use crate::transport::heartbeat::HeartbeatPolicy;
 use crate::transport::journal::ConnectionJournal;
 use crate::transport::queue::PriorityOutboundQueue;
+use crate::transport::tls::connect_controller_ws;
+use crate::transport::tls_models::SessionOutcome;
+use futures_util::{
+    future::{AbortHandle, Abortable},
+    stream::FuturesUnordered,
+};
+use gh_protocol::{
+    sha256_hex, ErrorCode, TaskAssignment, TaskControl, TaskRef, TaskState, TaskStatus,
+};
+
+/// 计算当前运行中的 Core 可执行文件的真实 SHA-256 摘要，用于向控制端证实热更新版本。
+pub fn current_core_sha256() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|bytes| sha256_hex(&bytes))
+        .unwrap_or_default()
+}
 
 pub struct CoreSessionContext {
     pub audio: Arc<CoreAudioRuntime>,
     pub tasks: Arc<TaskInventory>,
+    pub native_helper: Arc<crate::ipc::NativeHelperBridge>,
 }
 
-/// 运行带自动重连的 Core 主循环，同进程内保留 `ConnectionJournal` 并在首次连接后发送 `fresh=false`（A3 修复）。
+/// 运行带自动重连、令牌轮换应用与鉴权失配重配的 Core 主循环，同进程内保留 `ConnectionJournal`。
 pub async fn run_core_loop(
     mut cfg: CoreConfig,
     ctx: Arc<CoreSessionContext>,
@@ -58,11 +79,25 @@ pub async fn run_core_loop(
         let outcome =
             run_single_connection(&cfg, &ctx, &mut journal, first_connect, shutdown_rx.clone())
                 .await;
-        first_connect = false;
-        match outcome {
-            Ok(()) => attempt = 0,
-            Err(err) => {
-                tracing::warn!(error = %err, "WSS session ended; scheduling reconnect");
+        if let Some(next_token) = outcome.rotated_token {
+            // 将服务端下发的新轮换令牌立即应用到内存配置，供下次重连及 HTTP 请求使用（不落明文到日志）。
+            cfg.token = next_token;
+        }
+        if outcome.needs_re_enroll {
+            tracing::warn!(reason = %outcome.reason, "controller rejected agent session; resetting credentials for re-enrollment");
+            journal.reset_for_fresh_session();
+            cfg.device_id.clear();
+            cfg.token.clear();
+            first_connect = true;
+            attempt = attempt.saturating_add(1);
+        } else if outcome.graceful_shutdown {
+            break;
+        } else {
+            first_connect = !journal.welcomed;
+            if outcome.reason.is_empty() {
+                attempt = 0;
+            } else {
+                tracing::warn!(error = %outcome.reason, "WSS session ended; scheduling reconnect");
                 attempt = attempt.saturating_add(1);
             }
         }
@@ -78,22 +113,42 @@ pub async fn run_core_loop(
     }
 }
 
-/// 执行单次已认证 WSS 会话：兼容旧版 Go `desktop_state`、零序号回执与按平台真实声明探针能力（A2/A3/D1/T5 修复）。
+/// 执行单次已认证 WSS 会话：走统一 TLS 指纹固定连接，校验 ACK 上下界、处理令牌轮换与 10 秒 Pong 超时。
 pub async fn run_single_connection(
     cfg: &CoreConfig,
     ctx: &Arc<CoreSessionContext>,
     journal: &mut ConnectionJournal,
     fresh: bool,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), String> {
-    let ws_url = websocket_url(&cfg.server);
-    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-        .await
-        .map_err(|e| format!("connect {ws_url}: {e}"))?;
+) -> SessionOutcome {
+    let ws_stream = match connect_controller_ws(cfg).await {
+        Ok(s) => s,
+        Err(err) => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: false,
+                graceful_shutdown: false,
+                reason: err.to_string(),
+            };
+        }
+    };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
     let platform = current_platform();
-    let audio_enabled = platform_supports_audio(&platform);
+    let audio_enabled = platform_supports_audio(&platform) && gh_music::media::available();
+    let power = session::battery();
+    let native_snap = ctx.native_helper.snapshot();
+    let mut caps = Arc::new(session::capabilities(
+        &platform,
+        audio_enabled,
+        power.is_some(),
+        !cfg.service_mode,
+        &native_snap,
+    ));
+    let work_counter = ActiveWorkCounter::new();
+    let terminals = Arc::new(crate::integrations::TerminalManager::default());
+    let ssh_relay = Arc::new(crate::integrations::CoreSshRelayManager::new());
+    let native_notify = ctx.native_helper.state_notifier();
 
     // 仅在真正实现系统计数器的平台（Linux/Android）声明 `host_v1`，Windows 当前仅声明 `tcping_v1`（T5 修复）。
     let probe_fields = match platform {
@@ -101,13 +156,13 @@ pub async fn run_single_connection(
         _ => vec!["tcping_v1".into()],
     };
 
-    // 严格遵守旧版 Go `hub.go#validState` 允许的 `desktop_state` 枚举，绝不伪报 `ready`（A2 修复）。
-    let desktop_state = match platform {
-        Platform::Linux => "headless",
-        _ => "no_session",
+    let initial_hb_sec = if matches!(platform, Platform::Android) {
+        60
+    } else {
+        50
     };
 
-    // 1. 发送握手帧 `hello`。
+    // 1. 发送握手帧 `hello`（携带真实可执行文件 SHA-256 摘要与原生桥接真实状态）。
     let hello = HelloPayload {
         music_sources_hash: ctx.audio.sources_bundle_hash(),
         tts_config_hash: ctx.audio.tts_config_hash(),
@@ -121,22 +176,24 @@ pub async fn run_single_connection(
         device_id: cfg.device_id.clone(),
         token: cfg.token.clone(),
         agent_version: CORE_VERSION.to_owned(),
-        core_sha256: String::new(),
+        core_sha256: current_core_sha256(),
         platform: platform.clone(),
         last_ack: if fresh { 0 } else { journal.peer_ack },
         fresh,
-        caps_hash: platform_caps_hash(&platform).to_owned(),
+        caps_hash: caps.hash.clone(),
         running_tasks: ctx.tasks.list(),
         task_inventory: true,
-        desktop_operations: matches!(platform, Platform::Windows | Platform::Android),
-        terminal_operations: matches!(platform, Platform::Windows | Platform::Linux),
-        pending_task_results: Vec::new(),
+        desktop_operations: native_snap.helper_state == "ready" && native_snap.mcp_ready,
+        terminal_operations: matches!(platform, Platform::Windows | Platform::Linux)
+            || (matches!(platform, Platform::Android)
+                && native_snap.supports_tool(gh_protocol::TOOL_TERMINAL_OPEN)),
+        pending_task_results: journal.pending_results(),
         state: DeviceState {
-            helper_state: "none".into(),
-            desktop_state: desktop_state.into(),
-            battery_pct: None,
-            charging: None,
-            heartbeat_sec: Some(30),
+            helper_state: native_snap.helper_state,
+            desktop_state: native_snap.desktop_state,
+            battery_pct: power.map(|p| p.0),
+            charging: power.map(|p| p.1),
+            heartbeat_sec: Some(initial_hb_sec),
         },
         probe_versions: vec![1],
         probe_fields,
@@ -144,29 +201,91 @@ pub async fn run_single_connection(
         music_jobs_v1: audio_enabled,
     };
 
-    let hello_env = Envelope::new(MessageType::Hello, &hello).map_err(|e| e.to_string())?;
-    let hello_raw = serde_json::to_string(&hello_env).map_err(|e| e.to_string())?;
-    ws_tx
-        .send(WsMessage::Text(hello_raw))
-        .await
-        .map_err(|e| format!("send hello: {e}"))?;
-
-    // 2. 读取控制端 `welcome` 帧。
-    let welcome_text = match ws_rx.next().await {
-        Some(Ok(WsMessage::Text(t))) => t,
-        other => return Err(format!("expected welcome text frame, got {other:?}")),
+    let hello_raw = match Envelope::new(MessageType::Hello, &hello)
+        .map_err(|err| err.to_string())
+        .and_then(|e| serde_json::to_string(&e).map_err(|err| err.to_string()))
+    {
+        Ok(raw) => raw,
+        Err(err) => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: false,
+                graceful_shutdown: false,
+                reason: err,
+            };
+        }
     };
-    let welcome_env: Envelope =
-        serde_json::from_str(&welcome_text).map_err(|e| format!("parse welcome envelope: {e}"))?;
-    if welcome_env.version != PROTOCOL_VERSION || welcome_env.msg_type != MessageType::Welcome {
-        return Err("unexpected first frame from controller (expected welcome)".into());
+    if let Err(err) = ws_tx.send(WsMessage::Text(hello_raw)).await {
+        return SessionOutcome {
+            rotated_token: None,
+            needs_re_enroll: false,
+            graceful_shutdown: false,
+            reason: format!("send hello: {err}"),
+        };
     }
-    let welcome: WelcomePayload = welcome_env
-        .parse_payload()
-        .map_err(|e| format!("parse welcome payload: {e}"))?;
 
-    // 同进程断线重连后补发尚未被控制端确认的可靠消息（A3 修复）。
+    // 2. 读取控制端 `welcome` 帧，区分 1008 `E_AUTH` 策略关闭与普通断连。
+    let welcome_text = match tokio::time::timeout(std::time::Duration::from_secs(10), ws_rx.next())
+        .await
+    {
+        Ok(Some(Ok(WsMessage::Text(t)))) => t,
+        Ok(Some(Ok(WsMessage::Close(Some(cf))))) if u16::from(cf.code) == 1008 => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: true,
+                graceful_shutdown: false,
+                reason: format!("controller rejected hello: {}", cf.reason),
+            };
+        }
+        other => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: false,
+                graceful_shutdown: false,
+                reason: format!("expected welcome text frame, got {other:?}"),
+            };
+        }
+    };
+    let welcome_env: Envelope = match serde_json::from_str::<Envelope>(&welcome_text) {
+        Ok(e) if e.version == PROTOCOL_VERSION && e.msg_type == MessageType::Welcome => e,
+        _ => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: false,
+                graceful_shutdown: false,
+                reason: "unexpected first frame from controller (expected welcome)".into(),
+            };
+        }
+    };
+    let welcome: WelcomePayload = match welcome_env.parse_payload() {
+        Ok(w) => w,
+        Err(e) => {
+            return SessionOutcome {
+                rotated_token: None,
+                needs_re_enroll: false,
+                graceful_shutdown: false,
+                reason: format!("parse welcome payload: {e}"),
+            };
+        }
+    };
+
+    // 捕获服务端下发的 30 天轮换令牌，在会话结束返回给 `run_core_loop` 立即生效。
+    let rotated_token = (!welcome.token_rotate.trim().is_empty())
+        .then(|| welcome.token_rotate.trim().to_owned());
+
+    // 校验 `welcome.last_ack` 的上下界（不高于已发序号且不低于已确认下界）。
+    if let Err(err) = journal.validate_welcome_ack(welcome.last_ack) {
+        return SessionOutcome {
+            rotated_token,
+            needs_re_enroll: true,
+            graceful_shutdown: false,
+            reason: err.into(),
+        };
+    }
+    journal.welcomed = true;
     journal.ack_from_peer(welcome.last_ack);
+    // 握手成功后原子写入健康确认信号供 Launcher 试用观察期确认生效。
+    crate::integrations::write_core_health_confirm(&current_core_sha256());
     let replay_frames = if fresh {
         Vec::new()
     } else {
@@ -183,16 +302,39 @@ pub async fn run_single_connection(
     }
 
     let writer_queue = Arc::clone(&outbound);
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         loop {
-            let next = writer_queue.next_frame().await;
-            if ws_tx.send(WsMessage::Text(next)).await.is_err() {
+            let (next, is_control) = writer_queue.next_frame_tagged().await;
+            let send_res = ws_tx.send(WsMessage::Text(next)).await;
+            if is_control {
+                writer_queue.mark_reliable_frame_flushed();
+            }
+            if send_res.is_err() {
                 break;
             }
         }
         let _ = ws_tx.close().await;
     });
 
+    if welcome.need_caps {
+        send_reply(
+            journal,
+            &outbound,
+            MessageType::CapsReport,
+            caps.as_ref(),
+            true,
+        )
+        .await;
+    }
+    let mut calls = FuturesUnordered::new();
+    let mut source_sync: Option<
+        futures_util::future::BoxFuture<'_, gh_protocol::MusicSourceSyncResultPayload>,
+    > = None;
+    let mut pending = std::collections::HashMap::<String, AbortHandle>::new();
+    let mut upload_waiters = std::collections::HashMap::<String, oneshot::Sender<UploadTicketPayload>>::new();
+    let mut upload_tasks = std::collections::HashMap::<String, String>::new();
+    let (screenshot_tx, mut screenshot_rx) = tokio::sync::mpsc::unbounded_channel::<(String, gh_protocol::TaskResultPayload)>();
+    let mut task_tick = interval(std::time::Duration::from_secs(10));
     // 4. 创建单连接 ProbeSupervisor，严格以 `welcome.probe_version == Some(1)` 为准。
     let reporter = ProbeReporter::new(Arc::clone(&outbound));
     let probe_supervisor = ProbeSupervisor::new(
@@ -205,44 +347,142 @@ pub async fn run_single_connection(
         .set_negotiated(welcome.probe_version == Some(1))
         .await;
 
-    let hb_policy = HeartbeatPolicy {
+    let mut hb_policy = HeartbeatPolicy {
         active_sec: welcome.heartbeat_sec.max(15),
         max_sec: welcome.heartbeat_max_sec.max(30),
+        charging: power.map(|p| p.1).unwrap_or(true),
         ..Default::default()
     };
     let mut ping_ticker = interval(hb_policy.effective_ping_interval());
+    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ping_ticker.tick().await;
+    let mut pong_deadline: Option<tokio::time::Instant> = None;
 
     // 5. 主收包分发循环。
-    let loop_res: Result<(), String> = loop {
+    let mut graceful_shutdown = false;
+    let mut needs_re_enroll = false;
+    let loop_reason: String = loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    break Ok(());
+                    graceful_shutdown = true;
+                    break String::new();
+                }
+            }
+            _ = &mut writer_task => break "websocket writer stopped".into(),
+            _ = async {
+                if let Some(deadline) = pong_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if pong_deadline.is_some() => {
+                break "controller pong timeout (10s)".into();
+            }
+            _ = native_notify.notified() => {
+                let snap = ctx.native_helper.snapshot();
+                let latest_power = session::battery();
+                let state_update = DeviceState {
+                    helper_state: snap.helper_state.clone(),
+                    desktop_state: snap.desktop_state.clone(),
+                    battery_pct: latest_power.map(|p| p.0),
+                    charging: latest_power.map(|p| p.1),
+                    heartbeat_sec: Some(hb_policy.effective_ping_interval().as_secs() as i32),
+                };
+                send_reply(journal, &outbound, MessageType::StateUpdate, &state_update, false).await;
+                let next_caps = Arc::new(session::capabilities(
+                    &platform,
+                    audio_enabled,
+                    latest_power.is_some(),
+                    !cfg.service_mode,
+                    &snap,
+                ));
+                if next_caps.hash != caps.hash {
+                    caps = next_caps;
+                    send_reply(journal, &outbound, MessageType::CapsReport, caps.as_ref(), true).await;
+                }
+            }
+            Some((id,result))=calls.next(), if !calls.is_empty()=>{
+                pending.remove(&id);
+                send_reply(journal,&outbound,MessageType::McpToolResult,&result,true).await;
+            }
+            Some((_, result)) = screenshot_rx.recv() => {
+                send_reply(journal, &outbound, MessageType::TaskResult, &result, true).await;
+            }
+            reply=async{source_sync.as_mut().expect("sync pending").await},if source_sync.is_some()=>{
+                source_sync=None;
+                send_reply(journal,&outbound,MessageType::MusicSourceSyncResult,&reply,false).await;
+            }
+            _ = task_tick.tick()=>{
+                if work_counter.tick() {
+                    // Cooldown has elapsed. Shared clients keep their handles
+                    // during the window and can now release idle resources.
+                    tracing::debug!("core entered idle resource reclaim state");
+                }
+                for task in ctx.tasks.list(){
+                    let id=task.task_id;
+                    if ctx.tasks.deadline(&id).is_some_and(|t|t<=now_unix_ms()){
+                        if let Some(handle)=pending.get(&id){handle.abort()}
+                        ctx.tasks.remove(&id);
+                        let expired=session::outcome(id,TaskState::Expired,Some(ErrorCode::Timeout),None);
+                        send_reply(journal,&outbound,MessageType::TaskResult,&expired,true).await;
+                    }else if welcome.task_heartbeat && welcome.active_task_heartbeat{
+                        let status=TaskStatus{task_id:id,state:task.state,step_index:task.step_index,heartbeat_only:true};
+                        send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,false).await;
+                    }
                 }
             }
             _ = ping_ticker.tick() => {
-                if let Ok(mut env) = Envelope::new(MessageType::Ping, &serde_json::json!({ "ts": now_unix_ms() })) {
+                let latest_power = session::battery();
+                let next_charging = latest_power.map(|p| p.1).unwrap_or(true);
+                if next_charging != hb_policy.charging {
+                    hb_policy.charging = next_charging;
+                    ping_ticker = interval(hb_policy.effective_ping_interval());
+                    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ping_ticker.tick().await;
+                }
+                let eff_sec = hb_policy.effective_ping_interval().as_secs() as u32;
+                if let Ok(mut env) = Envelope::new(
+                    MessageType::Ping,
+                    &serde_json::json!({
+                        "ts": now_unix_ms(),
+                        "heartbeat_sec": eff_sec,
+                        "battery_pct": latest_power.map(|p| p.0),
+                        "charging": latest_power.map(|p| p.1),
+                    }),
+                ) {
                     env.ack = journal.peer_ack;
                     if let Ok(raw) = serde_json::to_string(&env) {
                         let _ = outbound.send_control(raw).await;
+                        pong_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
                     }
                 }
             }
             frame = ws_rx.next() => {
                 let text = match frame {
                     Some(Ok(WsMessage::Text(t))) => t,
-                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => continue,
-                    Some(Ok(WsMessage::Close(_))) | None => break Err("server closed websocket".into()),
-                    Some(Err(e)) => break Err(format!("ws read error: {e}")),
+                    Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {
+                        pong_deadline = None;
+                        continue;
+                    }
+                    Some(Ok(WsMessage::Close(Some(cf)))) if u16::from(cf.code) == 1008 => {
+                        needs_re_enroll = true;
+                        break format!("controller policy close: {}", cf.reason);
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break "server closed websocket".into(),
+                    Some(Err(e)) => break format!("ws read error: {e}"),
                     _ => continue,
                 };
+                pong_deadline = None;
 
                 let Ok(env) = serde_json::from_str::<Envelope>(&text) else {
                     continue;
                 };
                 if env.validate().is_err() {
                     continue;
+                }
+                if env.ack > journal.next_out_seq {
+                    needs_re_enroll = true;
+                    break "invalid controller acknowledgement".into();
                 }
                 if env.ack > 0 {
                     journal.ack_from_peer(env.ack);
@@ -265,28 +505,22 @@ pub async fn run_single_connection(
                             let _ = probe_supervisor.apply_configure(p_cfg).await;
                         }
                     }
-                    MessageType::MusicSourceSync => {
-                        if let Ok(sync_req) = env.parse_payload::<MusicSourceSyncPayload>() {
-                            let reply = ctx.audio.apply_source_sync(&sync_req);
-                            // 对齐旧版 Go `hub.go#L506`：音源同步回执必须以 seq=0 发送（A3 修复）。
-                            if let Ok(mut e) = Envelope::new(MessageType::MusicSourceSyncResult, &reply) {
-                                e.ack = journal.peer_ack;
-                                if let Ok(raw) = serde_json::to_string(&e) {
-                                    let _ = outbound.send_normal(raw).await;
-                                }
-                            }
+                    MessageType::MusicSourceSync if audio_enabled=>{
+                        if let Ok(payload)=env.parse_payload::<MusicSourceSyncPayload>(){
+                            // Superseding requests drop the old fetch before it can swap the registry.
+                            source_sync=Some(Box::pin(ctx.audio.sync_from_controller(cfg,payload)));
                         }
                     }
-                    MessageType::MusicSourceVerify => {
+                    MessageType::MusicSourceVerify if audio_enabled => {
                         if let Ok(v_req) = env.parse_payload::<MusicSourceVerifyPayload>() {
-                            let reply = ctx.audio.verify_source(&v_req);
-                            // 对齐旧版 Go `hub.go#L506`：音源验证回执必须以 seq=0 发送（A3 修复）。
-                            if let Ok(mut e) = Envelope::new(MessageType::MusicSourceVerifyResult, &reply) {
-                                e.ack = journal.peer_ack;
-                                if let Ok(raw) = serde_json::to_string(&e) {
-                                    let _ = outbound.send_normal(raw).await;
+                            let audio=ctx.audio.clone();
+                            let output=outbound.clone();
+                            tokio::spawn(async move{
+                                let reply=audio.verify_online(&v_req).await;
+                                if let Ok(e)=Envelope::new(MessageType::MusicSourceVerifyResult,&reply){
+                                    if let Ok(raw)=serde_json::to_string(&e){let _=output.send_normal(raw).await;}
                                 }
-                            }
+                            });
                         }
                     }
                     MessageType::TtsConfigSync => {
@@ -301,40 +535,408 @@ pub async fn run_single_connection(
                             }
                         }
                     }
-                    MessageType::MusicRequest if welcome.music_jobs_v1 => {
+                    MessageType::MusicRequest if audio_enabled && welcome.music_jobs_v1 => {
                         if let Ok(val) = serde_json::from_str::<serde_json::Value>(env.payload.get()) {
-                            let res_val = ctx.audio.handle_web_music_request(&val);
-                            if let Ok(e) = Envelope::new(MessageType::MusicResult, &res_val) {
-                                if let Ok(raw) = serde_json::to_string(&e) {
-                                    let _ = outbound.send_normal(raw).await;
+                            let audio=ctx.audio.clone();
+                            let output=outbound.clone();
+                            tokio::spawn(async move {
+                                let accepted=serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"]});
+                                if let Ok(e)=Envelope::new(MessageType::MusicAccepted,&accepted){
+                                    if let Ok(raw)=serde_json::to_string(&e){let _=output.send_normal(raw).await;}
+                                }
+                                let (tx,mut rx)=watch::channel(serde_json::Value::Null);
+                                let download=matches!(val["action"].as_str(),Some("music.download"|"download.resume"));
+                                let request=audio.handle_with_progress(&val,download.then_some(&tx));
+                                tokio::pin!(request);
+                                let mut tick=interval(std::time::Duration::from_millis(500));
+                                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                let res_val=loop{
+                                    tokio::select!{
+                                        result=&mut request=>break result,
+                                        _=tick.tick(),if download=>{
+                                            if !rx.has_changed().unwrap_or(false){continue}
+                                            let progress=rx.borrow_and_update().clone();
+                                            let payload=serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"],"progress":progress});
+                                            if let Ok(e)=Envelope::new(MessageType::MusicProgress,&payload){
+                                                if let Ok(raw)=serde_json::to_string(&e){let _=output.try_normal(raw);}
+                                            }
+                                        }
+                                    }
+                                };
+                                if let Ok(e)=Envelope::new(MessageType::MusicResult,&res_val){
+                                    if let Ok(raw)=serde_json::to_string(&e){let _=output.send_normal(raw).await;}
+                                }
+                            });
+                        }
+                    }
+                    MessageType::UploadTicket => {
+                        if let Ok(ticket) = env.parse_payload::<UploadTicketPayload>() {
+                            if !ticket.upload_id.is_empty() && ticket.task_id.len() <= 128 {
+                                if let Some(waiter) = upload_waiters.remove(&ticket.upload_id) {
+                                    let _ = waiter.send(ticket);
                                 }
                             }
                         }
                     }
-                    MessageType::McpToolCall => {
-                        if let Ok(call) = env.parse_payload::<MCPCall>() {
-                            // 严禁对未实现工具误报 ok:true，仅真实已实现处理器可返回成功（D1 修复）。
-                            let result = match validate_mcp_call(&platform, &call) {
-                                Err(err_res) => err_res,
-                                Ok(()) if is_status_tool(&call.tool_name) => {
-                                    build_status_result(&call, &platform, CORE_VERSION)
-                                }
-                                Ok(()) => gh_protocol::MCPResult {
-                                    call_id: call.call_id.clone(),
-                                    task_id: call.task_id.clone(),
-                                    data: None,
-                                    attachment_id: String::new(),
-                                    error: format!(
-                                        "E_CAP_UNSUPPORTED: 工具 `{}` 在当前 Rust Core 中尚未接通真实执行器",
-                                        call.tool_name
-                                    ),
-                                },
+                    MessageType::TaskAssign=>{
+                        let Ok(a)=env.parse_payload::<TaskAssignment>() else{continue};
+                        let is_screenshot = a.capability == "screen.capture";
+                        let task_id = a.task_id.clone();
+                        let task=TaskRef{task_id:a.task_id.clone()};
+                        let result=session::assign(&ctx.tasks,&platform,a);
+                        if result.as_ref().map_or(true,|r|r.state==TaskState::Succeeded){
+                            send_reply(journal,&outbound,MessageType::TaskAccepted,&task,true).await;
+                        }
+                        if let Some(r)=result{
+                            send_reply(journal,&outbound,MessageType::TaskResult,&r,true).await;
+                        } else if is_screenshot {
+                            let (request_id, upload_id) = session::new_upload_ids(&task_id);
+                            let (ticket_tx, ticket_rx) = oneshot::channel();
+                            upload_waiters.insert(upload_id.clone(), ticket_tx);
+                            upload_tasks.insert(task_id.clone(), upload_id.clone());
+                            let request = UploadRequestPayload {
+                                task_id: task_id.clone(),
+                                request_id: request_id.clone(),
+                                upload_id: upload_id.clone(),
+                                mime: "image/jpeg".into(),
+                                sha256: String::new(),
+                                size: 0,
                             };
-                            if let Ok(e) = Envelope::new(MessageType::McpToolResult, &result) {
-                                let reliable = journal.alloc_reliable(e);
-                                if let Ok(raw) = serde_json::to_string(&reliable) {
-                                    let _ = outbound.send_normal(raw).await;
+                            send_reply(journal, &outbound, MessageType::UploadRequest, &request, true).await;
+                            let cfg = cfg.clone();
+                            let native = ctx.native_helper.clone();
+                            let tx = screenshot_tx.clone();
+                            tokio::spawn(async move {
+                                let result = match tokio::time::timeout(Duration::from_secs(90), ticket_rx).await {
+                                    Ok(Ok(ticket)) => match session::capture_and_upload(&cfg, &native, &task_id, &request_id, &upload_id, ticket).await {
+                                        Ok((attachment, data)) => {
+                                            let mut result = session::outcome(task_id.clone(), TaskState::Succeeded, None, Some(serde_json::json!({"attachment_id": attachment, "upload": data})));
+                                            result.attachment_id = result.result.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok()).and_then(|v| v.get("attachment_id").and_then(serde_json::Value::as_str)).unwrap_or_default().to_owned();
+                                            result
+                                        },
+                                        Err(err) => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Upload), Some(serde_json::json!({"error": err}))),
+                                    },
+                                    _ => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Timeout), None),
+                                };
+                                let _ = tx.send((task_id, result));
+                            });
+                        }
+                    }
+                    MessageType::TaskPause|MessageType::TaskResume|MessageType::TaskCancel|MessageType::McpTaskFinish=>{
+                        let Ok(ctrl)=env.parse_payload::<TaskControl>() else{continue};
+                        let id=ctrl.task_id;
+                        if env.msg_type!=MessageType::TaskResume{
+                            if let Some(handle)=pending.get(&id){handle.abort()}
+                        }
+                        match env.msg_type{
+                            MessageType::TaskCancel=>{
+                                if let Some(upload_id) = upload_tasks.remove(&id) { upload_waiters.remove(&upload_id); }
+                                ctx.tasks.remove(&id);
+                                let result=session::outcome(id,TaskState::Cancelled,Some(ErrorCode::Cancelled),None);
+                                send_reply(journal,&outbound,MessageType::TaskResult,&result,true).await;
+                            }
+                            MessageType::McpTaskFinish=>ctx.tasks.remove(&id),
+                            _=>{
+                                let state=if env.msg_type==MessageType::TaskPause{TaskState::Paused}else{TaskState::Running};
+                                if let Some(task)=ctx.tasks.list().into_iter().find(|t|t.task_id==id){
+                                    ctx.tasks.update_state(&id,state,task.step_index);
+                                    let status=TaskStatus{task_id:id,state,step_index:task.step_index,heartbeat_only:false};
+                                    send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,true).await;
                                 }
+                            }
+                        }
+                    }
+                    MessageType::McpToolCall=>{
+                        let Ok(call)=env.parse_payload::<MCPCall>() else{continue};
+                        let id=call.task_id.clone();
+                        let reason=if !ctx.tasks.running(&id) || call.display.task_id!=id{Some("E_CANCELLED")}
+                            else if pending.len()>=8 || pending.contains_key(&id){Some("E_BUSY")}else{None};
+                        if let Some(code)=reason{
+                            send_reply(journal,&outbound,MessageType::McpToolResult,&session::failed(&call,code),true).await;
+                            continue
+                        }
+                        ctx.tasks.update_state(&id,TaskState::Running,call.display.step_index);
+                        let (handle,registration)=AbortHandle::new_pair();
+                        pending.insert(id.clone(),handle);
+                        let audio=ctx.audio.clone();
+                        let native=ctx.native_helper.clone();
+                        let caps=caps.clone();
+                        let guard = work_counter.acquire();
+                        let deadline=ctx.tasks.deadline(&id).unwrap_or_default();
+                        calls.push(async move{
+                            let _work_guard = guard;
+                            let timeout=std::time::Duration::from_millis((deadline-now_unix_ms()).clamp(0,30000) as u64);
+                            let action=Abortable::new(session::tool_call(&audio,cfg,&native,&call,&caps),registration);
+                            let result=match tokio::time::timeout(timeout,action).await{
+                                Ok(Ok(reply))=>reply,
+                                Ok(Err(_))=>session::failed(&call,"E_CANCELLED"),
+                                Err(_)=>session::failed(&call,"E_TIMEOUT")
+                            };
+                            (id,result)
+                        });
+                    }
+                    MessageType::TerminalOpen => {
+                        if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
+                            if let Err(err) = terminals.open_process(&tf, Arc::clone(&outbound)) {
+                                crate::integrations::send_terminal_exit(
+                                    &outbound,
+                                    &tf.session_id,
+                                    None,
+                                    &err,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    MessageType::TerminalInput => {
+                        if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
+                            if let Err(err) = terminals.write_input(&tf.session_id, &tf.data).await {
+                                crate::integrations::send_terminal_exit(
+                                    &outbound,
+                                    &tf.session_id,
+                                    None,
+                                    &err,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    MessageType::TerminalResize => {
+                        if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
+                            terminals.resize(
+                                &tf.session_id,
+                                tf.cols.max(20) as u16,
+                                tf.rows.max(5) as u16,
+                            );
+                        }
+                    }
+                    MessageType::TerminalClose => {
+                        if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
+                            terminals.close(&tf.session_id);
+                        }
+                    }
+                    MessageType::RdpPreflight | MessageType::RdpUnlock | MessageType::RdpLock => {
+                        if let Ok(req) = env.parse_payload::<gh_protocol::DesktopRequest>() {
+                            let kind = env.msg_type;
+                            let native = ctx.native_helper.clone();
+                            let out = outbound.clone();
+                            let server_url = cfg.server.clone();
+                            let dev_id = cfg.device_id.clone();
+                            let dev_tok = cfg.token.clone();
+                            tokio::spawn(async move {
+                                let method = match kind {
+                                    MessageType::RdpPreflight => "rdp.preflight",
+                                    MessageType::RdpUnlock => "rdp.unlock",
+                                    _ => "rdp.lock",
+                                };
+                                let mut params = serde_json::to_value(&req).unwrap_or_default();
+                                if kind == MessageType::RdpUnlock {
+                                    if let Some(obj) = params.as_object_mut() {
+                                        obj.insert("server_url".into(), serde_json::json!(server_url));
+                                        obj.insert("device_id".into(), serde_json::json!(dev_id));
+                                        obj.insert("device_token".into(), serde_json::json!(dev_tok));
+                                    }
+                                }
+                                let result = match native
+                                    .call_method(
+                                        method,
+                                        params,
+                                        std::time::Duration::from_secs(40),
+                                    )
+                                    .await
+                                {
+                                    Ok(val) => gh_protocol::DesktopResult {
+                                        operation_id: req.operation_id,
+                                        kind,
+                                        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+                                        stage: val
+                                            .get("stage")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("done")
+                                            .to_owned(),
+                                        code: None,
+                                        detail: serde_json::value::to_raw_value(&val).ok(),
+                                    },
+                                    Err(err) => gh_protocol::DesktopResult {
+                                        operation_id: req.operation_id,
+                                        kind,
+                                        ok: false,
+                                        stage: "ipc".into(),
+                                        code: Some(ErrorCode::Internal),
+                                        detail: serde_json::value::to_raw_value(&serde_json::json!({
+                                            "error": err
+                                        }))
+                                        .ok(),
+                                    },
+                                };
+                                if let Ok(e) = Envelope::new(MessageType::RdpResult, &result) {
+                                    if let Ok(raw) = serde_json::to_string(&e) {
+                                        let _ = out.send_normal(raw).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    MessageType::BrowserExtStatus => {
+                        let req = env.parse_payload::<gh_protocol::DesktopRequest>().ok();
+                        let op_id = req.map(|r| r.operation_id).unwrap_or_default();
+                        let native = ctx.native_helper.clone();
+                        let out = outbound.clone();
+                        tokio::spawn(async move {
+                            let (ok, status) = match native
+                                .call_method(
+                                    "browser.ext_status",
+                                    serde_json::json!({}),
+                                    std::time::Duration::from_secs(10),
+                                )
+                                .await
+                            {
+                                Ok(val) => {
+                                    let parsed = serde_json::from_value::<
+                                        gh_protocol::BrowserExtensionStatus,
+                                    >(val)
+                                    .unwrap_or(gh_protocol::BrowserExtensionStatus {
+                                        browser: "chrome".into(),
+                                        extension_id: String::new(),
+                                        version: String::new(),
+                                        connected: native.snapshot().browser_bridge_ready,
+                                        installed: false,
+                                        registered: false,
+                                        bundle_present: false,
+                                        already_installed: false,
+                                        already_uninstalled: false,
+                                        error: String::new(),
+                                    });
+                                    (true, parsed)
+                                }
+                                Err(err) => (
+                                    false,
+                                    gh_protocol::BrowserExtensionStatus {
+                                        browser: "chrome".into(),
+                                        extension_id: String::new(),
+                                        version: String::new(),
+                                        connected: false,
+                                        installed: false,
+                                        registered: false,
+                                        bundle_present: false,
+                                        already_installed: false,
+                                        already_uninstalled: false,
+                                        error: err,
+                                    },
+                                ),
+                            };
+                            let result = gh_protocol::DesktopResult {
+                                operation_id: op_id,
+                                kind: MessageType::BrowserExtStatus,
+                                ok,
+                                stage: String::new(),
+                                code: if ok { None } else { Some(ErrorCode::Internal) },
+                                detail: serde_json::value::to_raw_value(&status).ok(),
+                            };
+                            if let Ok(e) =
+                                Envelope::new(MessageType::BrowserExtStatusResult, &result)
+                            {
+                                if let Ok(raw) = serde_json::to_string(&e) {
+                                    let _ = out.send_normal(raw).await;
+                                }
+                            }
+                        });
+                    }
+                    MessageType::SshConnect => {
+                        if let Ok(req) = env.parse_payload::<gh_protocol::SshConnectPayload>() {
+                            let relay = Arc::clone(&ssh_relay);
+                            let out = outbound.clone();
+                            tokio::spawn(async move {
+                                let state_payload = relay.handle_connect(req).await;
+                                if let Ok(e) = Envelope::new(MessageType::SshState, &state_payload) {
+                                    if let Ok(raw) = serde_json::to_string(&e) {
+                                        let _ = out.send_normal(raw).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    MessageType::SshDisconnect => {
+                        if let Ok(req) = env.parse_payload::<gh_protocol::SshDisconnectPayload>() {
+                            let state_payload = ssh_relay.handle_disconnect(&req);
+                            send_reply(journal, &outbound, MessageType::SshState, &state_payload, false).await;
+                        }
+                    }
+                    MessageType::SshMcpCall => {
+                        if let Ok(call) = env.parse_payload::<gh_protocol::SshMcpCallPayload>() {
+                            let relay = Arc::clone(&ssh_relay);
+                            let out = outbound.clone();
+                            tokio::spawn(async move {
+                                let res = relay.handle_mcp_call(&call).await;
+                                if let Ok(e) = Envelope::new(MessageType::SshMcpResult, &res) {
+                                    if let Ok(raw) = serde_json::to_string(&e) {
+                                        let _ = out.send_normal(raw).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    MessageType::AgentRestart
+                    | MessageType::HelperRestart
+                    | MessageType::LogCollect
+                    | MessageType::AgentUpdate
+                    | MessageType::AndroidApkUpdate
+                    | MessageType::AgentRollback
+                    | MessageType::AgentUninstall
+                    | MessageType::DeviceReboot
+                    | MessageType::DeviceWake
+                    | MessageType::DeviceScreenOff => {
+                        if let Ok(op) = env.parse_payload::<gh_protocol::Operation>() {
+                            let op_id = op.id.clone();
+                            let kind_label = format!("{:?}", env.msg_type);
+                            let decision = crate::integrations::handle_core_operation(
+                                cfg,
+                                &platform,
+                                &ctx.native_helper,
+                                env.msg_type,
+                                op,
+                            )
+                            .await;
+                            // 在发送重启/升级/回滚/卸载 ACK 前先落盘持久化本地操作意图。
+                            if decision.post_ack_uninstall || decision.request_process_restart {
+                                let stage = if decision.post_ack_uninstall {
+                                    "uninstall_accepted"
+                                } else {
+                                    "restarting"
+                                };
+                                let _ = crate::integrations::write_durable_op_intent(
+                                    &op_id,
+                                    &kind_label,
+                                    stage,
+                                );
+                            }
+                            send_reply(
+                                journal,
+                                &outbound,
+                                decision.reply_kind,
+                                &decision.outcome,
+                                true,
+                            )
+                            .await;
+                            if decision.post_ack_uninstall || decision.request_process_restart {
+                                // 使用真实单写者队列排空信号等待可靠 ACK 刷出，绝不以固定 250ms sleep 代替。
+                                let flushed = outbound
+                                    .wait_control_drained(std::time::Duration::from_secs(3))
+                                    .await;
+                                if !flushed {
+                                    tracing::warn!(
+                                        op_id = %op_id,
+                                        "timed out waiting for reliable operation ACK flush before lifecycle transition"
+                                    );
+                                }
+                            }
+                            if decision.post_ack_uninstall {
+                                crate::integrations::run_post_ack_uninstall(&platform);
+                                crate::integrations::clear_durable_op_intent();
+                            }
+                            if decision.request_process_restart {
+                                graceful_shutdown = true;
+                                break "agent operation requested restart".into();
                             }
                         }
                     }
@@ -344,8 +946,37 @@ pub async fn run_single_connection(
         }
     };
 
-    // 6. 断连强制清理：停表、清队列、中止写任务。
+    // 6. 断连强制清理：停表、关闭全部终端子进程、清理 SSH 代理会话、清队列、中止写任务。
+    terminals.close_all();
+    ssh_relay.close_all();
     probe_supervisor.stop_all().await;
     writer_task.abort();
-    loop_res
+    SessionOutcome {
+        rotated_token,
+        needs_re_enroll,
+        graceful_shutdown,
+        reason: loop_reason,
+    }
+}
+
+async fn send_reply<T: serde::Serialize>(
+    journal: &mut ConnectionJournal,
+    queue: &PriorityOutboundQueue,
+    kind: MessageType,
+    data: &T,
+    reliable: bool,
+) {
+    if let Ok(mut env) = Envelope::new(kind, data) {
+        env.ack = journal.peer_ack;
+        if reliable {
+            env = journal.alloc_reliable(env)
+        }
+        if let Ok(raw) = serde_json::to_string(&env) {
+            if reliable {
+                let _ = queue.send_control(raw).await;
+            } else {
+                let _ = queue.send_normal(raw).await;
+            }
+        }
+    }
 }

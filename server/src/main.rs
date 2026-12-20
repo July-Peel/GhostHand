@@ -37,7 +37,10 @@ async fn main() -> ExitCode {
                     "{}",
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
                 );
-                if report.main_integrity_ok && report.main_fk_violations == 0 {
+                if report.main_integrity_ok && report.main_fk_violations == 0
+                    && (report.metrics_ready || (report.main_user_version == 15
+                        && !config.data_dir.join("metrics.db").exists()))
+                {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE

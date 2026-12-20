@@ -13,6 +13,17 @@ pub fn align_bucket(ts_ms: i64, step_ms: i64) -> i64 {
     ts_ms.div_euclid(step_ms) * step_ms
 }
 
+/// Keep the entire range within the chart budget, even for 90 days of hours.
+/// All groups are aligned to the same epoch as their underlying buckets.
+pub(crate) fn history_step_ms(from: i64, to: i64, base: i64) -> i64 {
+    let count = (to.saturating_sub(1) / base - from / base + 1).max(1);
+    let mut width = base * ((count + 1439) / 1440);
+    while to.saturating_sub(1) / width - from / width >= 1440 {
+        width += base;
+    }
+    width
+}
+
 /// Update the 1-minute bucket inside the same `metrics.db` transaction as the raw sample insert.
 pub fn upsert_minute_bucket_in_tx(
     tx: &Transaction<'_>,

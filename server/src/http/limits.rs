@@ -6,7 +6,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 
 pub const DEFAULT_JSON_LIMIT: usize = 16 << 10;
-pub const MAX_CHAT_IMAGE_SIZE: usize = 10 << 20;
+pub const MAX_CHAT_IMAGE_SIZE: usize = crate::workbench::attachments::MAX_IMAGE;
 pub const MAX_MUSIC_JSON_LIMIT: usize = 6 * gh_protocol::MAX_MUSIC_SCRIPT + (32 << 10);
 
 const CSP_HEADER: &str = "default-src 'self'; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";

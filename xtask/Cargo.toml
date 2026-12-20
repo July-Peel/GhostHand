@@ -1,0 +1,13 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "GhostHand 2.0 pure-Rust workspace build and Android/release packaging automation (replaces scripts/build-android.go)"
+
+[dependencies]
+gh-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true

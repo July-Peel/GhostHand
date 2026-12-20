@@ -60,6 +60,7 @@ pub trait JsHostEngine: Send + Sync {
 struct LoadedScript {
     #[allow(dead_code)]
     sha256: String,
+    script: String,
     report: LxInitReport,
     static_url_template: Option<String>,
 }
@@ -90,6 +91,7 @@ impl SandboxJsHost {
             source_id.to_owned(),
             LoadedScript {
                 sha256,
+                script: script.to_owned(),
                 report: report.clone(),
                 static_url_template,
             },
@@ -134,7 +136,18 @@ impl JsHostEngine for SandboxJsHost {
         }
         let started = Instant::now();
         let metadata = parse_lx_header_metadata(script);
-        let sources = extract_declared_sources(script);
+
+        // 先在受限步数/中断保护的纯 Rust JS 虚拟机中执行脚本初始化，严格拦截死循环并捕获动态 `lx.send('inited', ...)`。
+        let mut vm = crate::vm_models::JsVmContext::new(limits, Arc::clone(&self.interrupted));
+        let vm_res = vm.eval_script(script, None);
+        if let Err(JsHostError::Interrupted) = vm_res {
+            return Err(JsHostError::Interrupted);
+        }
+        let sources = if !vm.inited_sources.is_empty() {
+            vm.inited_sources
+        } else {
+            extract_declared_sources(script)
+        };
         if sources.is_empty() {
             return Err(JsHostError::Runtime(
                 "script did not declare any supported platform sources".into(),
@@ -145,7 +158,7 @@ impl JsHostEngine for SandboxJsHost {
             init_ms,
             metadata,
             sources,
-            console: Vec::new(),
+            console: vm.console,
         })
     }
 
@@ -153,15 +166,18 @@ impl JsHostEngine for SandboxJsHost {
         &self,
         source_id: &str,
         req: &LxUrlRequest,
-        _limits: &JsExecutionLimits,
+        limits: &JsExecutionLimits,
     ) -> Result<serde_json::Value, JsHostError> {
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(JsHostError::Interrupted);
         }
-        let guard = self.loaded.read().expect("js host lock");
-        let loaded = guard
-            .get(source_id)
-            .ok_or_else(|| JsHostError::SourceNotLoaded(source_id.to_owned()))?;
+        let loaded = {
+            let guard = self.loaded.read().expect("js host lock");
+            guard
+                .get(source_id)
+                .cloned()
+                .ok_or_else(|| JsHostError::SourceNotLoaded(source_id.to_owned()))?
+        };
         let Some(caps) = loaded.report.sources.get(&req.platform) else {
             return Err(JsHostError::Runtime(format!(
                 "source `{source_id}` does not support platform `{}`",
@@ -174,6 +190,20 @@ impl JsHostEngine for SandboxJsHost {
                 req.action, req.platform
             )));
         }
+
+        // 优先在沙箱 JS 虚拟机中执行动态注册的 `lx.on('request', ...)` 处理器。
+        let mut vm = crate::vm_models::JsVmContext::new(limits, Arc::clone(&self.interrupted));
+        vm.eval_script(&loaded.script, None)?;
+        if vm.request_handler.is_some() {
+            let val = vm.invoke_registered_request(req, None)?;
+            if let Some(url) = val.as_str() {
+                return Ok(serde_json::json!({ "url": url }));
+            }
+            if val.is_object() {
+                return Ok(val);
+            }
+        }
+
         if req.action == "musicUrl" {
             if let Some(tpl) = &loaded.static_url_template {
                 let song_id = req

@@ -9,6 +9,7 @@ members = [
     "server",
     "agent/core",
     "agent/launcher",
+    "xtask",
 ]
 
 [workspace.package]

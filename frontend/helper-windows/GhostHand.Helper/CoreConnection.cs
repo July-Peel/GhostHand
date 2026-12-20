@@ -33,7 +33,18 @@ internal static class CoreConnection
         {
             AutoFlush = true
         };
-        var idleHeartbeatSeconds = await RegisterAsync("helper.register", 1, new { nonce, tasks = true, mcp = true, audio = true, audio_queue = true, browser_bridge = true, lock_desktop = true }, reader, writer);
+        var idleHeartbeatSeconds = await RegisterAsync("helper.register", 1, new
+        {
+            nonce,
+            tasks = true,
+            mcp = true,
+            audio = true,
+            audio_queue = true,
+            browser_bridge = ChromeBridgeClient.IsAvailable(),
+            lock_desktop = true,
+            methods = HelperOpsHandlers.SupportedRpcMethods,
+            tools = HelperOpsHandlers.SupportedMcpTools
+        }, reader, writer);
         await new HelperTaskSession(reader, writer, idleHeartbeatSeconds).RunAsync();
     }
 

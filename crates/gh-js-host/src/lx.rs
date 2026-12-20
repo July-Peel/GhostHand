@@ -17,9 +17,13 @@ pub struct LxScriptMetadata {
     pub version: String,
     pub author: String,
     pub homepage: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub update_url: String,
 }
 
-/// Extract `@name`, `@description`, `@version`, `@author`, `@homepage` from the leading JS comment block.
+/// Extract `@name`, `@description`, `@version`, `@author`, `@homepage`, `@repository`, `@updateUrl` from the leading JS comment block.
 pub fn parse_lx_header_metadata(script: &str) -> LxScriptMetadata {
     let mut meta = LxScriptMetadata::default();
     for line in script.lines().take(64) {
@@ -44,6 +48,17 @@ pub fn parse_lx_header_metadata(script: &str) -> LxScriptMetadata {
             if meta.homepage.is_empty() {
                 meta.homepage = val.trim().to_owned();
             }
+        } else if let Some(val) = trimmed.strip_prefix("@repository") {
+            if meta.repository.is_empty() {
+                meta.repository = val.trim().to_owned();
+            }
+        } else if let Some(val) = trimmed
+            .strip_prefix("@updateUrl")
+            .or_else(|| trimmed.strip_prefix("@update_url"))
+        {
+            if meta.update_url.is_empty() {
+                meta.update_url = val.trim().to_owned();
+            }
         }
     }
     meta
@@ -66,6 +81,12 @@ pub fn extract_declared_sources(script: &str) -> BTreeMap<String, MusicPlatformC
         let mut actions = vec!["musicUrl".to_owned()];
         if script.contains("musicSearch") {
             actions.push("musicSearch".to_owned());
+        }
+        if script.contains("'lyric'") || script.contains("\"lyric\"") {
+            actions.push("lyric".to_owned());
+        }
+        if script.contains("'pic'") || script.contains("\"pic\"") {
+            actions.push("pic".to_owned());
         }
         let mut qualitys = Vec::new();
         for q in ["128k", "192k", "320k", "flac", "flac24bit", "hires", "master", "atmos"] {

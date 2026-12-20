@@ -30,21 +30,7 @@ impl Default for TtsRuntime {
 
 impl TtsRuntime {
     pub fn new(initial: Option<TtsConfigSyncPayload>) -> Self {
-        let mut cfg = initial.unwrap_or_else(|| TtsConfigSyncPayload {
-            config_sha256: String::new(),
-            provider: "edge_tts".into(),
-            voice: "zh-CN-YunxiNeural".into(),
-            rate: "+0%".into(),
-            pitch: "+0Hz".into(),
-            volume_pct: 90,
-            music_policy: "pause".into(),
-            marquee_mode: "flash_then_banner".into(),
-            edge_endpoint: "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1".into(),
-            edge_client_token: "6A5AA1D4EAFF4E9FB37E23D68491D6F4".into(),
-            edge_chromium_ver: "143.0.3650.75".into(),
-            edge_sec_gec_ver: "2-143.0.3650.75".into(),
-            proxy_url: String::new(),
-        });
+        let mut cfg = initial.unwrap_or_else(gh_tts::default_tts_config);
         if cfg.config_sha256.is_empty() {
             cfg.config_sha256 = cfg.compute_hash();
         }
@@ -58,8 +44,16 @@ impl TtsRuntime {
         *self.config.write().expect("tts config lock") = cfg;
     }
 
+    pub fn settings(&self) -> TtsConfigSyncPayload {
+        self.config.read().expect("tts config lock").clone()
+    }
+
     pub fn config_hash(&self) -> String {
-        self.config.read().expect("tts config lock").config_sha256.clone()
+        self.config
+            .read()
+            .expect("tts config lock")
+            .config_sha256
+            .clone()
     }
 
     pub fn list_voices(&self, locale: &str) -> Vec<TtsVoiceInfo> {
@@ -101,6 +95,9 @@ impl TtsRuntime {
     }
 
     pub fn stop_session(&self) -> Option<String> {
-        self.active_session.write().expect("tts session lock").take()
+        self.active_session
+            .write()
+            .expect("tts session lock")
+            .take()
     }
 }

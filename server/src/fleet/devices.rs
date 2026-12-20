@@ -44,11 +44,7 @@ pub struct CommandDto {
 }
 
 pub fn builtin_commands() -> Vec<CommandDto> {
-    vec![
-        CommandDto { slash: "/status", title: "设备状态", capability: "device.info" },
-        CommandDto { slash: "/battery", title: "查看电量", capability: "device.battery" },
-        CommandDto { slash: "/screen", title: "截屏观察", capability: "screen.capture" },
-    ]
+    crate::workbench::commands::builtin_quick_commands()
 }
 
 pub async fn list_devices_with_probes(
@@ -57,9 +53,11 @@ pub async fn list_devices_with_probes(
     runtime: &ProbeRuntimeRegistry,
     windows: &TcpWindowCache,
     host_cache: &HostStateCache,
+    include_demo: bool,
 ) -> Result<Vec<DeviceDto>, DbError> {
+    let demo_flag: i64 = if include_demo { 1 } else { 0 };
     let raw_rows = main
-        .read(|conn| {
+        .read(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT d.id, d.name, d.platform, d.arch, d.os_version, d.group_name,
                         d.conn_state, d.helper_state, d.desktop_state,
@@ -67,12 +65,13 @@ pub async fn list_devices_with_probes(
                         COALESCE(d.auto_approve, 0), COALESCE(d.caps_hash, ''),
                         EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id) AS is_ssh,
                         EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id = d.id AND c.revoked_at IS NOT NULL) AS is_revoked,
-                        EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state IN ('queued','dispatched','running','paused')) AS has_running_task
+                        EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state = 'waiting_user') AS has_waiting_user,
+                        EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state IN ('queued','dispatched','running','paused','cancelling')) AS has_running_task
                  FROM devices d
-                 WHERE d.id <> ?1
+                 WHERE d.id <> ?1 AND (d.is_demo = 0 OR ?2 = 1)
                  ORDER BY d.group_name ASC, d.name ASC, d.id ASC",
             )?;
-            let rows = stmt.query_map(params![FREE_CHAT_DEVICE_ID], |r| {
+            let rows = stmt.query_map(params![FREE_CHAT_DEVICE_ID, demo_flag], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -92,6 +91,7 @@ pub async fn list_devices_with_probes(
                     r.get::<_, i64>(15)? != 0,
                     r.get::<_, i64>(16)? != 0,
                     r.get::<_, i64>(17)? != 0,
+                    r.get::<_, i64>(18)? != 0,
                 ))
             })?;
             let mut list = Vec::new();
@@ -121,6 +121,7 @@ pub async fn list_devices_with_probes(
         caps_hash,
         ssh_managed,
         revoked,
+        has_waiting_user,
         has_running_task,
     ) in raw_rows
     {
@@ -168,7 +169,14 @@ pub async fn list_devices_with_probes(
             conn_state,
             helper_state,
             desktop_state,
-            task_state: if has_running_task { "running" } else { "idle" }.to_owned(),
+            task_state: if has_waiting_user {
+                "waiting_user"
+            } else if has_running_task {
+                "running"
+            } else {
+                "idle"
+            }
+            .to_owned(),
             battery_pct,
             charging,
             last_seen_at,

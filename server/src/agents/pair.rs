@@ -12,6 +12,8 @@ use crate::db::{DbError, SqliteStore};
 pub enum PairError {
     #[error("接入密钥无效。")]
     InvalidKey,
+    #[error("配对失败次数过多，请稍后再试。")]
+    RateLimited,
     #[error("配对参数无效：{0}")]
     InvalidInput(&'static str),
     #[error("设备凭证已吊销，请先在控制端恢复接入。")]
@@ -33,25 +35,41 @@ pub struct PairingInfoDto {
 
 pub fn build_pairing_info(keys: &AgentKeys, origin: &str, fingerprint: &str) -> PairingInfoDto {
     let key = keys.node_key();
-    let secure = origin.starts_with("https://");
+    let secure = origin.starts_with("https://")
+        || origin.starts_with("http://127.0.0.1")
+        || origin.starts_with("http://localhost")
+        || origin.starts_with("http://[::1]");
+    let fp = fingerprint.trim();
     let windows_install_command = if secure {
-        format!(
-            "irm '{origin}/api/agent/install/windows/install.ps1' | iex; Install-GhostHand -Server '{origin}' -Key '{key}'"
-        )
+        if fp.is_empty() {
+            format!(
+                "irm '{origin}/api/agent/install/windows/install.ps1' | iex; Install-GhostHand -Server '{origin}' -Key '{key}'"
+            )
+        } else {
+            format!(
+                "irm '{origin}/api/agent/install/windows/install.ps1' | iex; Install-GhostHand -Server '{origin}' -Key '{key}' -Fingerprint '{fp}'"
+            )
+        }
     } else {
         String::new()
     };
     let linux_install_command = if secure {
-        format!(
-            "curl -fsSL '{origin}/api/agent/install/linux/install.sh' | sh -s -- --server '{origin}' --key '{key}'"
-        )
+        if fp.is_empty() {
+            format!(
+                "curl -fsSL '{origin}/api/agent/install/linux/install.sh' | sh -s -- --server '{origin}' --key '{key}'"
+            )
+        } else {
+            format!(
+                "curl -fsSL '{origin}/api/agent/install/linux/install.sh' | sh -s -- --server '{origin}' --key '{key}' --fingerprint '{fp}'"
+            )
+        }
     } else {
         String::new()
     };
     PairingInfoDto {
         server: origin.to_owned(),
         key,
-        fingerprint: fingerprint.to_owned(),
+        fingerprint: fp.to_owned(),
         managed_by_env: keys.node_key_managed_by_env(),
         qr_png: String::new(),
         windows_install_command,
@@ -85,9 +103,17 @@ pub async fn redeem_pairing(
     let hashed_token = token_hash(&input.token).map_err(|_| PairError::InvalidInput("token"))?;
     let derived_id = gh_protocol::Envelope::derive_device_id(&input.platform, &machine_id);
     let platform = input.platform.as_str().to_owned();
-    let arch = input.arch.trim().to_owned();
+    let arch = input.arch.trim().to_ascii_lowercase();
+    if arch != "amd64" && arch != "arm64" {
+        return Err(PairError::InvalidInput("arch"));
+    }
     let os_version = input.os_version.trim().to_owned();
     let group_name = input.group.trim().to_owned();
+    let (init_helper_state, init_desktop_state) = if platform == "linux" {
+        ("none", "headless")
+    } else {
+        ("unavailable", "no_session")
+    };
     let now = now_unix_ms();
 
     let res = main
@@ -131,6 +157,18 @@ pub async fn redeem_pairing(
                     params![name, arch, os_version, group_name, machine_id, now, dev_id],
                 )
                 .map_err(DbError::Sqlite)?;
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                     VALUES (NULL, ?1, 'device.rejoin', ?2, ?3)",
+                    params![
+                        dev_id,
+                        serde_json::json!({"platform": platform, "arch": arch}).to_string(),
+                        now
+                    ],
+                )
+                .map_err(DbError::Sqlite)?;
+                crate::workbench::events::record_change_in_tx(tx, &dev_id)
+                    .map_err(DbError::Sqlite)?;
                 return Ok(dev_id);
             }
 
@@ -140,8 +178,19 @@ pub async fn redeem_pairing(
                 "INSERT INTO devices(
                     id, name, platform, arch, os_version, group_name,
                     conn_state, helper_state, desktop_state, last_seen_at, is_demo, machine_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'offline', 'none', 'headless', ?7, 0, ?8)",
-                params![device_id, name, platform, arch, os_version, group_name, now, machine_id],
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'offline', ?7, ?8, ?9, 0, ?10)",
+                params![
+                    device_id,
+                    name,
+                    platform,
+                    arch,
+                    os_version,
+                    group_name,
+                    init_helper_state,
+                    init_desktop_state,
+                    now,
+                    machine_id
+                ],
             )
             .map_err(DbError::Sqlite)?;
 
@@ -151,6 +200,18 @@ pub async fn redeem_pairing(
                 params![device_id, hashed_token, now],
             )
             .map_err(DbError::Sqlite)?;
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (NULL, ?1, 'device.enroll', ?2, ?3)",
+                params![
+                    device_id,
+                    serde_json::json!({"platform": platform, "arch": arch}).to_string(),
+                    now
+                ],
+            )
+            .map_err(DbError::Sqlite)?;
+            crate::workbench::events::record_change_in_tx(tx, &device_id)
+                .map_err(DbError::Sqlite)?;
 
             Ok(device_id)
         })

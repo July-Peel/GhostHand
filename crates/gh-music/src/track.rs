@@ -13,6 +13,18 @@ pub enum MusicPlatform {
 }
 
 impl MusicPlatform {
+    /// 按协议平台短码（`wy` / `tx` / `kg` / `kw` / `mg`）解析平台枚举。
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "wy" => Some(Self::Wy),
+            "tx" => Some(Self::Tx),
+            "kg" => Some(Self::Kg),
+            "kw" => Some(Self::Kw),
+            "mg" => Some(Self::Mg),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Wy => "wy",

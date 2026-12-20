@@ -94,7 +94,10 @@ impl AudioJobStore {
     }
 
     /// Acquire a platform-normalized exclusive target path lock for parallel downloads.
-    pub fn try_lock_target_path(&self, final_path: &Path) -> Result<TargetPathGuard, AudioStorageError> {
+    pub fn try_lock_target_path(
+        &self,
+        final_path: &Path,
+    ) -> Result<TargetPathGuard, AudioStorageError> {
         let key = normalize_lock_key(final_path);
         let mut locks = self.target_locks.lock().expect("target path lock");
         if !locks.insert(key.clone()) {
@@ -107,7 +110,10 @@ impl AudioJobStore {
     }
 
     /// Create a new job or return an existing idempotent job for `request_id` (rejecting hash mismatch).
-    pub fn create_or_get(&self, job: &AudioJobRecord) -> Result<(AudioJobRecord, bool), AudioStorageError> {
+    pub fn create_or_get(
+        &self,
+        job: &AudioJobRecord,
+    ) -> Result<(AudioJobRecord, bool), AudioStorageError> {
         let conn = self.conn.lock().expect("audio jobs db lock");
         let existing = Self::query_by_request_id(&conn, &job.request_id)?;
         if let Some(ex) = existing {
@@ -182,6 +188,44 @@ impl AudioJobStore {
     }
 
     /// Start a new attempt by assigning a fresh `attempt_id` (invalidating all prior callbacks).
+    pub fn claim_resolution(
+        &self,
+        id: &str,
+        previous: &str,
+        attempt: &str,
+    ) -> Result<bool, AudioStorageError> {
+        let db = self.conn.lock().expect("audio jobs db lock");
+        Ok(db.execute(
+            "UPDATE audio_jobs SET attempt_id=?1,state='resolving',updated_at=?2,error_code=NULL
+            WHERE job_id=?3 AND state=?4 AND state IN ('queued','paused','failed')",
+            params![attempt, now_unix_ms(), id, previous],
+        )? == 1)
+    }
+
+    pub fn ready_to_transfer(
+        &self,
+        id: &str,
+        attempt: &str,
+        path: &Path,
+    ) -> Result<bool, AudioStorageError> {
+        let db = self.conn.lock().expect("audio jobs db lock");
+        Ok(db.execute("UPDATE audio_jobs SET final_path=?1,updated_at=?2,offset_bytes=0,total_bytes=NULL,resource_tag=NULL
+            WHERE job_id=?3 AND attempt_id=?4 AND state='resolving'",
+            params![path.to_string_lossy(),now_unix_ms(),id,attempt])?==1)
+    }
+
+    pub fn fail_resolution(
+        &self,
+        id: &str,
+        attempt: &str,
+        code: &str,
+    ) -> Result<(), AudioStorageError> {
+        let db = self.conn.lock().expect("audio jobs db lock");
+        db.execute("UPDATE audio_jobs SET state='failed',error_code=?1,updated_at=?2 WHERE job_id=?3 AND attempt_id=?4
+            AND state IN ('resolving','transferring','verifying','committing')",params![code,now_unix_ms(),id,attempt])?;
+        Ok(())
+    }
+
     pub fn begin_attempt(
         &self,
         job_id: &str,
@@ -195,7 +239,7 @@ impl AudioJobStore {
             "UPDATE audio_jobs
              SET state = ?1, attempt_id = ?2, part_path = COALESCE(?3, part_path),
                  error_code = NULL, updated_at = ?4
-             WHERE job_id = ?5 AND state NOT IN ('completed', 'cancelled')",
+             WHERE job_id = ?5 AND (state='queued' OR (state='resolving' AND attempt_id=?2))",
             params![next_state, attempt_id, part_path, now, job_id],
         )?;
         Ok(n > 0)
@@ -257,7 +301,7 @@ impl AudioJobStore {
         conn.execute(
             "UPDATE audio_jobs
              SET state = ?1, attempt_id = NULL, updated_at = ?2
-             WHERE job_id = ?3 AND state NOT IN ('completed', 'cancelled')",
+             WHERE job_id = ?3 AND state NOT IN ('completed', 'cancelled','committing')",
             params![target_state, now, job_id],
         )?;
         conn.query_row(
@@ -277,14 +321,22 @@ impl AudioJobStore {
     /// - If a `committing` job's `final_path` already exists with matching `file_sha256`, mark `completed`.
     /// - Otherwise downgrade transient `resolving`/`transferring`/`verifying`/`committing` to `paused`.
     pub fn recover_on_startup(&self) -> Result<usize, AudioStorageError> {
-        let jobs = self.list_jobs(100)?;
+        let jobs = {
+            let db = self.conn.lock().expect("audio jobs db lock");
+            let mut query=db.prepare("SELECT job_id,request_id,request_hash,scope_id,track_id,
+                recording_json,options_json,source_hash,quality,state,attempt_id,offset_bytes,total_bytes,
+                resource_tag,part_path,final_path,file_sha256,error_code,created_at,updated_at
+                FROM audio_jobs WHERE state IN ('queued','resolving','transferring','verifying','committing')")?;
+            let rows = query.query_map([], map_job_row)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         let mut recovered = 0usize;
         let conn = self.conn.lock().expect("audio jobs db lock");
         let now = now_unix_ms();
         for job in jobs {
             if matches!(
                 job.state.as_str(),
-                "resolving" | "transferring" | "verifying" | "committing"
+                "queued" | "resolving" | "transferring" | "verifying" | "committing"
             ) {
                 let already_committed = job.state == "committing"
                     && job.file_sha256.as_ref().is_some_and(|expected| {
@@ -334,7 +386,10 @@ pub struct TargetPathGuard {
 
 impl Drop for TargetPathGuard {
     fn drop(&mut self) {
-        self.locks.lock().expect("target path lock").remove(&self.key);
+        self.locks
+            .lock()
+            .expect("target path lock")
+            .remove(&self.key);
     }
 }
 

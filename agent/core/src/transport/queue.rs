@@ -5,6 +5,8 @@
 //! 4. Coalesced latest host snapshot (keeps only the newest pending snapshot)
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, Mutex, Notify};
 
@@ -18,6 +20,10 @@ pub struct PriorityOutboundQueue {
     tcp_queues: Mutex<HashMap<String, VecDeque<String>>>,
     latest_host: Mutex<Option<String>>,
     notify: Notify,
+    /// 待单写者实际刷出到 WebSocket 通道的控制与常规消息计数（用于可靠 ACK 排空）。
+    pending_reliable_frames: AtomicUsize,
+    /// 当 `pending_reliable_frames` 归零时唤醒所有等待排空的调用方。
+    drained_notify: Notify,
 }
 
 impl PriorityOutboundQueue {
@@ -32,16 +38,28 @@ impl PriorityOutboundQueue {
             tcp_queues: Mutex::new(HashMap::new()),
             latest_host: Mutex::new(None),
             notify: Notify::new(),
+            pending_reliable_frames: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
         }
     }
 
     pub async fn send_control(&self, frame: String) -> Result<(), String> {
-        self.high_tx
-            .send(frame)
-            .await
-            .map_err(|_| "outbound control channel closed".to_owned())?;
+        self.pending_reliable_frames.fetch_add(1, Ordering::SeqCst);
+        if self.high_tx.send(frame).await.is_err() {
+            self.mark_reliable_frame_flushed();
+            return Err("outbound control channel closed".to_owned());
+        }
         self.notify.notify_one();
         Ok(())
+    }
+
+    /// Progress snapshots may be coalesced or dropped under backpressure.
+    pub(crate) fn try_normal(&self, frame: String) -> bool {
+        if self.normal_tx.try_send(frame).is_err() {
+            return false;
+        }
+        self.notify.notify_one();
+        true
     }
 
     pub async fn send_normal(&self, frame: String) -> Result<(), String> {
@@ -51,6 +69,48 @@ impl PriorityOutboundQueue {
             .map_err(|_| "outbound normal channel closed".to_owned())?;
         self.notify.notify_one();
         Ok(())
+    }
+
+    /// 标记一条高优先级控制/ACK 帧已由单写者实际刷新到 WebSocket 底层传输流。
+    pub fn mark_reliable_frame_flushed(&self) {
+        let mut cur = self.pending_reliable_frames.load(Ordering::SeqCst);
+        loop {
+            if cur == 0 {
+                self.drained_notify.notify_waiters();
+                return;
+            }
+            match self.pending_reliable_frames.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(prev) => {
+                    if prev <= 1 {
+                        self.drained_notify.notify_waiters();
+                    }
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// 在连接关闭或重启/卸载前等待所有高优先级控制与 ACK 帧真实排空（替代固定 sleep）。
+    pub async fn wait_control_drained(&self, timeout: Duration) -> bool {
+        if self.pending_reliable_frames.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        let fut = async {
+            loop {
+                let notified = self.drained_notify.notified();
+                if self.pending_reliable_frames.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(timeout, fut).await.is_ok()
     }
 
     /// Enqueue a TCPing sample frame in a bounded per-target FIFO; returns true if an older
@@ -82,13 +142,14 @@ impl PriorityOutboundQueue {
     }
 
     /// Pop the next highest-priority frame for the single WebSocket writer task.
-    pub async fn next_frame(&self) -> String {
+    /// 返回 `(frame, is_control)`，单写者在刷出控制帧后需调用 `mark_reliable_frame_flushed()`。
+    pub async fn next_frame_tagged(&self) -> (String, bool) {
         loop {
             if let Ok(frame) = self.high_rx.lock().await.try_recv() {
-                return frame;
+                return (frame, true);
             }
             if let Ok(frame) = self.normal_rx.lock().await.try_recv() {
-                return frame;
+                return (frame, false);
             }
             {
                 let mut map = self.tcp_queues.lock().await;
@@ -98,15 +159,20 @@ impl PriorityOutboundQueue {
                     .map(|(k, _)| k.clone());
                 if let Some(key) = next_key {
                     if let Some(frame) = map.get_mut(&key).and_then(VecDeque::pop_front) {
-                        return frame;
+                        return (frame, false);
                     }
                 }
             }
             if let Some(host_frame) = self.latest_host.lock().await.take() {
-                return host_frame;
+                return (host_frame, false);
             }
             self.notify.notified().await;
         }
+    }
+
+    /// Pop the next highest-priority frame for the single WebSocket writer task.
+    pub async fn next_frame(&self) -> String {
+        self.next_frame_tagged().await.0
     }
 }
 
@@ -130,8 +196,28 @@ mod tests {
         q.send_control("ctrl-1".into()).await.unwrap();
 
         assert_eq!(q.next_frame().await, "ctrl-1");
+        q.mark_reliable_frame_flushed();
+        assert!(q.wait_control_drained(Duration::from_millis(50)).await);
         assert_eq!(q.next_frame().await, "task-1");
         assert_eq!(q.next_frame().await, "tcp-1");
         assert_eq!(q.next_frame().await, "host-2");
+    }
+
+    /// 校验 `wait_control_drained` 在控制帧尚未刷出前会超时返回 `false`，刷出后立即唤醒返回 `true`。
+    #[tokio::test]
+    async fn wait_control_drained_tracks_actual_flush_without_fixed_sleep() {
+        let q = std::sync::Arc::new(PriorityOutboundQueue::new());
+        q.send_control("ack-frame".into()).await.unwrap();
+        assert!(!q.wait_control_drained(Duration::from_millis(20)).await);
+
+        let q_writer = std::sync::Arc::clone(&q);
+        let writer = tokio::spawn(async move {
+            let (frame, is_ctrl) = q_writer.next_frame_tagged().await;
+            assert_eq!(frame, "ack-frame");
+            assert!(is_ctrl);
+            q_writer.mark_reliable_frame_flushed();
+        });
+        assert!(q.wait_control_drained(Duration::from_secs(1)).await);
+        writer.await.unwrap();
     }
 }

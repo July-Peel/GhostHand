@@ -2,21 +2,17 @@
 
 use std::convert::Infallible;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use gh_protocol::{
-    new_id, now_unix_ms, sha256_hex, token_hash, MessageType, MusicSourceSyncPayload,
-    MusicSourceVerifyPayload,
-};
+use gh_protocol::{new_id, now_unix_ms, sha256_hex, token_hash, MessageType, MAX_MUSIC_SCRIPT};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -29,14 +25,13 @@ use crate::http::agent_auth_models::{AgentAuth, InstallKeyAuth};
 use crate::http::errors::ApiError;
 use crate::http::legacy_models::{
     DeviceRdpStatusResponse, FetchLlmModelsRequest, MusicDeviceSyncSummary, MusicScriptFetchQuery,
-    PairingFileEntry, PushMusicSourcesRequest, TtsSynthesizeRequest, UpdateMusicSourceRequest,
+    PushMusicSourcesRequest, TtsSynthesizeRequest, UpdateMusicSourceRequest,
     UpdateRdpConfigRequest, UpdateSshConfigRequest,
 };
 use crate::http::session::{AppState, AuthSession, McpAuth};
 use crate::integrations::handle_mcp_jsonrpc;
-use crate::music::{
-    compute_device_desired_bundle, load_effective_tts_config, load_global_tts_config,
-};
+use crate::music::load_effective_tts_config;
+use crate::workbench::attachments;
 
 /// 构建并挂载附录 A 全部 49 条旧版 v1 兼容路由。
 pub fn build_legacy_v1_router() -> Router<AppState> {
@@ -51,50 +46,139 @@ pub fn build_legacy_v1_router() -> Router<AppState> {
         .route("/api/attachments/:id/thumb", get(get_attachment_thumb))
         // 3. 配对文件与安装分发（13 条）
         .route("/api/pairing/windows/files", get(get_pairing_windows_files))
-        .route("/api/pairing/windows/files/:name", post(post_pairing_windows_file))
+        .route(
+            "/api/pairing/windows/files/:name",
+            post(post_pairing_windows_file),
+        )
         .route("/api/pairing/linux/files", get(get_pairing_linux_files))
-        .route("/api/pairing/linux/files/:name", post(post_pairing_linux_file))
+        .route(
+            "/api/pairing/linux/files/:name",
+            post(post_pairing_linux_file),
+        )
         .route("/api/pairing/android/files", get(get_pairing_android_files))
-        .route("/api/pairing/android/files/:name", post(post_pairing_android_file))
-        .route("/api/pairing/android/download/:name", get(get_pairing_android_download))
-        .route("/api/agent/install/windows/install.ps1", get(get_windows_install_ps1))
-        .route("/api/agent/install/windows/manifest", get(get_windows_install_manifest))
-        .route("/api/agent/install/windows/files/:name", get(get_windows_install_file))
-        .route("/api/agent/install/linux/install.sh", get(get_linux_install_sh))
-        .route("/api/agent/install/linux/manifest", get(get_linux_install_manifest))
-        .route("/api/agent/install/linux/files/:name", get(get_linux_install_file))
+        .route(
+            "/api/pairing/android/files/:name",
+            post(post_pairing_android_file),
+        )
+        .route(
+            "/api/pairing/android/download/:name",
+            get(get_pairing_android_download),
+        )
+        .route(
+            "/api/agent/install/windows/install.ps1",
+            get(get_windows_install_ps1),
+        )
+        .route(
+            "/api/agent/install/windows/manifest",
+            get(get_windows_install_manifest),
+        )
+        .route(
+            "/api/agent/install/windows/files/:name",
+            get(get_windows_install_file),
+        )
+        .route(
+            "/api/agent/install/linux/install.sh",
+            get(get_linux_install_sh),
+        )
+        .route(
+            "/api/agent/install/linux/manifest",
+            get(get_linux_install_manifest),
+        )
+        .route(
+            "/api/agent/install/linux/files/:name",
+            get(get_linux_install_file),
+        )
         // 4. 终端、浏览器与 RDP（10 条）
-        .route("/api/devices/:device/terminal/ws", get(get_device_terminal_ws))
+        .route(
+            "/api/devices/:device/terminal/ws",
+            get(get_device_terminal_ws),
+        )
         .route(
             "/api/devices/:device/browser-extension",
             get(get_browser_extension).post(post_browser_extension),
         )
         .route("/api/devices/:device/rdp", get(get_device_rdp))
-        .route("/api/devices/:device/rdp/config", post(post_device_rdp_config))
-        .route("/api/devices/:device/rdp/preflight", post(post_device_rdp_preflight))
-        .route("/api/devices/:device/rdp/unlock", post(post_device_rdp_unlock))
+        .route(
+            "/api/devices/:device/rdp/config",
+            post(post_device_rdp_config),
+        )
+        .route(
+            "/api/devices/:device/rdp/preflight",
+            post(post_device_rdp_preflight),
+        )
+        .route(
+            "/api/devices/:device/rdp/unlock",
+            post(post_device_rdp_unlock),
+        )
         .route("/api/devices/:device/rdp/lock", post(post_device_rdp_lock))
-        .route("/api/agent/rdp/:operation/credential", post(post_agent_rdp_credential))
-        .route("/api/agent/components/freerdp", get(get_agent_freerdp_component))
+        .route(
+            "/api/agent/rdp/:operation/credential",
+            post(post_agent_rdp_credential),
+        )
+        .route(
+            "/api/agent/components/freerdp",
+            get(get_agent_freerdp_component),
+        )
         // 5. 升级与日志（5 条）
-        .route("/api/devices/:device/logs/:operation", get(get_device_operation_log))
+        .route(
+            "/api/devices/:device/logs/:operation",
+            get(get_device_operation_log),
+        )
         .route("/api/agent/releases/:release", get(get_agent_release_file))
-        .route("/api/agent/core-updates/:release", get(get_agent_core_update_file))
-        .route("/api/agent/logs/:operation/ticket", post(post_agent_log_ticket))
-        .route("/api/agent/logs/:operation/upload", post(post_agent_log_upload))
+        .route(
+            "/api/agent/core-updates/:release",
+            get(get_agent_core_update_file),
+        )
+        .route(
+            "/api/agent/logs/:operation/ticket",
+            post(post_agent_log_ticket),
+        )
+        .route(
+            "/api/agent/logs/:operation/upload",
+            post(post_agent_log_upload),
+        )
         // 6. SSH 管理（3 条）
-        .route("/api/devices/:device/ssh/config", post(post_device_ssh_config))
-        .route("/api/devices/:device/ssh/reconnect", post(post_device_ssh_reconnect))
-        .route("/api/devices/:device/ssh/disconnect", post(post_device_ssh_disconnect))
+        .route(
+            "/api/devices/:device/ssh/config",
+            post(post_device_ssh_config),
+        )
+        .route(
+            "/api/devices/:device/ssh/reconnect",
+            post(post_device_ssh_reconnect),
+        )
+        .route(
+            "/api/devices/:device/ssh/disconnect",
+            post(post_device_ssh_disconnect),
+        )
         // 7. 音源管理与节点同步（8 条）
-        .route("/api/music/sources/:id/update", post(post_update_music_source))
-        .route("/api/music/sources/:id/verify", post(post_verify_music_source))
-        .route("/api/music/sources/:id/delete", post(post_delete_music_source))
+        .route(
+            "/api/music/sources/:id/update",
+            post(post_update_music_source).layer(axum::extract::DefaultBodyLimit::max(
+                crate::http::limits::MAX_MUSIC_JSON_LIMIT,
+            )),
+        )
+        .route(
+            "/api/music/sources/:id/verify",
+            post(post_verify_music_source),
+        )
+        .route(
+            "/api/music/sources/:id/delete",
+            post(post_delete_music_source),
+        )
         .route("/api/music/push", post(post_push_music_sources))
         .route("/api/music/devices", get(get_music_devices))
-        .route("/api/devices/:device/music/resync", post(post_device_music_resync))
-        .route("/api/devices/:device/music/sources/:id/delete", post(post_unbind_device_music_source))
-        .route("/api/agent/music/sources/:id", get(get_agent_music_source_script))
+        .route(
+            "/api/devices/:device/music/resync",
+            post(post_device_music_resync),
+        )
+        .route(
+            "/api/devices/:device/music/sources/:id/delete",
+            post(post_unbind_device_music_source),
+        )
+        .route(
+            "/api/agent/music/sources/:id",
+            get(get_agent_music_source_script),
+        )
         // 8. TTS（2 条）
         .route("/api/tts/preview", post(post_tts_preview))
         .route("/api/agent/tts/synthesize", post(post_agent_tts_synthesize))
@@ -105,12 +189,12 @@ async fn post_llm_models(
     AuthSession(_): AuthSession,
     Json(input): Json<FetchLlmModelsRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let base = input.base_url.trim().trim_end_matches('/');
-    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
-        return Err(ApiError::bad_request("模型接口地址无效。"));
-    }
+    let responses =
+        crate::brain::resolve_responses_url(&input.base_url).map_err(ApiError::bad_request)?;
+    let base = responses.trim_end_matches("/responses");
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(12))
         .build()
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let mut req = client.get(format!("{base}/models"));
@@ -131,15 +215,21 @@ async fn post_llm_models(
         .json()
         .await
         .map_err(|_| ApiError::bad_request("模型接口返回了无法解析的 JSON。"))?;
-    let models: Vec<String> = body
+    let mut models: Vec<&str> = body
         .get("data")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(str::to_owned))
-                .collect()
+        .and_then(Value::as_array)
+        .ok_or_else(|| ApiError::bad_request("模型服务未返回有效的模型列表。"))?
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 256
+                && id.trim() == *id
+                && !id.contains(['\r', '\n', '\0'])
         })
-        .unwrap_or_default();
+        .collect();
+    models.sort_unstable();
+    models.dedup();
     Ok(Json(json!({ "models": models })))
 }
 
@@ -147,38 +237,93 @@ async fn post_llm_models(
 pub async fn get_mcp_stream(
     McpAuth { .. }: McpAuth,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let init = stream::once(async {
-        Ok::<Event, Infallible>(Event::default().event("ready").data("{}"))
-    });
+    let init =
+        stream::once(async { Ok::<Event, Infallible>(Event::default().event("ready").data("{}")) });
     Sse::new(init).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }
 
 /// 处理 `DELETE /api/mcp` 结束当前 MCP 会话。
-pub async fn delete_mcp_session(McpAuth { .. }: McpAuth) -> StatusCode {
-    StatusCode::NO_CONTENT
+pub async fn delete_mcp_session(
+    McpAuth { user_id }: McpAuth,
+    State(state): State<AppState>,
+    Query(query): Query<crate::integrations::McpQuery>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let id = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&query.sessionid);
+    if id.is_empty() || state.mcp_streams.close(user_id, id).await {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 /// 处理旧版 `GET /api/mcp/sse` SSE 入口并下发 `endpoint` 事件。
 async fn get_mcp_sse(
-    McpAuth { .. }: McpAuth,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let init = stream::once(async {
+    McpAuth { user_id }: McpAuth,
+    State(state): State<AppState>,
+    Query(query): Query<crate::integrations::McpQuery>,
+) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    let (id, rx) = state
+        .mcp_streams
+        .subscribe(user_id, query.device)
+        .await
+        .ok_or_else(|| ApiError::service_unavailable("MCP 会话数量已达上限。"))?;
+    let init = stream::once(async move {
         Ok::<Event, Infallible>(
             Event::default()
                 .event("endpoint")
-                .data("/api/mcp/message"),
+                .data(format!("/api/mcp/message?sessionid={id}")),
         )
     });
-    Sse::new(init).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+    let messages = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map(|data| Ok(Event::default().event("message").data(data)));
+    let mut response = Sse::new(init.chain(messages))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
 }
 
-/// 处理旧版 `POST /api/mcp/message` JSON-RPC 转发。
 async fn post_mcp_message(
-    McpAuth { .. }: McpAuth,
+    McpAuth { user_id }: McpAuth,
     State(state): State<AppState>,
+    Query(query): Query<crate::integrations::McpQuery>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    Json(handle_mcp_jsonrpc(&state.stores.main, body).await)
+) -> Result<Response, ApiError> {
+    if query.sessionid.is_empty() {
+        return Ok(
+            match handle_mcp_jsonrpc(&state, user_id, body, &query.device).await {
+                Some(result) => Json(result).into_response(),
+                None => StatusCode::ACCEPTED.into_response(),
+            },
+        );
+    }
+    let (device, sender) = state
+        .mcp_streams
+        .sender(user_id, &query.sessionid)
+        .await
+        .ok_or_else(|| ApiError::not_found("MCP 会话不存在。"))?;
+    let permit = sender
+        .try_reserve()
+        .map_err(|_| ApiError::service_unavailable("MCP 会话已断开或队列已满。"))?;
+    if let Some(result) = handle_mcp_jsonrpc(&state, user_id, body, &device).await {
+        if state
+            .mcp_streams
+            .sender(user_id, &query.sessionid)
+            .await
+            .is_none()
+        {
+            return Err(ApiError::not_found("MCP 会话已结束。"));
+        }
+        permit.send(result.to_string());
+    }
+    Ok(StatusCode::ACCEPTED.into_response())
 }
 
 /// 接收节点凭一次性截图上传票据提交的 JPEG 附件（`POST /api/upload`，对齐 Go `uploadScreenshot` + `SaveScreenshot`）。
@@ -228,6 +373,40 @@ async fn post_agent_upload(
         return Err(ApiError::bad_request("截图格式或尺寸无效。"));
     }
 
+    // Retries use the same upload_id. Return the committed attachment when the
+    // bytes are identical, and reject a conflicting body before touching storage.
+    let body_digest = sha256_hex(&body);
+    if !upload_id.is_empty() {
+        let existing = state
+            .stores
+            .main
+            .read({
+                let tid = task_id.clone();
+                let uid = upload_id.clone();
+                move |conn| {
+                    conn.query_row(
+                        "SELECT id,size,sha256 FROM attachments WHERE task_id=?1 AND upload_id=?2",
+                        params![tid, uid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+                    )
+                    .optional()
+                }
+            })
+            .await?;
+        if let Some((id, size, digest)) = existing {
+            if digest == body_digest && size == body.len() as i64 {
+                return Ok((StatusCode::OK, Json(json!({
+                    "attachment_id": id,
+                    "id": id,
+                    "size": size,
+                    "sha256": digest,
+                    "idempotent": true
+                }))));
+            }
+            return Err(ApiError::new(StatusCode::CONFLICT, "upload_id 已绑定不同的截图内容。"));
+        }
+    }
+
     let now = now_unix_ms();
     // 先校验票据有效且对应任务仍处于运行/暂停态且设备未被吊销，避免无效请求写盘。
     let ticket_valid: bool = state
@@ -259,22 +438,13 @@ async fn post_agent_upload(
         return Err(ApiError::unauthorized("截图上传票据无效或已使用。"));
     }
 
-    let att_id = new_id();
-    let storage_key = format!("{att_id}.jpg");
-    let thumb_key = storage_key.clone();
-    let dir = state.config.data_dir.join("attachments");
-    fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    let file_path = dir.join(&storage_key);
-    let tmp_path = dir.join(format!(".{att_id}.tmp"));
-    fs::write(&tmp_path, &body).map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let digest = sha256_hex(&body);
-    let size = body.len() as i64;
-    let att_id_db = att_id.clone();
-    let key_db = storage_key.clone();
-    let thumb_db = thumb_key.clone();
-    let digest_db = digest.clone();
-
+    let config = crate::integrations::read_system_settings(&state.stores.main, &state.cipher)
+        .await?
+        .webdav;
+    let image = attachments::store(&state, &config, None, body.to_vec())
+        .await
+        .map_err(ApiError::bad_request)?;
+    let stored = image.clone();
     let committed = state
         .stores
         .main
@@ -293,50 +463,22 @@ async fn post_agent_upload(
             if deleted == 0 {
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT INTO attachments(
-                    id, task_id, upload_id, name, mime, size, sha256,
-                    created_at, storage_backend, storage_key, thumb_key
-                 ) VALUES (?1, ?2, ?3, ?4, 'image/jpeg', ?5, ?6, ?7, 'local', ?8, ?9)",
-                params![
-                    att_id_db,
-                    task_id,
-                    upload_id,
-                    format!("{att_id_db}.jpg"),
-                    size,
-                    digest_db,
-                    now_tx,
-                    key_db,
-                    thumb_db,
-                ],
-            )?;
+            stored.insert(tx, &task_id, &upload_id)?;
             Ok(true)
         })
         .await;
 
     match committed {
-        Ok(true) => {
-            if let Err(err) = fs::rename(&tmp_path, &file_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ApiError::internal(err.to_string()));
-            }
-            Ok((
-                StatusCode::CREATED,
-                Json(json!({
-                    "attachment_id": att_id,
-                    "id": att_id,
-                    "size": body.len(),
-                    "sha256": digest
-                })),
-            ))
-        }
-        Ok(false) => {
-            let _ = fs::remove_file(&tmp_path);
+        Ok(true) => Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "attachment_id":image.id(),"id":image.id(),"size":image.size,"sha256":image.digest
+            })),
+        )),
+        result => {
+            attachments::rollback(&state, &[image]).await;
+            result?;
             Err(ApiError::unauthorized("截图上传票据无效或已使用。"))
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(ApiError::from(err))
         }
     }
 }
@@ -366,29 +508,11 @@ async fn serve_attachment_file(
     thumb: bool,
 ) -> Result<Response, ApiError> {
     validate_safe_filename(att_id)?;
-    let id_owned = att_id.to_owned();
-    let row: Option<(String, String, String)> = state
-        .stores
-        .main
-        .read(move |conn| {
-            conn.query_row(
-                "SELECT mime, storage_key, thumb_key FROM attachments WHERE id = ?1",
-                params![id_owned],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-        })
-        .await?;
-    if let Some((mime, key, thumb_key)) = row {
-        let rel = if thumb && !thumb_key.is_empty() {
-            thumb_key
-        } else {
-            key
-        };
-        validate_safe_filename(&rel)?;
-        let full = state.config.data_dir.join("attachments").join(&rel);
-        let bytes = fs::read(&full).map_err(|_| ApiError::not_found("附件文件已缺失或清理。"))?;
-        return build_binary_response(bytes, &mime, false);
+    if let Some(bytes) = attachments::read(state, att_id, thumb)
+        .await
+        .map_err(ApiError::not_found)?
+    {
+        return build_binary_response(bytes, "image/jpeg", false);
     }
 
     // 兼容用户聊天图片附件（以 `{att_id}.bin` 存于本地附件目录，不依赖 tasks 外键）。
@@ -417,22 +541,52 @@ fn sniff_attachment_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// 将 `InstallError` 映射为规范 HTTP 状态码（413 / 400 / 404 / 500）。
+fn map_install_error(err: crate::agents::InstallError) -> ApiError {
+    match err {
+        crate::agents::InstallError::PayloadTooLarge => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, err.to_string())
+        }
+        crate::agents::InstallError::UnknownFile(_)
+        | crate::agents::InstallError::InvalidFormat(_) => ApiError::bad_request(err.to_string()),
+        crate::agents::InstallError::NotFound => ApiError::not_found(err.to_string()),
+        crate::agents::InstallError::RangeNotSatisfiable(_) => {
+            ApiError::new(StatusCode::RANGE_NOT_SATISFIABLE, err.to_string())
+        }
+        crate::agents::InstallError::Io(io) => ApiError::internal(io.to_string()),
+    }
+}
+
 /// 列出 Windows 配对安装包文件清单。
 async fn get_pairing_windows_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state.agent_keys.windows_install_dir())
+    let (files, complete) = crate::agents::build_platform_manifest(
+        crate::agents::InstallPlatform::Windows,
+        &state.agent_keys.windows_install_dir(),
+    );
+    Json(json!({ "files": files, "complete": complete }))
 }
 
-/// 上传 Windows 配对安装包文件。
+/// 上传 Windows 配对安装包文件（校验 AMD64 PE32+ 格式并返回 201 Created）。
 async fn post_pairing_windows_file(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state.agent_keys.windows_install_dir(), &name, &body)
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let entry = crate::agents::save_platform_installer_file(
+        crate::agents::InstallPlatform::Windows,
+        &state.agent_keys.windows_install_dir(),
+        &name,
+        &body,
+    )
+    .map_err(map_install_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(entry).unwrap_or_default()),
+    ))
 }
 
 /// 列出 Linux 配对安装包文件清单。
@@ -440,17 +594,31 @@ async fn get_pairing_linux_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state.agent_keys.linux_install_dir())
+    let (files, complete) = crate::agents::build_platform_manifest(
+        crate::agents::InstallPlatform::Linux,
+        &state.agent_keys.linux_install_dir(),
+    );
+    Json(json!({ "files": files, "complete": complete }))
 }
 
-/// 上传 Linux 配对安装包文件。
+/// 上传 Linux 配对安装包文件（校验 64 位 ELF 格式并返回 201 Created）。
 async fn post_pairing_linux_file(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state.agent_keys.linux_install_dir(), &name, &body)
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let entry = crate::agents::save_platform_installer_file(
+        crate::agents::InstallPlatform::Linux,
+        &state.agent_keys.linux_install_dir(),
+        &name,
+        &body,
+    )
+    .map_err(map_install_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(entry).unwrap_or_default()),
+    ))
 }
 
 /// 列出 Android 配对安装包文件清单。
@@ -458,29 +626,65 @@ async fn get_pairing_android_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    list_platform_install_files(&state.agent_keys.android_install_dir())
+    let (files, complete) = crate::agents::build_platform_manifest(
+        crate::agents::InstallPlatform::Android,
+        &state.agent_keys.android_install_dir(),
+    );
+    Json(json!({ "files": files, "complete": complete }))
 }
 
-/// 上传 Android 配对安装包文件。
+/// 上传 Android 配对安装包文件（区分 ARM64 ELF、APK 与模块 ZIP，返回 201 Created）。
 async fn post_pairing_android_file(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    save_platform_install_file(&state.agent_keys.android_install_dir(), &name, &body)
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let entry = crate::agents::save_platform_installer_file(
+        crate::agents::InstallPlatform::Android,
+        &state.agent_keys.android_install_dir(),
+        &name,
+        &body,
+    )
+    .map_err(map_install_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::to_value(entry).unwrap_or_default()),
+    ))
 }
 
-/// 下载 Android 配对包文件（APK / 模块 ZIP / Core）。
+/// 下载 Android 配对包文件（支持合法管理员会话或安全来源下的节点密钥 Bearer 鉴权，显式无效凭据直接拒绝）。
 async fn get_pairing_android_download(
-    AuthSession(_): AuthSession,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state.agent_keys.android_install_dir(), &name)
+    if let Some(bearer) = extract_bearer_token(&headers) {
+        if !is_install_origin_allowed(&headers, state.config.secure_origin) {
+            return Err(ApiError::forbidden("请通过 HTTPS 下载 Android 安装包。"));
+        }
+        let valid_raw = state.agent_keys.verify_node_key(bearer);
+        let valid_b64 = state.agent_keys.verify_install_bearer_key(bearer);
+        if !valid_raw && !valid_b64 {
+            return Err(ApiError::unauthorized("节点接入密钥无效。"));
+        }
+    } else {
+        let secure = crate::auth::is_https_request(&headers, state.config.secure_origin);
+        let token = crate::auth::extract_session_cookie(&headers, secure)
+            .ok_or_else(|| ApiError::unauthorized("请先登录或提供有效节点接入密钥。"))?;
+        state.auth.verify_session(&token).await?;
+    }
+    crate::agents::serve_installer_file(
+        crate::agents::InstallPlatform::Android,
+        &state.agent_keys.android_install_dir(),
+        &name,
+        &headers,
+    )
+    .await
+    .map_err(map_install_error)
 }
 
-/// 生成 Windows PowerShell 在线安装引导脚本（强制 HTTPS 或本机回环源）。
+/// 返回编译期嵌入的 Windows PowerShell 在线安装引导脚本（强制 HTTPS 或本机回环源，不拼接不可信请求头）。
 async fn get_windows_install_ps1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -488,31 +692,48 @@ async fn get_windows_install_ps1(
     if !is_install_origin_allowed(&headers, state.config.secure_origin) {
         return Err(ApiError::forbidden("请通过 HTTPS 下载 Windows 安装脚本。"));
     }
-    let origin = &state.config.public_origin;
-    let script = format!(
-        "param([string]$Server='{origin}',[string]$Key='')\nWrite-Host 'GhostHand Windows Installer'\n"
-    );
-    build_binary_response(script.into_bytes(), "text/plain; charset=utf-8", false)
+    build_binary_response(
+        crate::agents::WINDOWS_INSTALL_PS1_TEMPLATE
+            .as_bytes()
+            .to_vec(),
+        "text/plain; charset=utf-8",
+        false,
+    )
 }
 
-/// 返回 Windows 安装文件清单与 SHA-256 摘要（强制校验 `Bearer <base64(node_key)>`）。
+/// 返回 Windows 安装文件清单与 SHA-256 摘要（缺必选件返回 409 Conflict，对齐 `install_windows.ps1`）。
 async fn get_windows_install_manifest(
     InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
-) -> Json<Value> {
-    list_platform_install_files(&state.agent_keys.windows_install_dir())
+) -> Result<Json<Value>, ApiError> {
+    let (files, complete) = crate::agents::build_platform_manifest(
+        crate::agents::InstallPlatform::Windows,
+        &state.agent_keys.windows_install_dir(),
+    );
+    if !complete {
+        return Err(ApiError::conflict("Windows 必选安装包尚未全部上传完成。"));
+    }
+    Ok(Json(serde_json::to_value(files).unwrap_or_default()))
 }
 
-/// 下载 Windows 安装文件（强制校验 `Bearer <base64(node_key)>` 且隔离于 `windows-install` 目录）。
+/// 下载 Windows 安装文件（Range 异步流式分发，隔离于 `windows-install` 目录）。
 async fn get_windows_install_file(
     InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state.agent_keys.windows_install_dir(), &name)
+    crate::agents::serve_installer_file(
+        crate::agents::InstallPlatform::Windows,
+        &state.agent_keys.windows_install_dir(),
+        &name,
+        &headers,
+    )
+    .await
+    .map_err(map_install_error)
 }
 
-/// 生成 Linux Shell 在线安装引导脚本（强制 HTTPS 或本机回环源）。
+/// 返回编译期嵌入的 Linux Shell 在线安装引导脚本（强制 HTTPS 或本机回环源，不拼接不可信请求头）。
 async fn get_linux_install_sh(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -520,26 +741,43 @@ async fn get_linux_install_sh(
     if !is_install_origin_allowed(&headers, state.config.secure_origin) {
         return Err(ApiError::forbidden("请通过 HTTPS 下载 Linux 安装脚本。"));
     }
-    let origin = &state.config.public_origin;
-    let script = format!("#!/usr/bin/env sh\nset -e\necho 'GhostHand Linux Installer ({origin})'\n");
-    build_binary_response(script.into_bytes(), "text/x-shellscript; charset=utf-8", false)
+    build_binary_response(
+        crate::agents::LINUX_INSTALL_SH_TEMPLATE.as_bytes().to_vec(),
+        "text/x-shellscript; charset=utf-8",
+        false,
+    )
 }
 
-/// 返回 Linux 安装文件清单与 SHA-256 摘要（强制校验 `Bearer <base64(node_key)>`）。
+/// 返回 Linux 安装文件清单与 SHA-256 摘要（缺必选件返回 409 Conflict，对齐 `install_linux.sh`）。
 async fn get_linux_install_manifest(
     InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
-) -> Json<Value> {
-    list_platform_install_files(&state.agent_keys.linux_install_dir())
+) -> Result<Json<Value>, ApiError> {
+    let (files, complete) = crate::agents::build_platform_manifest(
+        crate::agents::InstallPlatform::Linux,
+        &state.agent_keys.linux_install_dir(),
+    );
+    if !complete {
+        return Err(ApiError::conflict("Linux 安装包 ghosthand-core 尚未上传。"));
+    }
+    Ok(Json(serde_json::to_value(files).unwrap_or_default()))
 }
 
-/// 下载 Linux 安装文件（强制校验 `Bearer <base64(node_key)>` 且隔离于 `linux-install` 目录）。
+/// 下载 Linux 安装文件（Range 异步流式分发，隔离于 `linux-install` 目录）。
 async fn get_linux_install_file(
     InstallKeyAuth: InstallKeyAuth,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(name): AxumPath<String>,
 ) -> Result<Response, ApiError> {
-    read_platform_install_file(&state.agent_keys.linux_install_dir(), &name)
+    crate::agents::serve_installer_file(
+        crate::agents::InstallPlatform::Linux,
+        &state.agent_keys.linux_install_dir(),
+        &name,
+        &headers,
+    )
+    .await
+    .map_err(map_install_error)
 }
 
 /// 处理交互终端 WebSocket 入口：校验会话、Shell 与设备在线/终端能力，并与在线 Agent 建立双向终端转发。
@@ -579,10 +817,7 @@ async fn get_device_terminal_ws(
     let Some((platform, is_demo, revoked)) = dev_meta else {
         return Err(ApiError::not_found("设备不存在。"));
     };
-    if revoked
-        || is_demo != 0
-        || !matches!(platform.as_str(), "windows" | "linux" | "android")
-    {
+    if revoked || is_demo != 0 || !matches!(platform.as_str(), "windows" | "linux" | "android") {
         return Err(ApiError::conflict("此设备不支持远程终端。"));
     }
 
@@ -590,13 +825,15 @@ async fn get_device_terminal_ws(
         return Err(ApiError::conflict("设备离线。"));
     };
     let session_id = new_id();
-    let events_rx = peer.register_terminal(session_id.clone()).map_err(|reason| {
-        if reason == "busy" {
-            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
-        } else {
-            ApiError::conflict("此设备不支持远程终端。")
-        }
-    })?;
+    let events_rx = peer
+        .register_terminal(session_id.clone())
+        .map_err(|reason| {
+            if reason == "busy" {
+                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
+            } else {
+                ApiError::conflict("此设备不支持远程终端。")
+            }
+        })?;
 
     let token = session.token;
     let st = state.clone();
@@ -604,34 +841,192 @@ async fn get_device_terminal_ws(
         .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
         .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
         .on_upgrade(move |socket| {
-            relay_terminal_websocket(socket, st, peer, session_id, events_rx, shell, cols, rows, token)
+            relay_terminal_websocket(
+                socket, st, peer, session_id, events_rx, shell, cols, rows, token,
+            )
         }))
 }
 
-/// 查询设备浏览器扩展状态。
+/// Read-only status request to a Windows peer advertising desktop operations.
+async fn browser_status(
+    state: &AppState,
+    device: &str,
+) -> Result<gh_protocol::BrowserExtensionStatus, ApiError> {
+    let id = device.to_owned();
+    let allowed=state.stores.main.read(move|db|db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+        WHERE d.id=?1 AND d.platform='windows' AND d.is_demo=0 AND c.revoked_at IS NULL)",[id],|r|r.get::<_,bool>(0)
+    )).await?;
+    if !allowed {
+        return Err(ApiError::not_found("Windows 设备不存在。"));
+    }
+    let offline = || ApiError::conflict("设备已离线或连接已变更。");
+    let peer = state.hub.get_peer(device).ok_or_else(offline)?;
+    if !peer.browser_supported {
+        return Err(ApiError::conflict("该节点不支持查询 Chrome 扩展状态。"));
+    }
+    let req = gh_protocol::DesktopRequest {
+        operation_id: new_id(),
+        ticket: String::new(),
+        port: 0,
+        session_id: 0,
+        expires_at: now_unix_ms() + 10000,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut queries = peer.browser_queries.lock().await;
+        queries.retain(|_, tx| !tx.is_closed());
+        if queries.len() >= 4 {
+            return Err(ApiError::conflict("正在查询扩展状态，请稍后刷新。"));
+        }
+        queries.insert(req.operation_id.clone(), tx);
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        peer.send_zero_seq(MessageType::BrowserExtStatus, &req)
+            .await
+            .map_err(|_| offline())?;
+        rx.await.map_err(|_| offline())
+    })
+    .await;
+    peer.browser_queries.lock().await.remove(&req.operation_id);
+    let result =
+        reply.map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "读取扩展状态超时。"))??;
+    if !state
+        .hub
+        .get_peer(device)
+        .is_some_and(|p| p.conn_gen == peer.conn_gen)
+    {
+        return Err(offline());
+    }
+    result
+        .detail
+        .filter(|raw| result.ok && raw.get().len() <= 8192)
+        .and_then(|raw| serde_json::from_str::<gh_protocol::BrowserExtensionStatus>(raw.get()).ok())
+        .filter(|s| s.browser == "chrome" && s.error.is_empty())
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "节点无法读取 Chrome 扩展状态。"))
+}
+
 async fn get_browser_extension(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
-    let online = state.hub.get_peer(&device).is_some();
-    Ok(Json(json!({
-        "device_id": device,
-        "online": online,
-        "connected": false
-    })))
+    Query(query): Query<std::collections::BTreeMap<String, String>>,
+) -> Result<Json<gh_protocol::BrowserExtensionStatus>, ApiError> {
+    if query
+        .get("browser")
+        .is_some_and(|s| !s.is_empty() && s != "chrome")
+    {
+        return Err(ApiError::bad_request("仅支持 Chrome。"));
+    }
+    Ok(Json(browser_status(&state, &device).await?))
 }
 
-/// 刷新设备浏览器扩展状态。
 async fn post_browser_extension(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
+    Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    if state.hub.get_peer(&device).is_none() {
-        return Err(ApiError::unprocessable("设备离线，无法探测浏览器扩展状态。"));
+    let action = input["action"].as_str().unwrap_or_default();
+    if input["browser"] != "chrome" || !matches!(action, "install" | "uninstall") {
+        return Err(ApiError::bad_request(
+            "请选择 Chrome 插件的安装或卸载操作。",
+        ));
     }
-    Ok(Json(json!({ "device_id": device, "requested": true })))
+    let status = browser_status(&state, &device).await?;
+    let skipped_message = match action {
+        "install" if status.connected || status.installed => {
+            Some("该设备已安装 GhostHand Chrome 插件，无需重复安装。")
+        }
+        "uninstall"
+            if !(status.connected
+                || status.installed
+                || status.registered
+                || status.bundle_present) =>
+        {
+            Some("该设备未安装 Chrome 插件，无需卸载。")
+        }
+        _ => None,
+    };
+    if let Some(message) = skipped_message {
+        let mut reply = json!(status);
+        reply["skipped"] = json!(true);
+        reply["message"] = json!(message);
+        return Ok(Json(reply));
+    }
+
+    // 校验目标设备原生 Helper 就绪且桌面处于已解锁状态，拒绝锁屏/无会话下盲目操作。
+    let dev_check = device.clone();
+    let dev_states: Option<(String, String)> = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT helper_state, desktop_state FROM devices WHERE id = ?1",
+                params![dev_check],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+        .await?;
+    match dev_states {
+        Some((helper, desktop)) if helper == "ready" && desktop != "locked" && desktop != "no_session" => {}
+        _ => {
+            return Err(ApiError::conflict(
+                "目标设备桌面未解锁或 Helper 未就绪，无法自动安装或卸载 Chrome 扩展。",
+            ));
+        }
+    }
+
+    let res = crate::integrations::mcp::dispatch_device_mcp_tool(
+        &state,
+        &device,
+        gh_protocol::TOOL_BROWSER_EXT_MANAGE,
+        json!({ "action": action, "browser": "chrome" }),
+        true,
+        30,
+    )
+    .await
+    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
+
+    let now = now_unix_ms();
+    let dev_audit = device.clone();
+    let act_audit = action.to_owned();
+    let _ = state
+        .stores
+        .main
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, 'browser.ext_manage', ?3, ?4)",
+                params![
+                    session.user_id,
+                    dev_audit,
+                    json!({ "browser": "chrome", "action": act_audit }).to_string(),
+                    now
+                ],
+            )?;
+            crate::workbench::events::record_change_in_tx(tx, &dev_audit)?;
+            Ok(())
+        })
+        .await;
+    state.events.device_changed(device.clone());
+
+    let detail: Value = res
+        .data
+        .as_deref()
+        .and_then(|r| serde_json::from_str(r.get()).ok())
+        .unwrap_or_else(|| json!({ "ok": true }));
+    let latest = browser_status(&state, &device).await.unwrap_or(status);
+    let mut reply = json!(latest);
+    reply["skipped"] = json!(false);
+    reply["detail"] = detail;
+    reply["message"] = json!(if action == "install" {
+        "Chrome 扩展安装指令已执行。"
+    } else {
+        "Chrome 扩展卸载指令已执行。"
+    });
+    Ok(Json(reply))
 }
 
 /// 读取设备 RDP 配置状态（`device_rdp_credentials`）。
@@ -683,13 +1078,17 @@ async fn get_device_rdp(
     Ok(Json(serde_json::to_value(dto).unwrap_or_default()))
 }
 
-/// 保存设备 RDP 凭据与解锁策略。
+/// 保存设备 RDP 凭据与解锁策略（校验安全来源、改密清零失败锁定、同步下发 `desktop_policy`）。
 async fn post_device_rdp_config(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath(device): AxumPath<String>,
     Json(input): Json<UpdateRdpConfigRequest>,
 ) -> Result<StatusCode, ApiError> {
+    if !is_install_origin_allowed(&headers, state.config.secure_origin) {
+        return Err(ApiError::forbidden("保存 RDP 凭据需通过 HTTPS 或本机回环访问。"));
+    }
     let username = input.username.trim().to_owned();
     if username.is_empty() || input.rdp_port == 0 {
         return Err(ApiError::bad_request("RDP 用户名与端口不能为空。"));
@@ -700,6 +1099,9 @@ async fn post_device_rdp_config(
         .seal(aad.as_bytes(), input.password.as_bytes())
         .map_err(|_| ApiError::internal("RDP 凭据加密失败。"))?;
     let domain = input.domain.trim().to_owned();
+    let keep_awake = input.keep_system_awake;
+    let password_changed = !input.password.is_empty();
+    let dev_db = device.clone();
     let now = now_unix_ms();
     state
         .stores
@@ -713,75 +1115,92 @@ async fn post_device_rdp_config(
                  ON CONFLICT(device_id) DO UPDATE SET
                     username = excluded.username,
                     domain = excluded.domain,
-                    password_sealed = CASE WHEN length(?10) > 0 THEN excluded.password_sealed ELSE password_sealed END,
+                    password_sealed = CASE WHEN ?10 = 1 THEN excluded.password_sealed ELSE password_sealed END,
+                    auth_fail_count = CASE WHEN ?10 = 1 THEN 0 ELSE auth_fail_count END,
+                    suspended = CASE WHEN ?10 = 1 THEN 0 ELSE suspended END,
                     rdp_port = excluded.rdp_port,
                     auto_unlock = excluded.auto_unlock,
                     auto_relock = excluded.auto_relock,
                     keep_system_awake = excluded.keep_system_awake,
                     updated_at = excluded.updated_at",
                 params![
-                    device,
+                    dev_db,
                     username,
                     domain,
                     sealed,
                     input.rdp_port as i64,
                     input.auto_unlock as i64,
                     input.auto_relock as i64,
-                    input.keep_system_awake as i64,
+                    keep_awake as i64,
                     now,
-                    input.password,
+                    password_changed as i64,
                 ],
             )?;
+            tx.execute(
+                "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                 VALUES (?1, ?2, 'rdp.config', ?3, ?4)",
+                params![
+                    session.user_id,
+                    dev_db,
+                    json!({ "keep_system_awake": keep_awake, "password_updated": password_changed })
+                        .to_string(),
+                    now
+                ],
+            )?;
+            crate::workbench::events::record_change_in_tx(tx, &dev_db)?;
             Ok(())
         })
         .await?;
+
+    if let Some(peer) = state.hub.get_peer(&device) {
+        let _ = peer
+            .send_zero_seq(
+                MessageType::ConfigUpdate,
+                &json!({ "desktop_policy": { "keep_system_awake": keep_awake } }),
+            )
+            .await;
+    }
+    state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 下发 RDP 预检指令（设备离线直接报错）。
+/// 下发 RDP 预检指令并追踪节点真实执行回执。
 async fn post_device_rdp_preflight(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    dispatch_rdp_action(&state, &device, MessageType::RdpPreflight).await
+    let val =
+        crate::agents::dispatch_rdp_operation(&state, &device, MessageType::RdpPreflight, session.user_id)
+            .await?;
+    Ok(Json(val))
 }
 
-/// 下发 RDP 解锁指令。
+/// 下发 RDP 解锁指令（签发一次性票据、追踪真实执行结果并在连续失败时锁定）。
 async fn post_device_rdp_unlock(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    dispatch_rdp_action(&state, &device, MessageType::RdpUnlock).await
+    let val =
+        crate::agents::dispatch_rdp_operation(&state, &device, MessageType::RdpUnlock, session.user_id)
+            .await?;
+    Ok(Json(val))
 }
 
-/// 下发 RDP 锁屏指令。
+/// 下发 RDP 锁屏指令并追踪节点执行回执。
 async fn post_device_rdp_lock(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    dispatch_rdp_action(&state, &device, MessageType::RdpLock).await
+    let val =
+        crate::agents::dispatch_rdp_operation(&state, &device, MessageType::RdpLock, session.user_id)
+            .await?;
+    Ok(Json(val))
 }
 
-/// 统一发送 RDP 控制帧并要求节点在线。
-async fn dispatch_rdp_action(
-    state: &AppState,
-    device: &str,
-    msg_type: MessageType,
-) -> Result<Json<Value>, ApiError> {
-    let Some(peer) = state.hub.get_peer(device) else {
-        return Err(ApiError::unprocessable("目标设备离线，无法执行 RDP 操作。"));
-    };
-    let op_id = new_id();
-    peer.send_zero_seq(msg_type, &json!({ "operation_id": op_id }))
-        .await
-        .map_err(|_| ApiError::service_unavailable("RDP 指令下发失败。"))?;
-    Ok(Json(json!({ "operation_id": op_id, "dispatched": true })))
-}
-
-/// 节点凭设备身份与一次性票据换取 RDP 凭据（拒绝携带 Origin 的浏览器请求，强制校验设备令牌与 Bearer 票据）。
+/// 节点凭设备身份与一次性票据换取 RDP 凭据（拒绝携带 Origin 的浏览器请求，强制原子消耗单次票据）。
 async fn post_agent_rdp_credential(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -801,13 +1220,12 @@ async fn post_agent_rdp_credential(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     verify_agent_credentials(&state, device_id, device_token).await?;
-    if extract_bearer_token(&headers).is_none() {
+    let Some(ticket_raw) = extract_bearer_token(&headers) else {
         return Err(ApiError::unauthorized("缺少一次性 RDP 凭据票据。"));
-    }
-    if operation.len() != 26 {
-        return Err(ApiError::bad_request("无效的 RDP 操作 ID。"));
-    }
-    Err(ApiError::gone("E_RDP_TICKET_EXPIRED"))
+    };
+    let cred =
+        crate::agents::redeem_rdp_credential(&state, &operation, device_id, ticket_raw).await?;
+    Ok(Json(serde_json::to_value(cred).unwrap_or_default()))
 }
 
 /// 分发 FreeRDP 可选组件二进制（强制校验设备身份，且仅从 `windows-install` 隔离目录读取）。
@@ -847,7 +1265,10 @@ async fn get_device_operation_log(
     if !owned {
         return Err(ApiError::not_found("日志文件不存在或尚未上传。"));
     }
-    let path = state.agent_keys.logs_dir().join(format!("{operation}.jsonl.gz"));
+    let path = state
+        .agent_keys
+        .logs_dir()
+        .join(format!("{operation}.jsonl.gz"));
     let bytes = fs::read(path).map_err(|_| ApiError::not_found("日志文件不存在或尚未上传。"))?;
     build_binary_response(bytes, "application/gzip", true)
 }
@@ -879,7 +1300,10 @@ async fn get_agent_release_file(
     if !allowed {
         return Err(ApiError::not_found("未找到当前设备待下发的发行包。"));
     }
-    let path = state.agent_keys.packages_dir().join(format!("{release}.zip"));
+    let path = state
+        .agent_keys
+        .packages_dir()
+        .join(format!("{release}.zip"));
     let bytes = fs::read(path).map_err(|_| ApiError::not_found("发行包文件不存在。"))?;
     build_binary_response(bytes, "application/zip", true)
 }
@@ -1045,9 +1469,9 @@ async fn post_agent_log_upload(
     }
 }
 
-/// 更新已存在 SSH 设备的连接参数（使用与 Go 兼容的 `device-ssh-v1:{device}` 加密 AAD，D3 修复）。
+/// 更新已存在 SSH 设备的连接参数（校验宿主节点归属、主机/端口变更清空旧指纹并写审计日志）。
 async fn post_device_ssh_config(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
     Json(input): Json<UpdateSshConfigRequest>,
@@ -1058,7 +1482,9 @@ async fn post_device_ssh_config(
         return Err(ApiError::bad_request("SSH 主机、端口与用户名不能为空。"));
     }
     if input.auth_kind != "password" && input.auth_kind != "private_key" {
-        return Err(ApiError::bad_request("SSH 认证方式必须为 password 或 private_key。"));
+        return Err(ApiError::bad_request(
+            "SSH 认证方式必须为 password 或 private_key。",
+        ));
     }
     let sealed_opt = if input.secret.is_empty() {
         None
@@ -1072,91 +1498,104 @@ async fn post_device_ssh_config(
         )
     };
     let host_agent = input.host_agent_id.trim().to_owned();
+    let dev_db = device.clone();
     let now = now_unix_ms();
     let changed = state
         .stores
         .main
-        .write(move |tx| {
-            let n = tx.execute(
-                "UPDATE device_ssh_credentials
-                 SET host = ?1, port = ?2, username = ?3, auth_kind = ?4,
-                     secret_ciphertext = COALESCE(?5, secret_ciphertext),
-                     host_agent_id = ?6, updated_at = ?7
-                 WHERE device_id = ?8",
-                params![
-                    host,
-                    input.port as i64,
-                    username,
-                    input.auth_kind,
-                    sealed_opt,
-                    if host_agent.is_empty() { None } else { Some(host_agent) },
-                    now,
-                    device,
-                ],
-            )?;
+        .write_result(move |tx| -> Result<usize, ApiError> {
+            if !host_agent.is_empty() {
+                let valid_host: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM devices d
+                            WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                              AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
+                        )",
+                        params![host_agent],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map_err(crate::db::DbError::Sqlite)?
+                    != 0;
+                if !valid_host {
+                    return Err(ApiError::bad_request("指定的托管宿主节点不存在或不可用。"));
+                }
+            }
+            let n = tx
+                .execute(
+                    "UPDATE device_ssh_credentials
+                     SET host_key_fp = CASE WHEN host <> ?1 OR port <> ?2 THEN '' ELSE host_key_fp END,
+                         host = ?1, port = ?2, username = ?3, auth_kind = ?4,
+                         secret_ciphertext = COALESCE(?5, secret_ciphertext),
+                         host_agent_id = ?6, updated_at = ?7
+                     WHERE device_id = ?8",
+                    params![
+                        host,
+                        input.port as i64,
+                        username,
+                        input.auth_kind,
+                        sealed_opt,
+                        if host_agent.is_empty() {
+                            None
+                        } else {
+                            Some(host_agent)
+                        },
+                        now,
+                        dev_db,
+                    ],
+                )
+                .map_err(crate::db::DbError::Sqlite)?;
+            if n > 0 {
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                     VALUES (?1, ?2, 'ssh.config', ?3, ?4)",
+                    params![
+                        session.user_id,
+                        dev_db,
+                        json!({ "host": host, "port": input.port }).to_string(),
+                        now
+                    ],
+                )
+                .map_err(crate::db::DbError::Sqlite)?;
+                crate::workbench::events::record_change_in_tx(tx, &dev_db)
+                    .map_err(crate::db::DbError::Sqlite)?;
+            }
             Ok(n)
         })
-        .await?;
+        .await??;
     if changed == 0 {
         return Err(ApiError::not_found("SSH 设备不存在。"));
     }
+    state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 触发 SSH 设备重连（保持探针永久禁用）。
+/// 发起或重连 SSH 受管设备（直连完成 TCP/SSH-2.0 握手与主机指纹核验，或通过托管宿主节点代理建连）。
 async fn post_device_ssh_reconnect(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
-    let dev = device.clone();
-    let now = now_unix_ms();
-    let n = state
-        .stores
-        .main
-        .write(move |tx| {
-            tx.execute(
-                "UPDATE device_ssh_credentials SET enabled = 1, last_error = '', updated_at = ?1 WHERE device_id = ?2",
-                params![now, dev],
-            )
-        })
-        .await?;
-    if n == 0 {
-        return Err(ApiError::not_found("SSH 设备不存在。"));
+) -> Result<Json<Value>, ApiError> {
+    match crate::fleet::reconnect_ssh_device(&state, &device, session.user_id).await {
+        Ok(outcome) => Ok(Json(serde_json::to_value(outcome).unwrap_or_default())),
+        Err(crate::fleet::SshError::NotFound) => Err(ApiError::not_found("SSH 设备不存在。")),
+        Err(crate::fleet::SshError::Invalid(msg)) => Err(ApiError::bad_request(msg)),
+        Err(err) => Err(ApiError::internal(err.to_string())),
     }
-    state.events.device_changed(device);
-    Ok(StatusCode::NO_CONTENT)
 }
 
-/// 主动断开 SSH 设备连接。
+/// 主动幂等断开 SSH 设备连接、清理活跃会话并记录审计日志。
 async fn post_device_ssh_disconnect(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let dev = device.clone();
-    let now = now_unix_ms();
-    let n = state
-        .stores
-        .main
-        .write(move |tx| {
-            let cnt = tx.execute(
-                "UPDATE device_ssh_credentials SET enabled = 0, updated_at = ?1 WHERE device_id = ?2",
-                params![now, dev],
-            )?;
-            if cnt > 0 {
-                tx.execute(
-                    "UPDATE devices SET conn_state = 'offline' WHERE id = ?1",
-                    params![dev],
-                )?;
-            }
-            Ok(cnt)
-        })
-        .await?;
-    if n == 0 {
+    let changed = crate::fleet::disconnect_ssh_session(&state, &device, session.user_id)
+        .await
+        .map_err(|_| ApiError::internal("断开 SSH 设备失败。"))?;
+    if !changed {
         return Err(ApiError::not_found("SSH 设备不存在。"));
     }
-    state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1165,9 +1604,44 @@ async fn post_update_music_source(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(input): Json<UpdateMusicSourceRequest>,
-) -> Result<StatusCode, ApiError> {
+    Json(mut input): Json<UpdateMusicSourceRequest>,
+) -> Result<Json<Value>, ApiError> {
     let now = now_unix_ms();
+    if input.refetch_url {
+        if input.script.is_some() {
+            return Err(ApiError::bad_request("不能同时提交脚本和重新拉取。"));
+        }
+        let source = crate::music::get_music_source(&state.stores.main, &id)
+            .await
+            .map_err(super::router::map_music_source_err)?;
+        input.script = Some(crate::music::verify::import(&source.import_url).await?);
+    }
+    let verify = input.script.is_some() && input.auto_verify.unwrap_or(true);
+    if input
+        .priority
+        .is_some_and(|n| !(-100000..=100000).contains(&n))
+        || input
+            .name
+            .as_ref()
+            .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 128)
+    {
+        return Err(ApiError::bad_request("音源名称或优先级无效。"));
+    }
+    if let Some(script) = &input.script {
+        if script.trim().is_empty() || script.len() > MAX_MUSIC_SCRIPT {
+            return Err(ApiError::bad_request("音源脚本为空或超过大小限制。"));
+        }
+        if verify {
+            crate::music::verify::check_peer(&state, &input.verify_device_id, script.len())?;
+        }
+    }
+    let metadata = input
+        .script
+        .as_deref()
+        .map(gh_js_host::parse_lx_header_metadata);
+    let verify_device = input.verify_device_id;
+    let item_id = id.clone();
+    let source_id = id.clone();
     let new_sha = input.script.as_deref().map(|s| sha256_hex(s.as_bytes()));
     let new_size = input.script.as_deref().map(|s| s.len() as i64);
     let n = state
@@ -1179,10 +1653,17 @@ async fn post_update_music_source(
                  SET name = COALESCE(?1, name),
                      priority = COALESCE(?2, priority),
                      enabled = COALESCE(?3, enabled),
+                     verify_status = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN 'pending' ELSE verify_status END,
+                     verify_generation = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN '' ELSE verify_generation END,
+                     verify_summary = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN '' ELSE verify_summary END,
+                     verified_at = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN NULL ELSE verified_at END,
+                     verify_detail_json = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN '{}' ELSE verify_detail_json END,
+                     declared_caps_json = CASE WHEN ?5 IS NOT NULL AND ?5<>script_sha256 THEN '{}' ELSE declared_caps_json END,
                      script_content = COALESCE(?4, script_content),
                      script_sha256 = COALESCE(?5, script_sha256),
                      script_size = COALESCE(?6, script_size),
-                     updated_at = ?7
+                     version=COALESCE(?9,version),author=COALESCE(?10,author),homepage=COALESCE(?11,homepage),
+                     description=COALESCE(?12,description),updated_at = ?7
                  WHERE id = ?8",
                 params![
                     input.name.map(|s| s.trim().to_owned()),
@@ -1193,6 +1674,8 @@ async fn post_update_music_source(
                     new_size,
                     now,
                     id,
+                    metadata.as_ref().map(|m|&m.version),metadata.as_ref().map(|m|&m.author),
+                    metadata.as_ref().map(|m|&m.homepage),metadata.as_ref().map(|m|&m.description),
                 ],
             )
         })
@@ -1200,102 +1683,71 @@ async fn post_update_music_source(
     if n == 0 {
         return Err(ApiError::not_found("音源不存在。"));
     }
-    Ok(StatusCode::NO_CONTENT)
+    let devices = state
+        .stores
+        .main
+        .read(move |conn| bound_devices(conn, &source_id))
+        .await?;
+    if verify {
+        crate::music::verify::start(
+            &state,
+            &item_id,
+            crate::music::verify::Options {
+                device_id: verify_device,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+    for dev in &devices {
+        push_music_bundle_to_device(&state, dev).await?;
+    }
+    let source = crate::music::get_music_source(&state.stores.main, &item_id)
+        .await
+        .map_err(super::router::map_music_source_err)?;
+    Ok(Json(json!({"source":source,"affected_devices":devices})))
 }
 
-/// 触发音源自动验证并下发给首个在线具备验证能力的节点（无节点时明确报错）。
+fn bound_devices(conn: &rusqlite::Connection, source: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT device_id FROM device_music_sources WHERE source_id=?1")?;
+    let rows = stmt.query_map([source], |r| r.get(0))?;
+    rows.collect()
+}
+
 async fn post_verify_music_source(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let sid = id.clone();
-    let script_opt: Option<String> = state
-        .stores
-        .main
-        .read(move |conn| {
-            conn.query_row(
-                "SELECT script_content FROM music_sources WHERE id = ?1",
-                params![sid],
-                |r| r.get(0),
-            )
-            .optional()
-        })
-        .await?;
-    let Some(script) = script_opt else {
-        return Err(ApiError::not_found("音源不存在。"));
+    let options = if body.is_empty() {
+        Default::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("验证参数无效。"))?
     };
-
-    // 通过 gh-js-host 执行安全静态元数据与能力初始化预检。
-    let host = gh_js_host::SandboxJsHost::new();
-    let limits = gh_js_host::JsExecutionLimits::default();
-    let now = now_unix_ms();
-    match gh_js_host::JsHostEngine::init_source(&host, &script, &limits) {
-        Ok(report) => {
-            let caps_json = serde_json::to_string(&report.sources).unwrap_or_else(|_| "{}".into());
-            let detail_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".into());
-            let platforms: Vec<String> = report.sources.keys().cloned().collect();
-            let summary = format!("初始化通过，声明 {} 个平台 ({})", platforms.len(), platforms.join(","));
-            let sid2 = id.clone();
-            state
-                .stores
-                .main
-                .write(move |tx| {
-                    tx.execute(
-                        "UPDATE music_sources
-                         SET verify_status = 'verified', verify_summary = ?1,
-                             verify_detail_json = ?2, declared_caps_json = ?3,
-                             verified_at = ?4, updated_at = ?4
-                         WHERE id = ?5",
-                        params![summary, detail_json, caps_json, now, sid2],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            let _ = MusicSourceVerifyPayload {
-                id: id.clone(),
-                script: String::new(),
-                platforms,
-                check_lossless: false,
-            };
-            Ok(Json(json!({ "id": id, "verify_status": "verified" })))
-        }
-        Err(err) => {
-            let err_text = err.to_string();
-            let detail = json!({ "error": err_text }).to_string();
-            let sid2 = id.clone();
-            state
-                .stores
-                .main
-                .write(move |tx| {
-                    tx.execute(
-                        "UPDATE music_sources
-                         SET verify_status = 'failed', verify_summary = ?1,
-                             verify_detail_json = ?2, verified_at = ?3, updated_at = ?3
-                         WHERE id = ?4",
-                        params![err_text, detail, now, sid2],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-            Ok(Json(json!({ "id": id, "verify_status": "failed" })))
-        }
-    }
+    crate::music::verify::start(&state, &id, options).await?;
+    Ok(Json(json!({"id":id,"verify_status":"running"})))
 }
 
-/// 删除服务端音源仓库条目（级联移除设备绑定）。
 async fn post_delete_music_source(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<StatusCode, ApiError> {
-    let n = state
+    let (n, devices) = state
         .stores
         .main
-        .write(move |tx| tx.execute("DELETE FROM music_sources WHERE id = ?1", params![id]))
+        .write(move |tx| {
+            let devices = bound_devices(tx, &id)?;
+            let n = tx.execute("DELETE FROM music_sources WHERE id=?1", [id])?;
+            Ok((n, devices))
+        })
         .await?;
     if n == 0 {
         return Err(ApiError::not_found("音源不存在。"));
+    }
+    for dev in devices {
+        push_music_bundle_to_device(&state, &dev).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1306,6 +1758,12 @@ async fn post_push_music_sources(
     State(state): State<AppState>,
     Json(input): Json<PushMusicSourcesRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if !matches!(
+        input.mode.as_str(),
+        "" | "clear" | "replace" | "merge" | "remove"
+    ) {
+        return Err(ApiError::bad_request("无效的音源推送方式。"));
+    }
     let target_devices: Vec<String> = if input.all_devices {
         state
             .stores
@@ -1385,11 +1843,13 @@ async fn post_push_music_sources(
 
     let mut pushed = 0usize;
     for dev in &target_devices {
-        if push_music_bundle_to_device(&state, dev).await.is_ok() {
+        if push_music_bundle_to_device(&state, dev).await? {
             pushed += 1;
         }
     }
-    Ok(Json(json!({ "pushed_devices": pushed, "total_devices": target_devices.len() })))
+    Ok(Json(
+        json!({ "pushed_devices": pushed, "total_devices": target_devices.len() }),
+    ))
 }
 
 /// 列出全部设备的音源绑定与同步状态（`GET /api/music/devices`）。
@@ -1397,7 +1857,7 @@ async fn get_music_devices(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    let list: Vec<MusicDeviceSyncSummary> = state
+    let mut list: Vec<MusicDeviceSyncSummary> = state
         .stores
         .main
         .read(|conn| {
@@ -1438,6 +1898,7 @@ async fn get_music_devices(
                     .collect();
                 let loaded_sources = serde_json::from_str::<Value>(&loaded_raw).unwrap_or_else(|_| json!([]));
                 out.push(MusicDeviceSyncSummary {
+                    verify_ready:false,
                     device_id: id,
                     device_name: name.clone(),
                     name,
@@ -1455,6 +1916,12 @@ async fn get_music_devices(
             Ok(out)
         })
         .await?;
+    for item in &mut list {
+        item.verify_ready = state
+            .hub
+            .get_peer(&item.device_id)
+            .is_some_and(|p| p.verify_max > 0);
+    }
     Ok(Json(serde_json::to_value(list).unwrap_or_default()))
 }
 
@@ -1486,7 +1953,7 @@ async fn post_unbind_device_music_source(
             Ok(())
         })
         .await?;
-    let _ = push_music_bundle_to_device(&state, &device).await;
+    push_music_bundle_to_device(&state, &device).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1501,7 +1968,9 @@ async fn get_agent_music_source_script(
         .expires
         .parse::<i64>()
         .map_err(|_| ApiError::forbidden("音源脚本下载签名无效或已过期。"))?;
-    if exp_secs <= now_unix_ms() / 1000 || q.nonce.trim().is_empty() || q.operation.trim().is_empty()
+    if exp_secs <= now_unix_ms() / 1000
+        || q.nonce.trim().is_empty()
+        || q.operation.trim().is_empty()
     {
         return Err(ApiError::forbidden("音源脚本下载签名无效或已过期。"));
     }
@@ -1517,6 +1986,13 @@ async fn get_agent_music_source_script(
         return Err(ApiError::forbidden("音源脚本下载签名校验失败。"));
     }
 
+    let peer = state
+        .hub
+        .get_peer(&agent.device_id)
+        .ok_or_else(|| ApiError::forbidden("音源同步连接已失效。"))?;
+    if !peer.script_tickets.lock().await.remove(&q.nonce) {
+        return Err(ApiError::forbidden("音源脚本下载票据已失效。"));
+    }
     let dev = agent.device_id.clone();
     let sid = id.clone();
     let expected_sha = q.sha256.clone();
@@ -1533,8 +2009,9 @@ async fn get_agent_music_source_script(
                  WHERE d.device_id = ?1 AND d.source_id = ?2
                    AND d.enabled = 1 AND s.enabled = 1
                    AND s.script_sha256 = ?3
-                   AND st.last_operation_id = ?4",
-                params![dev, sid, expected_sha, expected_op],
+                   AND st.last_operation_id = ?4 AND st.sync_state='pushing'
+                   AND EXISTS (SELECT 1 FROM devices WHERE id=?1 AND conn_gen=?5)",
+                params![dev, sid, expected_sha, expected_op, peer.conn_gen],
                 |r| r.get(0),
             )
             .optional()
@@ -1546,99 +2023,38 @@ async fn get_agent_music_source_script(
     build_binary_response(script.into_bytes(), "application/octet-stream", true)
 }
 
-/// 预览当前全局 TTS 配置生成的 SSML 计划（真实音频流需连接上游 Edge-TTS 网关）。
 async fn post_tts_preview(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
-    Json(input): Json<TtsSynthesizeRequest>,
-) -> Result<Json<Value>, ApiError> {
+    Json(mut input): Json<TtsSynthesizeRequest>,
+) -> Result<Response, ApiError> {
+    let cfg = load_effective_tts_config(&state.stores.main, &input.device_id).await?;
     if input.text.trim().is_empty() {
-        return Err(ApiError::bad_request("试听文本不能为空。"));
+        input.text = "君不见，黄河之水天上来。".into();
     }
-    let mut cfg = load_global_tts_config(&state.stores.main).await?;
-    if !input.voice.trim().is_empty() {
-        cfg.voice = input.voice.trim().to_owned();
-    }
-    if !input.rate.trim().is_empty() {
-        cfg.rate = input.rate.trim().to_owned();
-    }
-    if !input.pitch.trim().is_empty() {
-        cfg.pitch = input.pitch.trim().to_owned();
-    }
-    let ssml = gh_tts::build_ssml(&cfg, input.text.trim());
-    Ok(Json(json!({
-        "voice": cfg.voice,
-        "provider": cfg.provider,
-        "ssml": ssml,
-        "synthesized": false
-    })))
+    let chunk = crate::music::speech::synthesize(cfg, input).await?;
+    build_binary_response(chunk.audio, "audio/mpeg", true)
 }
 
-/// 节点请求服务端代理合成 TTS（强制校验设备身份并核对该设备生效配置是否启用 `server_proxy`）。
 async fn post_agent_tts_synthesize(
     agent: AgentAuth,
     State(state): State<AppState>,
     Json(input): Json<TtsSynthesizeRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let trimmed = input.text.trim();
-    let chars = trimmed.chars().count();
-    if chars == 0 || chars > 300 {
-        return Err(ApiError::bad_request("单段朗读文本须为 1–300 字。"));
-    }
+    use base64::Engine;
     let cfg = load_effective_tts_config(&state.stores.main, &agent.device_id).await?;
     if cfg.provider != "server_proxy" || !cfg.edge_endpoint.starts_with("wss://") {
         return Err(ApiError::forbidden("该设备未启用控制器语音中转。"));
     }
-    Err(ApiError::service_unavailable(
-        "服务端 TTS 代理合成上游通道尚未配置外部语音服务。",
-    ))
+    let chunk = crate::music::speech::synthesize(cfg, input).await?;
+    Ok(Json(json!({
+        "audio": base64::engine::general_purpose::STANDARD.encode(chunk.audio),
+        "voice": chunk.voice, "duration_ms": chunk.duration_ms, "subtitles": chunk.subtitles,
+    })))
 }
 
-/// 计算设备期望音源包摘要并推送 `music.source_sync` 帧。
-async fn push_music_bundle_to_device(state: &AppState, device_id: &str) -> Result<(), ApiError> {
-    let (bundle_hash, items) = compute_device_desired_bundle(&state.stores.main, device_id).await?;
-    let op_id = new_id();
-    let now = now_unix_ms();
-    let peer = state.hub.get_peer(device_id);
-    let next_sync_state = if peer.is_some() {
-        "pushing"
-    } else {
-        "pending_offline"
-    };
-    let dev = device_id.to_owned();
-    let hash_db = bundle_hash.clone();
-    let op_db = op_id.clone();
-    state
-        .stores
-        .main
-        .write(move |tx| {
-            tx.execute(
-                "INSERT INTO device_music_sync_state(
-                    device_id, desired_bundle_hash, sync_state, last_operation_id, pushed_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-                 ON CONFLICT(device_id) DO UPDATE SET
-                    desired_bundle_hash = excluded.desired_bundle_hash,
-                    sync_state = excluded.sync_state,
-                    last_operation_id = excluded.last_operation_id,
-                    pushed_at = excluded.pushed_at,
-                    updated_at = excluded.updated_at",
-                params![dev, hash_db, next_sync_state, op_db, now],
-            )?;
-            Ok(())
-        })
-        .await?;
-
-    if let Some(p) = peer {
-        let payload = MusicSourceSyncPayload {
-            operation_id: op_id,
-            bundle_hash,
-            sources: items,
-            proxy_url: String::new(),
-            allowed_hosts: Vec::new(),
-        };
-        let _ = p.send_zero_seq(MessageType::MusicSourceSync, &payload).await;
-    }
-    Ok(())
+async fn push_music_bundle_to_device(state: &AppState, device_id: &str) -> Result<bool, ApiError> {
+    Ok(crate::music::sync::sync_sources(&state.stores.main, &state.hub, device_id, None).await?)
 }
 
 /// 校验单个路径文件名片段，禁止目录穿越与非法分隔符。
@@ -1655,69 +2071,6 @@ fn validate_safe_filename(name: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// 扫描指定隔离安装目录并生成带 SHA-256 摘要的文件清单。
-fn list_platform_install_files(dir: &Path) -> Json<Value> {
-    let mut entries = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(dir) {
-        for item in read_dir.flatten() {
-            let path = item.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = item.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                entries.push(PairingFileEntry {
-                    name,
-                    size: bytes.len() as u64,
-                    sha256: sha256_hex(&bytes),
-                    present: true,
-                });
-            }
-        }
-    }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Json(json!({ "files": entries }))
-}
-
-/// 原子保存管理员上传的平台配对安装包文件到独立隔离目录。
-fn save_platform_install_file(
-    dir: &Path,
-    name: &str,
-    body: &[u8],
-) -> Result<Json<Value>, ApiError> {
-    validate_safe_filename(name)?;
-    if body.is_empty() || body.len() > gh_protocol::MAX_CORE_UPDATE_SIZE {
-        return Err(ApiError::bad_request("安装包大小超出允许范围。"));
-    }
-    fs::create_dir_all(dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    let dest = dir.join(name);
-    let tmp = dir.join(format!(".{name}.tmp"));
-    fs::write(&tmp, body).map_err(|e| ApiError::internal(e.to_string()))?;
-    fs::rename(&tmp, &dest).map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(json!({
-        "name": name,
-        "size": body.len(),
-        "sha256": sha256_hex(body)
-    })))
-}
-
-/// 安全读取平台隔离安装目录中的安装包文件并返回二进制下载响应。
-fn read_platform_install_file(dir: &Path, name: &str) -> Result<Response, ApiError> {
-    validate_safe_filename(name)?;
-    let path: PathBuf = dir.join(name);
-    if !Path::new(&path).is_file() {
-        return Err(ApiError::not_found("安装文件尚未上传。"));
-    }
-    let bytes = fs::read(&path).map_err(|_| ApiError::not_found("读取安装文件失败。"))?;
-    let mime = mime_guess::from_path(name)
-        .first_raw()
-        .unwrap_or("application/octet-stream");
-    build_binary_response(bytes, mime, true)
-}
-
 /// 构造带 Content-Type（及可选 `Cache-Control: no-store`）的二进制 HTTP 响应。
 fn build_binary_response(
     bytes: Vec<u8>,
@@ -1732,10 +2085,8 @@ fn build_binary_response(
             .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
     if no_store {
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     Ok(resp)
 }

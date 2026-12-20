@@ -176,6 +176,12 @@ internal static class ChromeExtensionInstaller
         return new { data = new { closed = CloseManagement(Resolve(name), token, cancellation) } };
     }
 
+    public static object OpenManagementTab(string name, string token, CancellationToken cancellation)
+    {
+        _ = OpenManagement(Resolve(name), token, cancellation);
+        return new { data = new { opened = true } };
+    }
+
     private static Browser Resolve(string name) => name switch
     {
         "chrome" => new("chrome", "chrome", $@"Software\Google\Chrome\NativeMessagingHosts\{HostName}", @"Google\Chrome\Application\chrome.exe"),

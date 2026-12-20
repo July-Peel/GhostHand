@@ -12,6 +12,12 @@ pub struct ScreenshotRequestPayload {
     pub request_id: String,
     #[serde(rename = "upload_id", default, skip_serializing_if = "String::is_empty")]
     pub upload_id: String,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
 }
 
 /// 控制器通过 `upload.ticket` 下发给节点的一次性截图上传票据载荷（对齐 Go `proto.ScreenshotTicket`）。

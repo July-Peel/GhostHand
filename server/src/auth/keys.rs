@@ -36,8 +36,62 @@ pub enum KeyError {
     EncryptFailed,
     #[error("agents/ed25519.key must contain exactly 32 bytes")]
     InvalidSigningKey,
+    #[error("existing paired devices require the original agents/ed25519.key and node.key or GH_NODE_KEY")]
+    MissingAgentKeys,
+    #[error("node access key must contain 12-128 non-whitespace bytes")]
+    InvalidNodeKey,
     #[error("node key is managed by GH_NODE_KEY and cannot be rotated via API")]
     NodeKeyManagedByEnv,
+}
+
+fn has_encrypted_rows(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_settings WHERE secret IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM attachments WHERE storage_ref IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM chat_attachment_deletions WHERE storage_ref IS NOT NULL)
+             OR EXISTS(SELECT 1 FROM device_rdp_credentials)
+             OR EXISTS(SELECT 1 FROM device_ssh_credentials)",
+        [], |r| r.get(0),
+    )
+}
+
+fn validate_node_key(key: &str) -> Result<(), KeyError> {
+    if !(12..=128).contains(&key.len()) || key.chars().any(|c| c.is_whitespace() || c == '\0') {
+        return Err(KeyError::InvalidNodeKey);
+    }
+    Ok(())
+}
+
+/// Fail before migration or key creation if a data directory is incomplete.
+pub(crate) fn preflight_keys(dir: &Path, env_key: Option<&str>) -> Result<(), KeyError> {
+    if let Some(key) = env_key { validate_node_key(key)?; }
+    let path = dir.join("ghosthand.db");
+    if !path.try_exists()? { return Ok(()); }
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(crate::db::DbError::Sqlite)?;
+    let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(crate::db::DbError::Sqlite)?;
+    if !matches!(version, 15 | 16) { return Ok(()); }
+    let settings = dir.join("settings.key");
+    if settings.try_exists()? {
+        if fs::metadata(settings)?.len() != 32 { return Err(KeyError::InvalidSettingsKeyLength); }
+    } else if has_encrypted_rows(&db).map_err(crate::db::DbError::Sqlite)? {
+        return Err(KeyError::MissingSettingsKey);
+    }
+    let paired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM device_credentials)", [], |r| r.get(0))
+        .map_err(crate::db::DbError::Sqlite)?;
+    let signing = dir.join("agents/ed25519.key");
+    let node = dir.join("agents/node.key");
+    if paired && (!signing.try_exists()? || (env_key.is_none() && !node.try_exists()?)) {
+        return Err(KeyError::MissingAgentKeys);
+    }
+    if signing.try_exists()? && fs::metadata(signing)?.len() != 32 {
+        return Err(KeyError::InvalidSigningKey);
+    }
+    if env_key.is_none() && node.try_exists()? {
+        validate_node_key(fs::read_to_string(node)?.trim())?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -52,20 +106,7 @@ impl SettingsCipher {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // Mirror Go `settings.loadKey`: refuse to create a fresh key if encrypted rows exist!
-                let has_credentials: bool = main
-                    .read(|conn| {
-                        conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM integration_settings WHERE secret IS NOT NULL)
-                             OR EXISTS(SELECT 1 FROM attachments WHERE storage_ref IS NOT NULL)
-                             OR EXISTS(SELECT 1 FROM chat_attachment_deletions WHERE storage_ref IS NOT NULL)
-                             OR EXISTS(SELECT 1 FROM device_rdp_credentials)
-                             OR EXISTS(SELECT 1 FROM device_ssh_credentials)",
-                            [],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .map(|v| v != 0)
-                    })
-                    .await?;
+                let has_credentials = main.read(has_encrypted_rows).await?;
                 if has_credentials {
                     return Err(KeyError::MissingSettingsKey);
                 }
@@ -155,8 +196,12 @@ impl AgentKeys {
         } else {
             let node_path = agents_dir.join("node.key");
             let key = match fs::read_to_string(&node_path) {
-                Ok(text) if !text.trim().is_empty() => text.trim().to_owned(),
-                _ => {
+                Ok(text) => {
+                    validate_node_key(text.trim())?;
+                    text.trim().to_owned()
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(KeyError::Io(err)),
+                Err(_) => {
                     let generated = generate_node_key();
                     write_secret_file(&node_path, generated.as_bytes())?;
                     generated
@@ -244,6 +289,13 @@ impl AgentKeys {
             && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
     }
 
+    /// 派生与 Go `agents/service.go::rotate` 完全一致的确定性 30 天设备轮换令牌。
+    pub fn derive_rotation_token(&self, device_id: &str, cur_hash: &str, rotated_at: i64) -> String {
+        let msg = format!("ghosthand-token-v1\n{device_id}\n{cur_hash}\n{rotated_at}");
+        let raw = hmac_sha256_bytes(&self.signing_key.to_bytes(), msg.as_bytes());
+        URL_SAFE_NO_PAD.encode(raw)
+    }
+
     pub fn update_public_key_b64(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.signing_key.verifying_key().to_bytes())
     }
@@ -281,8 +333,8 @@ impl AgentKeys {
     }
 }
 
-/// 按 RFC 2104 计算标准 HMAC-SHA256 并输出小写十六进制摘要。
-fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+/// 按 RFC 2104 计算标准 HMAC-SHA256 原始 32 字节摘要。
+fn hmac_sha256_bytes(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
         let mut h = Sha256::new();
@@ -306,7 +358,15 @@ fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);
-    hex::encode(outer.finalize())
+    let out = outer.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&out);
+    bytes
+}
+
+/// 按 RFC 2104 计算标准 HMAC-SHA256 并输出小写十六进制摘要。
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    hex::encode(hmac_sha256_bytes(key, msg))
 }
 
 fn generate_node_key() -> String {

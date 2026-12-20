@@ -8,6 +8,7 @@ use thiserror::Error;
 
 use crate::config::CoreConfig;
 use crate::identity::{current_goarch, current_platform};
+use crate::transport::tls::build_controller_tls_config;
 
 /// 节点配对与连接错误类型。
 #[derive(Debug, Error)]
@@ -42,21 +43,11 @@ pub fn verify_leaf_certificate_pin(expected_pin_hex: &str, leaf_der: &[u8]) -> R
     Ok(())
 }
 
-/// 构造统一 HTTP 客户端（禁止自动重定向，并对显式配置的 HTTPS 证书指纹做前置格式校验）。
+/// 构造统一 HTTP 客户端（禁止自动重定向，并将真实 WebPKI + 叶证书指纹固定配置注入底层 TLS 握手）。
 pub fn build_controller_http_client(cfg: &CoreConfig) -> Result<reqwest::Client, ConnectError> {
-    if !cfg.pin.is_empty() {
-        if !cfg.server.starts_with("https://") {
-            return Err(ConnectError::TlsPinMismatch(
-                "仅 HTTPS 控制端地址允许配置证书指纹".into(),
-            ));
-        }
-        if cfg.pin.len() != 64 || hex::decode(&cfg.pin).is_err() {
-            return Err(ConnectError::TlsPinMismatch(
-                "无效的 64 位 SHA-256 证书指纹".into(),
-            ));
-        }
-    }
+    let tls = build_controller_tls_config(cfg)?;
     reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -86,6 +77,11 @@ pub async fn ensure_paired(cfg: &mut CoreConfig) -> Result<(), ConnectError> {
         return Err(ConnectError::PairStatus(resp.status().as_u16()));
     }
     let res: EnrollmentResult = resp.json().await?;
+    if res.device_id.len() != 26 || res.update_key.trim().is_empty() {
+        return Err(ConnectError::Ws(
+            "invalid enrollment response (missing device_id or update_key)".into(),
+        ));
+    }
     cfg.device_id = res.device_id;
     cfg.token = token;
     cfg.update_key = res.update_key;
@@ -104,8 +100,10 @@ pub fn websocket_url(server_origin: &str) -> String {
     format!("{ws_base}{AGENT_SOCKET_PATH}")
 }
 
-/// 计算受限指数退避重连等待时长（1s → 2s → 4s … 上限 30s）。
+/// 计算带 0.8~1.2 随机抖动的指数退避等待时长（1s → 2s → 4s … 上限 20s，对齐 Go `connection.go`）。
 pub fn next_backoff(attempt: u32) -> Duration {
-    let secs = (1u64 << attempt.min(5)).min(30);
-    Duration::from_secs(secs)
+    use rand::Rng;
+    let base_ms = ((1u64 << attempt.min(5)).min(20)) * 1000;
+    let factor: f64 = rand::thread_rng().gen_range(0.8..=1.2);
+    Duration::from_millis((base_ms as f64 * factor).round() as u64)
 }

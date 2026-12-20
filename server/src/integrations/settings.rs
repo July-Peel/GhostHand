@@ -1,14 +1,15 @@
 //! Encrypted `integration_settings` store (WebDAV + LLM) compatible with Go `settings.Service`.
 
 use gh_protocol::now_unix_ms;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::SettingsCipher;
 use crate::db::{DbError, SqliteStore};
 
 pub const DEFAULT_COMPACT_THRESHOLD: i64 = 60_000;
-pub const DEFAULT_LLM_INSTRUCTIONS: &str = "你是 GhostHand 设备控制助手。请先观察设备状态再执行最小必要步骤，高风险操作必须向管理员确认。";
+pub const DEFAULT_LLM_INSTRUCTIONS: &str =
+    "你是 GhostHand 设备控制助手。请先观察设备状态再执行最小必要步骤，高风险操作必须向管理员确认。";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebDavSettingsDto {
@@ -44,17 +45,17 @@ pub struct FreeChatStatusDto {
 pub struct SaveWebDavInput {
     pub url: String,
     pub username: String,
-    pub password: String,
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SaveLlmInput {
     pub base_url: String,
     pub model: String,
-    pub api_key: String,
+    pub api_key: Option<String>,
     #[serde(default)]
-    pub instructions: String,
-    pub compact_threshold: i64,
+    pub instructions: Option<String>,
+    pub compact_threshold: Option<i64>,
 }
 
 pub async fn read_system_settings(
@@ -100,10 +101,17 @@ pub async fn read_system_settings(
     };
 
     for (kind, endpoint, label, secret, instructions, compact_threshold) in rows {
-        let plain_secret = secret
-            .and_then(|bytes| cipher.open(kind.as_bytes(), &bytes).ok())
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default();
+        if !matches!(kind.as_str(), "llm" | "webdav") {
+            continue;
+        }
+        let plain_secret = match secret.filter(|s| !s.is_empty()) {
+            None => String::new(),
+            Some(bytes) => cipher
+                .open(kind.as_bytes(), &bytes)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .ok_or(DbError::InvalidCredential)?,
+        };
         if kind == "webdav" {
             webdav = WebDavSettingsDto {
                 url: endpoint,
@@ -140,98 +148,183 @@ pub async fn free_chat_status(
     Ok(FreeChatStatusDto {
         enabled,
         model: settings.llm.model,
-        task_state: "idle".to_owned(),
+        task_state: if enabled {
+            main.read(|db|db.query_row("SELECT COALESCE((SELECT state FROM tasks WHERE device_id='__chat__'
+                AND source='chat' AND state IN ('running','waiting_user') ORDER BY state='waiting_user' DESC LIMIT 1),'idle')",
+                [],|r|r.get(0))).await?
+        } else {
+            "idle".into()
+        },
     })
 }
 
 pub async fn save_webdav_settings(
     main: &SqliteStore,
     cipher: &SettingsCipher,
+    user: i64,
     input: SaveWebDavInput,
 ) -> Result<(), String> {
-    let endpoint = input.url.trim().to_owned();
-    let now = now_unix_ms();
-    if endpoint.is_empty() {
-        main.write(|tx| {
-            tx.execute("DELETE FROM integration_settings WHERE kind = 'webdav'", [])?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let sealed = if input.password.is_empty() {
-        None
-    } else {
-        Some(
-            cipher
-                .seal(b"webdav", input.password.as_bytes())
-                .map_err(|e| e.to_string())?,
-        )
-    };
-    let username = input.username.trim().to_owned();
-    main.write(move |tx| {
-        tx.execute(
-            "INSERT INTO integration_settings(kind, endpoint, label, secret, updated_at)
-             VALUES ('webdav', ?1, ?2, ?3, ?4)
-             ON CONFLICT(kind) DO UPDATE SET
-                endpoint = excluded.endpoint,
-                label = excluded.label,
-                secret = excluded.secret,
-                updated_at = excluded.updated_at",
-            params![endpoint, username, sealed, now],
-        )?;
-        Ok(())
-    })
+    save(
+        main,
+        cipher,
+        user,
+        "webdav",
+        input.url,
+        input.username,
+        input.password,
+        None,
+        None,
+    )
     .await
-    .map_err(|e| e.to_string())
 }
 
 pub async fn save_llm_settings(
     main: &SqliteStore,
     cipher: &SettingsCipher,
+    user: i64,
     input: SaveLlmInput,
 ) -> Result<(), String> {
-    if input.compact_threshold != 0 && !(20_000..=200_000).contains(&input.compact_threshold) {
+    save(
+        main,
+        cipher,
+        user,
+        "llm",
+        input.base_url,
+        input.model,
+        input.api_key,
+        input.instructions,
+        input.compact_threshold,
+    )
+    .await
+}
+
+fn saved(
+    db: &rusqlite::Connection,
+    kind: &str,
+) -> rusqlite::Result<Option<(String, Option<Vec<u8>>)>> {
+    db.query_row(
+        "SELECT endpoint,secret FROM integration_settings WHERE kind=?1",
+        [kind],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save(
+    main: &SqliteStore,
+    cipher: &SettingsCipher,
+    user: i64,
+    kind: &'static str,
+    raw: String,
+    label: String,
+    secret: Option<String>,
+    instructions: Option<String>,
+    threshold: Option<i64>,
+) -> Result<(), String> {
+    use super::webdav::{endpoint, Dav};
+    let address = raw.trim().to_owned();
+    let label = label.trim().to_owned();
+    let instructions = instructions.map(|v| v.trim().to_owned());
+    if threshold.is_some_and(|n| n != 0 && !(20_000..=200_000).contains(&n)) {
         return Err("自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。".into());
     }
-    let endpoint = input.base_url.trim().to_owned();
-    let now = now_unix_ms();
-    if endpoint.is_empty() {
-        main.write(|tx| {
-            tx.execute("DELETE FROM integration_settings WHERE kind = 'llm'", [])?;
-            Ok(())
-        })
+    if instructions
+        .as_ref()
+        .is_some_and(|s| s.chars().count() > 16000 || s.contains('\0'))
+    {
+        return Err("系统提示词最多 16000 个字符，且不能包含空字节。".into());
+    }
+    if label.len() > 256
+        || label.contains(['\r', '\n', '\0'])
+        || (kind == "webdav" && label.contains(':'))
+    {
+        return Err("用户名或模型名格式无效。".into());
+    }
+    if secret
+        .as_ref()
+        .is_some_and(|s| s.len() > 4096 || s.contains(['\r', '\n', '\0']))
+    {
+        return Err("凭证格式无效或过长。".into());
+    }
+    let previous = main
+        .read(move |db| saved(db, kind))
         .await
         .map_err(|e| e.to_string())?;
-        return Ok(());
-    }
-    let sealed = if input.api_key.is_empty() {
-        None
+    let mut sealed = None;
+    if address.is_empty() {
+        if !label.is_empty() || secret.as_ref().is_some_and(|s| !s.is_empty()) {
+            return Err("请填写服务地址。".into());
+        }
     } else {
-        Some(
-            cipher
-                .seal(b"llm", input.api_key.as_bytes())
-                .map_err(|e| e.to_string())?,
-        )
-    };
-    let model = input.model.trim().to_owned();
-    let instructions = input.instructions.trim().to_owned();
-    main.write(move |tx| {
-        tx.execute(
-            "INSERT INTO integration_settings(kind, endpoint, label, secret, instructions, compact_threshold, updated_at)
-             VALUES ('llm', ?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(kind) DO UPDATE SET
-                endpoint = excluded.endpoint,
-                label = excluded.label,
-                secret = excluded.secret,
-                instructions = excluded.instructions,
-                compact_threshold = excluded.compact_threshold,
-                updated_at = excluded.updated_at",
-            params![endpoint, model, sealed, instructions, input.compact_threshold, now],
-        )?;
+        let url = endpoint(&address)?;
+        if url.port() == Some(0) {
+            return Err("服务端口无效。".into());
+        }
+        if kind == "llm" && label.is_empty() {
+            return Err("请选择模型。".into());
+        }
+        let password = match secret {
+            Some(s) => {
+                if !s.is_empty() {
+                    sealed = Some(
+                        cipher
+                            .seal(kind.as_bytes(), s.as_bytes())
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+                s
+            }
+            None => match &previous {
+                Some((old, Some(bytes))) if !bytes.is_empty() => {
+                    if endpoint(old)?.origin() != url.origin() {
+                        return Err(
+                            "服务地址的协议、主机或端口变更时，请重新填写或清除凭证。".into()
+                        );
+                    }
+                    sealed = Some(bytes.clone());
+                    cipher
+                        .open(kind.as_bytes(), bytes)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .ok_or("凭证解密失败。")?
+                }
+                _ => String::new(),
+            },
+        };
+        if kind == "webdav" {
+            if label.is_empty() && !password.is_empty() {
+                return Err("使用 WebDAV 密码时，请填写用户名。".into());
+            }
+            Dav::new(WebDavSettingsDto {
+                url: address.clone(),
+                username: label.clone(),
+                password,
+            })?
+            .prepare("")
+            .await?;
+        }
+    }
+    let ok=main.write(move|tx|{
+        if saved(tx,kind)?!=previous{return Ok(false)}
+        let now=now_unix_ms();
+        if kind=="webdav" && address.is_empty(){
+            tx.execute("DELETE FROM integration_settings WHERE kind='webdav'",[])?;
+        }else{
+            tx.execute("INSERT INTO integration_settings(kind,endpoint,label,secret,updated_at,instructions,compact_threshold)
+                VALUES(?1,?2,?3,?4,?5,COALESCE(?6,''),COALESCE(?7,60000))
+                ON CONFLICT(kind) DO UPDATE SET endpoint=excluded.endpoint,label=excluded.label,
+                secret=excluded.secret,updated_at=excluded.updated_at,instructions=COALESCE(?6,integration_settings.instructions),
+                compact_threshold=COALESCE(?7,integration_settings.compact_threshold)",
+                params![kind,address,label,sealed,now,instructions,threshold])?;
+        }
+        tx.execute("INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+            VALUES(?1,'settings.update',json_object('kind',?2),?3)",params![user,kind,now])?;
+        Ok(true)
+    }).await.map_err(|e|e.to_string())?;
+    if ok {
         Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())
+    } else {
+        Err("凭证已更新，请刷新设置后重试。".into())
+    }
 }

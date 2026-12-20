@@ -32,6 +32,15 @@ pub const TOOL_CLIPBOARD: &str = "clipboard.manage";
 pub const TOOL_POWER_SCREEN: &str = "device.power_screen";
 pub const TOOL_CONFIRM: &str = "human.confirm";
 
+pub const TOOL_SSH_CONNECT: &str = "ssh.connect";
+pub const TOOL_SSH_DISCONNECT: &str = "ssh.disconnect";
+
+pub const TOOL_BROWSER_EXT_MANAGE: &str = "browser.ext_manage";
+pub const TOOL_BROWSER_TABS: &str = "browser.tabs";
+pub const TOOL_BROWSER_INSPECT: &str = "browser.inspect";
+pub const TOOL_BROWSER_ACT: &str = "browser.act";
+pub const TOOL_BROWSER_EVAL: &str = "browser.eval";
+
 pub const TOOL_MUSIC_SEARCH: &str = "music.search";
 pub const TOOL_MUSIC_DOWNLOAD: &str = "music.download";
 pub const TOOL_MUSIC_PLAY: &str = "music.play";

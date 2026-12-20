@@ -639,6 +639,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
                 .unwrap(),
             ),
             error_code: None,
+            attachment_id: String::new(),
         },
     )
     .unwrap();
@@ -665,8 +666,14 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
     }));
     assert!(msgs.iter().any(|m| m["type"].as_str() == Some("status_card")));
 
-    // 4. 上传 Linux Core 安装包 -> 发起 agent.update -> Agent 收到带 Ed25519 签名的 core-binary 清单并凭设备凭证下载字节。
-    let fake_core = b"ghosthand-2.0-rust-core-binary-payload".to_vec();
+    // 4. 上传 Linux Core 安装包（构造合法 64 位 ELF 头）-> 发起 agent.update -> Agent 收到带 Ed25519 签名的 core-binary 清单并凭设备凭证下载字节。
+    let mut fake_core = vec![0u8; 96];
+    fake_core[0..4].copy_from_slice(b"\x7fELF");
+    fake_core[4] = 2; // ELFCLASS64
+    fake_core[5] = 1; // ELFDATA2LSB
+    fake_core[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    fake_core[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    fake_core[64..].copy_from_slice(b"ghosthand-2.0-rust-core-payload!");
     let expected_sha = sha256_hex(&fake_core);
     let upload_resp = client
         .post(format!("{base}/api/pairing/linux/files/ghosthand-core"))
@@ -675,7 +682,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         .send()
         .await
         .unwrap();
-    assert_eq!(upload_resp.status().as_u16(), 200);
+    assert_eq!(upload_resp.status().as_u16(), 201);
 
     let upd_resp = client
         .post(format!("{base}/api/devices/{device_id}/operations"))

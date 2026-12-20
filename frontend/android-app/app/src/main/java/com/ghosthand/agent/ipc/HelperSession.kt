@@ -173,6 +173,28 @@ internal class HelperSession(
             }
             "screen.cancel" -> cancelCalls(params.string("task_id"))
             "overlay.finish_capture" -> finishCapture()
+            "helper.restart", "apk.update", "device.reboot", "device.wake", "device.screen_off",
+            "rdp.preflight", "rdp.unlock", "rdp.lock" -> {
+                if (id <= 0) return
+                scope.launch(Dispatchers.IO) {
+                    val outcome = when (method) {
+                        "helper.restart" -> AndroidOpsHandlers.handleHelperRestart(params) {
+                            scope.launch(Dispatchers.IO) {
+                                delay(200)
+                                connection.closeSafely()
+                            }
+                        }
+                        "apk.update" -> AndroidOpsHandlers.handleApkUpdate(context, params)
+                        "device.reboot", "device.wake", "device.screen_off" ->
+                            AndroidOpsHandlers.handleDevicePower(context, method, params)
+                        else -> AndroidOpsHandlers.handleUnsupportedRdp(method)
+                    }
+                    if (client === connection) {
+                        runCatching { connection.send(rpc(id, result = outcome.toJsonObject())) }
+                            .onFailure { connectionFailed(connection, it) }
+                    }
+                }
+            }
             "overlay.prepare_capture", "mcp.call", "audio.play", "audio.enqueue", "audio.dequeue", "audio.control", "audio.overlay", "audio.clipboard", "audio.folder", "audio.scan" -> {
                 if (id <= 0) return
                 val task = params.string("task_id")
@@ -208,6 +230,23 @@ internal class HelperSession(
                 }
                 calls.put(id, Pending(task, job))?.job?.cancel()
                 job.start()
+            }
+            else -> {
+                // 对所有未知 IPC 方法返回结构化 method_not_supported，绝不中断连接（Doc 08 §5）。
+                if (id > 0) {
+                    val unsupported = AndroidOpsOutcome(
+                        ok = false,
+                        code = "method_not_supported",
+                        stage = "unsupported",
+                        message = "Android Helper 不支持方法：$method",
+                    ).toJsonObject()
+                    scope.launch(Dispatchers.IO) {
+                        if (client === connection) {
+                            runCatching { connection.send(rpc(id, result = unsupported)) }
+                                .onFailure { connectionFailed(connection, it) }
+                        }
+                    }
+                }
             }
         }
     }

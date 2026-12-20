@@ -76,6 +76,35 @@ internal sealed class WindowsTools
     {
         switch (name)
         {
+            case "browser.ext_manage":
+            {
+                var action = String(args, "action").Trim().ToLowerInvariant();
+                var browser = String(args, "browser");
+                var tokenValue = String(args, "install_token");
+                return action switch
+                {
+                    "status" => HelperOpsHandlers.HandleBrowserExtStatus(args),
+                    "install" => ChromeExtensionInstaller.InstallUnpackedExtension(
+                        browser,
+                        String(args, "extension_dir"),
+                        String(args, "manifest_path"),
+                        tokenValue,
+                        token),
+                    "uninstall" or "remove" => ChromeExtensionInstaller.RemoveExtensionViaUIA(
+                        browser,
+                        tokenValue,
+                        token),
+                    "open_management" => ChromeExtensionInstaller.OpenManagementTab(
+                        browser,
+                        tokenValue,
+                        token),
+                    "close_management" => ChromeExtensionInstaller.CloseManagementTab(
+                        browser,
+                        tokenValue,
+                        token),
+                    _ => throw new CaptureException("E_TOOL_ARGUMENTS")
+                };
+            }
             case "browser.ext_install":
                 return ChromeExtensionInstaller.InstallUnpackedExtension(String(args, "browser"), String(args, "extension_dir"),
                     String(args, "manifest_path"), String(args, "install_token"), token);
@@ -83,6 +112,12 @@ internal sealed class WindowsTools
                 return ChromeExtensionInstaller.RemoveExtensionViaUIA(String(args, "browser"), String(args, "install_token"), token);
             case "browser.ext_close_uia":
                 return ChromeExtensionInstaller.CloseManagementTab(String(args, "browser"), String(args, "install_token"), token);
+            case "browser.tabs":
+            case "browser.inspect":
+            case "browser.act":
+            case "browser.eval":
+                if (name == "browser.eval" && !approved) throw new CaptureException("E_APPROVAL_REQUIRED");
+                return ChromeBridgeClient.ExecuteAsync(name, args, approved, token).GetAwaiter().GetResult();
             case "device.get_status":
                 return new { data = BuildObservation(Foreground(), args, false, token, includeDisplays: true).Data };
             case "ui.inspect":

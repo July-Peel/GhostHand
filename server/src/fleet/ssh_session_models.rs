@@ -1,0 +1,94 @@
+//! SSH 受管会话状态机、传输模式（直连 / 宿主节点代理）与重连结果的数据模型定义（对齐 Doc 08 §3）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::RwLock;
+
+use gh_protocol::SshSessionPhase;
+use serde::Serialize;
+
+/// SSH 受管设备的底层连接承载模式枚举。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshTransportMode {
+    /// 控制器直接通过 OpenSSH 客户端建立已认证会话。
+    Direct,
+    /// 通过已在线的 GhostHand 宿主节点转发 SSH 会话。
+    HostAgent {
+        /// 托管宿主设备的 26 位 ULID。
+        host_agent_id: String,
+    },
+}
+
+/// 控制器内存中维护的单个活跃 SSH 会话记录模型（按 `generation` 严格隔离旧代结果）。
+#[derive(Debug, Clone)]
+pub struct SshSessionRecord {
+    /// SSH 受管设备 ID。
+    pub device_id: String,
+    /// 单调递增的连接代号，用于隔离迟到回调与重连会话。
+    pub generation: u64,
+    /// 当前 SSH 会话状态阶段。
+    pub phase: SshSessionPhase,
+    /// 目标主机地址。
+    pub host: String,
+    /// 目标端口。
+    pub port: u16,
+    /// 登录用户名。
+    pub username: String,
+    /// 认证方式（`password` / `private_key`）。
+    pub auth_kind: String,
+    /// 已校验通过的标准 OpenSSH `known_hosts` 公钥行（直连模式使用）。
+    pub known_host_line: String,
+    /// 连接承载模式（直连或宿主节点代理）。
+    pub mode: SshTransportMode,
+    /// 已校验的规范化 `SHA256:...` 主机公钥指纹。
+    pub host_key_fp: String,
+    /// 探测到的远端操作系统版本。
+    pub os_version: String,
+    /// 探测到的远端 CPU 架构。
+    pub arch: String,
+    /// 建立连接的 Unix 毫秒时间戳。
+    pub connected_at: i64,
+}
+
+/// SSH 重连 API 与 MCP `ssh_connect` 工具返回的结果模型。
+#[derive(Debug, Clone, Serialize)]
+pub struct SshReconnectOutcome {
+    /// 目标 SSH 受管设备 ID。
+    pub device_id: String,
+    /// 本次建立的连接代号。
+    pub generation: u64,
+    /// 实际使用的连接模式（`direct` 或 `host_agent`）。
+    pub mode: String,
+    /// 连接后状态（`online` 或 `offline`）。
+    pub conn_state: String,
+    /// 细粒度 SSH 会话阶段（`ready` / `awaiting_host_key` / `connecting`）。
+    pub phase: String,
+    /// 已验证的主机指纹。
+    pub host_key_fp: String,
+    /// 远端系统版本摘要。
+    pub os_version: String,
+    /// 远端 CPU 架构。
+    pub arch: String,
+    /// 人类可读的结果描述。
+    pub message: String,
+}
+
+/// 控制器全局 SSH 会话表管理器模型。
+#[derive(Default)]
+pub struct SshSessionManager {
+    /// 按 `device_id` 索引的活跃 SSH 会话集合。
+    pub(crate) sessions: RwLock<HashMap<String, SshSessionRecord>>,
+    /// 单调递增的连接代号计数器。
+    pub(crate) next_gen: AtomicU64,
+}
+
+/// 临时直连 SSH 凭据目录守卫模型，退出作用域时由 `Drop` 覆写敏感文件并递归清理目录。
+pub struct ServerSshTempDir {
+    /// 隔离临时目录路径。
+    pub dir: PathBuf,
+    /// 临时私钥文件路径（若使用私钥认证）。
+    pub key_file: Option<PathBuf>,
+    /// 临时 `SSH_ASKPASS` 脚本路径（若使用密码认证）。
+    pub askpass_file: Option<PathBuf>,
+}

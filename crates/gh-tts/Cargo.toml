@@ -9,3 +9,17 @@ description = "GhostHand 2.0 shared TTS configuration validation and text chunki
 gh-protocol.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+hex.workspace = true
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+httpdate = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring","tls12"] }
+webpki-roots = "1"
+percent-encoding = "2"
+tokio = { version = "1", features = ["net","io-util","sync","time"] }
+url = "2"
+base64.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+time = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls"] }
+futures-util = "0.3"

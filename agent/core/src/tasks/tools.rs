@@ -1,7 +1,8 @@
 //! Platform MCP tool whitelists matching `proto/mcp.go` (Stage 4 C01).
 
 use gh_protocol::{
-    Platform, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_CONFIRM, TOOL_FS_LIST, TOOL_FS_READ, TOOL_FS_WRITE,
+    Platform, TOOL_BROWSER_ACT, TOOL_BROWSER_EVAL, TOOL_BROWSER_EXT_MANAGE, TOOL_BROWSER_INSPECT, TOOL_BROWSER_TABS,
+    TOOL_CLICK, TOOL_CLIPBOARD, TOOL_CONFIRM, TOOL_FS_LIST, TOOL_FS_READ, TOOL_FS_WRITE,
     TOOL_INPUT, TOOL_INSPECT, TOOL_KEY, TOOL_LAUNCH, TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD,
     TOOL_MUSIC_PLAY, TOOL_MUSIC_SEARCH, TOOL_OBSERVE, TOOL_POWER_SCREEN, TOOL_PROCESSES,
     TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SCROLL, TOOL_SHELL_EXEC, TOOL_STATUS,
@@ -34,6 +35,11 @@ pub fn allowed_tools_for_platform(platform: &Platform) -> &'static [&'static str
             TOOL_CLIPBOARD,
             TOOL_POWER_SCREEN,
             TOOL_CONFIRM,
+            TOOL_BROWSER_EXT_MANAGE,
+            TOOL_BROWSER_TABS,
+            TOOL_BROWSER_INSPECT,
+            TOOL_BROWSER_ACT,
+            TOOL_BROWSER_EVAL,
             TOOL_MUSIC_SEARCH,
             TOOL_MUSIC_DOWNLOAD,
             TOOL_MUSIC_PLAY,
@@ -44,6 +50,13 @@ pub fn allowed_tools_for_platform(platform: &Platform) -> &'static [&'static str
         ],
         Platform::Android => &[
             TOOL_STATUS,
+            TOOL_FS_LIST,
+            TOOL_FS_READ,
+            TOOL_FS_WRITE,
+            TOOL_SHELL_EXEC,
+            TOOL_SCRIPT_RUN,
+            TOOL_PROCESSES,
+            TOOL_PROCESS_MANAGE,
             TOOL_INSPECT,
             TOOL_OBSERVE,
             TOOL_CLICK,

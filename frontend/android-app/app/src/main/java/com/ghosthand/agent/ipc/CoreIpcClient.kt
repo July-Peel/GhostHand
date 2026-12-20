@@ -66,6 +66,8 @@ internal class CoreIpcClient private constructor(
             put("audio_queue", true)
             put("accessibility_ready", ready)
             put("version", BuildConfig.VERSION_NAME)
+            put("methods", AndroidOpsHandlers.supportedRpcMethods())
+            put("tools", AndroidOpsHandlers.supportedMcpTools(ready))
         }))
         val reply = read()
         val result = reply.obj("result")

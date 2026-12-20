@@ -1,4 +1,4 @@
-//! SSH relay wire payloads matching `proto/ssh.go`.
+//! SSH relay wire payloads and state machine types matching `proto/ssh.go` (Doc 08 §3).
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -8,12 +8,70 @@ use crate::wire::ConnState;
 pub const SSH_AUTH_PASSWORD: &str = "password";
 pub const SSH_AUTH_PRIVATE_KEY: &str = "private_key";
 
+/// SSH 连接与认证专用稳定错误码常量。
+pub const E_SSH_HOST_KEY_UNCONFIRMED: &str = "E_SSH_HOST_KEY_UNCONFIRMED";
+pub const E_SSH_HOST_KEY_MISMATCH: &str = "E_SSH_HOST_KEY_MISMATCH";
+pub const E_SSH_AUTH_FAILED: &str = "E_SSH_AUTH_FAILED";
+pub const E_SSH_PRIVATE_KEY_INVALID: &str = "E_SSH_PRIVATE_KEY_INVALID";
+pub const E_SSH_KEEPALIVE_TIMEOUT: &str = "E_SSH_KEEPALIVE_TIMEOUT";
+pub const E_SSH_DISCONNECTED: &str = "E_SSH_DISCONNECTED";
+pub const E_SSH_REMOTE_FAILED: &str = "E_SSH_REMOTE_FAILED";
+
+/// SSH 受管会话细粒度生命周期阶段枚举（对齐 Doc 08 §3.4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshSessionPhase {
+    Connecting,
+    AwaitingHostKey,
+    Authenticating,
+    Ready,
+    Reconnecting,
+    Closed,
+    Failed,
+}
+
+impl SshSessionPhase {
+    /// 返回阶段的规范字符串表示。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::AwaitingHostKey => "awaiting_host_key",
+            Self::Authenticating => "authenticating",
+            Self::Ready => "ready",
+            Self::Reconnecting => "reconnecting",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// 规范化 SSH 主机密钥指纹（统一去除首尾空白与重复前缀，确保比对确定性）。
+pub fn normalize_host_key_fingerprint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("SHA256:") {
+        format!("SHA256:{}", rest.trim().trim_end_matches('='))
+    } else if let Some(rest) = trimmed.strip_prefix("sha256:") {
+        format!("SHA256:{}", rest.trim().trim_end_matches('='))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshConnectPayload {
-    #[serde(rename = "ssh_device_id")]
+    #[serde(rename = "ssh_device_id", alias = "device_id")]
     pub ssh_device_id: String,
     #[serde(rename = "attempt_id", default, skip_serializing_if = "String::is_empty")]
     pub attempt_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(rename = "host")]
     pub host: String,
     #[serde(rename = "port")]
@@ -22,16 +80,20 @@ pub struct SshConnectPayload {
     pub username: String,
     #[serde(rename = "auth_kind")]
     pub auth_kind: String,
-    #[serde(rename = "secret")]
+    #[serde(rename = "secret", default)]
     pub secret: String,
     #[serde(rename = "host_key_fp", default, skip_serializing_if = "String::is_empty")]
     pub host_key_fp: String,
+    #[serde(rename = "confirm_host_key", default, skip_serializing_if = "is_false")]
+    pub confirm_host_key: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshDisconnectPayload {
-    #[serde(rename = "ssh_device_id")]
+    #[serde(rename = "ssh_device_id", alias = "device_id")]
     pub ssh_device_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +102,12 @@ pub struct SshStatePayload {
     pub ssh_device_id: String,
     #[serde(rename = "attempt_id", default, skip_serializing_if = "String::is_empty")]
     pub attempt_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(rename = "state")]
     pub state: ConnState,
+    #[serde(rename = "phase", default, skip_serializing_if = "String::is_empty")]
+    pub phase: String,
     #[serde(rename = "os_version", default, skip_serializing_if = "String::is_empty")]
     pub os_version: String,
     #[serde(rename = "arch", default, skip_serializing_if = "String::is_empty")]
@@ -64,6 +130,8 @@ pub struct SshMcpCallPayload {
     pub target_device_id: String,
     #[serde(rename = "task_id")]
     pub task_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(rename = "tool_name")]
     pub tool_name: String,
     #[serde(rename = "arguments")]
@@ -80,6 +148,8 @@ pub struct SshMcpResultPayload {
     pub target_device_id: String,
     #[serde(rename = "task_id")]
     pub task_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(rename = "data", default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Box<RawValue>>,
     #[serde(rename = "error", default, skip_serializing_if = "String::is_empty")]

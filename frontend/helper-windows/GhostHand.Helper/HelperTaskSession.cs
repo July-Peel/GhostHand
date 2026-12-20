@@ -72,8 +72,43 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                     await SendAsync(new { jsonrpc = "2.0", id = audioId, result }, lifetime.Token);
                     continue;
                 }
-                var task = data.GetProperty("task_id").GetString() ?? throw new IOException("Missing task ID.");
-                switch (method.GetString())
+
+                // 优先处理不携带 task_id 的运维、浏览器扩展状态查询与 RDP RPC，未知方法返回结构化错误而不中断管道（Doc 08 §4/5/6）。
+                if (methodName is "browser.ext_status" or "rdp.preflight" or "rdp.unlock" or "rdp.lock"
+                    or "helper.restart" or "device.reboot" or "device.wake" or "device.screen_off")
+                {
+                    var rpcId = frame.TryGetProperty("id", out var idEl) ? idEl.GetInt32() : 0;
+                    object rpcResult;
+                    try
+                    {
+                        rpcResult = methodName switch
+                        {
+                            "browser.ext_status" => HelperOpsHandlers.HandleBrowserExtStatus(data),
+                            "rdp.preflight" => HelperOpsHandlers.HandleRdpPreflight(),
+                            "rdp.unlock" => await HelperOpsHandlers.HandleRdpUnlockAsync(data, lifetime.Token),
+                            "rdp.lock" => HelperOpsHandlers.HandleRdpLock(),
+                            "helper.restart" => HelperOpsHandlers.HandleHelperRestart(data, () => lifetime.Cancel()),
+                            "device.reboot" => HelperOpsHandlers.HandleDeviceReboot(data),
+                            "device.wake" => HelperOpsHandlers.HandleDeviceWake(),
+                            "device.screen_off" => HelperOpsHandlers.HandleDeviceScreenOff(),
+                            _ => HelperOpsHandlers.FailOutcome("method_not_supported", "failed", $"Unsupported method: {methodName}")
+                        };
+                    }
+                    catch (Exception ex)
+                    {
+                        rpcResult = HelperOpsHandlers.FailOutcome("E_INTERNAL", "failed", ex.Message);
+                    }
+                    if (rpcId != 0)
+                    {
+                        await SendAsync(new { jsonrpc = "2.0", id = rpcId, result = rpcResult }, lifetime.Token);
+                    }
+                    continue;
+                }
+
+                var task = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("task_id", out var tidProp)
+                    ? tidProp.GetString() ?? ""
+                    : "";
+                switch (methodName)
                 {
                     case "task.overlay":
                         var visible = data.GetProperty("visible").GetBoolean();
@@ -92,6 +127,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                         break;
                     case "screen.capture":
                     case "mcp.call":
+                    case "browser.ext_manage":
                     case "browser.ext_install":
                     case "browser.ext_remove_uia":
                     case "browser.ext_close_uia":
@@ -111,7 +147,13 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                         }
                         break;
                     default:
-                        throw new IOException("Unknown GhostHand IPC request.");
+                        if (frame.TryGetProperty("id", out var unknownId))
+                        {
+                            var unsupported = HelperOpsHandlers.FailOutcome(
+                                "method_not_supported", "unsupported", $"Unsupported GhostHand IPC method: {methodName}");
+                            await SendAsync(new { jsonrpc = "2.0", id = unknownId.GetInt32(), result = unsupported }, lifetime.Token);
+                        }
+                        break;
                 }
             }
             else if (frame.GetProperty("id").GetInt32() == heartbeatId && frame.GetProperty("result").GetBoolean())

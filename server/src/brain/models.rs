@@ -39,4 +39,6 @@ pub struct PersistedLlmSession {
     pub total_input_tokens: i64,
     pub total_cached_tokens: i64,
     pub total_output_tokens: i64,
+    /// 已注入到模型上下文中的最后一条快捷指令结果消息 ID 游标。
+    pub quick_message_id: i64,
 }

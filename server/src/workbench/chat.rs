@@ -40,6 +40,10 @@ pub enum ChatError {
     DeviceNotFound,
     #[error("消息长度须为 1–2000 个字符。")]
     InvalidMessage,
+    #[error("未配置模型，随意闲聊暂不可用。")]
+    Disabled,
+    #[error("原任务已清除或不允许重试。")]
+    InvalidRetry,
     #[error("数据库错误：{0}")]
     Db(#[from] DbError),
 }
@@ -80,13 +84,11 @@ pub async fn get_messages_page(
     let dev = device_id.to_owned();
     let res = main
         .read(move |conn| {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
-                    params![dev],
-                    |r| r.get::<_, i64>(0),
-                )?
-                != 0;
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
+                params![dev],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
             if !exists {
                 return Ok(None);
             }
@@ -378,22 +380,22 @@ pub fn match_quick_command(text: &str) -> Option<&'static QuickCommandSpec> {
 }
 
 /// 提交用户聊天消息并按路由规则派发快捷指令（经 `outbox` 下发旧/新 Agent）或创建 AI 大脑/随意闲聊任务。
+#[allow(clippy::too_many_arguments)]
 pub async fn submit_user_message(
     main: &SqliteStore,
     cipher: &SettingsCipher,
     user_id: i64,
     device_id: &str,
     raw_text: &str,
-    payload: Option<serde_json::Value>,
+    images: Vec<super::attachments::StoredImage>,
     device_online: bool,
+    retry: Option<String>,
 ) -> Result<SubmittedChatOutcome, ChatError> {
     let text = raw_text.trim().to_owned();
     let chars = text.chars().count();
-    let has_attachments = payload
-        .as_ref()
-        .and_then(|v| v.get("attachments"))
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| !arr.is_empty());
+    let has_attachments = !images.is_empty();
+    let payload = has_attachments
+        .then(|| json!({"attachments":images.iter().map(|img|img.card()).collect::<Vec<_>>()}));
     if (!has_attachments && chars == 0) || chars > 2000 {
         return Err(ChatError::InvalidMessage);
     }
@@ -409,6 +411,13 @@ pub async fn submit_user_message(
 
     let res = main
         .write_result(move |tx| -> Result<SubmittedChatOutcome, ChatError> {
+            if let Some(original)=&retry{
+                let valid=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND device_id=?2 AND source IN ('brain','quick','chat')
+                    AND state IN ('failed','expired'))",params![original,dev],|r|r.get::<_,bool>(0)).map_err(DbError::Sqlite)?;
+                if !valid{return Err(ChatError::InvalidRetry)}
+                tx.execute("INSERT INTO audit_logs(user_id,device_id,action,detail_json,created_at)
+                    VALUES(?1,?2,'task.retry',json_object('task_id',?3),?4)",params![user_id,dev,original,now]).map_err(DbError::Sqlite)?;
+            }
             let dev_row: Option<(String, i64, i64)> = tx
                 .query_row(
                     "SELECT platform, is_demo, task_protocol FROM devices WHERE id = ?1",
@@ -432,14 +441,118 @@ pub async fn submit_user_message(
             let mut wake_outbox = false;
             let mut brain_task_id: Option<String> = None;
 
-            // 1. 快捷指令（仅针对真实设备且不带图片时生效，与 Go 保持一致）。
+            // 1. 快捷指令（使用统一指令表，兼容 Go 1.0 主名与 2.0 别名，阻止未知斜杠命令误入大模型）。
             if dev != "__chat__" && !has_attachments {
-                if let Some(cmd) = match_quick_command(&text) {
+                if crate::workbench::commands::is_unknown_slash_command(&text) {
+                    tx.execute(
+                        "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
+                         VALUES (?1, 'agent', 'text', '未识别的快捷指令。支持：/battery（查电量）、/info（查设备信息）、/screenshot（截图）。', ?2)",
+                        params![dev, now + 1],
+                    )
+                    .map_err(DbError::Sqlite)?;
+                    crate::workbench::events::record_change_in_tx(tx, &dev)
+                        .map_err(DbError::Sqlite)?;
+                    return Ok(SubmittedChatOutcome {
+                        message_id,
+                        wake_outbox: false,
+                        brain_task_id: None,
+                    });
+                }
+                if let Some(cmd) = crate::workbench::commands::match_unified_quick_command(&text) {
                     if is_demo != 0 {
+                        if cmd.capability == "screen.capture" {
+                            tx.execute(
+                                "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
+                                 VALUES (?1, 'agent', 'text', '模拟设备不支持截图指令。', ?2)",
+                                params![dev, now + 1],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                        } else {
+                            let task_id = new_task_id();
+                            let expires_at = now + 5 * 60 * 1000;
+                            let conn_state: String = tx
+                                .query_row(
+                                    "SELECT conn_state FROM devices WHERE id = ?1",
+                                    params![dev],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or_else(|_| "offline".to_owned());
+                            let next_at = if conn_state == "online" {
+                                now + 400
+                            } else {
+                                expires_at
+                            };
+                            tx.execute(
+                                "INSERT INTO tasks(
+                                    id, device_id, created_by, capability, state, step_index,
+                                    created_at, expires_at, next_at, lane, step_total, step_name,
+                                    source, prompt, title, last_heartbeat_at
+                                 ) VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?6, ?7, 'bg', 2, '等待模拟执行',
+                                           'quick', ?8, ?9, ?5)",
+                                params![
+                                    task_id,
+                                    dev,
+                                    user_id,
+                                    cmd.capability,
+                                    now,
+                                    expires_at,
+                                    next_at,
+                                    text,
+                                    cmd.title,
+                                ],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            tx.execute(
+                                "INSERT INTO chat_messages(device_id, sender, type, text, task_id, created_at)
+                                 VALUES (?1, 'agent', 'task_card', '', ?2, ?3)",
+                                params![dev, task_id, now + 1],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            tx.execute(
+                                "UPDATE chat_messages SET task_id = ?1 WHERE id = ?2",
+                                params![task_id, message_id],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                        }
+                    } else if cmd.capability == "device.info"
+                        && tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id = ?1)",
+                                params![dev],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .unwrap_or(0)
+                            != 0
+                    {
+                        let (os_ver, arch): (String, String) = tx
+                            .query_row(
+                                "SELECT os_version, arch FROM devices WHERE id = ?1",
+                                params![dev],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )
+                            .unwrap_or_default();
+                        let task_id = new_task_id();
+                        let card = json!({
+                            "title": "设备信息",
+                            "os_version": os_ver,
+                            "arch": arch,
+                            "helper_state": "none",
+                            "desktop_state": "headless"
+                        });
                         tx.execute(
-                            "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
-                             VALUES (?1, 'agent', 'text', '模拟设备不支持下发真实快捷指令。', ?2)",
-                            params![dev, now + 1],
+                            "INSERT INTO tasks(
+                                id, device_id, created_by, capability, state, step_index,
+                                created_at, expires_at, started_at, finished_at, lane, step_total, step_name,
+                                source, prompt, title, last_heartbeat_at
+                             ) VALUES (?1, ?2, ?3, 'device.info', 'succeeded', 2, ?4, ?5, ?4, ?4, 'bg', 2, '已完成',
+                                       'quick', ?6, ?7, ?4)",
+                            params![task_id, dev, user_id, now, now + 60_000, text, cmd.title],
+                        )
+                        .map_err(DbError::Sqlite)?;
+                        tx.execute(
+                            "INSERT INTO chat_messages(device_id, sender, type, text, task_id, payload_json, created_at)
+                             VALUES (?1, 'agent', 'status_card', '设备信息', ?2, ?3, ?4)",
+                            params![dev, task_id, card.to_string(), now + 1],
                         )
                         .map_err(DbError::Sqlite)?;
                     } else if !device_online || task_protocol < 1 {
@@ -450,67 +563,86 @@ pub async fn submit_user_message(
                         )
                         .map_err(DbError::Sqlite)?;
                     } else {
-                        let task_id = new_task_id();
-                        let expires_at = now + 5 * 60 * 1000;
-                        let lane_str = match cmd.lane {
-                            Lane::Ui => "ui",
-                            Lane::Bg => "bg",
-                        };
-                        let assign = TaskAssignment {
-                            task_id: task_id.clone(),
-                            capability: cmd.capability.to_owned(),
-                            lane: cmd.lane,
-                            expires_at,
-                            title: cmd.title.to_owned(),
-                        };
-                        let assign_seq = enqueue_outbox_in_tx(tx, &dev, MessageType::TaskAssign, &assign)
-                            .map_err(DbError::Sqlite)?;
-                        tx.execute(
-                            "INSERT INTO tasks(
-                                id, device_id, created_by, capability, state, step_index,
-                                created_at, expires_at, lane, step_total, step_name,
-                                source, prompt, title, assign_seq, last_heartbeat_at
-                             ) VALUES (?1, ?2, ?3, ?4, 'dispatched', 0, ?5, ?6, ?7, 2, '等待节点执行',
-                                       'quick', ?8, ?9, ?10, ?5)",
-                            params![
-                                task_id,
-                                dev,
-                                user_id,
-                                cmd.capability,
-                                now,
+                        // 对齐 Go `/battery` 5 秒防重复下发去重。
+                        let duplicate_battery = cmd.capability == "device.battery"
+                            && tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM tasks
+                                     WHERE device_id = ?1 AND capability = 'device.battery'
+                                       AND source = 'quick' AND created_at >= ?2
+                                       AND state IN ('queued','dispatched','running'))",
+                                    params![dev, now - 5_000],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .unwrap_or(0)
+                                != 0;
+                        if !duplicate_battery {
+                            let task_id = new_task_id();
+                            let expires_at = now + 5 * 60 * 1000;
+                            let lane_str = match cmd.lane {
+                                Lane::Ui => "ui",
+                                Lane::Bg => "bg",
+                            };
+                            let assign = TaskAssignment {
+                                task_id: task_id.clone(),
+                                capability: cmd.capability.to_owned(),
+                                lane: cmd.lane,
                                 expires_at,
-                                lane_str,
-                                text,
-                                cmd.title,
-                                assign_seq as i64,
-                            ],
-                        )
-                        .map_err(DbError::Sqlite)?;
-                        append_task_event_in_tx(
-                            tx,
-                            &task_id,
-                            "queue",
-                            "任务派发",
-                            "dispatched",
-                            "已下发到设备",
-                            0,
-                            0,
-                            now,
-                        )
-                        .map_err(DbError::Sqlite)?;
-                        tx.execute(
-                            "INSERT INTO chat_messages(device_id, sender, type, text, task_id, created_at)
-                             VALUES (?1, 'agent', 'task_card', '', ?2, ?3)",
-                            params![dev, task_id, now + 1],
-                        )
-                        .map_err(DbError::Sqlite)?;
-                        wake_outbox = true;
+                                title: cmd.title.to_owned(),
+                            };
+                            let assign_seq =
+                                enqueue_outbox_in_tx(tx, &dev, MessageType::TaskAssign, &assign)
+                                    .map_err(DbError::Sqlite)?;
+                            tx.execute(
+                                "INSERT INTO tasks(
+                                    id, device_id, created_by, capability, state, step_index,
+                                    created_at, expires_at, lane, step_total, step_name,
+                                    source, prompt, title, assign_seq, last_heartbeat_at
+                                 ) VALUES (?1, ?2, ?3, ?4, 'dispatched', 0, ?5, ?6, ?7, 2, ?8,
+                                           'quick', ?9, ?10, ?11, ?5)",
+                                params![
+                                    task_id,
+                                    dev,
+                                    user_id,
+                                    cmd.capability,
+                                    now,
+                                    expires_at,
+                                    lane_str,
+                                    cmd.step,
+                                    text,
+                                    cmd.title,
+                                    assign_seq as i64,
+                                ],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            append_task_event_in_tx(
+                                tx,
+                                &task_id,
+                                "queue",
+                                "任务派发",
+                                "dispatched",
+                                "已下发到设备",
+                                0,
+                                0,
+                                now,
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            tx.execute(
+                                "INSERT INTO chat_messages(device_id, sender, type, text, task_id, created_at)
+                                 VALUES (?1, 'agent', 'task_card', '', ?2, ?3)",
+                                params![dev, task_id, now + 1],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            tx.execute(
+                                "UPDATE chat_messages SET task_id = ?1 WHERE id = ?2",
+                                params![task_id, message_id],
+                            )
+                            .map_err(DbError::Sqlite)?;
+                            wake_outbox = true;
+                        }
                     }
-                    tx.execute(
-                        "INSERT INTO browser_events(device_id) VALUES (?1)",
-                        params![dev],
-                    )
-                    .map_err(DbError::Sqlite)?;
+                    crate::workbench::events::record_change_in_tx(tx, &dev)
+                        .map_err(DbError::Sqlite)?;
                     return Ok(SubmittedChatOutcome {
                         message_id,
                         wake_outbox,
@@ -520,6 +652,7 @@ pub async fn submit_user_message(
             }
 
             // 2. 随意闲聊（`__chat__`）或设备 AI 大脑任务。
+            if dev=="__chat__" && !llm_configured {return Err(ChatError::Disabled)}
             if !llm_configured {
                 tx.execute(
                     "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
@@ -624,11 +757,23 @@ pub async fn submit_user_message(
                 brain_task_id = Some(task_id);
             }
 
-            tx.execute(
-                "INSERT INTO browser_events(device_id) VALUES (?1)",
-                params![dev],
-            )
-            .map_err(DbError::Sqlite)?;
+            let mut owner=brain_task_id.clone();
+            if has_attachments && owner.is_none(){
+                let id=new_task_id();
+                tx.execute("INSERT INTO tasks(id,device_id,created_by,capability,state,step_index,created_at,expires_at,
+                    finished_at,lane,step_total,step_name,source,prompt,title,last_heartbeat_at)
+                    VALUES(?1,?2,?3,?4,'failed',0,?5,?6,?5,'ui',1,'执行失败','brain',?7,'图片分析任务',?5)",
+                    params![id,dev,user_id,BRAIN_TASK_CAPABILITY,now,now+900000,text]).map_err(DbError::Sqlite)?;
+                owner=Some(id);
+            }
+            if let Some(id)=owner {
+                tx.execute("UPDATE chat_messages SET task_id=?1 WHERE id=?2",params![id,message_id]).map_err(DbError::Sqlite)?;
+                for (i,image) in images.iter().enumerate(){
+                    image.insert(tx,&id,&format!("user_{i}")).map_err(DbError::Sqlite)?;
+                }
+            }
+            crate::workbench::events::record_change_in_tx(tx, &dev)
+                .map_err(DbError::Sqlite)?;
 
             Ok(SubmittedChatOutcome {
                 message_id,
@@ -690,11 +835,8 @@ pub async fn send_chat_message_with_payload(
             )
             .map_err(DbError::Sqlite)?;
             let id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO browser_events(device_id) VALUES (?1)",
-                params![dev],
-            )
-            .map_err(DbError::Sqlite)?;
+            crate::workbench::events::record_change_in_tx(tx, &dev)
+                .map_err(DbError::Sqlite)?;
             Ok(id)
         })
         .await?;
@@ -709,8 +851,32 @@ pub async fn clear_device_messages(
     let dev = device_id.to_owned();
     let now = now_unix_ms();
     main.write(move |tx| {
-        tx.execute("DELETE FROM chat_messages WHERE device_id = ?1", params![dev])?;
-        tx.execute("DELETE FROM device_llm_sessions WHERE device_id = ?1", params![dev])?;
+        let mut stmt = tx.prepare(
+            "SELECT id,control='force' FROM tasks WHERE device_id=?1 AND assign_seq IS NOT NULL
+            AND state IN ('queued','dispatched','running','paused','waiting_user','cancelling')",
+        )?;
+        let controls = stmt
+            .query_map([&dev], |row| {
+                Ok(gh_protocol::TaskControl {
+                    task_id: row.get(0)?,
+                    force: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for ctrl in controls {
+            super::tasks::withdraw(tx, &dev, &ctrl)?;
+        }
+        super::attachments::queue_device(tx, &dev)?;
+        tx.execute(
+            "DELETE FROM chat_messages WHERE device_id = ?1",
+            params![dev],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE device_id=?1", [&dev])?;
+        crate::workbench::events::record_change_in_tx(tx, &dev)?;
+        tx.execute(
+            "DELETE FROM device_llm_sessions WHERE device_id = ?1",
+            params![dev],
+        )?;
         tx.execute(
             "INSERT INTO audit_logs(user_id, device_id, action, created_at)
              VALUES (?1, ?2, 'chat.clear', ?3)",

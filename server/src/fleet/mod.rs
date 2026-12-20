@@ -2,10 +2,14 @@
 
 pub mod devices;
 pub mod ssh;
+pub mod ssh_session;
+pub mod ssh_session_models;
 pub mod terminal;
 pub mod terminal_models;
 
 pub use devices::*;
 pub use ssh::*;
+pub use ssh_session::*;
+pub use ssh_session_models::*;
 pub use terminal::*;
 pub use terminal_models::*;

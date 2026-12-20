@@ -9,7 +9,7 @@ use crate::db::{DbError, SqliteStore};
 use crate::probe::host::cursor::{
     bounded_counter_delta, HostCursorState, HostSnapshotDto, HostStateCache,
 };
-use crate::probe::tcping::rollup::{align_bucket, STEP_1H_MS, STEP_1M_MS};
+use crate::probe::tcping::rollup::{align_bucket, history_step_ms, STEP_1H_MS, STEP_1M_MS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HostHistoryPointDto {
@@ -27,6 +27,7 @@ pub struct HostMetricsHistoryDto {
     pub from: i64,
     pub to: i64,
     pub step: &'static str,
+    pub step_ms: i64,
     pub points: Vec<HostHistoryPointDto>,
 }
 
@@ -56,6 +57,13 @@ pub async fn ingest_host_sample(
     payload: &ProbeHostSamplePayload,
 ) -> Result<Option<HostSnapshotDto>, DbError> {
     // Reject invalid ranges (Stage 3 §3.5 #1).
+    if payload.sample_no == 0 || payload.sample_no > i64::MAX as u64
+        || !(1000..=3_600_000).contains(&payload.period_ms)
+        || payload.counter_epoch.len() > 128
+        || payload.disk_total_bytes.is_some_and(|v| v > i64::MAX as u64)
+    {
+        return Ok(None);
+    }
     if let Some(cpu) = payload.cpu_pct {
         if !cpu.is_finite() || !(0.0..=100.0).contains(&cpu) {
             return Ok(None);
@@ -123,7 +131,7 @@ pub async fn ingest_host_sample(
 
             for (idx, (bucket_ms, seg_ms)) in parts.iter().enumerate() {
                 let is_last = idx + 1 == parts.len();
-                let (rx_seg, tx_seg, net_valid) = if drx.is_some() || dtx.is_some() {
+                let (rx_seg, tx_seg, net_valid) = if drx.is_some() && dtx.is_some() {
                     let r = if is_last {
                         rx_rem
                     } else {
@@ -171,13 +179,23 @@ pub async fn ingest_host_sample(
     let epoch = payload.counter_epoch.clone();
     let rx_str = payload.rx_total_bytes.map(|v| v.to_string());
     let tx_str = payload.tx_total_bytes.map(|v| v.to_string());
-    let disk_u = payload.disk_used_bytes.map(|v| v as i64);
-    let disk_t = payload.disk_total_bytes.map(|v| v as i64);
+    let (disk_u, disk_t) = match (payload.disk_used_bytes, payload.disk_total_bytes) {
+        (Some(u), Some(t)) if t > 0 => (Some(u as i64), Some(t as i64)),
+        _ => (None, None),
+    };
     let rev = payload.revision as i64;
     let sno = payload.sample_no as i64;
 
-    metrics
+    let inserted = metrics
         .write(move |tx| {
+            let stale: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM metric_cursor WHERE device_id = ?1
+                 AND (conn_gen > ?2 OR (conn_gen = ?2 AND sample_no >= ?3)))",
+                params![dev, conn_gen as i64, sno], |r| r.get(0),
+            )?;
+            if stale {
+                return Ok(false);
+            }
             for (bms, cov, cpu_ms, cpu_v, cpu_pk, mem_ms, mem_v, rxb, txb, net_v) in segments {
                 tx.execute(
                     "INSERT INTO metric_buckets(
@@ -240,9 +258,12 @@ pub async fn ingest_host_sample(
                     seen_at = excluded.seen_at",
                 params![dev, conn_gen as i64, rev, sno, epoch, rx_str, tx_str, now],
             )?;
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !inserted {
+        return Ok(None);
+    }
 
     cache.set_cursor_and_latest(
         device_id,
@@ -270,32 +291,37 @@ pub async fn query_host_history(
     to: i64,
     requested_step: &str,
 ) -> Result<HostMetricsHistoryDto, DbError> {
-    let span = (to - from).max(0);
-    let step: &'static str = match requested_step {
+    let cutoff = align_bucket(now_unix_ms() - crate::probe::MINUTE_RETENTION_MS, STEP_1H_MS);
+    let step = match requested_step {
         "1h" => "1h",
+        _ if from < cutoff => "1h",
         "1m" | "raw" => "1m",
-        _ => {
-            if span <= 24 * 60 * 60 * 1000 {
-                "1m"
-            } else {
-                "1h"
-            }
-        }
+        _ if to.saturating_sub(from) <= 24 * STEP_1H_MS => "1m",
+        _ => "1h",
     };
-    let step_ms = if step == "1h" { STEP_1H_MS } else { STEP_1M_MS };
+    let base = if step == "1h" { STEP_1H_MS } else { STEP_1M_MS };
+    let step_ms = history_step_ms(from, to, base);
     let dev = device_id.to_owned();
 
     let points: Vec<HostHistoryPointDto> = metrics
         .read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT bucket_ms, cpu_pct_ms, cpu_valid_ms, mem_pct_ms, mem_valid_ms,
-                        disk_used_bytes, disk_total_bytes, rx_bytes, tx_bytes, net_valid_ms
-                 FROM metric_buckets
-                 WHERE device_id = ?1 AND step_ms = ?2 AND bucket_ms >= ?3 AND bucket_ms < ?4
-                 ORDER BY bucket_ms ASC
-                 LIMIT 1440",
+                "WITH source AS (
+                    SELECT *, (bucket_ms / ?2) * ?2 AS ts,
+                           ROW_NUMBER() OVER (PARTITION BY bucket_ms / ?2
+                               ORDER BY disk_seen_ms DESC, bucket_ms DESC) AS disk_rank
+                    FROM metric_buckets
+                    WHERE device_id = ?1 AND bucket_ms >= ?3 AND bucket_ms < ?4
+                      AND ((step_ms = 3600000 AND bucket_ms < ?5)
+                        OR (step_ms = 60000 AND bucket_ms >= ?5))
+                 )
+                 SELECT ts, SUM(cpu_pct_ms), SUM(cpu_valid_ms), SUM(mem_pct_ms), SUM(mem_valid_ms),
+                        MAX(CASE WHEN disk_rank=1 THEN disk_used_bytes END),
+                        MAX(CASE WHEN disk_rank=1 THEN disk_total_bytes END),
+                        SUM(rx_bytes), SUM(tx_bytes), SUM(net_valid_ms)
+                 FROM source GROUP BY ts ORDER BY ts",
             )?;
-            let rows = stmt.query_map(params![dev, step_ms, from, to], |r| {
+            let rows = stmt.query_map(params![dev, step_ms, from, to, cutoff], |r| {
                 let ts: i64 = r.get(0)?;
                 let cpu_ms: f64 = r.get(1)?;
                 let cpu_v: i64 = r.get(2)?;
@@ -343,6 +369,7 @@ pub async fn query_host_history(
         from,
         to,
         step,
+        step_ms,
         points,
     })
 }
@@ -379,14 +406,20 @@ pub async fn recompute_closed_host_hours(
                     MAX(cpu_peak_pct),
                     SUM(mem_pct_ms),
                     MIN(?1, SUM(mem_valid_ms)),
-                    MAX(disk_used_bytes),
-                    MAX(disk_total_bytes),
+                    MAX(CASE WHEN disk_rank=1 THEN disk_used_bytes END),
+                    MAX(CASE WHEN disk_rank=1 THEN disk_total_bytes END),
                     MAX(disk_seen_ms),
                     SUM(rx_bytes),
                     SUM(tx_bytes),
                     MIN(?1, SUM(net_valid_ms))
-                 FROM metric_buckets
-                 WHERE step_ms = ?2 AND bucket_ms >= ?3 AND bucket_ms < ?4
+                 FROM (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY device_id, bucket_ms / ?1
+                        ORDER BY disk_seen_ms DESC, bucket_ms DESC
+                    ) AS disk_rank
+                    FROM metric_buckets
+                    WHERE step_ms = ?2 AND bucket_ms >= ?3 AND bucket_ms < ?4
+                 )
                  GROUP BY device_id, hour_bucket_ms
                  ON CONFLICT(device_id, step_ms, bucket_ms) DO UPDATE SET
                     samples = excluded.samples,

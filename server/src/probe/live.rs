@@ -84,6 +84,20 @@ impl ProbeLiveHub {
         });
     }
 
+    pub(crate) async fn refresh_windows(&self, state: &crate::http::AppState) {
+        if self.tx.receiver_count() == 0 { return; }
+        if let Ok(devices) = crate::fleet::list_devices_with_probes(
+            &state.stores.main, &state.hub, &state.probe_runtime,
+            &state.probe_windows, &state.probe_host_cache,
+            state.config.demo_devices,
+        ).await {
+            let devices = devices.into_iter()
+                .filter(|d| !d.ssh_managed && !d.is_demo && !d.revoked)
+                .map(|d| (d.id, d.probe)).collect();
+            let _ = self.tx.send(ProbeLiveEvent::Snapshot { devices });
+        }
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ProbeLiveEvent> {
         self.tx.subscribe()
     }

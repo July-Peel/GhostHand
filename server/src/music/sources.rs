@@ -34,6 +34,8 @@ pub struct MusicSourceSummaryDto {
     pub enabled: bool,
     pub verify_status: String,
     pub verify_summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_detail: Option<serde_json::Value>,
     pub verify_error: Option<String>,
     pub bound_devices: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,7 @@ pub async fn list_music_sources(main: &SqliteStore) -> Result<Vec<MusicSourceSum
                 enabled: r.get::<_, i64>(7)? != 0,
                 verify_status: r.get(8)?,
                 verify_summary: r.get(9)?,
+                verify_detail: None,
                 verify_error: extract_verify_error(&detail_json),
                 bound_devices: r.get(11)?,
                 script_content: None,
@@ -103,6 +106,7 @@ pub async fn get_music_source(
                         enabled: r.get::<_, i64>(7)? != 0,
                         verify_status: r.get(8)?,
                         verify_summary: r.get(9)?,
+                        verify_detail:serde_json::from_str(&detail_json).ok(),
                         verify_error: extract_verify_error(&detail_json),
                         script_content: Some(r.get(11)?),
                         bound_devices: r.get(12)?,
@@ -122,6 +126,7 @@ pub async fn create_music_source(
     priority: i32,
     script: &str,
     import_url: &str,
+    enabled: bool,
 ) -> Result<MusicSourceSummaryDto, MusicSourceError> {
     if script.trim().is_empty() || script.len() > MAX_MUSIC_SCRIPT {
         return Err(MusicSourceError::InvalidScript);
@@ -129,6 +134,12 @@ pub async fn create_music_source(
     let sha = sha256_hex(script.as_bytes());
     let script_size = script.len() as i64;
     let id = format!("ms_{}", new_id());
+    let meta = gh_js_host::parse_lx_header_metadata(script);
+    let name = if name.trim().is_empty() {
+        &meta.name
+    } else {
+        name
+    };
     let display_name = if name.trim().is_empty() {
         format!("音源 {}", &sha[..8])
     } else {
@@ -153,25 +164,26 @@ pub async fn create_music_source(
             }
             tx.execute(
                 "INSERT INTO music_sources(
-                    id, name, version, author, homepage, import_url,
+                    id, name, version, author, homepage, import_url, description,
                     script_content, script_sha256, script_size, priority, enabled,
                     verify_status, verify_summary, created_by, created_at, updated_at
-                 ) VALUES (?1, ?2, '1.0', '', '', ?3, ?4, ?5, ?6, ?7, 1, 'pending', '待验证', ?8, ?9, ?9)",
-                params![id, display_name, url_owned, script_owned, sha, script_size, priority, user_id, now],
+                 ) VALUES (?1, ?2, ?10, ?11, ?12, ?3, ?13, ?4, ?5, ?6, ?7, ?14, 'pending', '待验证', ?8, ?9, ?9)",
+                params![id, display_name, url_owned, script_owned, sha, script_size, priority, user_id, now,meta.version,meta.author,meta.homepage,meta.description,enabled],
             )
             .map_err(DbError::Sqlite)?;
 
             Ok(MusicSourceSummaryDto {
                 id,
                 name: display_name,
-                version: "1.0".into(),
-                author: String::new(),
-                homepage: String::new(),
+                version: meta.version,
+                author:meta.author,
+                homepage:meta.homepage,
                 import_url: url_owned,
                 priority,
-                enabled: true,
+                enabled,
                 verify_status: "pending".into(),
                 verify_summary: "待验证".into(),
+                verify_detail:None,
                 verify_error: None,
                 bound_devices: 0,
                 script_content: None,
@@ -186,35 +198,34 @@ pub async fn compute_device_desired_bundle(
     device_id: &str,
 ) -> Result<(String, Vec<MusicSourceItem>), DbError> {
     let dev = device_id.to_owned();
-    let items: Vec<MusicSourceItem> = main
-        .read(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT s.id, s.name, s.version, COALESCE(d.priority, s.priority), s.script_sha256, s.script_content
-                 FROM device_music_sources d
-                 JOIN music_sources s ON s.id = d.source_id
-                 WHERE d.device_id = ?1 AND s.enabled = 1
-                 ORDER BY COALESCE(d.priority, s.priority) ASC, s.id ASC",
-            )?;
-            let rows = stmt.query_map(params![dev], |r| {
-                Ok(MusicSourceItem {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    version: r.get(2)?,
-                    priority: r.get(3)?,
-                    sha256: r.get(4)?,
-                    script: r.get(5)?,
-                    fetch_url: String::new(),
-                    verified_platforms: vec![],
-                    failed_platforms: vec![],
-                })
-            })?;
-            let mut list = Vec::new();
-            for item in rows {
-                list.push(item?);
-            }
-            Ok(list)
+    main.read(move |conn| desired_bundle(conn, &dev)).await
+}
+
+pub(super) fn desired_bundle(
+    conn: &rusqlite::Connection,
+    dev: &str,
+) -> rusqlite::Result<(String, Vec<MusicSourceItem>)> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.name, s.version, COALESCE(d.priority, s.priority), s.script_sha256, s.script_content
+         FROM device_music_sources d
+         JOIN music_sources s ON s.id = d.source_id
+         WHERE d.device_id = ?1 AND d.enabled = 1 AND s.enabled = 1
+         ORDER BY COALESCE(d.priority, s.priority) ASC, s.id ASC",
+    )?;
+    let rows = stmt.query_map(params![dev], |r| {
+        Ok(MusicSourceItem {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            version: r.get(2)?,
+            priority: r.get(3)?,
+            sha256: r.get(4)?,
+            script: r.get(5)?,
+            fetch_url: String::new(),
+            verified_platforms: vec![],
+            failed_platforms: vec![],
         })
-        .await?;
+    })?;
+    let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     let hash = music_bundle_hash(&items);
     Ok((hash, items))
 }

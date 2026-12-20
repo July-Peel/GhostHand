@@ -44,6 +44,12 @@ pub struct AndroidRegisterParams {
     pub audio_queue: bool,
     #[serde(default)]
     pub accessibility_ready: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +141,9 @@ mod tests {
             audio: true,
             audio_queue: true,
             accessibility_ready: true,
+            version: "2.0.0".into(),
+            methods: Vec::new(),
+            tools: Vec::new(),
         };
         let reply = verify_android_registration(nonce, &req).unwrap();
         assert!(reply.ok);
