@@ -4,9 +4,9 @@
 .vscode/
 
 # 本地构建脚本与根目录容器编排
-/scripts/*
-!/scripts/verify-all.ps1
-!/scripts/verify-all.sh
+/scripts/
+/.github/
+/$null
 /artifacts/
 /Dockerfile
 /docker-compose.yml
