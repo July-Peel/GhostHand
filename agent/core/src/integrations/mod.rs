@@ -9,6 +9,7 @@ pub mod ssh_relay;
 pub mod ssh_relay_models;
 pub mod terminal;
 pub mod terminal_models;
+pub mod terminal_pty;
 pub mod update;
 
 pub use browser::*;

@@ -1,7 +1,7 @@
 //! Restricted `lx.utils` / Buffer encoding polyfills provided to sandboxed LX music scripts
 //! without exposing host filesystem, process, or OS interfaces (Stage 4 M01).
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
@@ -9,11 +9,21 @@ use sha2::{Digest, Sha256};
 pub fn buffer_from(input: &str, encoding: &str) -> Result<Vec<u8>, String> {
     match encoding.to_ascii_lowercase().as_str() {
         "utf8" | "utf-8" | "" => Ok(input.as_bytes().to_vec()),
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Ok(input
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect()),
         "hex" => hex::decode(input.trim()).map_err(|e| e.to_string()),
         "base64" => STANDARD.decode(input.trim()).map_err(|e| e.to_string()),
-        "base64url" => URL_SAFE_NO_PAD
-            .decode(input.trim())
-            .map_err(|e| e.to_string()),
+        "base64url" => {
+            let value = input.trim();
+            URL_SAFE_NO_PAD
+                .decode(value)
+                .or_else(|_| URL_SAFE.decode(value))
+                .or_else(|_| STANDARD_NO_PAD.decode(value))
+                .map_err(|e| e.to_string())
+        }
+        "latin1" | "binary" | "ascii" => Ok(input.bytes().collect()),
         other => Err(format!("unsupported buffer encoding `{other}`")),
     }
 }
@@ -25,6 +35,19 @@ pub fn buffer_to_string(bytes: &[u8], encoding: &str) -> Result<String, String> 
         "hex" => Ok(hex::encode(bytes)),
         "base64" => Ok(STANDARD.encode(bytes)),
         "base64url" => Ok(URL_SAFE_NO_PAD.encode(bytes)),
+        "base64url_padded" | "base64url-padded" => Ok(URL_SAFE.encode(bytes)),
+        "latin1" | "binary" => Ok(bytes.iter().map(|b| *b as char).collect()),
+        "ascii" => Ok(bytes
+            .iter()
+            .map(|b| if b.is_ascii() { *b as char } else { '?' })
+            .collect()),
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => {
+            let units = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>();
+            Ok(String::from_utf16_lossy(&units))
+        }
         other => Err(format!("unsupported buffer encoding `{other}`")),
     }
 }

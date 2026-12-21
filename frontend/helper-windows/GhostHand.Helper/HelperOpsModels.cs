@@ -58,6 +58,14 @@ internal sealed class RdpPreflightReport
     /// <summary>远程桌面注册表是否允许连接（fDenyTSConnections == 0）。</summary>
     [JsonPropertyName("rdp_enabled")]
     public bool RdpEnabled { get; set; }
+    [JsonPropertyName("supported")]
+    public bool Supported { get; set; }
+    [JsonPropertyName("service_mode")]
+    public bool ServiceMode { get; set; }
+    [JsonPropertyName("service_capable")]
+    public bool ServiceCapable { get; set; }
+    [JsonPropertyName("interactive_capable")]
+    public bool InteractiveCapable { get; set; }
 
     /// <summary>TermService 远程桌面服务是否处于运行态。</summary>
     [JsonPropertyName("service_running")]
@@ -72,6 +80,18 @@ internal sealed class RdpPreflightReport
     public bool BlankPasswordRestricted { get; set; }
     [JsonPropertyName("single_session_per_user")]
     public bool SingleSessionPerUser { get; set; }
+    [JsonPropertyName("port_reachable")]
+    public bool PortReachable { get; set; }
+    [JsonPropertyName("client_available")]
+    public bool ClientAvailable { get; set; }
+    [JsonPropertyName("client_version")]
+    public string ClientVersion { get; set; } = string.Empty;
+    [JsonPropertyName("client_sha256")]
+    public string ClientSha256 { get; set; } = string.Empty;
+    [JsonPropertyName("certificate_available")]
+    public bool CertificateAvailable { get; set; }
+    [JsonPropertyName("certificate_sha256")]
+    public string CertificateSha256 { get; set; } = string.Empty;
 
     /// <summary>当前活动物理控制台会话 ID。</summary>
     [JsonPropertyName("console_session_id")]

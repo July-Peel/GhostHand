@@ -18,6 +18,7 @@ const (
 type SSHConnectPayload struct {
 	SSHDeviceID string `json:"ssh_device_id"`
 	AttemptID   string `json:"attempt_id,omitempty"` // An explicit login that ends when the SSH connection drops.
+	Generation  uint64 `json:"generation,omitempty"`
 	Host        string `json:"host"`
 	Port        int    `json:"port"`
 	Username    string `json:"username"`
@@ -28,11 +29,13 @@ type SSHConnectPayload struct {
 
 type SSHDisconnectPayload struct {
 	SSHDeviceID string `json:"ssh_device_id"`
+	Generation  uint64 `json:"generation,omitempty"`
 }
 
 type SSHStatePayload struct {
 	SSHDeviceID string    `json:"ssh_device_id"`
 	AttemptID   string    `json:"attempt_id,omitempty"`
+	Generation  uint64    `json:"generation,omitempty"`
 	State       ConnState `json:"state"`
 	OSVersion   string    `json:"os_version,omitempty"`
 	Arch        string    `json:"arch,omitempty"`
@@ -44,6 +47,7 @@ type SSHMCPCallPayload struct {
 	CallID         string          `json:"call_id"`
 	TargetDeviceID string          `json:"target_device_id"`
 	TaskID         string          `json:"task_id"`
+	Generation     uint64          `json:"generation,omitempty"`
 	Tool           string          `json:"tool_name"`
 	Arguments      json.RawMessage `json:"arguments"`
 	Approved       bool            `json:"approved,omitempty"`
@@ -53,6 +57,7 @@ type SSHMCPResultPayload struct {
 	CallID         string          `json:"call_id"`
 	TargetDeviceID string          `json:"target_device_id"`
 	TaskID         string          `json:"task_id"`
+	Generation     uint64          `json:"generation,omitempty"`
 	Data           json.RawMessage `json:"data,omitempty"`
 	Error          string          `json:"error,omitempty"`
 }

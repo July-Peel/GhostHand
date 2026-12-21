@@ -57,36 +57,140 @@ pub fn battery() -> Option<(i32, bool)> {
         })
 }
 
-/// 构造设备基础状态 JSON 载荷。
+/// Core 进程启动时刻（首次调用状态采集时初始化），用于计算真实运行时长。
+static CORE_STARTED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 返回当前 Core 进程已运行秒数。
+fn core_uptime_sec() -> u64 {
+    CORE_STARTED_AT
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
+/// 构造设备基础状态 JSON 载荷（不携带任务清单时运行时任务字段返回 `null` 而不是伪造的 0）。
 pub fn status(platform: &Platform, version: &str) -> Value {
+    status_with_tasks(platform, version, None)
+}
+
+/// 构造设备基础状态 JSON 载荷，并在可获取任务清单时上报真实的活跃任务数与排队深度。
+///
+/// `device` 只包含设备侧采集结果，`core` 只包含 Core 进程自身的运行时指标；采集失败的字段
+/// 一律返回 `null`，绝不使用伪造的 0 代替。
+pub fn status_with_tasks(
+    platform: &Platform,
+    version: &str,
+    tasks: Option<&TaskInventory>,
+) -> Value {
     let power = battery();
     let sampled_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
     let (cpu_pct, memory) = runtime_memory_cpu();
     let disks = disk_status();
     let networks = network_addresses();
+    let task_list = tasks.map(TaskInventory::list);
+    let active_tasks = task_list.as_ref().map(|list| list.len() as u64);
+    // 排队深度来自任务清单中仍处于 queued 状态的真实任务数。
+    let queue_depth = task_list.as_ref().map(|list| {
+        list.iter()
+            .filter(|task| task.state == gh_protocol::TaskState::Queued)
+            .count() as u64
+    });
     json!({
-        "platform": platform.as_str(),
-        "agent_ver": version,
-        "arch": current_goarch(),
-        "desktop_state": if platform == &Platform::Linux { "headless" } else { "no_session" },
-        "battery_pct": power.map(|p| p.0),
-        "charging": power.map(|p| p.1),
-        "status": "ready",
         "sampled_at": sampled_at,
-        "metrics": {
+        "device": {
+            "platform": platform.as_str(),
+            "arch": current_goarch(),
+            "os_version": std::env::consts::OS,
+            "desktop_state": if platform == &Platform::Linux { "headless" } else { "no_session" },
+            "battery": power.map(|p| json!({"percent": p.0, "charging": p.1})),
+            "displays": Value::Null,
+            "disks": disks,
+            "network": { "local_ips": networks },
+            "account_privilege": Value::Null,
+            "helper_permissions": {
+                "desktop_helper": platform == &Platform::Windows || platform == &Platform::Android,
+                "shell": matches!(platform, Platform::Windows | Platform::Linux)
+            }
+        },
+        "core": {
+            "version": version,
+            "pid": std::process::id(),
+            "uptime_sec": core_uptime_sec(),
             "cpu_pct": cpu_pct,
             "memory": memory,
-            "active_tasks": 0,
-            "queue_depth": 0
-        },
-        "disks": disks,
-        "network": { "local_ips": networks },
-        "permissions": {
-            "desktop_helper": platform == &Platform::Windows || platform == &Platform::Android,
-            "shell": matches!(platform, Platform::Windows | Platform::Linux)
+            "active_tasks": active_tasks,
+            "queue_depth": queue_depth
         },
         "errors": []
     })
+}
+
+/// 从 Windows/Android 原生 Helper 状态响应中取出统一的 `{ device, core, ... }` 载荷。
+fn unwrap_native_status(value: Value) -> Option<Value> {
+    if value.get("device").is_some() {
+        return Some(value);
+    }
+    let mut data = value.get("data")?.clone();
+    data.get("device")?;
+    // Windows Helper 把 `sampled_at`/`errors` 放在 `data` 同级，Android 则嵌在
+    // `data` 内部；这里统一提升到设备载荷上，避免丢失字段级错误。
+    if let Some(object) = data.as_object_mut() {
+        for key in ["sampled_at", "errors"] {
+            if !object.contains_key(key) {
+                if let Some(outer) = value.get(key) {
+                    object.insert(key.to_owned(), outer.clone());
+                }
+            }
+        }
+    }
+    Some(data)
+}
+
+/// 用原生设备采集结果覆盖 Core 的设备字段，同时保留 Rust Core 自己的运行时指标。
+fn merge_native_status(mut base: Value, native: Value) -> Value {
+    let Some(native) = unwrap_native_status(native) else {
+        return append_status_error(base, "helper:invalid_status_payload");
+    };
+    if let (Some(base_device), Some(native_device)) = (
+        base.get_mut("device").and_then(Value::as_object_mut),
+        native.get("device").and_then(Value::as_object),
+    ) {
+        for (key, value) in native_device {
+            if key == "helper_permissions" {
+                if let (Some(base_permissions), Some(native_permissions)) = (
+                    base_device.get_mut(key).and_then(Value::as_object_mut),
+                    value.as_object(),
+                ) {
+                    for (permission, permission_value) in native_permissions {
+                        base_permissions.insert(permission.clone(), permission_value.clone());
+                    }
+                    continue;
+                }
+            }
+            base_device.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(sampled_at) = native.get("sampled_at") {
+        base["sampled_at"] = sampled_at.clone();
+    }
+    if let Some(native_errors) = native.get("errors").and_then(Value::as_array) {
+        if let Some(errors) = base.get_mut("errors").and_then(Value::as_array_mut) {
+            for error in native_errors {
+                if !errors.contains(error) {
+                    errors.push(error.clone());
+                }
+            }
+        }
+    }
+    base
+}
+
+/// 将状态采集失败追加到字段级错误列表，保留其余已成功采集的字段。
+fn append_status_error(mut base: Value, error: impl Into<String>) -> Value {
+    if let Some(errors) = base.get_mut("errors").and_then(Value::as_array_mut) {
+        errors.push(Value::String(error.into()));
+    }
+    base
 }
 
 /// Capture a real frame through the native helper and upload it with a controller ticket.
@@ -146,19 +250,25 @@ pub async fn capture_and_upload(
     Ok((attachment_id.clone(), json!({"attachment_id": attachment_id, "mime": "image/jpeg", "size": body.get("size").cloned().unwrap_or(json!(0)), "sha256": body.get("sha256").cloned().unwrap_or(json!(digest))})))
 }
 
-/// Keep the upload identity stable when a task is re-dispatched after a
-/// reconnect.  The request id remains a fresh protocol exchange id, while the
-/// task-derived ULID lets the controller deduplicate a retry safely.
+/// Allocate a fresh upload identity for every task generation. The request id
+/// and task id are both included so a late result cannot mutate a replacement
+/// task that happens to reuse the same task id.
 pub fn new_upload_ids(task_id: &str) -> (String, String) {
     let request_id = gh_protocol::new_id();
     let mut digest = Sha256::new();
-    digest.update(b"ghosthand-upload-v1\0");
+    // The request id is part of the upload identity so a late result from a
+    // cancelled generation cannot match a new task with the same task id.
+    digest.update(b"ghosthand-upload-v2\0");
     digest.update(task_id.as_bytes());
+    digest.update(b"\0");
+    digest.update(request_id.as_bytes());
     let hash = digest.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash[..16]);
     (request_id, gh_protocol::encode_ulid_bytes(bytes))
 }
+/// 截图上传票据等待端类型别名，预留给异步上传流程等待服务端下发 `UploadTicket`。
+#[allow(dead_code)]
 pub type UploadTicketWaiter = oneshot::Receiver<UploadTicketPayload>;
 
 fn runtime_memory_cpu() -> (Option<f64>, Value) {
@@ -182,12 +292,12 @@ fn disk_status() -> Value {
             .output();
         let parsed = output.ok().and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok());
         let rows = parsed.map(|v| if v.is_array() { v } else { Value::Array(vec![v]) }).unwrap_or_else(|| Value::Array(vec![]));
-        return rows.as_array().map(|items| Value::Array(items.iter().filter_map(|row| {
+        rows.as_array().map(|items| Value::Array(items.iter().filter_map(|row| {
             let name = row.get("Name")?.as_str()?;
             let used = row.get("Used").and_then(Value::as_u64).unwrap_or(0);
             let free = row.get("Free").and_then(Value::as_u64).unwrap_or(0);
             Some(json!({"path": format!("{}:\\", name), "total_bytes": used.saturating_add(free), "free_bytes": free, "available": true}))
-        }).collect())).unwrap_or_else(|| Value::Array(vec![]));
+        }).collect())).unwrap_or_else(|| Value::Array(vec![]))
     }
     #[cfg(not(windows))]
     {
@@ -526,16 +636,16 @@ pub fn capabilities(
             TOOL_POWER_SCREEN,
             "high_risk",
             "控制设备锁屏、亮屏或电源动作",
-            json!({"action":{"type":"string"}}),
+            json!({"action":{"type":"string","enum":["wake","keep_awake","screen_off","lock_workstation"]},"duration_sec":{"type":"integer","minimum":1,"maximum":3600}}),
             &["action"],
         );
 
         if platform == &Platform::Android {
-            add_native_tool(TOOL_FS_LIST, "read_only", "列出 Android 应用授权目录", json!({"path":{"type":"string"},"recursive":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500}}), &["path"]);
-            add_native_tool(TOOL_FS_READ, "read_only", "读取 Android 应用授权目录中的文本文件", json!({"path":{"type":"string"},"offset":{"type":"integer"},"max_bytes":{"type":"integer","maximum":65536}}), &["path"]);
+            add_native_tool(TOOL_FS_LIST, "read_only", "列出 Android 应用授权目录", json!({"path":{"type":"string"},"pattern":{"type":"string"},"recursive":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500}}), &["path"]);
+            add_native_tool(TOOL_FS_READ, "read_only", "按行读取 Android 应用授权目录中的文本文件", json!({"path":{"type":"string"},"offset_line":{"type":"integer","minimum":1},"max_lines":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","maximum":65536},"offset":{"type":"integer","minimum":0}}), &["path"]);
             add_native_tool(TOOL_FS_WRITE, "high_risk", "写入 Android 应用授权目录中的文件", json!({"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"},"create_only":{"type":"boolean"}}), &["path","content"]);
-            add_native_tool(TOOL_SHELL_EXEC, "high_risk", "执行 Android 白名单命令", json!({"command":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":60}}), &["command"]);
-            add_native_tool(TOOL_SCRIPT_RUN, "high_risk", "执行 Android 白名单脚本", json!({"content":{"type":"string"},"script":{"type":"string"}}), &[]);
+            add_native_tool(TOOL_SHELL_EXEC, "high_risk", "执行 Android 白名单命令", json!({"command":{"type":"string"},"shell":{"type":"string"},"cwd":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":60},"run_as":{"type":"string","enum":["current"]}}), &["command"]);
+            add_native_tool(TOOL_SCRIPT_RUN, "high_risk", "执行 Android 白名单脚本", json!({"content":{"type":"string"},"script":{"type":"string"},"cwd":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":60},"run_as":{"type":"string","enum":["current"]}}), &[]);
             add_native_tool(TOOL_PROCESSES, "read_only", "读取 Android 可见进程列表", json!({"limit":{"type":"integer","minimum":1,"maximum":300}}), &[]);
             add_native_tool(TOOL_PROCESS_MANAGE, "high_risk", "管理 Android 进程（受系统权限限制）", json!({"action":{"type":"string"},"pid":{"type":"integer"}}), &["action"]);
         }
@@ -578,23 +688,56 @@ pub fn capabilities(
             if native.browser_bridge_ready {
                 add_native_tool(
                     TOOL_BROWSER_TABS,
-                    "read_only",
+                    "interactive",
                     "列出当前浏览器打开的标签页",
-                    json!({}),
+                    json!({
+                        "action":{"type":"string","enum":["list","activate","open","close","navigate","reload","back","forward"]},
+                        "browser":{"type":"string"},
+                        "tab_id":{"type":"integer"},
+                        "target":{"type":"string","maxLength":64},
+                        "request_id":{"type":"string","maxLength":128},
+                        "url":{"type":"string","maxLength":4096},
+                        "title_contains":{"type":"string"},
+                        "url_contains":{"type":"string"},
+                        "index":{"type":"integer"},
+                        "new_tab":{"type":"boolean"},
+                        "wait_complete":{"type":"boolean"},
+                        "timeout_ms":{"type":"integer","minimum":100,"maximum":30000}
+                    }),
                     &[],
                 );
                 add_native_tool(
                     TOOL_BROWSER_INSPECT,
                     "read_only",
                     "读取浏览器标签页 DOM 摘要",
-                    json!({"tab_id":{"type":"integer"},"selector":{"type":"string","maxLength":512},"max_depth":{"type":"integer","minimum":1,"maximum":8},"max_results":{"type":"integer","minimum":1,"maximum":100}}),
+                    json!({
+                        "browser":{"type":"string"},
+                        "tab_id":{"type":"integer"},
+                        "target":{"type":"string","maxLength":64},
+                        "request_id":{"type":"string","maxLength":128},
+                        "selector":{"type":"string","maxLength":512},
+                        "max_depth":{"type":"integer","minimum":1,"maximum":8},
+                        "max_results":{"type":"integer","minimum":1,"maximum":100}
+                    }),
                     &[],
                 );
                 add_native_tool(
                     TOOL_BROWSER_ACT,
                     "interactive",
                     "在浏览器页面执行点击、输入或导航动作",
-                    json!({"tab_id":{"type":"integer"},"action":{"type":"string","enum":["click","input","scroll","navigate"]},"selector":{"type":"string","maxLength":512},"value":{"type":"string","maxLength":8192},"url":{"type":"string","maxLength":4096},"distance":{"type":"integer","minimum":-5000,"maximum":5000}}),
+                    json!({
+                        "browser":{"type":"string"},
+                        "tab_id":{"type":"integer"},
+                        "target":{"type":"string","maxLength":64},
+                        "request_id":{"type":"string","maxLength":128},
+                        "navigation_generation":{"type":"integer"},
+                        "element_id":{"type":"string","maxLength":32},
+                        "action":{"type":"string","enum":["click","input","scroll","navigate","reload","back","forward","wait","screenshot","batch"]},
+                        "selector":{"type":"string","maxLength":512},
+                        "value":{"type":"string","maxLength":8192},
+                        "url":{"type":"string","maxLength":4096},
+                        "distance":{"type":"integer","minimum":-5000,"maximum":5000}
+                    }),
                     &["action"],
                 );
                 if native.supports_tool(gh_protocol::TOOL_BROWSER_EVAL) {
@@ -602,7 +745,16 @@ pub fn capabilities(
                         gh_protocol::TOOL_BROWSER_EVAL,
                         "system",
                         "经独立审批后在指定标签页执行受限脚本",
-                        json!({"tab_id":{"type":"integer"},"frame_id":{"type":"integer"},"script":{"type":"string","minLength":1,"maxLength":32768},"args":{"type":"array"}}),
+                        json!({
+                            "browser":{"type":"string"},
+                            "tab_id":{"type":"integer"},
+                            "target":{"type":"string","maxLength":64},
+                            "request_id":{"type":"string","maxLength":128},
+                            "navigation_generation":{"type":"integer"},
+                            "frame_id":{"type":"integer"},
+                            "script":{"type":"string","minLength":1,"maxLength":32768},
+                            "args":{"type":"array"}
+                        }),
                         &["script"],
                     );
                 }
@@ -719,7 +871,7 @@ pub fn assign(
         }
         ("device.info" | "device.battery", Lane::Bg) => {
             let value = status(platform, CORE_VERSION);
-            if a.capability == "device.battery" && value["battery_pct"].is_null() {
+            if a.capability == "device.battery" && value["device"]["battery"].is_null() {
                 Some(outcome(
                     id,
                     TaskState::Failed,
@@ -767,6 +919,7 @@ pub async fn tool_call(
     native: &Arc<NativeHelperBridge>,
     call: &MCPCall,
     caps: &CapabilitiesReport,
+    tasks: Option<&TaskInventory>,
 ) -> MCPResult {
     if let Err(e) = validate_mcp_call(&audio.platform, call) {
         return e;
@@ -787,11 +940,24 @@ pub async fn tool_call(
 
     let local_playback = cfg!(windows) && audio.platform == Platform::Windows && !config.service_mode;
 
-    if call.tool_name == gh_protocol::TOOL_BROWSER_EVAL {
-        if !call.approved { return failed(call, "E_APPROVAL_REQUIRED"); }
-        if args.get("script").and_then(Value::as_str).map_or(true, |s| s.len() > 32 * 1024) {
-            return failed(call, "E_TOOL_ARGUMENTS");
-        }
+    // 浏览器状态变更必须先取得独立审批：`browser.act`/`browser.eval` 始终需要审批，
+    // `browser.tabs` 仅在 `activate`/`open`/`close`/`navigate` 这类变更动作时需要。
+    let browser_mutation = match call.tool_name.as_str() {
+        gh_protocol::TOOL_BROWSER_EVAL | TOOL_BROWSER_ACT => true,
+        TOOL_BROWSER_TABS => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|action| !action.eq_ignore_ascii_case("list"))
+            .unwrap_or(false),
+        _ => false,
+    };
+    if browser_mutation && !call.approved {
+        return failed(call, "E_APPROVAL_REQUIRED");
+    }
+    if call.tool_name == gh_protocol::TOOL_BROWSER_EVAL
+        && args.get("script").and_then(Value::as_str).map_or(true, |s| s.len() > 32 * 1024)
+    {
+        return failed(call, "E_TOOL_ARGUMENTS");
     }
     let android_native_tool = audio.platform == Platform::Android && matches!(call.tool_name.as_str(), TOOL_FS_LIST | TOOL_FS_READ | TOOL_FS_WRITE | TOOL_SHELL_EXEC | TOOL_SCRIPT_RUN | TOOL_PROCESSES | TOOL_PROCESS_MANAGE);
     if android_native_tool {
@@ -802,18 +968,48 @@ pub async fn tool_call(
     }
     let data = match call.tool_name.as_str() {
         TOOL_STATUS => {
-            if audio.platform == Platform::Android && native.supports_tool(TOOL_STATUS) {
+            let mut res = build_status_result(call, &audio.platform, CORE_VERSION, tasks);
+            if matches!(audio.platform, Platform::Android | Platform::Windows)
+                && native.supports_tool(TOOL_STATUS)
+            {
                 let payload = json!({"call_id": call.call_id, "task_id": call.task_id, "tool_name": TOOL_STATUS, "arguments": Value::Object(args), "approved": call.approved});
-                let data = match native.call_method("mcp.call", payload, Duration::from_secs(15)).await { Ok(v) => v, Err(e) => return failed(call, &e) };
-                let mut reply = failed(call, ""); reply.data = to_raw_value(&data).ok(); return reply;
+                let mut value = res
+                    .data
+                    .as_ref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                    .unwrap_or_else(|| status_with_tasks(&audio.platform, CORE_VERSION, tasks));
+                value = match native
+                    .call_method("mcp.call", payload, Duration::from_secs(15))
+                    .await
+                {
+                    Ok(data) => merge_native_status(value, data),
+                    Err(error) => append_status_error(value, format!("helper:{error}")),
+                };
+                res.data = to_raw_value(&value).ok();
             }
-            let mut res = build_status_result(call, &audio.platform, CORE_VERSION);
             let snap = native.snapshot();
             if let Some(raw) = &res.data {
                 if let Ok(mut val) = serde_json::from_str::<Value>(raw.get()) {
-                    val["helper_state"] = json!(snap.helper_state);
-                    val["desktop_state"] = json!(snap.desktop_state);
-                    val["browser_bridge_ready"] = json!(snap.browser_bridge_ready);
+                    if let Some(device) = val.get_mut("device").and_then(Value::as_object_mut) {
+                        let missing_desktop = device
+                            .get("desktop_state")
+                            .map_or(true, |value| {
+                                value.is_null() || value.as_str() == Some("")
+                            });
+                        if missing_desktop && !snap.desktop_state.is_empty() {
+                            device.insert("desktop_state".into(), json!(snap.desktop_state));
+                        }
+                        let permissions = device
+                            .entry("helper_permissions")
+                            .or_insert_with(|| json!({}));
+                        if let Some(permissions) = permissions.as_object_mut() {
+                            permissions.insert("helper_state".into(), json!(snap.helper_state));
+                            permissions.insert(
+                                "browser_bridge_ready".into(),
+                                json!(snap.browser_bridge_ready),
+                            );
+                        }
+                    }
                     res.data = to_raw_value(&val).ok();
                 }
             }

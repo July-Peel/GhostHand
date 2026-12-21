@@ -1,22 +1,21 @@
-//! 交互式终端会话生命周期与真实子进程壳桥接实现：确保关闭或断线时彻底回收子进程与句柄（对齐 H02.4）。
+//! 交互式终端会话生命周期与真实 PTY（Windows ConPTY / Unix openpty）桥接实现：确保关闭或断线时
+//! 彻底回收子进程、伪终端与句柄（对齐 H02.4）。
 
-use std::process::Stdio;
 use std::sync::Arc;
 
 use base64::Engine as _;
 use gh_protocol::{
-    clamp_terminal_dimensions, Envelope, MessageType, TerminalFrame, TerminalShell,
-    MAX_TERMINAL_SESSIONS, TERMINAL_CHUNK_SIZE,
+    clamp_terminal_dimensions, Envelope, MessageType, TerminalFrame, MAX_TERMINAL_SESSIONS,
+    TERMINAL_CHUNK_SIZE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
 
 use crate::integrations::terminal_models::{
     ActiveTerminalHandle, TerminalManager, TerminalSessionMeta,
 };
+use crate::integrations::terminal_pty::{spawn_with_pty, PtySpawn, TerminalIo};
 use crate::transport::queue::PriorityOutboundQueue;
 
 impl TerminalManager {
@@ -35,11 +34,19 @@ impl TerminalManager {
                 stdin_tx: None,
                 kill_tx: None,
                 pid: None,
+                pty: None,
+                ssh_generation: None,
+                target_device_id: String::new(),
+                ssh_channel: None,
+                ssh_child: None,
             },
         );
     }
 
-    /// 拉起真实交互式子进程壳（Windows `cmd`/`powershell` 或 Unix `/bin/sh`）并将输出/退出帧推入出站队列。
+    /// 在真实伪终端（Windows ConPTY / Unix openpty）上拉起交互式 Shell 并将输出/退出帧推入出站队列。
+    ///
+    /// 伪终端不可用时自动降级为标准管道，并把 `pty_available=false` 记录在会话句柄中，使能力上报与
+    /// resize 行为保持真实。
     pub fn open_process(
         self: &Arc<Self>,
         frame: &TerminalFrame,
@@ -64,39 +71,40 @@ impl TerminalManager {
             if frame.rows > 0 { frame.rows } else { 32 },
         );
 
-        let mut cmd = build_shell_command(frame.shell);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("COLUMNS", cols.to_string())
-            .env("LINES", rows.to_string())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        unsafe {
-            cmd.pre_exec(|| {
-                // Every terminal gets an independent process group. This makes
-                // cancellation and disconnect cleanup cover grandchildren too.
-                extern "C" { fn setpgid(pid: i32, pgid: i32) -> i32; }
-                if setpgid(0, 0) != 0 { return Err(std::io::Error::last_os_error()); }
-                Ok(())
-            });
-        }
+        let spawned = spawn_with_pty(frame.shell, cols as u16, rows as u16)?;
+        let PtySpawn { io, mut child, used_pty } = spawned;
+        let pid = child.id();
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn terminal shell failed: {e}"))?;
-        let mut child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "terminal child stdin missing".to_owned())?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "terminal child stdout missing".to_owned())?;
-        let child_stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "terminal child stderr missing".to_owned())?;
+        // Split the PTY master (or pipe triple) into independent read/write ends.
+        let (stdout, stderr, mut stdin, pty) = match io {
+            TerminalIo::Pty {
+                reader,
+                writer,
+                control,
+            } => (
+                reader,
+                None,
+                writer,
+                Some(control),
+            ),
+            TerminalIo::Pipes {
+                stdin,
+                stdout,
+                stderr,
+            } => (
+                Box::new(stdout) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+                Some(Box::new(stderr) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+                Box::new(stdin) as Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+                None,
+            ),
+        };
+        let pty_backed = pty.is_some();
+        let child_pid = child.id();
+        tracing::debug!(
+            session = %id,
+            pty = pty_backed && used_pty,
+            "terminal session spawned"
+        );
 
         let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
@@ -111,42 +119,44 @@ impl TerminalManager {
                 },
                 stdin_tx: Some(stdin_tx),
                 kill_tx: Some(kill_tx),
-                pid: child.id(),
+                pid,
+                pty,
+                ssh_generation: None,
+                target_device_id: String::new(),
+                ssh_channel: None,
+                ssh_child: None,
             },
         );
 
         // 标准输入写入协程。
         tokio::spawn(async move {
             while let Some(bytes) = stdin_rx.recv().await {
-                if child_stdin.write_all(&bytes).await.is_err() {
+                if stdin.write_all(&bytes).await.is_err() {
                     break;
                 }
-                let _ = child_stdin.flush().await;
+                let _ = stdin.flush().await;
             }
         });
 
-        // 标准输出与标准错误流读取协程（均转为 Base64 `TerminalOutput` 帧发往控制端）。
-        spawn_stream_forwarder(id.clone(), child_stdout, Arc::clone(&outbound));
-        spawn_stream_forwarder(id.clone(), child_stderr, Arc::clone(&outbound));
+        // 输出流读取协程：PTY 只有单条合并流，管道回退时分别转发 stdout 与 stderr。
+        spawn_stream_forwarder(id.clone(), stdout, Arc::clone(&outbound));
+        if let Some(stderr) = stderr {
+            spawn_stream_forwarder(id.clone(), stderr, Arc::clone(&outbound));
+        }
 
         // 进程生命周期监视协程：等待自然退出或收到关闭信号后发送 `TerminalExit` 并清理句柄。
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            let exit_code = tokio::select! {
-                _ = &mut kill_rx => {
-                    #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        let group = format!("-{pid}");
-                        let _ = Command::new("kill").args(["-TERM", &group]).status().await;
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        let _ = Command::new("kill").args(["-KILL", &group]).status().await;
+            let mut kill_pending = true;
+            let exit_code = loop {
+                tokio::select! {
+                    _ = &mut kill_rx, if kill_pending => {
+                        kill_pending = false;
+                        if let Some(pid) = child_pid {
+                            terminate_terminal_tree(pid).await;
+                        }
                     }
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    None
-                }
-                status = child.wait() => {
-                    status.ok().and_then(|s| s.code())
+                    status = child.wait() => break status,
                 }
             };
             mgr.sessions.write().expect("terminal lock").remove(&id);
@@ -173,7 +183,7 @@ impl TerminalManager {
             .map_err(|_| "E_TERMINAL_CLOSED".to_owned())
     }
 
-    /// 调整指定活跃终端的窗口列/行尺寸元数据。
+    /// 调整指定活跃终端的窗口列/行尺寸：优先作用于真实伪终端（ConPTY / TIOCSWINSZ）。
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) {
         let (cols, rows) = clamp_terminal_dimensions(cols as i32, rows as i32);
         if let Some(h) = self
@@ -184,11 +194,10 @@ impl TerminalManager {
         {
             h.meta.cols = cols as u16;
             h.meta.rows = rows as u16;
-            #[cfg(unix)]
-            if let Some(pid) = h.pid {
-                let _ = std::process::Command::new("stty")
-                    .args(["-F", &format!("/proc/{pid}/fd/0"), "cols", &cols.to_string(), "rows", &rows.to_string()])
-                    .status();
+            if let Some(pty) = h.pty.as_ref() {
+                if let Err(err) = pty.resize(cols as u16, rows as u16) {
+                    tracing::warn!(session = %session_id, error = %err, "terminal resize rejected by pty backend");
+                }
             }
         }
     }
@@ -226,31 +235,57 @@ impl TerminalManager {
     }
 }
 
-/// 根据目标平台与请求壳类型构造子进程命令。
-fn build_shell_command(shell: Option<TerminalShell>) -> Command {
+/// Kill the whole terminal process tree. A pseudo-terminal creates a session
+/// leader, so the Unix negative PID reaches every child in the foreground and
+/// background groups. Windows uses `taskkill /T` because ConPTY processes do
+/// not share a Job Object by default.
+pub(crate) async fn terminate_terminal_tree(pid: u32) {
+    let pid_s = pid.to_string();
+    #[cfg(unix)]
+    {
+        let group = format!("-{pid_s}");
+        let _ = Command::new("kill")
+            .args(["-TERM", &group])
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let _ = Command::new("kill")
+            .args(["-KILL", &group])
+            .status()
+            .await;
+    }
     #[cfg(windows)]
     {
-        match shell.unwrap_or(TerminalShell::Cmd) {
-            TerminalShell::Powershell => {
-                let mut c = Command::new("powershell.exe");
-                c.args(["-NoLogo", "-NoProfile"]);
-                c
-            }
-            TerminalShell::Cmd | TerminalShell::Sh => Command::new("cmd.exe"),
-        }
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/T", "/F", "/PID", &pid_s])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = cmd.status().await;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(unix, windows)))]
     {
-        let _ = shell;
-        let mut c = Command::new("/bin/sh");
-        c.arg("-i");
-        c
+        let _ = pid_s;
     }
 }
 
 /// 启动读取协程，将终端子进程输出按分片封装为 `terminal.output` 帧推入出站队列。
-fn spawn_stream_forwarder<R>(
+pub(crate) fn spawn_stream_forwarder<R>(
     session_id: String,
+    reader: R,
+    outbound: Arc<PriorityOutboundQueue>,
+) where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    spawn_stream_forwarder_for(session_id, String::new(), 0, reader, outbound);
+}
+
+/// 将终端输出绑定到具体 SSH 目标与连接代，防止旧代输出污染新会话。
+pub(crate) fn spawn_stream_forwarder_for<R>(
+    session_id: String,
+    target_device_id: String,
+    generation: u64,
     mut reader: R,
     outbound: Arc<PriorityOutboundQueue>,
 ) where
@@ -265,7 +300,8 @@ fn spawn_stream_forwarder<R>(
                     let encoded = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
                     let frame = TerminalFrame {
                         session_id: session_id.clone(),
-                        target_device_id: String::new(),
+                        target_device_id: target_device_id.clone(),
+                        generation,
                         shell: None,
                         cols: 0,
                         rows: 0,
@@ -291,9 +327,22 @@ pub async fn send_terminal_exit(
     exit_code: Option<i32>,
     error: &str,
 ) {
+    send_terminal_exit_for(outbound, session_id, "", 0, exit_code, error).await;
+}
+
+/// 发送带 SSH 目标与连接代标记的终端退出帧。
+pub(crate) async fn send_terminal_exit_for(
+    outbound: &PriorityOutboundQueue,
+    session_id: &str,
+    target_device_id: &str,
+    generation: u64,
+    exit_code: Option<i32>,
+    error: &str,
+) {
     let frame = TerminalFrame {
         session_id: session_id.to_owned(),
-        target_device_id: String::new(),
+        target_device_id: target_device_id.to_owned(),
+        generation,
         shell: None,
         cols: 0,
         rows: 0,

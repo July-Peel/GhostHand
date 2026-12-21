@@ -80,6 +80,14 @@ impl NativeHelperBridge {
         self.state.read().expect("native helper state lock").clone()
     }
 
+    /// 基于当前原生客户端快照判断是否支持指定 MCP 工具，供能力路由在调用前快速判定。
+    pub fn supports_tool(&self, tool_name: &str) -> bool {
+        self.state
+            .read()
+            .expect("native helper state lock")
+            .supports_tool(tool_name)
+    }
+
     /// 在通过 Windows Named Pipe 或 Android LocalSocket 鉴权握手后注册新原生实例并返回实例 ID。
     pub async fn on_registered(
         &self,
@@ -166,6 +174,42 @@ impl NativeHelperBridge {
             }
             st.last_heartbeat_ms = now_unix_ms();
             changed = prev_ds != st.desktop_state || prev_acc != st.accessibility_ready;
+        }
+        if changed {
+            self.state_notify.notify_waiters();
+        }
+        true
+    }
+
+    /// 处理原生客户端的能力刷新通知（例如 Android Root 状态在运行中变化）。
+    ///
+    /// 只允许当前活跃实例更新自己的方法与工具清单；旧实例的迟到通知被忽略，
+    /// 避免连接代回退时能力清单被旧进程覆盖。
+    pub fn on_capabilities_refreshed(
+        &self,
+        instance_id: u64,
+        accessibility_ready: Option<bool>,
+        supported_methods: Vec<String>,
+        supported_tools: Vec<String>,
+    ) -> bool {
+        let changed;
+        {
+            let mut st = self.state.write().expect("native helper state lock");
+            if st.instance_id != instance_id || instance_id == 0 {
+                return false;
+            }
+            let prev_methods = st.supported_methods.clone();
+            let prev_tools = st.supported_tools.clone();
+            let prev_acc = st.accessibility_ready;
+            if let Some(ready) = accessibility_ready {
+                st.accessibility_ready = ready;
+            }
+            st.supported_methods = supported_methods;
+            st.supported_tools = supported_tools;
+            st.last_heartbeat_ms = now_unix_ms();
+            changed = prev_methods != st.supported_methods
+                || prev_tools != st.supported_tools
+                || prev_acc != st.accessibility_ready;
         }
         if changed {
             self.state_notify.notify_waiters();

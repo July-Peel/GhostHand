@@ -11,10 +11,16 @@ use tokio::sync::{mpsc, watch};
 
 use crate::events::ServiceEvent;
 use crate::service::{
-    clear_health_confirm, matches_trial_health_confirm, read_health_confirm, read_versions,
-    write_versions, LauncherLayout,
+    clear_health_confirm, clear_op_intent, matches_trial_health_confirm, read_health_confirm,
+    read_versions, recover_op_intent, write_versions, LauncherLayout,
 };
 use crate::service_models::VersionLifecycleState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildOutcome {
+    Exited,
+    Stopped,
+}
 
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
@@ -43,6 +49,34 @@ pub async fn run_supervisor(
             }
         };
         if !state_corrupted {
+            // Only clear the durable intent after the recovered lifecycle has
+            // been written back successfully; otherwise it must survive a
+            // crash/restart and be retried on the next supervisor loop.
+            let pending_stage = match recover_op_intent(&cfg.layout, &mut versions) {
+                Ok(stage) => stage,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "failed to recover op_intent.json; retaining intent for retry"
+                    );
+                    None
+                }
+            };
+            if pending_stage.as_deref() == Some("uninstall_accepted") {
+                tracing::warn!("launcher recovered uninstall_accepted intent; stopping supervisor");
+                clear_op_intent(&cfg.layout);
+                crate::service::remove_windows_service();
+                break;
+            }
+            if pending_stage.as_deref() == Some("rollback_requested") {
+                tracing::warn!(
+                    "launcher recovered rollback_requested intent; starting the selected version for health confirmation"
+                );
+            }
+            if pending_stage.is_some() {
+                // 意图已转写到 versions.json 生命周期，避免后续普通重启重复恢复。
+                clear_op_intent(&cfg.layout);
+            }
             let now = gh_protocol::now_unix_ms();
             if versions
                 .trial
@@ -72,13 +106,13 @@ pub async fn run_supervisor(
             shutdown_rx.clone(),
         )
         .await;
-
         if *shutdown_rx.borrow() {
             break;
         }
 
         match res {
-            Ok(()) => {
+            Ok(ChildOutcome::Stopped) => break,
+            Ok(ChildOutcome::Exited) => {
                 delay = Duration::from_secs(1);
                 continue;
             }
@@ -124,7 +158,7 @@ async fn run_single_child(
     is_trial: bool,
     events_rx: &mut mpsc::Receiver<ServiceEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<ChildOutcome, String> {
     let exe = cfg.layout.core_binary_path(active_version);
     let mut cmd = Command::new(&exe);
     cmd.arg("run");
@@ -165,12 +199,12 @@ async fn run_single_child(
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                     }
-                    return Ok(());
+                    return Ok(ChildOutcome::Stopped);
                 }
             }
             status = child.wait() => {
                 return match status {
-                    Ok(st) if st.success() => Ok(()),
+                    Ok(st) if st.success() => Ok(ChildOutcome::Exited),
                     Ok(st) => Err(format!("child exited with status {st}")),
                     Err(e) => Err(format!("child wait failed: {e}")),
                 };
@@ -205,6 +239,15 @@ async fn run_single_child(
             }
             maybe_ev = events_rx.recv() => {
                 if let Some(ev) = maybe_ev {
+                    if ev.kind == "service_stop" {
+                        drop(stdin);
+                        let wait_res = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                        if wait_res.is_err() {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
+                        return Ok(ChildOutcome::Stopped);
+                    }
                     if let Ok(line) = ev.encode_json_line() {
                         if stdin.write_all(line.as_bytes()).await.is_err() {
                             break;

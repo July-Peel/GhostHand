@@ -62,6 +62,7 @@ type SSHUpdateRequest struct {
 
 type sshAttempt struct {
 	id           string
+	generation   uint64
 	host         *peer
 	result       chan error
 	online       bool
@@ -74,6 +75,7 @@ const sshIdleTimeout = 10 * time.Minute
 
 type sshCallWaiter struct {
 	hostAgentID string
+	generation  uint64
 	ch          chan proto.SSHMCPResultPayload
 }
 
@@ -119,6 +121,9 @@ func (s *Service) handleAgentSSHResult(hostAgentID string, payload proto.SSHMCPR
 	if waiter.hostAgentID != hostAgentID {
 		return
 	}
+	if payload.Generation != 0 && payload.Generation != waiter.generation {
+		return
+	}
 	select {
 	case waiter.ch <- payload:
 	default:
@@ -134,12 +139,15 @@ func (s *Service) applySSHState(host *peer, st proto.SSHStatePayload) {
 	if attempt == nil || attempt.host != host {
 		if host != nil {
 			// A host Agent may still hold a login from an earlier controller session.
-			s.sendSSHDisconnect(host, deviceID)
+			s.sendSSHDisconnect(host, deviceID, 0)
 		}
 		return
 	}
 	// Older host Agents omit the attempt ID.
 	if st.AttemptID != "" && st.AttemptID != attempt.id {
+		return
+	}
+	if st.Generation != 0 && attempt.generation != 0 && st.Generation != attempt.generation {
 		return
 	}
 
@@ -181,6 +189,9 @@ func (s *Service) applySSHState(host *peer, st proto.SSHStatePayload) {
 			return
 		}
 		attempt.online = true
+		if st.Generation != 0 {
+			attempt.generation = st.Generation
+		}
 		attempt.lastActivity = time.Now()
 		attempt.idleTimer = time.AfterFunc(sshIdleTimeout, func() { s.expireSSHIdle(deviceID, attempt) })
 		attempt.result <- nil
@@ -250,7 +261,7 @@ func (s *Service) stopSSHAttempt(deviceID string, attempt *sshAttempt, cause err
 		attempt.idleTimer.Stop()
 	}
 	if attempt.host != nil {
-		s.sendSSHDisconnect(attempt.host, deviceID)
+		s.sendSSHDisconnect(attempt.host, deviceID, attempt.generation)
 		attempt.host.terminalMu.Lock()
 		for id, terminal := range attempt.host.terminalSessions {
 			if terminal.sshAttempt == attempt {
@@ -259,7 +270,7 @@ func (s *Service) stopSSHAttempt(deviceID string, attempt *sshAttempt, cause err
 		}
 		attempt.host.terminalMu.Unlock()
 	} else if s.sshRunner != nil {
-		s.sshRunner.Disconnect(deviceID)
+		s.sshRunner.DisconnectGeneration(deviceID, attempt.generation)
 	}
 	s.closeLocalSSHTerminals(deviceID)
 	if !attempt.online {
@@ -267,8 +278,11 @@ func (s *Service) stopSSHAttempt(deviceID string, attempt *sshAttempt, cause err
 	}
 }
 
-func (s *Service) sendSSHDisconnect(host *peer, deviceID string) {
-	frame, err := proto.NewEnvelope(proto.SSHDisconnectMessage, proto.SSHDisconnectPayload{SSHDeviceID: deviceID})
+func (s *Service) sendSSHDisconnect(host *peer, deviceID string, generation uint64) {
+	frame, err := proto.NewEnvelope(proto.SSHDisconnectMessage, proto.SSHDisconnectPayload{
+		SSHDeviceID: deviceID,
+		Generation:  generation,
+	})
 	if err != nil {
 		return
 	}
@@ -556,8 +570,13 @@ func (s *Service) startSSHAttempt(ctx context.Context, userID int64, deviceID st
 	}
 	payload.SSHDeviceID = deviceID
 	payload.Secret = string(plain)
+	s.sshGeneration++
+	if s.sshGeneration == 0 {
+		s.sshGeneration++
+	}
+	payload.Generation = s.sshGeneration
 
-	attempt := &sshAttempt{id: payload.AttemptID, result: make(chan error, 1)}
+	attempt := &sshAttempt{id: payload.AttemptID, generation: payload.Generation, result: make(chan error, 1)}
 	var frame proto.Envelope
 	if hostAgentID.String == "" {
 		if s.sshRunner == nil {
@@ -735,17 +754,22 @@ func (s *Service) ExecuteSSHTool(ctx context.Context, deviceID string, call prot
 		if s.sshRunner == nil {
 			return proto.MCPResult{CallID: call.CallID, TaskID: call.TaskID, Error: "服务端 SSH 执行引擎未启动"}, nil
 		}
-		return s.sshRunner.ExecuteTool(ctx, deviceID, call), nil
+		return s.sshRunner.ExecuteTool(ctx, deviceID, attempt.generation, call), nil
 	}
 
 	waitCh := make(chan proto.SSHMCPResultPayload, 1)
-	s.sshPending.Store(call.CallID, sshCallWaiter{hostAgentID: p.id, ch: waitCh})
+	s.sshPending.Store(call.CallID, sshCallWaiter{
+		hostAgentID: p.id,
+		generation:  attempt.generation,
+		ch:          waitCh,
+	})
 	defer s.sshPending.Delete(call.CallID)
 
 	frame, err := proto.NewEnvelope(proto.SSHCallMessage, proto.SSHMCPCallPayload{
 		CallID:         call.CallID,
 		TargetDeviceID: deviceID,
 		TaskID:         call.TaskID,
+		Generation:     attempt.generation,
 		Tool:           call.Tool,
 		Arguments:      call.Arguments,
 		Approved:       call.Approved,

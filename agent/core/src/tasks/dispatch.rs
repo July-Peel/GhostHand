@@ -49,8 +49,16 @@ pub fn validate_mcp_call(platform: &Platform, call: &MCPCall) -> Result<(), MCPR
     Ok(())
 }
 
-pub fn build_status_result(call: &MCPCall, platform: &Platform, version: &str) -> MCPResult {
-    let raw = serde_json::value::to_raw_value(&super::session::status(platform, version)).ok();
+pub fn build_status_result(
+    call: &MCPCall,
+    platform: &Platform,
+    version: &str,
+    tasks: Option<&super::TaskInventory>,
+) -> MCPResult {
+    let raw = serde_json::value::to_raw_value(&super::session::status_with_tasks(
+        platform, version, tasks,
+    ))
+    .ok();
     MCPResult {
         call_id: call.call_id.clone(),
         task_id: call.task_id.clone(),

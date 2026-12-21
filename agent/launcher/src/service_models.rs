@@ -2,6 +2,16 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Core 在重启、升级、回滚或卸载前写入 `runtime/op_intent.json` 的持久化意图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableOpIntent {
+    pub operation_id: String,
+    pub kind: String,
+    pub stage: String,
+    #[serde(default)]
+    pub created_at: i64,
+}
+
 /// Launcher 维护的候选版本与当前活跃版本生命周期阶段枚举。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +35,24 @@ pub enum VersionLifecycleState {
     RolledBack,
     /// 升级或回滚出现不可自动判定状态，需人工介入。
     Unknown,
+}
+
+impl VersionLifecycleState {
+    /// 从 `versions.json` 中的小写阶段名解析生命周期状态。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "downloaded" => Some(Self::Downloaded),
+            "verified" => Some(Self::Verified),
+            "staged" => Some(Self::Staged),
+            "restarting" => Some(Self::Restarting),
+            "trial_running" => Some(Self::TrialRunning),
+            "confirmed" => Some(Self::Confirmed),
+            "rollback_requested" => Some(Self::RollbackRequested),
+            "rolled_back" => Some(Self::RolledBack),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
 }
 
 /// Core 节点在完成配置加载、存储校验与控制端 `welcome` 握手后原子写入的健康确认信号模型。

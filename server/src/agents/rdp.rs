@@ -224,7 +224,7 @@ pub async fn dispatch_rdp_operation(
     }
 
     let timeout_secs = match kind {
-        MessageType::RdpUnlock => 45,
+        MessageType::RdpUnlock => 80,
         MessageType::RdpPreflight => 30,
         _ => 15,
     };

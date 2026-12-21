@@ -315,9 +315,14 @@ pub fn run_post_ack_uninstall(platform: &Platform) {
             }
         }
         Platform::Windows => {
-            let _ = std::process::Command::new("sc.exe")
-                .args(["delete", "GhostHandAgent"])
-                .status();
+            for service in ["GhostHandSvc", "GhostHandAgent"] {
+                let _ = std::process::Command::new("sc.exe")
+                    .args(["stop", service])
+                    .status();
+                let _ = std::process::Command::new("sc.exe")
+                    .args(["delete", service])
+                    .status();
+            }
         }
         _ => {}
     }

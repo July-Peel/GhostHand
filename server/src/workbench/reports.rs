@@ -365,6 +365,10 @@ fn publish_quick_task_result_card(
     }
 
     if capability == "device.info" || capability == "device.battery" {
+        // Current Core reports `{device:{...}, core:{...}}`; keep accepting the
+        // legacy flat payload so mixed Go/Rust nodes still produce full cards.
+        let device = parsed.get("device").unwrap_or(&parsed);
+        let core = parsed.get("core");
         let dev_meta: Option<(String, String, String, Option<i64>, Option<i64>)> = tx
             .query_row(
                 "SELECT os_version, arch, desktop_state, battery_pct, charging FROM devices WHERE id = ?1",
@@ -381,17 +385,57 @@ fn publish_quick_task_result_card(
         };
         let mut card = json!({
             "title": title,
-            "os_version": parsed.get("os_version").and_then(|v| v.as_str()).unwrap_or(&os_ver),
-            "arch": parsed.get("arch").and_then(|v| v.as_str()).unwrap_or(&arch),
-            "desktop_state": parsed.get("desktop_state").and_then(|v| v.as_str()).unwrap_or(&desk),
-            "battery_pct": parsed.get("battery_pct").and_then(|v| v.as_i64()).or(bat),
-            "charging": parsed.get("charging").and_then(|v| v.as_bool()).or_else(|| chg.map(|c| c != 0)),
+            "os_version": device.get("os_version").and_then(|v| v.as_str()).unwrap_or(&os_ver),
+            "arch": device.get("arch").and_then(|v| v.as_str()).unwrap_or(&arch),
+            "desktop_state": device.get("desktop_state").and_then(|v| v.as_str()).unwrap_or(&desk),
+            "battery_pct": device
+                .get("battery")
+                .and_then(|v| v.get("percent"))
+                .and_then(|v| v.as_i64())
+                .or_else(|| device.get("battery_pct").and_then(|v| v.as_i64()))
+                .or(bat),
+            "charging": device
+                .get("battery")
+                .and_then(|v| v.get("charging"))
+                .and_then(|v| v.as_bool())
+                .or_else(|| device.get("charging").and_then(|v| v.as_bool()))
+                .or_else(|| chg.map(|c| c != 0)),
         });
-        if let Some(mem) = parsed.get("memory") {
+        if let Some(mem) = core
+            .and_then(|v| v.get("memory"))
+            .or_else(|| parsed.get("memory"))
+        {
             card["memory"] = mem.clone();
         }
-        if let Some(android) = parsed.get("android") {
+        if let Some(android) = device
+            .get("android")
+            .or_else(|| parsed.get("android"))
+        {
             card["android"] = android.clone();
+        }
+        if let Some(disks) = device.get("disks") {
+            card["disks"] = disks.clone();
+        }
+        if let Some(network) = device.get("network") {
+            card["network"] = network.clone();
+        }
+        if let Some(displays) = device.get("displays") {
+            card["displays"] = displays.clone();
+        }
+        if let Some(privilege) = device.get("account_privilege") {
+            card["account_privilege"] = privilege.clone();
+        }
+        if let Some(permissions) = device.get("helper_permissions") {
+            card["helper_permissions"] = permissions.clone();
+        }
+        if let Some(core) = core {
+            card["core"] = core.clone();
+        }
+        if let Some(sampled_at) = parsed.get("sampled_at") {
+            card["sampled_at"] = sampled_at.clone();
+        }
+        if let Some(errors) = parsed.get("errors") {
+            card["errors"] = errors.clone();
         }
         tx.execute(
             "INSERT INTO chat_messages(device_id, sender, type, text, task_id, payload_json, created_at)

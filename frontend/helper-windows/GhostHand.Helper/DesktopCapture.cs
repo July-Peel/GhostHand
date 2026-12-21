@@ -114,21 +114,23 @@ internal static class DesktopCapture
 
     internal static CaptureDisplay[] Displays()
     {
-        var monitors = new List<(IntPtr Handle, Rect Bounds, bool Primary)>();
+        var monitors = new List<(IntPtr Handle, Rect Bounds, Rect WorkArea, bool Primary)>();
         EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (monitor, _, _, _) =>
         {
             var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
             if (GetMonitorInfo(monitor, ref info))
             {
                 var bounds = info.Monitor;
+                var work = info.Work;
                 monitors.Add((monitor, new Rect(bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top),
+                    new Rect(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top),
                     (info.Flags & 1) != 0));
             }
             return true;
         }, IntPtr.Zero);
         return monitors.OrderByDescending(display => display.Primary).ThenBy(display => display.Bounds.Left)
             .ThenBy(display => display.Bounds.Top).Select((display, index) =>
-                new CaptureDisplay(display.Handle, display.Bounds, index, display.Primary)).ToArray();
+                new CaptureDisplay(display.Handle, display.Bounds, display.WorkArea, index, display.Primary)).ToArray();
     }
 
     private static async Task<byte[]> EncodeAsync(SoftwareBitmap bitmap, ScreenRegion region, CancellationToken token)
@@ -274,7 +276,7 @@ internal static class DesktopCapture
     private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgi, out IntPtr device);
 }
 
-internal sealed record CaptureDisplay(IntPtr Handle, Rect Bounds, int Index, bool Primary);
+internal sealed record CaptureDisplay(IntPtr Handle, Rect Bounds, Rect WorkArea, int Index, bool Primary);
 
 internal sealed class CaptureException(string code) : Exception(code)
 {

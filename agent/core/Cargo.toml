@@ -49,3 +49,6 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Foundation", "System_Power", "Media_Playback", "Media_Core", "Storage_Streams"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

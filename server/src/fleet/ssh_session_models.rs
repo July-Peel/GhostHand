@@ -92,3 +92,7 @@ pub struct ServerSshTempDir {
     /// 临时 `SSH_ASKPASS` 脚本路径（若使用密码认证）。
     pub askpass_file: Option<PathBuf>,
 }
+
+
+/// SSH 凭据表的单行读取结果：host、port、username、auth_kind、密文、宿主节点 ID 与已登记主机指纹。
+pub type SshCredentialRow = (String, i64, String, String, Vec<u8>, String, String);

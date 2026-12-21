@@ -17,8 +17,9 @@ type terminalEvent struct {
 }
 
 type terminalSession struct {
-	cancel   context.CancelCauseFunc
-	commands chan terminalEvent
+	cancel     context.CancelCauseFunc
+	commands   chan terminalEvent
+	generation uint64
 }
 
 type terminalManager struct {
@@ -65,6 +66,9 @@ func (m *terminalManager) receive(envelope proto.Envelope) error {
 	if session == nil {
 		return nil
 	}
+	if request.Generation != 0 && session.generation != 0 && request.Generation != session.generation {
+		return nil
+	}
 	if envelope.Type == proto.TerminalCloseMessage {
 		session.cancel(context.Canceled)
 		return nil
@@ -85,11 +89,11 @@ func (m *terminalManager) open(request proto.TerminalFrame) {
 	}
 	if len(m.sessions) >= proto.MaxTerminalSessions {
 		m.mu.Unlock()
-		m.emit(m.ctx, proto.TerminalExitMessage, proto.TerminalFrame{SessionID: request.SessionID, Error: "设备已达到终端会话上限。"})
+		m.emit(m.ctx, proto.TerminalExitMessage, proto.TerminalFrame{SessionID: request.SessionID, Generation: request.Generation, Error: "设备已达到终端会话上限。"})
 		return
 	}
 	ctx, cancel := context.WithCancelCause(m.ctx)
-	session := &terminalSession{cancel: cancel, commands: make(chan terminalEvent, 32)}
+	session := &terminalSession{cancel: cancel, commands: make(chan terminalEvent, 32), generation: request.Generation}
 	m.sessions[request.SessionID] = session
 	m.workers.Add(1)
 	m.mu.Unlock()
@@ -103,7 +107,7 @@ func (m *terminalManager) open(request proto.TerminalFrame) {
 			m.mu.Unlock()
 		}()
 		outputFn := func(text string) {
-			m.emit(ctx, proto.TerminalOutputMessage, proto.TerminalFrame{SessionID: request.SessionID, Data: text})
+			m.emit(ctx, proto.TerminalOutputMessage, proto.TerminalFrame{SessionID: request.SessionID, Generation: request.Generation, Data: text})
 		}
 		var result proto.TerminalFrame
 		if request.TargetDeviceID != "" {
@@ -137,6 +141,7 @@ func (m *terminalManager) open(request proto.TerminalFrame) {
 			return
 		}
 		result.SessionID = request.SessionID
+		result.Generation = request.Generation
 		m.emit(m.ctx, proto.TerminalExitMessage, result)
 	}()
 }

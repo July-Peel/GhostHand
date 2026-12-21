@@ -81,7 +81,9 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
             val action = args.string("action")
             val mapped = when (action) {
                 "wake" -> "device.wake"
-                "lock", "screen_off" -> "device.screen_off"
+                "screen_off" -> "device.screen_off"
+                "keep_awake" -> "device.keep_awake"
+                "lock_workstation" -> throw ToolError("E_CAP_UNSUPPORTED")
                 else -> throw ToolError("E_TOOL_ARGUMENTS")
             }
             val res = AndroidOpsHandlers.handleDevicePower(service, mapped, args)

@@ -322,6 +322,41 @@ pub async fn serve_native_connection<R, W>(
                         let _ = out_tx.send(resp).await;
                     }
                 }
+                "helper.capabilities" => {
+                    // 运行中能力刷新（例如 Android Root 状态变化）：只更新当前实例的
+                    // 方法与工具清单，绝不重新走注册握手或替换实例代号。
+                    let acc = params.get("accessibility_ready").and_then(Value::as_bool);
+                    let methods = params
+                        .get("methods")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let tools = params
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    let ok = bridge.on_capabilities_refreshed(inst, acc, methods, tools);
+                    if let Some(req_id) = msg.get("id") {
+                        let resp = format!(
+                            "{}\n",
+                            json!({ "jsonrpc": "2.0", "id": req_id, "result": ok })
+                        );
+                        let _ = out_tx.send(resp).await;
+                    }
+                }
                 "audio.state_changed" | "task.control" => {
                     tracing::debug!(instance = inst, method, "received native ipc notification");
                 }

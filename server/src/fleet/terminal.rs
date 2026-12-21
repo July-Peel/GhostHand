@@ -42,6 +42,7 @@ pub async fn relay_terminal_websocket(
     let open_frame = TerminalFrame {
         session_id: session_id.clone(),
         target_device_id: String::new(),
+        generation: 0,
         shell: Some(shell),
         cols,
         rows,
@@ -123,6 +124,7 @@ pub async fn relay_terminal_websocket(
                             let frame = TerminalFrame {
                                 session_id: session_id.clone(),
                                 target_device_id: String::new(),
+                                generation: 0,
                                 shell: None,
                                 cols: 0,
                                 rows: 0,
@@ -140,6 +142,7 @@ pub async fn relay_terminal_websocket(
                         let frame = TerminalFrame {
                             session_id: session_id.clone(),
                             target_device_id: String::new(),
+                            generation: 0,
                             shell: None,
                             cols: w,
                             rows: h,
@@ -162,6 +165,7 @@ pub async fn relay_terminal_websocket(
     let close_frame = TerminalFrame {
         session_id,
         target_device_id: String::new(),
+        generation: 0,
         shell: None,
         cols: 0,
         rows: 0,

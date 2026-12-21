@@ -100,6 +100,7 @@ func (m *Manager) Connect(cfg proto.SSHConnectPayload) {
 		lastState: proto.SSHStatePayload{
 			SSHDeviceID: cfg.SSHDeviceID,
 			AttemptID:   cfg.AttemptID,
+			Generation:  cfg.Generation,
 			State:       proto.Offline,
 		},
 	}
@@ -115,8 +116,21 @@ func (m *Manager) Connect(cfg proto.SSHConnectPayload) {
 
 // Disconnect terminates and removes a managed SSH target.
 func (m *Manager) Disconnect(sshDeviceID string) {
+	m.disconnect(sshDeviceID, 0)
+}
+
+// DisconnectGeneration closes a target only when it still belongs to the requested login generation.
+func (m *Manager) DisconnectGeneration(sshDeviceID string, generation uint64) {
+	m.disconnect(sshDeviceID, generation)
+}
+
+func (m *Manager) disconnect(sshDeviceID string, generation uint64) {
 	m.mu.Lock()
 	target := m.targets[sshDeviceID]
+	if target != nil && generation != 0 && target.cfg.Generation != generation {
+		m.mu.Unlock()
+		return
+	}
 	delete(m.targets, sshDeviceID)
 	m.mu.Unlock()
 	if target != nil {
@@ -200,12 +214,15 @@ func (t *sshTarget) setState(st proto.SSHStatePayload) {
 	t.mu.Unlock()
 }
 
-func (m *Manager) getClient(sshDeviceID string) (*ssh.Client, string, error) {
+func (m *Manager) getClient(sshDeviceID string, generation uint64) (*ssh.Client, string, error) {
 	m.mu.Lock()
 	target := m.targets[sshDeviceID]
 	m.mu.Unlock()
 	if target == nil {
 		return nil, "", errors.New("SSH 目标尚未配置连接")
+	}
+	if generation != 0 && target.cfg.Generation != generation {
+		return nil, "", errors.New("SSH 连接代已失效")
 	}
 	c := target.getClient()
 	if c == nil {
@@ -226,6 +243,7 @@ func (m *Manager) supervise(ctx context.Context, target *sshTarget) {
 			st := proto.SSHStatePayload{
 				SSHDeviceID: target.cfg.SSHDeviceID,
 				AttemptID:   target.cfg.AttemptID,
+				Generation:  target.cfg.Generation,
 				State:       proto.Offline,
 				Error:       limitError(err.Error()),
 			}
@@ -259,6 +277,7 @@ func (m *Manager) supervise(ctx context.Context, target *sshTarget) {
 		st := proto.SSHStatePayload{
 			SSHDeviceID: target.cfg.SSHDeviceID,
 			AttemptID:   target.cfg.AttemptID,
+			Generation:  target.cfg.Generation,
 			State:       proto.Online,
 			OSVersion:   osVersion,
 			Arch:        arch,
@@ -279,6 +298,7 @@ func (m *Manager) supervise(ctx context.Context, target *sshTarget) {
 		off := proto.SSHStatePayload{
 			SSHDeviceID: target.cfg.SSHDeviceID,
 			AttemptID:   target.cfg.AttemptID,
+			Generation:  target.cfg.Generation,
 			State:       proto.Offline,
 			Error:       errMsg,
 		}
@@ -477,7 +497,7 @@ func runSimpleCommand(ctx context.Context, client *ssh.Client, command string) (
 // OpenTerminal opens an interactive PTY shell session on the already-authenticated SSH client
 // and streams ANSI/VT output to the output callback until the session exits or ctx is canceled.
 func (m *Manager) OpenTerminal(ctx context.Context, req proto.TerminalFrame, commands <-chan TerminalCommand, output func(string)) proto.TerminalFrame {
-	client, _, err := m.getClient(req.TargetDeviceID)
+	client, _, err := m.getClient(req.TargetDeviceID, req.Generation)
 	if err != nil {
 		return proto.TerminalFrame{Error: err.Error()}
 	}

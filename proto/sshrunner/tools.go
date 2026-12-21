@@ -28,7 +28,7 @@ const (
 )
 
 // ExecuteTool runs one of the 8 core Linux MCP tools on the already-authenticated SSH client.
-func (m *Manager) ExecuteTool(ctx context.Context, targetDeviceID string, call proto.MCPCall) proto.MCPResult {
+func (m *Manager) ExecuteTool(ctx context.Context, targetDeviceID string, generation uint64, call proto.MCPCall) proto.MCPResult {
 	result := proto.MCPResult{CallID: call.CallID, TaskID: call.TaskID}
 	if ctx.Err() != nil {
 		result.Error = string(proto.ErrCancelled)
@@ -39,7 +39,7 @@ func (m *Manager) ExecuteTool(ctx context.Context, targetDeviceID string, call p
 		result.Error = err.Error()
 		return result
 	}
-	client, username, err := m.getClient(targetDeviceID)
+	client, username, err := m.getClient(targetDeviceID, generation)
 	if err != nil {
 		result.Error = err.Error()
 		return result

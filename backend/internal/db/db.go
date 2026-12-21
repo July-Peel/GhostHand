@@ -70,12 +70,15 @@ type writeRequest struct {
 
 type Store struct {
 	*sql.DB
-	writer  *sql.DB
-	writes  chan writeRequest
-	stop    chan struct{}
-	done    chan struct{}
-	mu      sync.Mutex
-	changed chan struct{}
+	writer    *sql.DB
+	writes    chan writeRequest
+	stop      chan struct{}
+	done      chan struct{}
+	mu        sync.Mutex
+	writeGate sync.RWMutex
+	changed   chan struct{}
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func Open(ctx context.Context, dir string) (*Store, error) {
@@ -263,18 +266,45 @@ func migrate(ctx context.Context, writer *sql.DB) error {
 }
 
 func (s *Store) Backup(ctx context.Context, path string) error {
+	s.writeGate.RLock()
+	defer s.writeGate.RUnlock()
 	_, err := s.writer.ExecContext(ctx, "VACUUM INTO ?", path)
 	return err
 }
 
 func (s *Store) Close() error {
-	close(s.stop)
-	<-s.done
-	return errors.Join(s.DB.Close(), s.writer.Close())
+	s.closeOnce.Do(func() {
+		// Keep the exclusive gate while the writer loop drains. A Write that
+		// already holds RLock can still finish; a new Write blocks until Close
+		// completes instead of enqueueing onto a stopped writer.
+		s.writeGate.Lock()
+		close(s.stop)
+		<-s.done
+		s.writeGate.Unlock()
+
+		// WAL sidecars hold handles on Windows. Close reader connections first,
+		// then checkpoint and switch the file back to the rollback journal while
+		// the single writer connection is still open. This lets SQLite remove
+		// -wal/-shm deterministically before the writer closes.
+		readersErr := s.DB.Close()
+		var checkpointErr error
+		if _, err := s.writer.ExecContext(context.Background(), "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			checkpointErr = err
+		}
+		var journalMode string
+		if err := s.writer.QueryRowContext(context.Background(), "PRAGMA journal_mode=DELETE").Scan(&journalMode); err != nil {
+			checkpointErr = errors.Join(checkpointErr, err)
+		}
+		writerErr := s.writer.Close()
+		s.closeErr = errors.Join(checkpointErr, readersErr, writerErr)
+	})
+	return s.closeErr
 }
 
 // Write serializes SQLite transactions and broadcasts committed changes.
 func (s *Store) Write(ctx context.Context, mutate Mutation) error {
+	s.writeGate.RLock()
+	defer s.writeGate.RUnlock()
 	request := writeRequest{ctx: ctx, mutate: mutate, result: make(chan error, 1)}
 	select {
 	case <-ctx.Done():

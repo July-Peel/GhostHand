@@ -31,7 +31,7 @@ pub async fn request(input: Value) -> Result<MediaReply, &'static str> {
 /// 按动作类型限时并限流执行纯 Rust 媒体引擎请求（支持 `import` / `verify` / `load` / `search` / `download`）。
 pub async fn request_with_progress(
     input: Value,
-    progress: impl FnMut(usize, Option<u64>),
+    mut progress: impl FnMut(usize, Option<u64>),
 ) -> Result<MediaReply, &'static str> {
     let action = input["action"].as_str().ok_or("E_TOOL_ARGUMENTS")?;
     let limit = match action {
@@ -54,7 +54,7 @@ pub async fn request_with_progress(
 async fn dispatch_rust_engine(
     input: &Value,
     action: &str,
-    progress: impl FnMut(usize, Option<u64>),
+    mut progress: impl FnMut(usize, Option<u64>),
 ) -> Result<MediaReply, &'static str> {
     let engine = RustMediaEngine::from_env();
     match action {
@@ -136,12 +136,7 @@ async fn dispatch_rust_engine(
                 ).await.map_err(|e| e.as_code())?;
                 return Ok(MediaReply { metadata: json!({"size": outcome.total_written, "format": outcome.format, "mime_type": outcome.mime_type, "sha256": outcome.sha256, "streamed": true, "path": path}), chunks: Vec::new(), bytes: outcome.total_written as usize });
             }
-            let out = engine.download_track(&sources, platform, quality, music_info, duration_ms, progress).await.map_err(|e| e.as_code())?;
-            Ok(MediaReply {
-                metadata: out.metadata,
-                chunks: out.chunks,
-                bytes: out.bytes,
-            })
+            Err("E_REQUIRES_STREAMING")
         }
         _ => Err("E_TOOL_ARGUMENTS"),
     }

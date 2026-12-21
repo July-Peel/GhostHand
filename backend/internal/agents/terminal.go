@@ -182,6 +182,13 @@ func (s *TerminalSession) recordSSHActivity() error {
 	return nil
 }
 
+func (s *TerminalSession) terminalGeneration() uint64 {
+	if s.sshAttempt == nil {
+		return 0
+	}
+	return s.sshAttempt.generation
+}
+
 func (s *TerminalSession) Open(ctx context.Context, shell proto.TerminalShell, cols, rows int) error {
 	if err := s.recordSSHActivity(); err != nil {
 		return err
@@ -191,6 +198,7 @@ func (s *TerminalSession) Open(ctx context.Context, shell proto.TerminalShell, c
 		req := proto.TerminalFrame{
 			SessionID:      s.id,
 			TargetDeviceID: s.targetDeviceID,
+			Generation:     s.terminalGeneration(),
 			Shell:          shell,
 			Cols:           cols,
 			Rows:           rows,
@@ -212,6 +220,7 @@ func (s *TerminalSession) Open(ctx context.Context, shell proto.TerminalShell, c
 	}
 	err := s.send(ctx, proto.TerminalOpenMessage, proto.TerminalFrame{
 		TargetDeviceID: s.targetDeviceID,
+		Generation:     s.terminalGeneration(),
 		Shell:          shell,
 		Cols:           cols,
 		Rows:           rows,
@@ -242,12 +251,15 @@ func (s *TerminalSession) Input(ctx context.Context, data string) error {
 			return ctx.Err()
 		case s.localCmds <- sshrunner.TerminalCommand{
 			Kind:  proto.TerminalInputMessage,
-			Frame: proto.TerminalFrame{SessionID: s.id, Data: data},
+			Frame: proto.TerminalFrame{SessionID: s.id, Generation: s.terminalGeneration(), Data: data},
 		}:
 			return nil
 		}
 	}
-	return s.send(ctx, proto.TerminalInputMessage, proto.TerminalFrame{Data: data})
+	return s.send(ctx, proto.TerminalInputMessage, proto.TerminalFrame{
+		Generation: s.terminalGeneration(),
+		Data:       data,
+	})
 }
 
 func (s *TerminalSession) Resize(ctx context.Context, cols, rows int) error {
@@ -259,12 +271,16 @@ func (s *TerminalSession) Resize(ctx context.Context, cols, rows int) error {
 			return ctx.Err()
 		case s.localCmds <- sshrunner.TerminalCommand{
 			Kind:  proto.TerminalResizeMessage,
-			Frame: proto.TerminalFrame{SessionID: s.id, Cols: cols, Rows: rows},
+			Frame: proto.TerminalFrame{SessionID: s.id, Generation: s.terminalGeneration(), Cols: cols, Rows: rows},
 		}:
 			return nil
 		}
 	}
-	return s.send(ctx, proto.TerminalResizeMessage, proto.TerminalFrame{Cols: cols, Rows: rows})
+	return s.send(ctx, proto.TerminalResizeMessage, proto.TerminalFrame{
+		Generation: s.terminalGeneration(),
+		Cols:       cols,
+		Rows:       rows,
+	})
 }
 
 func (s *TerminalSession) Close() {
@@ -279,7 +295,9 @@ func (s *TerminalSession) Close() {
 	if s.opened {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := s.send(ctx, proto.TerminalCloseMessage, proto.TerminalFrame{}); err != nil && !errors.Is(err, ErrTerminalOffline) {
+		if err := s.send(ctx, proto.TerminalCloseMessage, proto.TerminalFrame{
+			Generation: s.terminalGeneration(),
+		}); err != nil && !errors.Is(err, ErrTerminalOffline) {
 			// Losing the peer also closes its terminals on the agent.
 			_ = p.conn.CloseNow()
 		}
@@ -317,6 +335,9 @@ func (p *peer) deliverTerminal(frame proto.Envelope) error {
 	p.terminalMu.Lock()
 	defer p.terminalMu.Unlock()
 	if session := p.terminalSessions[payload.SessionID]; session != nil {
+		if payload.Generation != 0 && session.terminalGeneration() != 0 && payload.Generation != session.terminalGeneration() {
+			return nil
+		}
 		select {
 		case session.events <- event:
 		default:

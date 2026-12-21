@@ -151,10 +151,12 @@ internal class HelperSession(
             requireNotNull(context.getSystemService(KeyguardManager::class.java)).isKeyguardLocked -> "locked"
             else -> "unlocked"
         }
+        val accessibilityReady = context.ghostHand.accessibility.value != null
+        connection.refreshToolsIfChanged(accessibilityReady)
         connection.send(rpc(heartbeatID.incrementAndGet(), "helper.heartbeat", buildJsonObject {
             put("desktop_state", screen)
             if (connection.accessibilityHeartbeat) {
-                put("accessibility_ready", context.ghostHand.accessibility.value != null)
+                put("accessibility_ready", accessibilityReady)
             }
         }))
         return screen
@@ -173,7 +175,7 @@ internal class HelperSession(
             }
             "screen.cancel" -> cancelCalls(params.string("task_id"))
             "overlay.finish_capture" -> finishCapture()
-            "helper.restart", "apk.update", "device.reboot", "device.wake", "device.screen_off",
+            "helper.restart", "apk.update", "device.reboot", "device.wake", "device.keep_awake", "device.screen_off",
             "rdp.preflight", "rdp.unlock", "rdp.lock" -> {
                 if (id <= 0) return
                 scope.launch(Dispatchers.IO) {
@@ -185,7 +187,7 @@ internal class HelperSession(
                             }
                         }
                         "apk.update" -> AndroidOpsHandlers.handleApkUpdate(context, params)
-                        "device.reboot", "device.wake", "device.screen_off" ->
+                        "device.reboot", "device.wake", "device.keep_awake", "device.screen_off" ->
                             AndroidOpsHandlers.handleDevicePower(context, method, params)
                         else -> AndroidOpsHandlers.handleUnsupportedRdp(method)
                     }
@@ -215,6 +217,12 @@ internal class HelperSession(
                         response = error("E_CANCELLED")
                     } catch (failure: ToolError) {
                         response = error(failure.message.orEmpty())
+                    } catch (failure: IllegalArgumentException) {
+                        response = error(failure.message?.takeIf { it.isNotBlank() } ?: "E_TOOL_ARGUMENTS")
+                    } catch (failure: IllegalStateException) {
+                        response = error(failure.message?.takeIf { it.isNotBlank() } ?: "E_CAP_UNSUPPORTED")
+                    } catch (_: SecurityException) {
+                        response = error("E_PATH_ESCAPE")
                     } catch (failure: Exception) {
                         log.warn("Android 执行器操作失败：$method", failure)
                         response = error("Android 执行器操作失败")

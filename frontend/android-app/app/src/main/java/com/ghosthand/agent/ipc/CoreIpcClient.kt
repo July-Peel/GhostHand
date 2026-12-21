@@ -31,6 +31,12 @@ internal class CoreIpcClient private constructor(
         private set
     var accessibilityHeartbeat = false
         private set
+    private var registeredReady = false
+    private var registeredRoot: Boolean? = null
+    private var registeredAccessibilityReady: Boolean? = null
+    private var registrationNonce: String? = null
+    private var registrationReady: Boolean? = null
+    private var refreshRequestId = 1
 
     fun read(): JsonObject {
         val frame = ByteArrayOutputStream()
@@ -54,7 +60,33 @@ internal class CoreIpcClient private constructor(
 
     override fun close() = socket.close()
 
+    /**
+     * Root 能力变化后向 Core 发送 `helper.capabilities` 能力刷新通知。
+     *
+     * Core 的 IPC 循环只接受首条 `helper.register` 作为握手，重复注册会被直接丢弃；
+     * 能力刷新必须走专用通知，才能在保持同一实例代号的前提下更新工具清单。
+     */
+    fun refreshToolsIfChanged(accessibilityReady: Boolean? = null) {
+        val ready = accessibilityReady ?: registrationReady ?: registeredReady
+        val root = AndroidOpsHandlers.rootAvailable(forceRefresh = true)
+        if (ready == registeredAccessibilityReady && root == registeredRoot) return
+        if (registrationNonce == null) return
+        refreshRequestId += 1
+        send(rpc(refreshRequestId, "helper.capabilities", buildJsonObject {
+            put("accessibility_ready", ready)
+            put("methods", AndroidOpsHandlers.supportedRpcMethods())
+            put("tools", AndroidOpsHandlers.supportedMcpTools(ready))
+        }))
+        registeredRoot = root
+        registeredAccessibilityReady = ready
+    }
+
     private fun register(nonce: String, ready: Boolean) {
+        registrationNonce = nonce
+        registrationReady = ready
+        registeredReady = ready
+        registeredRoot = AndroidOpsHandlers.rootAvailable()
+        registeredAccessibilityReady = ready
         val challenge = hex(ByteArray(32).also { SecureRandom().nextBytes(it) })
         send(rpc(1, "helper.register", buildJsonObject {
             put("challenge", challenge)
@@ -84,6 +116,12 @@ internal class CoreIpcClient private constructor(
         if (idleHeartbeatMillis == 10_000L) 35_000 else (screenOffHeartbeatMillis + 55_000).toInt()
 
     companion object {
+        /** 通知当前进程在下一次心跳后重新声明真实 Root 能力。 */
+        fun markToolsDirty() {
+            // 清空进程级 Root 缓存；当前连接会在下一次心跳时通过
+            // `helper.capabilities` 把新的真实能力清单同步给 Core。
+            AndroidOpsHandlers.rootAvailable(forceRefresh = true)
+        }
         private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
 
         private fun proof(nonce: String, role: String, challenge: String): String {

@@ -111,6 +111,8 @@ pub struct VmHttpResponse {
     pub headers: BTreeMap<String, String>,
     /// 响应正文（自动尝试 JSON 解析，失败则保留字符串）。
     pub body: Value,
+    /// 原始响应字节，供 `Response.arrayBuffer()` 与二进制脚本逻辑使用。
+    pub body_bytes: Vec<u8>,
 }
 
 /// 单次受限沙箱虚拟机执行上下文模型（具备硬步数预算、墙钟超时与外部原子中断标志）。

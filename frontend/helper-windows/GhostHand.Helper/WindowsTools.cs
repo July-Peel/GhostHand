@@ -37,7 +37,7 @@ internal sealed class WindowsTools
             owningTask = task;
             approvedEditor = null;
         }
-        if (!DesktopCapture.IsDefaultDesktop())
+        if (name is not ("device.get_status" or "shell.exec") && !DesktopCapture.IsDefaultDesktop())
         {
             throw new CaptureException("E_DESKTOP_LOCKED");
         }
@@ -84,12 +84,7 @@ internal sealed class WindowsTools
                 return action switch
                 {
                     "status" => HelperOpsHandlers.HandleBrowserExtStatus(args),
-                    "install" => ChromeExtensionInstaller.InstallUnpackedExtension(
-                        browser,
-                        String(args, "extension_dir"),
-                        String(args, "manifest_path"),
-                        tokenValue,
-                        token),
+                    "install" => InstallBrowserExtension(browser, args, tokenValue, token),
                     "uninstall" or "remove" => ChromeExtensionInstaller.RemoveExtensionViaUIA(
                         browser,
                         tokenValue,
@@ -116,10 +111,9 @@ internal sealed class WindowsTools
             case "browser.inspect":
             case "browser.act":
             case "browser.eval":
-                if (name == "browser.eval" && !approved) throw new CaptureException("E_APPROVAL_REQUIRED");
                 return ChromeBridgeClient.ExecuteAsync(name, args, approved, token).GetAwaiter().GetResult();
             case "device.get_status":
-                return new { data = BuildObservation(Foreground(), args, false, token, includeDisplays: true).Data };
+                return HelperDeviceStatus.Collect(args, token);
             case "ui.inspect":
                 return new { data = BuildObservation(ResolveWindow(String(args, "window_id")), args, true, token).Data };
             case "window.list":
@@ -132,6 +126,8 @@ internal sealed class WindowsTools
                 return Launch(args, approved, token);
             case "terminal.open":
                 return OpenTerminal(args, approved, token);
+            case "shell.exec":
+                return ShellExec(args, approved, token);
             case "clipboard.manage":
                 return ManageClipboard(args, approved);
             case "device.power_screen":
@@ -226,6 +222,90 @@ internal sealed class WindowsTools
                 window_id = WindowId(after.Handle)
             }
         };
+    }
+
+    private static object ShellExec(JsonElement args, bool approved, CancellationToken token)
+    {
+        if (!approved) throw new CaptureException("E_APPROVAL_REQUIRED");
+        var command = String(args, "command").Trim();
+        if (command.Length == 0 || command.Length > 64 * 1024) throw new CaptureException("E_TOOL_ARGUMENTS");
+        var requested = String(args, "run_as").Trim().ToLowerInvariant();
+        if (requested.Length == 0) requested = "current";
+        if (requested is not ("current" or "admin" or "system")) throw new CaptureException("E_TOOL_ARGUMENTS");
+        if (requested == "system" && !WindowsIdentity.GetCurrent().IsSystem)
+            throw new CaptureException("E_CAP_UNSUPPORTED");
+        var shell = String(args, "shell").Trim().ToLowerInvariant();
+        var executable = shell is "powershell" or "pwsh" ? (shell == "pwsh" ? "pwsh.exe" : "powershell.exe") : "cmd.exe";
+        var shellArgs = shell is "powershell" or "pwsh"
+            ? $"-NoProfile -NonInteractive -Command {Quote(command)}"
+            : $"/D /S /C {Quote(command)}";
+        var timeout = Number(args, "timeout_sec", 30);
+        timeout = Math.Clamp(timeout, 1, 300);
+        var dir = Environment.ExpandEnvironmentVariables(String(args, "cwd").Trim());
+        if (dir.Length > 0 && !Directory.Exists(dir)) throw new CaptureException("E_TOOL_ARGUMENTS");
+        var outputDir = Path.Combine(Path.GetTempPath(), "GhostHand", "shell");
+        Directory.CreateDirectory(outputDir);
+        var id = Guid.NewGuid().ToString("N");
+        var stdoutPath = Path.Combine(outputDir, id + ".out");
+        var stderrPath = Path.Combine(outputDir, id + ".err");
+        try
+        {
+            var psi = new ProcessStartInfo(executable, shellArgs)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = dir.Length == 0 ? Environment.CurrentDirectory : dir,
+                WindowStyle = ProcessWindowStyle.Hidden,
+                Verb = requested == "admin" ? "runas" : string.Empty,
+            };
+            psi.Arguments += $" > {Quote(stdoutPath)} 2> {Quote(stderrPath)}";
+            using var process = Process.Start(psi) ?? throw new CaptureException("E_EXEC_FAILED");
+            if (!process.WaitForExit(timeout * 1000))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                return new { requested_run_as = requested, actual_run_as = requested == "admin" ? "admin" : ActualIdentity(), exit_code = -1,
+                    stdout = ReadLimited(stdoutPath), stderr = "command timed out; process tree terminated", timed_out = true, truncated = false };
+            }
+            token.ThrowIfCancellationRequested();
+            return new { requested_run_as = requested, actual_run_as = requested == "admin" ? "admin" : ActualIdentity(), exit_code = process.ExitCode,
+                stdout = ReadLimited(stdoutPath), stderr = ReadLimited(stderrPath), timed_out = false, truncated = false };
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            throw new CaptureException("E_UAC_DENIED");
+        }
+        finally
+        {
+            try { File.Delete(stdoutPath); } catch { }
+            try { File.Delete(stderrPath); } catch { }
+        }
+
+        static string ActualIdentity() => WindowsIdentity.GetCurrent().IsSystem
+            ? "system"
+            : new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)
+                ? "admin" : "current";
+        static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
+        static string ReadLimited(string path)
+        {
+            if (!File.Exists(path)) return string.Empty;
+            var text = File.ReadAllText(path);
+            return text[..Math.Min(text.Length, 64 * 1024)];
+        }
+    }
+
+    private static object InstallBrowserExtension(string browser, JsonElement args, string tokenValue, CancellationToken token)
+    {
+        var installed = ChromeExtensionInstaller.InstallUnpackedExtension(
+            browser,
+            String(args, "extension_dir"),
+            String(args, "manifest_path"),
+            tokenValue,
+            token);
+        // The extension remains the preferred native-messaging transport. A
+        // controlled CDP browser is started as the verified fallback only after
+        // installation succeeds, so `browser.*` never silently attaches to a
+        // user's unrelated Chrome instance.
+        ChromeBridgeClient.EnsureControlledBrowserAsync(browser, token).GetAwaiter().GetResult();
+        return installed;
     }
 
     private Observation BuildObservation(ActiveWindow window, JsonElement args, bool inspect, CancellationToken token,

@@ -28,7 +28,9 @@ use crate::probe::{ProbeReporter, ProbeSupervisor};
 use crate::tasks::{session, ActiveWorkCounter, TaskInventory};
 use crate::transport::connect::{ensure_paired, next_backoff};
 use crate::transport::heartbeat::HeartbeatPolicy;
-use crate::transport::journal::ConnectionJournal;
+use crate::transport::journal::{
+    ConnectionJournal, TaskJournal, TaskJournalEntry, UploadStage,
+};
 use crate::transport::queue::PriorityOutboundQueue;
 use crate::transport::tls::connect_controller_ws;
 use crate::transport::tls_models::SessionOutcome;
@@ -63,6 +65,14 @@ pub async fn run_core_loop(
 ) {
     let mut attempt: u32 = 0;
     let mut journal = ConnectionJournal::new();
+    let mut task_journal = TaskJournal::open(TaskJournal::default_path(&cfg.audio_root));
+    let interrupted_uploads = task_journal.recover_interrupted_uploads();
+    if !interrupted_uploads.is_empty() {
+        tracing::warn!(
+            count = interrupted_uploads.len(),
+            "task journal contains uploads interrupted before the previous process exited"
+        );
+    }
     let mut first_connect = true;
 
     while !*shutdown_rx.borrow() {
@@ -76,9 +86,15 @@ pub async fn run_core_loop(
             }
         }
 
-        let outcome =
-            run_single_connection(&cfg, &ctx, &mut journal, first_connect, shutdown_rx.clone())
-                .await;
+        let outcome = run_single_connection(
+            &cfg,
+            &ctx,
+            &mut journal,
+            &mut task_journal,
+            first_connect,
+            shutdown_rx.clone(),
+        )
+        .await;
         if let Some(next_token) = outcome.rotated_token {
             // 将服务端下发的新轮换令牌立即应用到内存配置，供下次重连及 HTTP 请求使用（不落明文到日志）。
             cfg.token = next_token;
@@ -118,6 +134,7 @@ pub async fn run_single_connection(
     cfg: &CoreConfig,
     ctx: &Arc<CoreSessionContext>,
     journal: &mut ConnectionJournal,
+    task_journal: &mut TaskJournal,
     fresh: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> SessionOutcome {
@@ -133,6 +150,13 @@ pub async fn run_single_connection(
         }
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let interrupted_uploads = task_journal.recover_interrupted_uploads();
+    if !interrupted_uploads.is_empty() {
+        tracing::warn!(
+            count = interrupted_uploads.len(),
+            "recovering uploads interrupted by a previous connection or process"
+        );
+    }
 
     let platform = current_platform();
     let audio_enabled = platform_supports_audio(&platform) && gh_music::media::available();
@@ -317,7 +341,7 @@ pub async fn run_single_connection(
     });
 
     if welcome.need_caps {
-        send_reply(
+        let _ = send_reply(
             journal,
             &outbound,
             MessageType::CapsReport,
@@ -388,7 +412,7 @@ pub async fn run_single_connection(
                     charging: latest_power.map(|p| p.1),
                     heartbeat_sec: Some(hb_policy.effective_ping_interval().as_secs() as i32),
                 };
-                send_reply(journal, &outbound, MessageType::StateUpdate, &state_update, false).await;
+                let _ = send_reply(journal, &outbound, MessageType::StateUpdate, &state_update, false).await;
                 let next_caps = Arc::new(session::capabilities(
                     &platform,
                     audio_enabled,
@@ -398,19 +422,61 @@ pub async fn run_single_connection(
                 ));
                 if next_caps.hash != caps.hash {
                     caps = next_caps;
-                    send_reply(journal, &outbound, MessageType::CapsReport, caps.as_ref(), true).await;
+                    let _ = send_reply(journal, &outbound, MessageType::CapsReport, caps.as_ref(), true).await;
                 }
             }
             Some((id,result))=calls.next(), if !calls.is_empty()=>{
                 pending.remove(&id);
-                send_reply(journal,&outbound,MessageType::McpToolResult,&result,true).await;
+                let _ = send_reply(journal,&outbound,MessageType::McpToolResult,&result,true).await;
             }
-            Some((_, result)) = screenshot_rx.recv() => {
-                send_reply(journal, &outbound, MessageType::TaskResult, &result, true).await;
+            Some((upload_id, result)) = screenshot_rx.recv() => {
+                // A cancelled task may be re-used by a controller with a new
+                // generation before its old capture finishes. Only the upload
+                // generation that is still registered may mutate inventory or
+                // journal state.
+                let current_upload = upload_tasks.get(&result.task_id).cloned();
+                let belongs_to_current_generation = current_upload.as_deref() == Some(upload_id.as_str())
+                    || task_journal
+                        .get(&result.task_id)
+                        .is_some_and(|entry| entry.upload_id == upload_id);
+                if !belongs_to_current_generation {
+                    tracing::debug!(
+                        task_id = %result.task_id,
+                        upload_id = %upload_id,
+                        "discarded stale screenshot result from an older generation"
+                    );
+                    continue;
+                }
+                upload_tasks.remove(&result.task_id);
+                ctx.tasks.remove(&result.task_id);
+                let cancelled = task_journal
+                    .get(&result.task_id)
+                    .is_some_and(|entry| entry.upload_stage == Some(UploadStage::Cancelled));
+                if cancelled {
+                    tracing::debug!(
+                        task_id = %result.task_id,
+                        "discarded late screenshot result for a cancelled task"
+                    );
+                } else {
+                    if result.state == TaskState::Succeeded && !result.attachment_id.is_empty() {
+                        task_journal.mark_upload_committed(&result.task_id, &result.attachment_id);
+                    } else if result.state == TaskState::Failed {
+                        let error = result
+                            .result
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+                            .and_then(|value| value.get("error").and_then(serde_json::Value::as_str).map(str::to_owned))
+                            .unwrap_or_default();
+                        task_journal.mark_upload_failed(&result.task_id, &error);
+                    } else if result.state == TaskState::Cancelled {
+                        task_journal.cancel_upload(&result.task_id);
+                    }
+                    let _ = send_reply(journal, &outbound, MessageType::TaskResult, &result, true).await;
+                }
             }
             reply=async{source_sync.as_mut().expect("sync pending").await},if source_sync.is_some()=>{
                 source_sync=None;
-                send_reply(journal,&outbound,MessageType::MusicSourceSyncResult,&reply,false).await;
+                let _ = send_reply(journal,&outbound,MessageType::MusicSourceSyncResult,&reply,false).await;
             }
             _ = task_tick.tick()=>{
                 if work_counter.tick() {
@@ -422,12 +488,16 @@ pub async fn run_single_connection(
                     let id=task.task_id;
                     if ctx.tasks.deadline(&id).is_some_and(|t|t<=now_unix_ms()){
                         if let Some(handle)=pending.get(&id){handle.abort()}
+                        if let Some(upload_id) = upload_tasks.remove(&id) {
+                            upload_waiters.remove(&upload_id);
+                            task_journal.cancel_upload(&id);
+                        }
                         ctx.tasks.remove(&id);
                         let expired=session::outcome(id,TaskState::Expired,Some(ErrorCode::Timeout),None);
-                        send_reply(journal,&outbound,MessageType::TaskResult,&expired,true).await;
+                        let _ = send_reply(journal,&outbound,MessageType::TaskResult,&expired,true).await;
                     }else if welcome.task_heartbeat && welcome.active_task_heartbeat{
                         let status=TaskStatus{task_id:id,state:task.state,step_index:task.step_index,heartbeat_only:true};
-                        send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,false).await;
+                        let _ = send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,false).await;
                     }
                 }
             }
@@ -572,6 +642,27 @@ pub async fn run_single_connection(
                     MessageType::UploadTicket => {
                         if let Ok(ticket) = env.parse_payload::<UploadTicketPayload>() {
                             if !ticket.upload_id.is_empty() && ticket.task_id.len() <= 128 {
+                                let matches_request = task_journal.get(&ticket.task_id).is_some_and(|entry| {
+                                    entry.upload_stage == Some(UploadStage::Requested)
+                                        && entry.upload_id == ticket.upload_id
+                                });
+                                if !matches_request {
+                                    tracing::warn!(
+                                        task_id = %ticket.task_id,
+                                        "rejected upload ticket that does not match a pending upload request"
+                                    );
+                                    continue;
+                                }
+                                task_journal.set_upload_stage(
+                                    &ticket.task_id,
+                                    UploadStage::Ticketed,
+                                    &ticket.upload_id,
+                                );
+                                task_journal.set_upload_stage(
+                                    &ticket.task_id,
+                                    UploadStage::Uploading,
+                                    &ticket.upload_id,
+                                );
                                 if let Some(waiter) = upload_waiters.remove(&ticket.upload_id) {
                                     let _ = waiter.send(ticket);
                                 }
@@ -585,12 +676,75 @@ pub async fn run_single_connection(
                         let task=TaskRef{task_id:a.task_id.clone()};
                         let result=session::assign(&ctx.tasks,&platform,a);
                         if result.as_ref().map_or(true,|r|r.state==TaskState::Succeeded){
-                            send_reply(journal,&outbound,MessageType::TaskAccepted,&task,true).await;
+                            let _ = send_reply(journal,&outbound,MessageType::TaskAccepted,&task,true).await;
                         }
                         if let Some(r)=result{
-                            send_reply(journal,&outbound,MessageType::TaskResult,&r,true).await;
+                            let _ = send_reply(journal,&outbound,MessageType::TaskResult,&r,true).await;
                         } else if is_screenshot {
+                            if task_journal
+                                .get(&task_id)
+                                .is_some_and(|entry| entry.upload_stage == Some(UploadStage::Cancelled))
+                            {
+                                let cancelled = session::outcome(
+                                    task_id.clone(),
+                                    TaskState::Cancelled,
+                                    Some(ErrorCode::Cancelled),
+                                    None,
+                                );
+                                let _ = send_reply(
+                                    journal,
+                                    &outbound,
+                                    MessageType::TaskResult,
+                                    &cancelled,
+                                    true,
+                                )
+                                .await;
+                                continue;
+                            }
                             let (request_id, upload_id) = session::new_upload_ids(&task_id);
+                            let previous_attachment = task_journal
+                                .get(&task_id)
+                                .filter(|entry| {
+                                    entry.upload_stage == Some(UploadStage::Committed)
+                                        && !entry.attachment_id.is_empty()
+                                })
+                                .map(|entry| entry.attachment_id.clone());
+                            if let Some(attachment_id) = previous_attachment {
+                                ctx.tasks.remove(&task_id);
+                                let mut result = session::outcome(
+                                    task_id.clone(),
+                                    TaskState::Succeeded,
+                                    None,
+                                    Some(serde_json::json!({
+                                        "attachment_id": attachment_id,
+                                        "idempotent": true
+                                    })),
+                                );
+                                result.attachment_id = attachment_id;
+                                let _ = send_reply(journal, &outbound, MessageType::TaskResult, &result, true).await;
+                                continue;
+                            }
+                            let upload_in_progress = task_journal.get(&task_id).is_some_and(|entry| {
+                                matches!(
+                                    entry.upload_stage,
+                                    Some(
+                                        UploadStage::Requested
+                                            | UploadStage::Ticketed
+                                            | UploadStage::Uploading
+                                    )
+                                )
+                            });
+                            if upload_in_progress {
+                                tracing::debug!(
+                                    task_id = %task_id,
+                                    "ignored duplicate screenshot assignment while upload is in progress"
+                                );
+                                continue;
+                            }
+                            let mut entry = TaskJournalEntry::new(task_id.clone(), "uploading", 0);
+                            entry.upload_stage = Some(UploadStage::Requested);
+                            entry.upload_id = upload_id.clone();
+                            task_journal.record(entry);
                             let (ticket_tx, ticket_rx) = oneshot::channel();
                             upload_waiters.insert(upload_id.clone(), ticket_tx);
                             upload_tasks.insert(task_id.clone(), upload_id.clone());
@@ -602,23 +756,34 @@ pub async fn run_single_connection(
                                 sha256: String::new(),
                                 size: 0,
                             };
-                            send_reply(journal, &outbound, MessageType::UploadRequest, &request, true).await;
+                            if send_reply(journal, &outbound, MessageType::UploadRequest, &request, true).await.is_err() {
+                                upload_waiters.remove(&upload_id);
+                                upload_tasks.remove(&task_id);
+                                task_journal.mark_upload_failed(&task_id, "reliable_outbox_full");
+                                ctx.tasks.remove(&task_id);
+                                tracing::error!(task_id = %task_id, "screenshot upload request could not be queued");
+                                continue;
+                            }
                             let cfg = cfg.clone();
                             let native = ctx.native_helper.clone();
                             let tx = screenshot_tx.clone();
+                            let result_upload_id = upload_id.clone();
                             tokio::spawn(async move {
                                 let result = match tokio::time::timeout(Duration::from_secs(90), ticket_rx).await {
-                                    Ok(Ok(ticket)) => match session::capture_and_upload(&cfg, &native, &task_id, &request_id, &upload_id, ticket).await {
-                                        Ok((attachment, data)) => {
-                                            let mut result = session::outcome(task_id.clone(), TaskState::Succeeded, None, Some(serde_json::json!({"attachment_id": attachment, "upload": data})));
-                                            result.attachment_id = result.result.as_deref().and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok()).and_then(|v| v.get("attachment_id").and_then(serde_json::Value::as_str)).unwrap_or_default().to_owned();
-                                            result
-                                        },
-                                        Err(err) => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Upload), Some(serde_json::json!({"error": err}))),
+                                    Ok(Ok(ticket)) => {
+                                        match session::capture_and_upload(&cfg, &native, &task_id, &request_id, &upload_id, ticket).await {
+                                            Ok((attachment, data)) => {
+                                                let mut result = session::outcome(task_id.clone(), TaskState::Succeeded, None, Some(serde_json::json!({"attachment_id": attachment, "upload": data})));
+                                                result.attachment_id = attachment;
+                                                result
+                                            },
+                                            Err(err) => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Upload), Some(serde_json::json!({"error": err}))),
+                                        }
                                     },
-                                    _ => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Timeout), None),
+                                    Ok(Err(_)) => session::outcome(task_id.clone(), TaskState::Cancelled, Some(ErrorCode::Cancelled), None),
+                                    Err(_) => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Timeout), None),
                                 };
-                                let _ = tx.send((task_id, result));
+                                let _ = tx.send((result_upload_id, result));
                             });
                         }
                     }
@@ -631,9 +796,10 @@ pub async fn run_single_connection(
                         match env.msg_type{
                             MessageType::TaskCancel=>{
                                 if let Some(upload_id) = upload_tasks.remove(&id) { upload_waiters.remove(&upload_id); }
+                                task_journal.cancel_upload(&id);
                                 ctx.tasks.remove(&id);
                                 let result=session::outcome(id,TaskState::Cancelled,Some(ErrorCode::Cancelled),None);
-                                send_reply(journal,&outbound,MessageType::TaskResult,&result,true).await;
+                                let _ = send_reply(journal,&outbound,MessageType::TaskResult,&result,true).await;
                             }
                             MessageType::McpTaskFinish=>ctx.tasks.remove(&id),
                             _=>{
@@ -641,7 +807,7 @@ pub async fn run_single_connection(
                                 if let Some(task)=ctx.tasks.list().into_iter().find(|t|t.task_id==id){
                                     ctx.tasks.update_state(&id,state,task.step_index);
                                     let status=TaskStatus{task_id:id,state,step_index:task.step_index,heartbeat_only:false};
-                                    send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,true).await;
+                                    let _ = send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,true).await;
                                 }
                             }
                         }
@@ -652,7 +818,7 @@ pub async fn run_single_connection(
                         let reason=if !ctx.tasks.running(&id) || call.display.task_id!=id{Some("E_CANCELLED")}
                             else if pending.len()>=8 || pending.contains_key(&id){Some("E_BUSY")}else{None};
                         if let Some(code)=reason{
-                            send_reply(journal,&outbound,MessageType::McpToolResult,&session::failed(&call,code),true).await;
+                            let _ = send_reply(journal,&outbound,MessageType::McpToolResult,&session::failed(&call,code),true).await;
                             continue
                         }
                         ctx.tasks.update_state(&id,TaskState::Running,call.display.step_index);
@@ -661,12 +827,13 @@ pub async fn run_single_connection(
                         let audio=ctx.audio.clone();
                         let native=ctx.native_helper.clone();
                         let caps=caps.clone();
+                        let tasks_for_call=ctx.tasks.clone();
                         let guard = work_counter.acquire();
                         let deadline=ctx.tasks.deadline(&id).unwrap_or_default();
                         calls.push(async move{
                             let _work_guard = guard;
                             let timeout=std::time::Duration::from_millis((deadline-now_unix_ms()).clamp(0,30000) as u64);
-                            let action=Abortable::new(session::tool_call(&audio,cfg,&native,&call,&caps),registration);
+                            let action=Abortable::new(session::tool_call(&audio,cfg,&native,&call,&caps,Some(&tasks_for_call)),registration);
                             let result=match tokio::time::timeout(timeout,action).await{
                                 Ok(Ok(reply))=>reply,
                                 Ok(Err(_))=>session::failed(&call,"E_CANCELLED"),
@@ -677,10 +844,19 @@ pub async fn run_single_connection(
                     }
                     MessageType::TerminalOpen => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
-                            if let Err(err) = terminals.open_process(&tf, Arc::clone(&outbound)) {
-                                crate::integrations::send_terminal_exit(
+                            let result = if tf.target_device_id.trim().is_empty() {
+                                terminals.open_process(&tf, Arc::clone(&outbound))
+                            } else {
+                                ssh_relay
+                                    .open_terminal(&tf, Arc::clone(&outbound))
+                                    .await
+                            };
+                            if let Err(err) = result {
+                                crate::integrations::send_terminal_exit_for(
                                     &outbound,
                                     &tf.session_id,
+                                    &tf.target_device_id,
+                                    tf.generation,
                                     None,
                                     &err,
                                 )
@@ -690,10 +866,17 @@ pub async fn run_single_connection(
                     }
                     MessageType::TerminalInput => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
-                            if let Err(err) = terminals.write_input(&tf.session_id, &tf.data).await {
-                                crate::integrations::send_terminal_exit(
+                            let result = if tf.target_device_id.trim().is_empty() {
+                                terminals.write_input(&tf.session_id, &tf.data).await
+                            } else {
+                                ssh_relay.write_terminal_input(&tf).await
+                            };
+                            if let Err(err) = result {
+                                crate::integrations::send_terminal_exit_for(
                                     &outbound,
                                     &tf.session_id,
+                                    &tf.target_device_id,
+                                    tf.generation,
                                     None,
                                     &err,
                                 )
@@ -703,16 +886,26 @@ pub async fn run_single_connection(
                     }
                     MessageType::TerminalResize => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
-                            terminals.resize(
-                                &tf.session_id,
-                                tf.cols.max(20) as u16,
-                                tf.rows.max(5) as u16,
-                            );
+                            if tf.target_device_id.trim().is_empty() {
+                                terminals.resize(
+                                    &tf.session_id,
+                                    tf.cols.max(20) as u16,
+                                    tf.rows.max(5) as u16,
+                                );
+                            } else {
+                                ssh_relay
+                                    .resize_terminal(&tf, tf.cols.max(20) as u16, tf.rows.max(5) as u16)
+                                    .await;
+                            }
                         }
                     }
                     MessageType::TerminalClose => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
-                            terminals.close(&tf.session_id);
+                            if tf.target_device_id.trim().is_empty() {
+                                terminals.close(&tf.session_id);
+                            } else {
+                                ssh_relay.close_terminal(&tf).await;
+                            }
                         }
                     }
                     MessageType::RdpPreflight | MessageType::RdpUnlock | MessageType::RdpLock => {
@@ -741,22 +934,36 @@ pub async fn run_single_connection(
                                     .call_method(
                                         method,
                                         params,
-                                        std::time::Duration::from_secs(40),
+                                        std::time::Duration::from_secs(
+                                            if kind == MessageType::RdpUnlock { 75 } else { 45 },
+                                        ),
                                     )
                                     .await
                                 {
-                                    Ok(val) => gh_protocol::DesktopResult {
-                                        operation_id: req.operation_id,
-                                        kind,
-                                        ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
-                                        stage: val
-                                            .get("stage")
+                                    Ok(val) => {
+                                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                                        let code = val
+                                            .get("code")
                                             .and_then(|v| v.as_str())
-                                            .unwrap_or("done")
-                                            .to_owned(),
-                                        code: None,
-                                        detail: serde_json::value::to_raw_value(&val).ok(),
-                                    },
+                                            .and_then(|raw| {
+                                                serde_json::from_value::<ErrorCode>(
+                                                    serde_json::json!(raw),
+                                                )
+                                                .ok()
+                                            });
+                                        gh_protocol::DesktopResult {
+                                            operation_id: req.operation_id,
+                                            kind,
+                                            ok,
+                                            stage: val
+                                                .get("stage")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("done")
+                                                .to_owned(),
+                                            code,
+                                            detail: serde_json::value::to_raw_value(&val).ok(),
+                                        }
+                                    }
                                     Err(err) => gh_protocol::DesktopResult {
                                         operation_id: req.operation_id,
                                         kind,
@@ -858,8 +1065,8 @@ pub async fn run_single_connection(
                     }
                     MessageType::SshDisconnect => {
                         if let Ok(req) = env.parse_payload::<gh_protocol::SshDisconnectPayload>() {
-                            let state_payload = ssh_relay.handle_disconnect(&req);
-                            send_reply(journal, &outbound, MessageType::SshState, &state_payload, false).await;
+                            let state_payload = ssh_relay.handle_disconnect(&req).await;
+                            let _ = send_reply(journal, &outbound, MessageType::SshState, &state_payload, false).await;
                         }
                     }
                     MessageType::SshMcpCall => {
@@ -900,17 +1107,29 @@ pub async fn run_single_connection(
                             // 在发送重启/升级/回滚/卸载 ACK 前先落盘持久化本地操作意图。
                             if decision.post_ack_uninstall || decision.request_process_restart {
                                 let stage = if decision.post_ack_uninstall {
-                                    "uninstall_accepted"
+                                    "uninstall_accepted".to_owned()
                                 } else {
-                                    "restarting"
+                                    decision
+                                        .outcome
+                                        .detail
+                                        .strip_prefix("stage=")
+                                        .and_then(|detail| detail.split_whitespace().next())
+                                        .filter(|stage| {
+                                            matches!(
+                                                *stage,
+                                                "accepted" | "staged" | "restarting" | "rollback_requested"
+                                            )
+                                        })
+                                        .unwrap_or("restarting")
+                                        .to_owned()
                                 };
                                 let _ = crate::integrations::write_durable_op_intent(
                                     &op_id,
                                     &kind_label,
-                                    stage,
+                                    &stage,
                                 );
                             }
-                            send_reply(
+                            let _ = send_reply(
                                 journal,
                                 &outbound,
                                 decision.reply_kind,
@@ -965,18 +1184,41 @@ async fn send_reply<T: serde::Serialize>(
     kind: MessageType,
     data: &T,
     reliable: bool,
-) {
-    if let Ok(mut env) = Envelope::new(kind, data) {
+) -> Result<(), String> {
+    if let Ok(mut env) = Envelope::new(kind.clone(), data) {
         env.ack = journal.peer_ack;
         if reliable {
-            env = journal.alloc_reliable(env)
+            let depth = journal.outbox_len();
+            env = journal.try_alloc_reliable(env).map_err(|error| {
+                let task_id = serde_json::to_value(data)
+                    .ok()
+                    .and_then(|value| value.get("task_id").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .unwrap_or_default();
+                tracing::error!(
+                    task_id = %task_id,
+                    message_type = ?kind,
+                    outbox_depth = depth,
+                    error,
+                    "reliable outbox backpressure rejected frame"
+                );
+                error.to_owned()
+            })?;
         }
         if let Ok(raw) = serde_json::to_string(&env) {
             if reliable {
-                let _ = queue.send_control(raw).await;
+                queue.send_control(raw).await.map_err(|error| {
+                    tracing::error!(message_type = ?kind, error = %error, "failed to enqueue reliable reply");
+                    error
+                })?;
             } else {
-                let _ = queue.send_normal(raw).await;
+                queue.send_normal(raw).await.map_err(|error| {
+                    tracing::warn!(message_type = ?kind, error = %error, "failed to enqueue reply");
+                    error
+                })?;
             }
+            return Ok(())
         }
+        return Err("failed to serialize reply envelope".to_owned());
     }
+    Err("failed to construct reply envelope".to_owned())
 }

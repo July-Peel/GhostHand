@@ -529,8 +529,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "install", "uninstall"] },
-                    "browser": { "type": "string" }
+                    "action": { "type": "string", "enum": ["status", "install", "uninstall", "remove", "open_management", "close_management"] },
+                    "browser": { "type": "string" },
+                    "extension_dir": { "type": "string" },
+                    "manifest_path": { "type": "string" },
+                    "install_token": { "type": "string" }
                 },
                 "required": ["action"]
             }),
@@ -546,13 +549,13 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "activate", "open", "close", "navigate"] },
+                    "action": { "type": "string", "enum": ["list", "activate", "open", "close", "navigate", "reload", "back", "forward"] },
                     "browser": { "type": "string" },
                     "tab_id": { "type": "integer" },
-                    "frame_id": { "type": "integer" },
-                    "url": { "type": "string" },
+                    "target": { "type": "string", "maxLength": 64 },
+                    "request_id": { "type": "string", "maxLength": 128 },
+                    "url": { "type": "string", "maxLength": 4096 },
                     "title_contains": { "type": "string" },
-                    "title_regex": { "type": "string" },
                     "url_contains": { "type": "string" },
                     "index": { "type": "integer" },
                     "new_tab": { "type": "boolean" },
@@ -575,10 +578,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "properties": {
                     "browser": { "type": "string" },
                     "tab_id": { "type": "integer" },
-                    "frame_id": { "type": "integer" },
-                    "filter_text": { "type": "string" },
-                    "include_text": { "type": "boolean" },
-                    "max_elements": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    "target": { "type": "string", "maxLength": 64 },
+                    "request_id": { "type": "string", "maxLength": 128 },
+                    "selector": { "type": "string", "maxLength": 512 },
+                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }
             }),
         },
@@ -593,13 +597,21 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string" },
+                    "action": { "type": "string", "enum": ["click", "input", "scroll", "navigate", "reload", "back", "forward", "wait", "screenshot", "batch"] },
                     "browser": { "type": "string" },
                     "tab_id": { "type": "integer" },
+                    "target": { "type": "string", "maxLength": 64 },
+                    "request_id": { "type": "string", "maxLength": 128 },
+                    "navigation_generation": { "type": "integer" },
+                    "element_id": { "type": "string", "maxLength": 32 },
                     "frame_id": { "type": "integer" },
-                    "selector": { "type": "string" },
+                    "selector": { "type": "string", "maxLength": 512 },
+                    "value": { "type": "string", "maxLength": 8192 },
                     "text": { "type": "string" },
-                    "steps": { "type": "array", "items": { "type": "object" } }
+                    "url": { "type": "string", "maxLength": 4096 },
+                    "distance": { "type": "integer", "minimum": -5000, "maximum": 5000 },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000 },
+                    "actions": { "type": "array", "maxItems": 32 }
                 },
                 "required": ["action"]
             }),
@@ -617,8 +629,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "properties": {
                     "browser": { "type": "string" },
                     "tab_id": { "type": "integer" },
+                    "target": { "type": "string", "maxLength": 64 },
+                    "request_id": { "type": "string", "maxLength": 128 },
+                    "navigation_generation": { "type": "integer" },
                     "frame_id": { "type": "integer" },
-                    "script": { "type": "string", "minLength": 1 },
+                    "script": { "type": "string", "minLength": 1, "maxLength": 32768 },
                     "args": { "type": "array" }
                 },
                 "required": ["script"]

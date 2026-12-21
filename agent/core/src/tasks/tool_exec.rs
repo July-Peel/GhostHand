@@ -15,6 +15,8 @@ use tokio::process::Command;
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use crate::ipc::native_state_models::NativeHelperBridge;
 use crate::tasks::tool_exec_models::{LocalExecOutput, ProcessEntry};
@@ -23,6 +25,69 @@ use crate::tasks::tool_exec_models::{LocalExecOutput, ProcessEntry};
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 << 10;
 /// `fs.write` 单次写入的最大文件字节上限（2 MiB）。
 const MAX_FS_WRITE_BYTES: usize = 2 << 20;
+
+/// Windows Job Object 句柄守卫：关闭句柄时内核自动终止全部子进程，防止超时后残留进程树。
+#[cfg(windows)]
+struct WindowsJob(OwnedHandle);
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn attach(child: &tokio::process::Child) -> Option<Self> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attributes: *const core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+            fn SetInformationJobObject(job: *mut core::ffi::c_void, class: i32, info: *const core::ffi::c_void, len: u32) -> i32;
+            fn AssignProcessToJobObject(job: *mut core::ffi::c_void, process: *mut core::ffi::c_void) -> i32;
+        }
+        #[repr(C)]
+        struct BasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+            rate_control_tolerance: u32,
+        }
+        #[repr(C)]
+        struct ExtendedLimitInformation {
+            basic: BasicLimitInformation,
+            io_info: [usize; 6],
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return None;
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut info: ExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let process = child.raw_handle()? as *mut core::ffi::c_void;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return None;
+        }
+        Some(Self(job))
+    }
+}
 
 /// 判断给定内部工具名是否由原生 Helper/APK（C# 或 Kotlin）负责执行。
 pub fn is_native_delegated_tool(name: &str) -> bool {
@@ -78,6 +143,30 @@ pub async fn execute_core_or_native_tool(
         TOOL_SHELL_EXEC => {
             if !call.approved {
                 return Err("E_APPROVAL_REQUIRED".into());
+            }
+            // Privileged Windows identities must cross the native service/helper
+            // boundary. Running the command locally and changing the result
+            // metadata would silently fabricate an elevation.
+            if cfg!(windows)
+                && args
+                    .get("run_as")
+                    .and_then(Value::as_str)
+                    .is_some_and(|identity| !identity.eq_ignore_ascii_case("current"))
+            {
+                let snap = native.snapshot();
+                if snap.helper_state != "ready" || !snap.supports_tool(TOOL_SHELL_EXEC) {
+                    return Err("E_CAP_UNSUPPORTED".into());
+                }
+                let payload = json!({
+                    "call_id": call.call_id,
+                    "task_id": call.task_id,
+                    "tool_name": TOOL_SHELL_EXEC,
+                    "arguments": Value::Object(args.clone()),
+                    "approved": call.approved,
+                });
+                return native
+                    .call_method("mcp.call", payload, Duration::from_secs(30))
+                    .await;
             }
             exec_shell(args).await
         }
@@ -662,9 +751,6 @@ pub async fn exec_shell(args: &serde_json::Map<String, Value>) -> Result<Value, 
     if requested_identity.eq_ignore_ascii_case("admin") {
         return Err("E_CAP_UNSUPPORTED: admin identity requires the Windows helper token boundary".into());
     }
-    if requested_identity.eq_ignore_ascii_case("admin") && !cfg!(windows) {
-        return Err("E_CAP_UNSUPPORTED: admin identity is only available through the Windows helper".into());
-    }
     let out = if cfg!(windows) {
         if shell.eq_ignore_ascii_case("powershell") {
             run_bounded_command(
@@ -790,23 +876,44 @@ pub async fn exec_script(args: &serde_json::Map<String, Value>) -> Result<Value,
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
 
     let res = run_bounded_command(&program, &arg_refs, cwd, timeout_sec).await;
-    if created_temp && !keep_file {
-        if let Err(err) = fs::remove_file(&script_path) {
-            tracing::warn!(error = %err, path = %script_path_str, "failed to clean up temp script");
+    let cleanup_requested = !keep_file;
+    let cleanup_allowed = created_temp || is_script_cleanup_path_allowed(&script_path);
+    let cleanup_error = if cleanup_requested && cleanup_allowed {
+        match fs::remove_file(&script_path) {
+            Ok(()) => None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                tracing::warn!(error = %err, path = %script_path_str, "failed to clean up script");
+                Some(err.to_string())
+            }
         }
-    }
+    } else if cleanup_requested {
+        Some("script path is outside the permitted cleanup roots".to_owned())
+    } else {
+        None
+    };
 
     let out = res.map_err(|e| {
         if e.contains("program not found") || e.contains("No such file") || e.contains("os error 2")
         {
-            format!("interpreter_not_found: {program}")
+            if let Some(cleanup) = &cleanup_error {
+                format!("interpreter_not_found: {program}; cleanup_error: {cleanup}")
+            } else {
+                format!("interpreter_not_found: {program}")
+            }
         } else {
-            e
+            if let Some(cleanup) = &cleanup_error {
+                format!("{e}; cleanup_error: {cleanup}")
+            } else {
+                e
+            }
         }
     })?;
     Ok(json!({
         "interpreter": if interp_raw.eq_ignore_ascii_case("auto") { program } else { interp_raw.to_owned() },
         "script_path": if created_temp && keep_file { Some(script_path_str) } else { file_path.map(str::to_owned) },
+        "script_kept": keep_file || cleanup_error.is_some(),
+        "cleanup_error": cleanup_error,
         "exit_code": out.exit_code,
         "stdout": out.stdout,
         "stderr": out.stderr,
@@ -814,6 +921,20 @@ pub async fn exec_script(args: &serde_json::Map<String, Value>) -> Result<Value,
         "truncated": out.truncated,
         "elapsed_ms": out.elapsed_ms,
     }))
+}
+
+/// Existing caller-provided scripts are removed only from explicitly managed
+/// scratch roots. This preserves the `keep_file=false` contract without making
+/// an arbitrary filesystem path a deletion primitive.
+fn is_script_cleanup_path_allowed(path: &Path) -> bool {
+    let Ok(candidate) = path.canonicalize() else { return false };
+    let mut roots = vec![std::env::temp_dir()];
+    if let Ok(root) = std::env::var("GH_SCRIPT_ROOT") {
+        if !root.trim().is_empty() { roots.push(PathBuf::from(root)); }
+    }
+    roots.into_iter().filter_map(|root| root.canonicalize().ok()).any(|root| {
+        candidate == root || candidate.starts_with(root.join(""))
+    })
 }
 
 /// Expand only the platform environment syntax documented by the Go tool contract.
@@ -911,6 +1032,8 @@ pub async fn run_bounded_command(
         .spawn()
         .map_err(|err| format!("E_EXEC_FAILED: {err}"))?;
     let pid = child.id();
+    #[cfg(windows)]
+    let _job = WindowsJob::attach(&child);
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 

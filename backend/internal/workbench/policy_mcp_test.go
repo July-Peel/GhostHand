@@ -20,7 +20,7 @@ func TestAutoApproveAndFullMCPTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 
 	cfg, err := settings.New(ctx, store, dir)
 	if err != nil {

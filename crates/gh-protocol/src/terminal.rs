@@ -18,12 +18,18 @@ fn is_zero_i32(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalFrame {
     #[serde(rename = "session_id")]
     pub session_id: String,
     #[serde(rename = "target_device_id", default, skip_serializing_if = "String::is_empty")]
     pub target_device_id: String,
+    #[serde(rename = "generation", default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
     #[serde(rename = "shell", default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<TerminalShell>,
     #[serde(rename = "cols", default, skip_serializing_if = "is_zero_i32")]

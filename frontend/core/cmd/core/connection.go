@@ -674,7 +674,7 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 		if json.Unmarshal(frame.Payload, &payload) != nil || !state.IDPattern.MatchString(payload.SSHDeviceID) {
 			return errors.New("invalid ssh.disconnect payload")
 		}
-		a.ssh.Disconnect(payload.SSHDeviceID)
+		a.ssh.DisconnectGeneration(payload.SSHDeviceID, payload.Generation)
 	case proto.SSHCallMessage:
 		var payload proto.SSHMCPCallPayload
 		if json.Unmarshal(frame.Payload, &payload) != nil || !state.IDPattern.MatchString(payload.CallID) ||
@@ -686,7 +686,7 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 			go func() {
 				defer func() { <-slots }()
 				defer a.power.AcquireWork("ssh tool")()
-				res := a.ssh.ExecuteTool(ctx, payload.TargetDeviceID, proto.MCPCall{
+				res := a.ssh.ExecuteTool(ctx, payload.TargetDeviceID, payload.Generation, proto.MCPCall{
 					CallID:    payload.CallID,
 					TaskID:    payload.TaskID,
 					Tool:      payload.Tool,
@@ -697,6 +697,7 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 					CallID:         payload.CallID,
 					TargetDeviceID: payload.TargetDeviceID,
 					TaskID:         payload.TaskID,
+					Generation:     payload.Generation,
 					Data:           res.Data,
 					Error:          res.Error,
 				})
@@ -706,6 +707,7 @@ func (a *agent) handleSSHFrame(ctx context.Context, frame proto.Envelope, slots 
 				CallID:         payload.CallID,
 				TargetDeviceID: payload.TargetDeviceID,
 				TaskID:         payload.TaskID,
+				Generation:     payload.Generation,
 				Error:          string(proto.ErrBusy),
 			})
 		}

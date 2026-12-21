@@ -1522,23 +1522,26 @@ impl JsVmContext {
                     let text = buffer_to_string(b, &enc).map_err(JsHostError::Runtime)?;
                     return Ok(JsVal::Str(text));
                 }
+                if prop == "slice" {
+                    let start = args.first().map(JsVal::to_number).unwrap_or(0.0).max(0.0) as usize;
+                    let end = args.get(1).map(JsVal::to_number).map(|n| n.max(0.0) as usize);
+                    let start = start.min(b.len());
+                    let end = end.unwrap_or(b.len()).min(b.len()).max(start);
+                    return Ok(JsVal::Bytes(b[start..end].to_vec()));
+                }
             }
             JsVal::Promise { resolved, value } => {
                 if prop == "then" {
+                    // `then` 返回新 Promise：回调的返回值若本身是 Promise 则按
+                    // 规范展开，避免 `Promise.resolve(x).then(() => other)` 退化为嵌套 Promise。
                     if *resolved {
                         if let Some(cb) = args.first() {
                             let next = self.invoke_value(cb, vec![*value.clone()], http_bridge)?;
-                            return Ok(JsVal::Promise {
-                                resolved: true,
-                                value: Box::new(next),
-                            });
+                            return Ok(flatten_promise(next));
                         }
                     } else if let Some(cb) = args.get(1) {
                         let next = self.invoke_value(cb, vec![*value.clone()], http_bridge)?;
-                        return Ok(JsVal::Promise {
-                            resolved: true,
-                            value: Box::new(next),
-                        });
+                        return Ok(flatten_promise(next));
                     }
                     return Ok(receiver.clone());
                 }
@@ -1546,10 +1549,7 @@ impl JsVmContext {
                     if !*resolved {
                         if let Some(cb) = args.first() {
                             let next = self.invoke_value(cb, vec![*value.clone()], http_bridge)?;
-                            return Ok(JsVal::Promise {
-                                resolved: true,
-                                value: Box::new(next),
-                            });
+                            return Ok(flatten_promise(next));
                         }
                     }
                     return Ok(receiver.clone());
@@ -1572,10 +1572,17 @@ impl JsVmContext {
                         },
                         "arrayBuffer" => {
                             let bytes = map
-                                .get("__body_text")
-                                .map(JsVal::to_js_string)
-                                .unwrap_or_default()
-                                .into_bytes();
+                                .get("__body_bytes")
+                                .and_then(|value| match value {
+                                    JsVal::Bytes(bytes) => Some(bytes.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| {
+                                    map.get("__body_text")
+                                        .map(JsVal::to_js_string)
+                                        .unwrap_or_default()
+                                        .into_bytes()
+                                });
                             JsVal::Promise {
                                 resolved: true,
                                 value: Box::new(JsVal::Bytes(bytes)),
@@ -1586,7 +1593,7 @@ impl JsVmContext {
                 }
                 if matches!(map.get("__kind"), Some(JsVal::Str(k)) if k == "URLSearchParams") {
                     if let Some(JsVal::Str(slot)) = map.get("__slot") {
-                        return Ok(self.call_url_search_params_method(slot, prop, &args));
+                        return self.call_url_search_params_method(slot, prop, &args, http_bridge);
                     }
                 }
             }
@@ -1634,7 +1641,13 @@ impl JsVmContext {
     }
 
     /// 执行 `URLSearchParams` 的 `get`/`set`/`append`/`delete`/`has`/`toString` 方法。
-    fn call_url_search_params_method(&mut self, slot: &str, prop: &str, args: &[JsVal]) -> JsVal {
+    fn call_url_search_params_method(
+        &mut self,
+        slot: &str,
+        prop: &str,
+        args: &[JsVal],
+        http_bridge: &mut Option<HostHttpBridge<'_>>,
+    ) -> Result<JsVal, JsHostError> {
         let mut entries = match self.scopes.first().and_then(|g| g.get(slot)) {
             Some(JsVal::Array(arr)) => arr.clone(),
             _ => Vec::new(),
@@ -1692,6 +1705,72 @@ impl JsVmContext {
                 entries.push(JsVal::Array(vec![JsVal::Str(key), JsVal::Str(val)]));
                 JsVal::Undefined
             }
+            "getAll" => {
+                let target = args.first().map(JsVal::to_js_string).unwrap_or_default();
+                JsVal::Array(
+                    entries
+                        .iter()
+                        .filter_map(|item| match item {
+                            JsVal::Array(pair)
+                                if pair.len() >= 2 && pair[0].to_js_string() == target =>
+                            {
+                                Some(pair[1].clone())
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            }
+            "keys" => JsVal::Array(
+                entries
+                    .iter()
+                    .filter_map(|item| match item {
+                        JsVal::Array(pair) if !pair.is_empty() => Some(pair[0].clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            "values" => JsVal::Array(
+                entries
+                    .iter()
+                    .filter_map(|item| match item {
+                        JsVal::Array(pair) if pair.len() >= 2 => Some(pair[1].clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            "entries" => JsVal::Array(entries.clone()),
+            "forEach" => {
+                // 规范签名：`callback(value, key, parent)`。沙箱不支持 `this` 绑定，
+                // 第二个实参（`thisArg`）被安全忽略。
+                if let Some(callback) = args.first().cloned() {
+                    let snapshot = entries.clone();
+                    for entry in snapshot.iter() {
+                        let (key, value) = match entry {
+                            JsVal::Array(pair) if pair.len() >= 2 => {
+                                (pair[0].clone(), pair[1].clone())
+                            }
+                            _ => (JsVal::Undefined, JsVal::Undefined),
+                        };
+                        let _ = self.invoke_value(
+                            &callback,
+                            vec![value, key, JsVal::Array(snapshot.clone())],
+                            http_bridge,
+                        )?;
+                    }
+                }
+                JsVal::Undefined
+            }
+            "sort" => {
+                entries.sort_by(|a, b| {
+                    let key = |value: &JsVal| match value {
+                        JsVal::Array(pair) => pair.first().map(JsVal::to_js_string).unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    key(a).cmp(&key(b))
+                });
+                JsVal::Undefined
+            }
             "delete" => {
                 let key = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 entries.retain(|item| match item {
@@ -1720,7 +1799,7 @@ impl JsVmContext {
         if let Some(global) = self.scopes.first_mut() {
             global.insert(slot.to_owned(), JsVal::Array(entries));
         }
-        result
+        Ok(result)
     }
 
     /// 调度用户函数或宿主原生内置函数。
@@ -1971,6 +2050,16 @@ impl JsVmContext {
                 } else { Ok(JsVal::Promise { resolved: false, value: Box::new(JsVal::Str("AggregateError".into())) }) }
             }
             "buffer.from" => {
+                if let Some(JsVal::Array(items)) = args.first() {
+                    let bytes = items
+                        .iter()
+                        .map(|value| value.to_number().clamp(0.0, 255.0) as u8)
+                        .collect::<Vec<u8>>();
+                    return Ok(JsVal::Bytes(bytes));
+                }
+                if let Some(JsVal::Bytes(bytes)) = args.first() {
+                    return Ok(JsVal::Bytes(bytes.clone()));
+                }
                 let data = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 let enc = args
                     .get(1)
@@ -1981,11 +2070,16 @@ impl JsVmContext {
             }
             "buffer.alloc" => {
                 let size = args.first().map(|v| v.to_number().max(0.0) as usize).unwrap_or(0).min(2 << 20);
-                Ok(JsVal::Bytes(vec![0; size]))
+                let fill = args.get(1).map(|v| v.to_number().clamp(0.0, 255.0) as u8).unwrap_or(0);
+                Ok(JsVal::Bytes(vec![fill; size]))
             }
             "buffer.concat" => {
                 let mut out = Vec::new();
                 if let Some(JsVal::Array(items)) = args.first() { for item in items { if let JsVal::Bytes(bytes) = item { out.extend_from_slice(bytes); } } }
+                if let Some(total) = args.get(1).map(|v| v.to_number().max(0.0) as usize) {
+                    out.truncate(total);
+                    out.resize(total, 0);
+                }
                 if out.len() > (2 << 20) { return Err(JsHostError::Runtime("Buffer.concat exceeds sandbox limit".into())); }
                 Ok(JsVal::Bytes(out))
             }
@@ -2254,6 +2348,7 @@ impl JsVmContext {
                             other => other.to_string(),
                         };
                         resp_obj.insert("__body_text".into(), JsVal::Str(body_text));
+                        resp_obj.insert("__body_bytes".into(), JsVal::Bytes(resp.body_bytes));
                         resp_obj.insert("__body_json".into(), JsVal::from_json(&resp.body));
                         Ok(JsVal::Promise {
                             resolved: true,
@@ -2320,6 +2415,7 @@ pub async fn run_dynamic_lx_request(
                     status_code: status,
                     headers: hmap,
                     body: parsed_body,
+                    body_bytes: resp_bytes,
                 })
             })
         };
@@ -2329,6 +2425,17 @@ pub async fn run_dynamic_lx_request(
     })
     .await
     .map_err(|e| JsHostError::Runtime(format!("js vm worker failed: {e}")))?
+}
+
+/// 将 `then`/`catch` 回调返回值归一为单层 Promise，遵循 thenable 展开语义。
+fn flatten_promise(value: JsVal) -> JsVal {
+    match value {
+        promise @ JsVal::Promise { .. } => promise,
+        other => JsVal::Promise {
+            resolved: true,
+            value: Box::new(other),
+        },
+    }
 }
 
 /// 读取对象的指定属性或数组/字符串长度与索引。
@@ -3014,6 +3121,7 @@ mod tests {
                 status_code: 200,
                 headers: BTreeMap::new(),
                 body: json!({ "data": { "url": "https://cdn.example.com/song.flac" } }),
+                body_bytes: Vec::new(),
             })
         };
         vm.eval_script(script, Some(&mut bridge)).expect("init ok");
@@ -3167,6 +3275,7 @@ mod tests {
                 status_code: 200,
                 headers: BTreeMap::new(),
                 body: json!({ "url": "https://cdn.example.com/ok.flac" }),
+                body_bytes: Vec::new(),
             })
         };
         vm.eval_script(&script, Some(&mut bridge)).expect("init ok");

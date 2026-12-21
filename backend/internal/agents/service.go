@@ -64,6 +64,7 @@ type Service struct {
 	sshPending   sync.Map
 	sshMu        sync.Mutex
 	sshAttempts  map[string]*sshAttempt
+	sshGeneration uint64
 	sshLocalMu   sync.Mutex
 	sshLocalSess map[string]*TerminalSession
 }

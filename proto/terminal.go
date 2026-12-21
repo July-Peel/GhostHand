@@ -32,6 +32,7 @@ func (s TerminalShell) Valid() bool {
 type TerminalFrame struct {
 	SessionID      string        `json:"session_id"`
 	TargetDeviceID string        `json:"target_device_id,omitempty"`
+	Generation     uint64        `json:"generation,omitempty"`
 	Shell          TerminalShell `json:"shell,omitempty"`
 	Cols           int           `json:"cols,omitempty"`
 	Rows           int           `json:"rows,omitempty"`

@@ -9,7 +9,7 @@ use base64::Engine as _;
 use gh_protocol::{
     new_id, normalize_host_key_fingerprint, now_unix_ms, MessageType, SshConnectPayload,
     SshDisconnectPayload, SshSessionPhase, SshStatePayload, E_SSH_AUTH_FAILED, E_SSH_DISCONNECTED,
-    E_SSH_HOST_KEY_MISMATCH, E_SSH_KEEPALIVE_TIMEOUT, E_SSH_PRIVATE_KEY_INVALID, SSH_AUTH_PASSWORD,
+    E_SSH_HOST_KEY_MISMATCH, E_SSH_HOST_KEY_UNCONFIRMED, E_SSH_KEEPALIVE_TIMEOUT, E_SSH_PRIVATE_KEY_INVALID, SSH_AUTH_PASSWORD,
     SSH_AUTH_PRIVATE_KEY,
 };
 use rusqlite::{params, OptionalExtension};
@@ -19,7 +19,8 @@ use tokio::process::Command;
 
 use crate::fleet::ssh::{disconnect_ssh_device, SshError};
 use crate::fleet::ssh_session_models::{
-    ServerSshTempDir, SshReconnectOutcome, SshSessionManager, SshSessionRecord, SshTransportMode,
+    ServerSshTempDir, SshCredentialRow, SshReconnectOutcome, SshSessionManager, SshSessionRecord,
+    SshTransportMode,
 };
 use crate::http::session::AppState;
 
@@ -116,7 +117,7 @@ pub async fn reconnect_ssh_device(
     user_id: i64,
 ) -> Result<SshReconnectOutcome, SshError> {
     let dev = device_id.to_owned();
-    let row: Option<(String, i64, String, String, Vec<u8>, String, String)> = state
+    let row: Option<SshCredentialRow> = state
         .stores
         .main
         .read(move |conn| {
@@ -394,8 +395,24 @@ async fn authenticate_direct_ssh(
 ) -> Result<(String, String), &'static str> {
     let dir = std::env::temp_dir().join(format!("gh-srv-ssh-{}", new_id()));
     fs::create_dir_all(&dir).map_err(|_| E_SSH_DISCONNECTED)?;
+    #[cfg(windows)]
+    secure_windows_credential_file(&dir).map_err(|_| E_SSH_DISCONNECTED)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|_| E_SSH_DISCONNECTED)?;
+    }
     let known_hosts = dir.join("known_hosts");
     fs::write(&known_hosts, format!("{known_host_line}\n")).map_err(|_| E_SSH_DISCONNECTED)?;
+    #[cfg(windows)]
+    secure_windows_credential_file(&known_hosts).map_err(|_| E_SSH_DISCONNECTED)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&known_hosts, fs::Permissions::from_mode(0o600))
+            .map_err(|_| E_SSH_DISCONNECTED)?;
+    }
 
     let (key_file, askpass_file) = if auth_kind == SSH_AUTH_PRIVATE_KEY {
         let kf = dir.join("id_key");
@@ -407,17 +424,16 @@ async fn authenticate_direct_ssh(
         }
         (Some(kf), None)
     } else if auth_kind == SSH_AUTH_PASSWORD {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
         let af = if cfg!(windows) {
             let p = dir.join("askpass.cmd");
-            let body = format!(
-                "@echo off\r\npowershell -NoProfile -Command \"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))\"\r\n"
-            );
+            let body = "@echo off\r\npowershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('GH_SSH_ASKPASS_SECRET')\"\r\n";
             fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED)?;
+            #[cfg(windows)]
+            secure_windows_credential_file(&p)?;
             p
         } else {
             let p = dir.join("askpass.sh");
-            let body = format!("#!/bin/sh\nprintf '%s' '{b64}' | base64 -d\n");
+            let body = "#!/bin/sh\nprintf '%s' \"$GH_SSH_ASKPASS_SECRET\"\n";
             fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED)?;
             #[cfg(unix)]
             {
@@ -478,6 +494,7 @@ async fn authenticate_direct_ssh(
             "NumberOfPasswordPrompts=1",
         ]);
         cmd.env("SSH_ASKPASS", af);
+        cmd.env("GH_SSH_ASKPASS_SECRET", secret);
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
         cmd.env("DISPLAY", "ghosthand:0");
     }
@@ -522,6 +539,23 @@ async fn authenticate_direct_ssh(
         format!("{sys} {rel}")
     };
     Ok((os_ver, arch.to_owned()))
+}
+
+#[cfg(windows)]
+fn secure_windows_credential_file(path: &std::path::Path) -> Result<(), &'static str> {
+    let account = std::env::var("USERNAME").unwrap_or_else(|_| "SYSTEM".to_owned());
+    let path_text = path.to_string_lossy().into_owned();
+    // 目录需可继承的完全控制，否则后续无法在其中写入 known_hosts/私钥/askpass，也无法在 Drop 时清理。
+    let grant = if path.is_dir() {
+        format!("{account}:(OI)(CI)F")
+    } else {
+        format!("{account}:F")
+    };
+    let status = std::process::Command::new("icacls")
+        .args([path_text.as_str(), "/inheritance:r", "/grant:r", grant.as_str()])
+        .status()
+        .map_err(|_| E_SSH_AUTH_FAILED)?;
+    status.success().then_some(()).ok_or(E_SSH_AUTH_FAILED)
 }
 
 /// 持久化 SSH 连接成功状态、登记指纹、真实 OS/架构并写入审计日志。

@@ -9,7 +9,7 @@ use gh_protocol::is_valid_ulid;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::service_models::{HealthConfirmSignal, VersionLifecycleState};
+use crate::service_models::{DurableOpIntent, HealthConfirmSignal, VersionLifecycleState};
 
 pub const BASE_VERSION: &str = "base";
 pub const CORE_EXE_WINDOWS: &str = "ghosthand-core.exe";
@@ -198,6 +198,79 @@ pub fn read_health_confirm(layout: &LauncherLayout) -> Option<HealthConfirmSigna
 pub fn clear_health_confirm(layout: &LauncherLayout) {
     let path = layout.runtime_file("health_confirm.json");
     let _ = fs::remove_file(&path);
+}
+
+/// 读取 Core 在进程切换前落盘的 `runtime/op_intent.json`。
+pub fn read_op_intent(layout: &LauncherLayout) -> Option<DurableOpIntent> {
+    let path = layout.runtime_file("op_intent.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(error = %err, path = %path.display(), "failed to read op_intent.json");
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(intent) => Some(intent),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                path = %path.display(),
+                "discarding corrupted op_intent.json"
+            );
+            let _ = fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// 清除已完成恢复的运维意图；损坏文件也一并移除，避免永久阻塞启动。
+pub fn clear_op_intent(layout: &LauncherLayout) {
+    let _ = fs::remove_file(layout.runtime_file("op_intent.json"));
+}
+
+/// 根据 Core 落盘意图推进 Launcher 生命周期并原子持久化；返回恢复的阶段。
+pub fn recover_op_intent(
+    layout: &LauncherLayout,
+    state: &mut VersionsState,
+) -> Result<Option<String>, LauncherStateError> {
+    let Some(intent) = read_op_intent(layout) else {
+        return Ok(None);
+    };
+    let stage = intent.stage.trim().to_ascii_lowercase();
+    match stage.as_str() {
+        "restarting" => {
+            state.lifecycle_state = VersionLifecycleState::Restarting;
+        }
+        "staged" => {
+            state.lifecycle_state = VersionLifecycleState::Staged;
+        }
+        "rollback_requested" => {
+            state.lifecycle_state = VersionLifecycleState::RollbackRequested;
+        }
+        "uninstall_accepted" => {
+            state.lifecycle_state = VersionLifecycleState::Unknown;
+        }
+        _ => {
+            state.lifecycle_state = VersionLifecycleState::Unknown;
+        }
+    }
+    write_versions(layout, state)?;
+    Ok(Some(stage))
+}
+
+/// 在收到卸载 ACK 或重启恢复发现 `uninstall_accepted` 时删除 Windows Launcher 服务。
+pub fn remove_windows_service() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("sc.exe")
+            .args(["stop", "GhostHandSvc"])
+            .status();
+        let _ = std::process::Command::new("sc.exe")
+            .args(["delete", "GhostHandSvc"])
+            .status();
+    }
 }
 
 /// 校验健康确认信号是否严格匹配当前试用子进程 PID、活跃版本且所有就绪项均通过。

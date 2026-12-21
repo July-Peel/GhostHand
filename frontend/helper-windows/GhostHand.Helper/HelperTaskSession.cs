@@ -84,7 +84,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                         rpcResult = methodName switch
                         {
                             "browser.ext_status" => HelperOpsHandlers.HandleBrowserExtStatus(data),
-                            "rdp.preflight" => HelperOpsHandlers.HandleRdpPreflight(),
+                            "rdp.preflight" => HelperOpsHandlers.HandleRdpPreflight(data),
                             "rdp.unlock" => await HelperOpsHandlers.HandleRdpUnlockAsync(data, lifetime.Token),
                             "rdp.lock" => HelperOpsHandlers.HandleRdpLock(),
                             "helper.restart" => HelperOpsHandlers.HandleHelperRestart(data, () => lifetime.Cancel()),
