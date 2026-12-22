@@ -222,6 +222,7 @@
 .probe-rev-meta { font-size: 12px; color: var(--subtle); font-variant-numeric: tabular-nums; }
 .probe-host-toggle { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--dim); }
 .probe-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.probe-tab-stack { display: grid; gap: 16px; }
 
 .target-editor-panel {
   padding: 14px 16px;

@@ -7,6 +7,8 @@ import { devicesKey, errorText, FREE_CHAT_ID } from '../api'
 import type { Device, Session } from '../api'
 import { connections } from '../device-ui'
 import { deviceDetailPath, useRouter } from '../app/router'
+import { LiquidTabs } from '../components/pin-ui/LiquidTabs'
+import { DynamicDropZone } from '../components/pin-ui/DynamicDropZone'
 
 const pairingPlatforms = ['Windows', 'Linux', 'Android', 'SSH'] as const
 const platformLabels: Record<Device['platform'], string> = { windows: 'Windows', linux: 'Linux', android: 'Android', chat: '闲聊' }
@@ -101,6 +103,32 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
     }
   }
 
+  /**
+   * 处理通过 Pin-UI DynamicDropZone 拖拽或批量选择的平台安装包文件，自动按精确文件名匹配上传。
+   */
+  async function handleZoneDrop(kind: 'windows' | 'linux' | 'android', files: File[]) {
+    if (files.length === 0) return
+    const expected = kind === 'windows'
+      ? windowsInstallerNames
+      : kind === 'linux'
+        ? linuxInstallerNames
+        : androidInstallerNames
+    const unmatched: string[] = []
+    for (const file of files) {
+      const targetName = kind === 'linux'
+        ? linuxInstallerNames[0]
+        : expected.find(name => name.toLowerCase() === file.name.toLowerCase())
+      if (!targetName) {
+        unmatched.push(file.name)
+        continue
+      }
+      await handleUpload(kind, targetName, file)
+    }
+    if (unmatched.length > 0) {
+      setUploadError(`未识别的安装文件名：${unmatched.join('、')}。请使用对应平台规定的文件名（${expected.join(' / ')}）。`)
+    }
+  }
+
   const details = pairing.data
   const winReady = winFiles.isSuccess && windowsInstallerNames.every(n => winFiles.data.some(f => f.name === n))
   const linuxReady = linuxFiles.isSuccess && linuxInstallerNames.every(n => linuxFiles.data.some(f => f.name === n))
@@ -115,27 +143,29 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
           </div>
         </header>
 
-        <div className="page-section-card">
-          <div className="settings-nav" role="tablist" aria-label="设备平台">
-            {pairingPlatforms.map(name => (
-              <button
-                key={name}
-                type="button"
-                role="tab"
-                className="settings-section-button"
-                aria-selected={platform === name}
-                onClick={() => setPlatform(name)}
-              >
-                {name}
-              </button>
-            ))}
-          </div>
-
+        <LiquidTabs
+          ariaLabel="设备平台"
+          value={platform}
+          onChange={setPlatform}
+          tabs={pairingPlatforms.map(name => ({ value: name, label: name }))}
+        >
           {uploadError && <p className="inline-error" role="alert">{uploadError}</p>}
 
           {platform === 'Windows' && (
-            <section className="agent-section">
+            <section className="agent-section pairing-install">
               <h3>Windows 安装文件与服务命令</h3>
+              <DynamicDropZone
+                accept=".exe"
+                multiple
+                disabled={Boolean(uploadingName)}
+                uploading={Boolean(uploadingName)}
+                uploadPct={uploadPct}
+                idleLabel="拖拽或点击上传 Windows 三个 .exe 安装包"
+                overLabel="松开即可开始上传"
+                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                doneLabel="安装包上传完成"
+                onDrop={files => void handleZoneDrop('windows', files)}
+              />
               <ul className="pairing-files">
                 {windowsInstallerNames.map(name => {
                   const saved = winFiles.data?.find(f => f.name === name)
@@ -180,8 +210,19 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
           )}
 
           {platform === 'Linux' && (
-            <section className="agent-section">
+            <section className="agent-section pairing-install">
               <h3>Linux 静态 Core 二进制</h3>
+              <DynamicDropZone
+                multiple={false}
+                disabled={Boolean(uploadingName)}
+                uploading={Boolean(uploadingName)}
+                uploadPct={uploadPct}
+                idleLabel="拖拽或点击上传 Linux ghosthand-core"
+                overLabel="松开即可上传 Core"
+                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                doneLabel="上传完成"
+                onDrop={files => void handleZoneDrop('linux', files)}
+              />
               <ul className="pairing-files">
                 {linuxInstallerNames.map(name => {
                   const saved = linuxFiles.data?.find(f => f.name === name)
@@ -223,8 +264,19 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
           )}
 
           {platform === 'Android' && (
-            <section className="agent-section">
+            <section className="agent-section pairing-install">
               <h3>Android 安装包（ARM64 Root）</h3>
+              <DynamicDropZone
+                multiple
+                disabled={Boolean(uploadingName)}
+                uploading={Boolean(uploadingName)}
+                uploadPct={uploadPct}
+                idleLabel="拖拽或点击上传 APK / 模块 ZIP / Core"
+                overLabel="松开即可开始上传"
+                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                doneLabel="上传完成"
+                onDrop={files => void handleZoneDrop('android', files)}
+              />
               <ul className="pairing-files">
                 {androidInstallerNames.map(name => {
                   const saved = androidFiles.data?.find(f => f.name === name)
@@ -288,7 +340,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
           )}
 
           {platform === 'SSH' && (
-            <section className="agent-section">
+            <section className="agent-section pairing-install">
               <h3>SSH 零客户端接入 Linux</h3>
               <p className="settings-hint">注：SSH 接入节点不支持探针监测，添加完成后将跳转至新设备详情页。</p>
               <form className="rdp-form" onSubmit={e => { e.preventDefault(); if (!createSSH.isPending) createSSH.mutate() }}>
@@ -332,7 +384,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
               </form>
             </section>
           )}
-        </div>
+        </LiquidTabs>
       </div>
     </div>
   )

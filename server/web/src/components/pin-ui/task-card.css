@@ -1,0 +1,316 @@
+/* 移植自 shadcn-labs/Pin-UI `components/library/task-card/task-card.css`，适配聊天消息流宽度与控制动作区。 */
+
+.ptask {
+  --ptask-surface: var(--surface, #ffffff);
+  --ptask-hover: var(--muted, #f4f4f5);
+  --ptask-border: var(--line, rgb(9 9 11 / 0.08));
+  --ptask-line: #d9d9de;
+  --ptask-track: #e8e8eb;
+  --ptask-text: var(--text, #18181b);
+  --ptask-text-2: var(--dim, #52525b);
+  --ptask-text-3: var(--subtle, #a1a1aa);
+  --ptask-icon-fill: #e4e4e7;
+  --ptask-check-ring: #b4b4bb;
+  --ptask-check-fill: #27272a;
+  --ptask-check-tick: #ffffff;
+  --ptask-bar: #22c55e;
+  --ptask-ring: rgb(24 24 27 / 0.25);
+  --ptask-shadow-hair: 0 1px 1px rgb(9 9 11 / 0.04);
+  --ptask-shadow-card: 0 1px 1px rgb(9 9 11 / 0.03), 0 2px 4px -1px rgb(9 9 11 / 0.03), 0 6px 12px -6px rgb(9 9 11 / 0.05);
+
+  display: flex;
+  justify-content: flex-start;
+  width: min(100%, 440px);
+  color: var(--ptask-text);
+  font-family: inherit;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.ptask[data-theme="dark"] {
+  --ptask-surface: var(--surface, #141416);
+  --ptask-hover: var(--muted, #1e1e21);
+  --ptask-border: var(--line, rgb(255 255 255 / 0.08));
+  --ptask-line: #34343a;
+  --ptask-track: #26262b;
+  --ptask-text: var(--text, #f4f4f5);
+  --ptask-text-2: var(--dim, #a1a1aa);
+  --ptask-text-3: var(--subtle, #6b6b74);
+  --ptask-icon-fill: #2a2a2f;
+  --ptask-check-ring: #4d4d55;
+  --ptask-check-fill: #e4e4e7;
+  --ptask-check-tick: #141416;
+  --ptask-ring: rgb(244 244 245 / 0.3);
+  --ptask-shadow-hair: 0 0 0 0 transparent;
+  --ptask-shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.03), 0 1px 2px rgb(0 0 0 / 0.3), 0 6px 14px -8px rgb(0 0 0 / 0.45);
+}
+
+.ptask *,
+.ptask *::before,
+.ptask *::after {
+  box-sizing: border-box;
+}
+
+.ptask [data-tone="red"] { --t-bg: #fee2e2; --t-border: #fecaca; --t-text: #b91c1c; --t-dot: #ef4444; }
+.ptask [data-tone="orange"] { --t-bg: #ffedd5; --t-border: #fed7aa; --t-text: #c2410c; --t-dot: #f97316; }
+.ptask [data-tone="blue"] { --t-bg: #dbeafe; --t-border: #bfdbfe; --t-text: #1d4ed8; --t-dot: #3b82f6; }
+.ptask [data-tone="gray"] { --t-bg: #f4f4f5; --t-border: #e4e4e7; --t-text: #52525b; --t-dot: #a1a1aa; }
+.ptask [data-tone="amber"] { --t-bg: #fef3c7; --t-border: #fde68a; --t-text: #92400e; --t-dot: #f59e0b; }
+.ptask [data-tone="violet"] { --t-bg: #ede9fe; --t-border: #ddd6fe; --t-text: #6d28d9; --t-dot: #8b5cf6; }
+.ptask [data-tone="green"] { --t-bg: #dcfce7; --t-border: #bbf7d0; --t-text: #15803d; --t-dot: #22c55e; }
+.ptask[data-theme="dark"] [data-tone="red"] { --t-bg: rgb(239 68 68 / 0.14); --t-border: rgb(239 68 68 / 0.28); --t-text: #fca5a5; }
+.ptask[data-theme="dark"] [data-tone="orange"] { --t-bg: rgb(249 115 22 / 0.14); --t-border: rgb(249 115 22 / 0.28); --t-text: #fdba74; }
+.ptask[data-theme="dark"] [data-tone="blue"] { --t-bg: rgb(59 130 246 / 0.15); --t-border: rgb(59 130 246 / 0.3); --t-text: #93c5fd; }
+.ptask[data-theme="dark"] [data-tone="gray"] { --t-bg: rgb(255 255 255 / 0.06); --t-border: rgb(255 255 255 / 0.1); --t-text: #d4d4d8; }
+.ptask[data-theme="dark"] [data-tone="amber"] { --t-bg: rgb(245 158 11 / 0.14); --t-border: rgb(245 158 11 / 0.28); --t-text: #fcd34d; }
+.ptask[data-theme="dark"] [data-tone="violet"] { --t-bg: rgb(139 92 246 / 0.16); --t-border: rgb(139 92 246 / 0.3); --t-text: #c4b5fd; }
+.ptask[data-theme="dark"] [data-tone="green"] { --t-bg: rgb(34 197 94 / 0.14); --t-border: rgb(34 197 94 / 0.28); --t-text: #86efac; }
+
+.ptask__card {
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px solid var(--ptask-border);
+  border-radius: 16px;
+  background: var(--ptask-surface);
+  box-shadow: var(--ptask-shadow-card);
+}
+
+.ptask__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ptask__brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ptask__logo {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--ptask-border);
+  border-radius: 9px;
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.ptask__titleWrap {
+  min-width: 0;
+}
+
+.ptask__title {
+  margin: 0;
+  color: var(--ptask-text);
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+.ptask__subtitle {
+  margin: 2px 0 0;
+  color: var(--ptask-text-3);
+  font-size: 11.5px;
+}
+
+.ptask__pill {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border: 1px solid var(--t-border);
+  border-radius: 7px;
+  background: var(--t-bg);
+  color: var(--t-text);
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.ptask__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--t-dot);
+}
+
+.ptask__progressRow {
+  margin-top: 11px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ptask__progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--ptask-border);
+  border-radius: 999px;
+  background: var(--ptask-surface);
+  box-shadow: var(--ptask-shadow-hair);
+}
+
+.ptask__progressIcon {
+  width: 14px;
+  height: 14px;
+  color: var(--ptask-text-3);
+}
+
+.ptask__progressIcon[data-done] {
+  color: var(--ptask-bar);
+}
+
+.ptask__count,
+.ptask__pct,
+.ptask__elapsed {
+  color: var(--ptask-text-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ptask__track {
+  position: relative;
+  width: 88px;
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ptask-track);
+}
+
+.ptask__bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 999px;
+  background: var(--ptask-bar);
+}
+
+.ptask__note {
+  margin: 7px 0 0;
+  color: var(--ptask-text-2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ptask__treeToggle {
+  margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 0;
+  border: 0;
+  background: none;
+  color: var(--ptask-text-2);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.ptask__treeToggle:hover {
+  color: var(--ptask-text);
+}
+
+.ptask__tasks {
+  position: relative;
+  margin: 2px 0 0 12px;
+  padding: 6px 0 0;
+  list-style: none;
+}
+
+.ptask__tree {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.ptask__line {
+  fill: none;
+  stroke: var(--ptask-line);
+}
+
+.ptask__task {
+  position: relative;
+  height: 32px;
+}
+
+.ptask__row {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px 0 0;
+  color: var(--ptask-text-2);
+  font-size: 12.5px;
+}
+
+.ptask__rowMain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ptask__check {
+  flex: none;
+}
+
+.ptask__ring {
+  stroke: var(--ptask-check-ring);
+}
+
+.ptask__fill {
+  fill: var(--ptask-check-fill);
+}
+
+.ptask__tick {
+  stroke: var(--ptask-check-tick);
+}
+
+.ptask__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ptask__meta {
+  flex: none;
+  color: var(--ptask-text-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ptask__footer {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ptask-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ptask__alerts {
+  margin-top: 8px;
+  display: grid;
+  gap: 4px;
+}

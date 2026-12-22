@@ -20,6 +20,7 @@ import { TargetTable } from '../components/probe/TargetTable'
 import { TcpSummary } from '../components/probe/TcpSummary'
 import { HistoryChart } from '../components/probe/HistoryChart'
 import { HostMetrics } from '../components/probe/HostMetrics'
+import { LiquidTabs } from '../components/pin-ui/LiquidTabs'
 import { useRouter } from '../app/router'
 
 const VALID_WINDOWS = new Set<ProbeWindowKey>(['5m', '1h', '24h', '7d', '30d'])
@@ -286,83 +287,71 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                 />
               )}
 
-              <div className="probe-tabs" role="tablist" aria-label="探针视图切换">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'network'}
-                  className={'settings-section-button' + (tab === 'network' ? ' is-active' : '')}
-                  onClick={() => setTab('network')}
-                >
-                  <Activity size={15} aria-hidden="true" /> 网络质量（TCPing）
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'host'}
-                  className={'settings-section-button' + (tab === 'host' ? ' is-active' : '')}
-                  onClick={() => setTab('host')}
-                >
-                  <Cpu size={15} aria-hidden="true" /> 主机资源
-                </button>
-              </div>
             </div>
 
-            {tab === 'network' && (
-              <>
-                <section className="page-section-card">
-                  <h2>监测目标列表</h2>
-                  <TargetTable
-                    targets={config.targets}
-                    selectedTargetId={selectedTarget?.target_id ?? null}
-                    busy={mutationBusy}
-                    onSelect={targetId => setSearchParams(p => { p.set('target', targetId) }, true)}
-                    onEdit={target => setEditorMode(target)}
-                    onToggleEnabled={target => updateTarget.mutate({
-                      targetId: target.target_id,
-                      input: { expected_revision: config.revision, enabled: !target.enabled },
-                    })}
-                    onRetire={target => {
-                      if (window.confirm(`确定退役监测目标「${target.label}」吗？设备将停止调度，但历史记录会保留至过期。`)) {
-                        deleteTarget.mutate(target)
-                      }
-                    }}
-                  />
-                </section>
-
-                {selectedTarget && (
-                  <section className="page-section-card" key={`${device.id}::${selectedTarget.target_id}`}>
-                    <div className="probe-selected-header">
-                      <div>
-                        <h2>{selectedTarget.label}</h2>
-                        <p className="settings-hint">
-                          目标 ID: <code>{selectedTarget.target_id}</code> · 周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
-                        </p>
-                      </div>
-                    </div>
-
-                    <TcpSummary
-                      stats={historyQuery.data?.summary ?? selectedTarget.stats_5m}
-                      fullRawWindow={historyQuery.data?.full_raw_window ?? windowKey === '5m'}
-                      stale={config.status === 'stale'}
+            <LiquidTabs
+              ariaLabel="探针视图切换"
+              value={tab}
+              onChange={setTab}
+              tabs={[
+                { value: 'network', label: '网络质量（TCPing）', icon: <Activity size={15} aria-hidden="true" /> },
+                { value: 'host', label: '主机资源', icon: <Cpu size={15} aria-hidden="true" /> },
+              ]}
+            >
+              {tab === 'network' && (
+                <div className="probe-tab-stack">
+                  <section className="page-section-card">
+                    <h2>监测目标列表</h2>
+                    <TargetTable
+                      targets={config.targets}
+                      selectedTargetId={selectedTarget?.target_id ?? null}
+                      busy={mutationBusy}
+                      onSelect={targetId => setSearchParams(p => { p.set('target', targetId) }, true)}
+                      onEdit={target => setEditorMode(target)}
+                      onToggleEnabled={target => updateTarget.mutate({
+                        targetId: target.target_id,
+                        input: { expected_revision: config.revision, enabled: !target.enabled },
+                      })}
+                      onRetire={target => {
+                        if (window.confirm(`确定退役监测目标「${target.label}」吗？设备将停止调度，但历史记录会保留至过期。`)) {
+                          deleteTarget.mutate(target)
+                        }
+                      }}
                     />
-
-                    {historyQuery.isPending && <p className="probe-empty-note" role="status"><LoaderCircle size={15} className="spin" /> 正在加载趋势曲线…</p>}
-                    {historyQuery.isError && <p className="inline-error" role="alert">{errorText(historyQuery.error)}</p>}
-                    {historyQuery.data && (
-                      <HistoryChart
-                        history={historyQuery.data}
-                        windowKey={windowKey}
-                        onChangeWindow={w => setSearchParams(p => { p.set('window', w) }, true)}
-                      />
-                    )}
                   </section>
-                )}
-              </>
-            )}
 
-            {tab === 'host' && (
-              <div className="page-section-card">
+                  {selectedTarget && (
+                    <section className="page-section-card" key={`${device.id}::${selectedTarget.target_id}`}>
+                      <div className="probe-selected-header">
+                        <div>
+                          <h2>{selectedTarget.label}</h2>
+                          <p className="settings-hint">
+                            目标 ID: <code>{selectedTarget.target_id}</code> · 周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
+                          </p>
+                        </div>
+                      </div>
+
+                      <TcpSummary
+                        stats={historyQuery.data?.summary ?? selectedTarget.stats_5m}
+                        fullRawWindow={historyQuery.data?.full_raw_window ?? windowKey === '5m'}
+                        stale={config.status === 'stale'}
+                      />
+
+                      {historyQuery.isPending && <p className="probe-empty-note" role="status"><LoaderCircle size={15} className="spin" /> 正在加载趋势曲线…</p>}
+                      {historyQuery.isError && <p className="inline-error" role="alert">{errorText(historyQuery.error)}</p>}
+                      {historyQuery.data && (
+                        <HistoryChart
+                          history={historyQuery.data}
+                          windowKey={windowKey}
+                          onChangeWindow={w => setSearchParams(p => { p.set('window', w) }, true)}
+                        />
+                      )}
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {tab === 'host' && (
                 <HostMetrics
                   hostEnabled={config.host_enabled}
                   hostSupported={config.host_supported}
@@ -371,8 +360,8 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                     .sort((a, b) => (b?.received_at ?? 0) - (a?.received_at ?? 0))[0] ?? null}
                   history={hostHistoryQuery.data ?? null}
                 />
-              </div>
-            )}
+              )}
+            </LiquidTabs>
           </>
         )}
       </div>

@@ -15,6 +15,7 @@ import { Connection, DeviceIcon } from '../device-ui'
 import { DeviceRail } from '../components/devices/DeviceRail'
 import { PinCommandDialog } from '../components/pin-ui/PinCommandDialog'
 import { PinPageTransition } from '../components/pin-ui/PinPageTransition'
+import type { ThemeMode } from '../components/pin-ui/models'
 import {
   deviceChatPath,
   deviceDetailPath,
@@ -44,11 +45,15 @@ import { useProbeStore } from '../state/probeStore'
 export function WorkspaceShell({
   session,
   brand,
+  theme,
+  onThemeChange,
   themeButton,
   onPasswordChanged,
 }: {
   session: Session
   brand: ReactNode
+  theme?: ThemeMode
+  onThemeChange?: (next: ThemeMode) => void
   themeButton: ReactNode
   onPasswordChanged: () => void
 }) {
@@ -228,6 +233,8 @@ export function WorkspaceShell({
         <SettingsPage
           section={route.section}
           session={session}
+          theme={theme}
+          onThemeChange={onThemeChange}
           onPasswordChanged={onPasswordChanged}
           onToggleMock={handleToggleMock}
         />

@@ -51,17 +51,23 @@ pub fn build_legacy_v1_router() -> Router<AppState> {
         .route("/api/pairing/windows/files", get(get_pairing_windows_files))
         .route(
             "/api/pairing/windows/files/:name",
-            post(post_pairing_windows_file),
+            post(post_pairing_windows_file).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agents::MAX_INSTALLER_FILE_SIZE,
+            )),
         )
         .route("/api/pairing/linux/files", get(get_pairing_linux_files))
         .route(
             "/api/pairing/linux/files/:name",
-            post(post_pairing_linux_file),
+            post(post_pairing_linux_file).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agents::MAX_INSTALLER_FILE_SIZE,
+            )),
         )
         .route("/api/pairing/android/files", get(get_pairing_android_files))
         .route(
             "/api/pairing/android/files/:name",
-            post(post_pairing_android_file),
+            post(post_pairing_android_file).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agents::MAX_INSTALLER_FILE_SIZE,
+            )),
         )
         .route(
             "/api/pairing/android/download/:name",
@@ -138,7 +144,9 @@ pub fn build_legacy_v1_router() -> Router<AppState> {
         )
         .route(
             "/api/agent/logs/:operation/upload",
-            post(post_agent_log_upload),
+            post(post_agent_log_upload).layer(axum::extract::DefaultBodyLimit::max(
+                gh_protocol::MAX_LOG_SIZE,
+            )),
         )
         // 6. SSH 管理（3 条）
         .route(

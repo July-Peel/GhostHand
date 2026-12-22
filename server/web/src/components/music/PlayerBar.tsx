@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Pause, Play, Square, Volume2 } from 'lucide-react'
 import type { DevicePlaybackState } from '../../services/music'
 import { formatDurationMs } from '../../services/music'
+import { SlingSlider } from '../pin-ui/SlingSlider'
 
 const PLAYBACK_LABELS: Record<DevicePlaybackState['status'], string> = {
   idle: '空闲',
@@ -100,18 +101,16 @@ export function PlayerBar({
         <button type="button" className="secondary-button" disabled={busy} onClick={() => onControl('stop')}>
           <Square size={13} aria-hidden="true" /> 停止
         </button>
-        <label className="player-volume">
-          <Volume2 size={14} aria-hidden="true" />
-          <input
-            type="range"
-            min={0}
-            max={100}
+        <div className="player-volume">
+          <Volume2 size={15} aria-hidden="true" />
+          <SlingSlider
+            compact
+            label="播放音量"
             disabled={busy}
             value={draft?.action === 'volume' ? draft.value : playback.volume_pct}
-            aria-label="播放音量"
-            onChange={e => adjust('volume', Number(e.target.value))}
+            onChange={next => adjust('volume', next)}
           />
-        </label>
+        </div>
       </div>
     </section>
   )

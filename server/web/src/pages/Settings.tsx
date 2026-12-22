@@ -5,18 +5,20 @@ import { Activity, Bot, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from '../api'
 import type { Session, SystemSettings } from '../api'
 import { AudioSettings } from '../audio-settings'
-import { PinPillTabs } from '../components/pin-ui/PinPillTabs'
+import { SelectionList } from '../components/pin-ui/SelectionList'
+import { ThemeSwitch } from '../components/pin-ui/ThemeSwitch'
+import type { SelectionListItem, ThemeMode } from '../components/pin-ui/models'
 import { settingsPath, useRouter } from '../app/router'
 import type { SettingsSection } from '../app/router'
 import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
 
-const SECTIONS: { id: SettingsSection; title: string; Icon: typeof Bot }[] = [
-  { id: 'model', title: '模型接口', Icon: Bot },
-  { id: 'storage', title: 'WebDAV 存储', Icon: HardDrive },
-  { id: 'account', title: '账号密码', Icon: KeyRound },
-  { id: 'mcp', title: 'MCP 令牌', Icon: Plug },
-  { id: 'audio', title: '音频与语音', Icon: Music2 },
-  { id: 'probe', title: '网络探针', Icon: Activity },
+const SECTIONS: SelectionListItem<SettingsSection>[] = [
+  { value: 'model', label: '模型接口', accent: '#6366f1', dark: '#312e81', activeText: '#ffffff', icon: <Bot size={14} aria-hidden="true" /> },
+  { value: 'storage', label: 'WebDAV 存储', accent: '#0ea5e9', dark: '#0c4a6e', activeText: '#ffffff', icon: <HardDrive size={14} aria-hidden="true" /> },
+  { value: 'account', label: '账号与主题', accent: '#f59e0b', dark: '#78350f', activeText: '#1f1300', icon: <KeyRound size={14} aria-hidden="true" /> },
+  { value: 'mcp', label: 'MCP 令牌', accent: '#10b981', dark: '#064e3b', activeText: '#ffffff', icon: <Plug size={14} aria-hidden="true" /> },
+  { value: 'audio', label: '音频与语音', accent: '#ec4899', dark: '#831843', activeText: '#ffffff', icon: <Music2 size={14} aria-hidden="true" /> },
+  { value: 'probe', label: '网络探针', accent: '#8b5cf6', dark: '#4c1d95', activeText: '#ffffff', icon: <Activity size={14} aria-hidden="true" /> },
 ]
 
 type Feedback = { ok: boolean; text: string }
@@ -25,11 +27,15 @@ type Feedback = { ok: boolean; text: string }
 export function SettingsPage({
   section,
   session,
+  theme,
+  onThemeChange,
   onPasswordChanged,
   onToggleMock,
 }: {
   section: SettingsSection
   session: Session
+  theme?: ThemeMode
+  onThemeChange?: (next: ThemeMode) => void
   onPasswordChanged: () => void
   onToggleMock: () => void
 }) {
@@ -65,23 +71,27 @@ export function SettingsPage({
 
         <div className="settings-page-layout">
           <aside className="settings-side-nav" aria-label="设置分类">
-            <PinPillTabs
-              orientation="vertical"
-              layoutId="settings-section-tabs"
-              ariaLabel="设置分类"
+            <SelectionList
+              compact
+              label="设置分类"
               value={section}
               onChange={next => navigate(settingsPath(next))}
-              items={SECTIONS.map(({ id, title, Icon }) => ({
-                value: id,
-                label: title,
-                icon: <Icon size={16} aria-hidden="true" />,
-              }))}
+              items={SECTIONS}
             />
           </aside>
 
           <div className="page-section-card settings-page-body">
             {section === 'account' && (
-              <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
+              <>
+                {onThemeChange && (
+                  <div className="settings-form">
+                    <h3>界面主题与物理切换动效（Pin-UI ThemeSwitch）</h3>
+                    <p className="settings-hint">支持水滴、细雨与烟花三种原生 Pin-UI 主题过渡动效，点击中间图标即可切换全局浅色/深色模式。</p>
+                    <ThemeSwitch theme={theme} onThemeChange={onThemeChange} />
+                  </div>
+                )}
+                <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
+              </>
             )}
             {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
             {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}

@@ -8,8 +8,8 @@ import { Hand, LoaderCircle } from 'lucide-react'
 import { api, errorText, sessionKey } from './api'
 import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
 import { WorkspaceShell } from './app/WorkspaceShell'
-import { PinLoginView } from './components/pin-ui/PinLoginView'
-import { PinThemeSwitch } from './components/pin-ui/PinThemeSwitch'
+import { HaloSignIn } from './components/pin-ui/HaloSignIn'
+import { CompactThemeToggle } from './components/pin-ui/ThemeSwitch'
 import type { ThemeMode } from './components/pin-ui/models'
 import { useDraftsStore } from './state/drafts'
 import { useOverviewStore } from './state/overview'
@@ -88,7 +88,7 @@ function App() {
   }
   if (!session.data) {
     return (
-      <PinLoginView
+      <HaloSignIn
         onLogin={value => {
           setLoginNotice('')
           client.setQueryData(sessionKey, value)
@@ -104,7 +104,9 @@ function App() {
     <WorkspaceShell
       session={session.data}
       brand={<Brand />}
-      themeButton={<PinThemeSwitch theme={theme} onChange={setTheme} />}
+      theme={theme}
+      onThemeChange={setTheme}
+      themeButton={<CompactThemeToggle theme={theme} onChange={setTheme} />}
       onPasswordChanged={() => {
         setLoginNotice('管理员密码已更新，请使用新密码登录。')
         window.dispatchEvent(new Event('ghosthand:unauthorized'))

@@ -16,6 +16,7 @@ import { TrackList } from '../components/music/TrackList'
 import { PlayerBar } from '../components/music/PlayerBar'
 import { DownloadQueue } from '../components/music/DownloadQueue'
 import { SourceHealth } from '../components/music/SourceHealth'
+import { PinChips } from '../components/pin-ui/Chips'
 import { deviceChatPath, settingsPath, useRouter } from '../app/router'
 
 const PLATFORMS = [
@@ -279,13 +280,13 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
               {deviceMusic?.searching && <LoaderCircle size={15} className="spin" aria-label="搜索中" />}
             </div>
 
-            <select
-              aria-label="筛选音乐平台"
+            <PinChips
+              compact
+              ariaLabel="筛选音乐平台"
               value={platform}
-              onChange={e => setQuery(device.id, keyword, e.target.value)}
-            >
-              {PLATFORMS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
-            </select>
+              onSelect={next => setQuery(device.id, keyword, next)}
+              items={PLATFORMS.map(p => ({ id: p.id, label: p.label }))}
+            />
           </div>
 
           {deviceMusic?.searchError && <p className="inline-error" role="alert">{deviceMusic.searchError}</p>}

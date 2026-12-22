@@ -3,6 +3,7 @@ import type { ProbeWindowKey, TcpTargetHistory } from '../../services/probes'
 import { formatLatencyMs, formatRatePct } from '../../services/probes'
 import { LatencyChart } from './LatencyChart'
 import { LossChart } from './LossChart'
+import { PinChips } from '../pin-ui/Chips'
 
 const WINDOWS: { key: ProbeWindowKey; label: string }[] = [
   { key: '5m', label: '近 5 分钟' },
@@ -53,20 +54,16 @@ export function HistoryChart({
       }}
     >
       <div className="probe-window-bar">
-        <div className="window-pills" role="tablist" aria-label="时间范围">
-          {WINDOWS.map(w => (
-            <button
-              key={w.key}
-              type="button"
-              role="tab"
-              aria-selected={windowKey === w.key}
-              className={'window-pill' + (windowKey === w.key ? ' is-active' : '')}
-              onClick={() => { setHoverIdx(null); onChangeWindow(w.key) }}
-            >
-              {w.label}
-            </button>
-          ))}
-        </div>
+        <PinChips
+          compact
+          ariaLabel="时间范围"
+          value={windowKey}
+          onSelect={next => {
+            setHoverIdx(null)
+            onChangeWindow(next)
+          }}
+          items={WINDOWS.map(w => ({ id: w.key, label: w.label }))}
+        />
         <span className="probe-step-badge">粒度：{stepMs ? (stepMs % 3_600_000 === 0 ? stepMs / 3_600_000 + 'h' : stepMs / 60_000 + 'm') : '原始采样'}</span>
       </div>
 

@@ -137,7 +137,10 @@ export function requestError(path: string, status: number, body: { error?: strin
   if (status === 401 && path !== '/api/login' && path !== '/api/session') {
     window.dispatchEvent(new Event('ghosthand:unauthorized'))
   }
-  return new ApiError(status, body?.error ?? '无法完成请求，请稍后重试。')
+  const fallback = status === 413
+    ? '上传文件体积超出服务端或反向代理限制（HTTP 413）。'
+    : '无法完成请求，请稍后重试。'
+  return new ApiError(status, body?.error ?? fallback)
 }
 
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {

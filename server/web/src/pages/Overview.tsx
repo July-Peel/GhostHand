@@ -1,8 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { Bot, LoaderCircle, Plus, Search, Wifi } from 'lucide-react'
+import { Bot, LoaderCircle, Plus, Wifi } from 'lucide-react'
 import type { Device } from '../api'
 import { DeviceCard } from '../components/devices/DeviceCard'
-import { PinPillTabs } from '../components/pin-ui/PinPillTabs'
+import { DeviceIcon, connections } from '../device-ui'
+import { PinChips } from '../components/pin-ui/Chips'
+import { SearchCard } from '../components/pin-ui/SearchCard'
+import type { SearchCardItem } from '../components/pin-ui/models'
 import { useOverviewStore } from '../state/overview'
 import { useProbeStore } from '../state/probeStore'
 import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
@@ -82,6 +85,24 @@ export function OverviewPage({
     return map
   }, [devices, filter, group])
 
+  const searchItems = useMemo<SearchCardItem[]>(() => {
+    const toneByPlatform: Record<Device['platform'], SearchCardItem['tileTone']> = {
+      windows: 'blue',
+      android: 'emerald',
+      linux: 'indigo',
+      chat: 'amber',
+    }
+    return devices.map(device => ({
+      id: device.id,
+      title: device.name,
+      subtitle: `${device.group || '未分组'} · ${device.os_version || device.arch}`,
+      meta: connections[device.conn_state],
+      keywords: [device.id, device.group, device.os_version, device.platform],
+      icon: <DeviceIcon device={device} />,
+      tileTone: toneByPlatform[device.platform] ?? 'slate',
+    }))
+  }, [devices])
+
   const onlineCount = devices.filter(d => d.conn_state === 'online' || d.conn_state === 'unstable').length
   const sleepingCount = devices.filter(d => d.conn_state === 'sleeping').length
 
@@ -146,23 +167,31 @@ export function OverviewPage({
         </header>
 
         <div className="overview-toolbar">
-          <div className="overview-search">
-            <Search size={16} aria-hidden="true" />
-            <input
-              aria-label="筛选设备"
-              placeholder="按名称、系统、分组或 ID 筛选…"
-              value={filter}
-              onChange={e => setFilter(e.target.value)}
-            />
-          </div>
+          <SearchCard
+            query={filter}
+            onQueryChange={setFilter}
+            items={searchItems}
+            placeholder="按名称、系统、分组或 ID 搜索设备…"
+            heading="设备快速跳转"
+            emptyText="没有符合条件的设备"
+            categories={allGroups.length > 2 ? allGroups.map(name => ({
+              value: name,
+              label: name === 'all' ? '全部' : name,
+            })) : undefined}
+            activeCategory={group}
+            onCategoryChange={setGroup}
+            onSelect={item => {
+              const matched = devices.find(d => d.id === item.id)
+              if (matched) rememberAnd(matched, () => onOpenDetail(matched))
+            }}
+          />
           {allGroups.length > 2 && (
-            <PinPillTabs
-              layoutId="overview-group-tabs"
+            <PinChips
               ariaLabel="设备分组筛选"
               value={group}
-              onChange={setGroup}
+              onSelect={setGroup}
               items={allGroups.map(name => ({
-                value: name,
+                id: name,
                 label: name === 'all' ? '全部' : name,
               }))}
             />

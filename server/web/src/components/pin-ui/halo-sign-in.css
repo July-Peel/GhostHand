@@ -1,0 +1,440 @@
+/* 移植自 shadcn-labs/Pin-UI `components/blocks/demo/halo-sign-in.css`，补充双主题令牌桥接与顶栏开关定位。 */
+
+.hsi {
+  --hsi-paper: var(--canvas, #ffffff);
+  --hsi-card-bg: #ffffff;
+  --hsi-tray: rgb(244 244 245 / 0.85);
+  --hsi-tray-ring: rgb(228 228 231 / 0.85);
+  --hsi-card-ring: rgb(24 24 27 / 0.05);
+  --hsi-well: #f4f4f5;
+  --hsi-well-hover: rgb(228 228 231 / 0.65);
+  --hsi-well-focus: #ffffff;
+  --hsi-ring: #d4d4d8;
+  --hsi-halo: rgb(24 24 27 / 0.06);
+  --hsi-ink: #18181b;
+  --hsi-title: #27272a;
+  --hsi-icon-on: #3f3f46;
+  --hsi-muted: #71717a;
+  --hsi-faint: #a1a1aa;
+  --hsi-button: #09090b;
+  --hsi-button-ink: #ffffff;
+  --hsi-button-hover: #27272a;
+  --hsi-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --hsi-family: "Inter", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+
+  position: relative;
+  color-scheme: light;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom));
+  background: var(--hsi-paper);
+  color: var(--hsi-ink);
+  font-family: var(--hsi-family);
+  font-feature-settings: "cv11", "ss01";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+  text-rendering: optimizeLegibility;
+}
+
+.hsi[data-theme="dark"] {
+  color-scheme: dark;
+  --hsi-paper: var(--canvas, #09090d);
+  --hsi-card-bg: #141418;
+  --hsi-tray: rgb(28 28 34 / 0.85);
+  --hsi-tray-ring: rgb(255 255 255 / 0.09);
+  --hsi-card-ring: rgb(255 255 255 / 0.08);
+  --hsi-well: #1d1d24;
+  --hsi-well-hover: #25252e;
+  --hsi-well-focus: #191920;
+  --hsi-ring: rgb(255 255 255 / 0.24);
+  --hsi-halo: rgb(255 255 255 / 0.08);
+  --hsi-ink: #f4f4f5;
+  --hsi-title: #fafafa;
+  --hsi-icon-on: #e4e4e7;
+  --hsi-muted: #a1a1aa;
+  --hsi-faint: #71717a;
+  --hsi-button: #fafafa;
+  --hsi-button-ink: #09090b;
+  --hsi-button-hover: #e4e4e7;
+}
+
+.hsi__topbar {
+  position: fixed;
+  top: max(16px, env(safe-area-inset-top));
+  left: clamp(16px, 4vw, 32px);
+  right: clamp(16px, 4vw, 32px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 10;
+}
+
+.hsi__topbar > * {
+  pointer-events: auto;
+}
+
+.hsi *,
+.hsi *::before,
+.hsi *::after {
+  box-sizing: border-box;
+}
+
+.hsi button,
+.hsi input {
+  margin: 0;
+  font: inherit;
+}
+
+.hsi button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.hsi__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ---------- 托盘与主卡片 ---------- */
+
+.hsi__tray {
+  width: 100%;
+  max-width: 400px;
+  padding: 6px;
+  border-radius: 30px;
+  background: var(--hsi-tray);
+  box-shadow: 0 0 0 1px var(--hsi-tray-ring);
+}
+
+.hsi__card {
+  padding: 20px 20px 24px;
+  border-radius: 24px;
+  background: var(--hsi-card-bg);
+  box-shadow:
+    0 0 0 1px var(--hsi-card-ring),
+    0 1px 2px rgb(0 0 0 / 0.04),
+    0 8px 24px -6px rgb(0 0 0 / 0.12);
+}
+
+/* ---------- 旋转点阵光环与品牌徽标 ---------- */
+
+.hsi__halo {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 120px;
+  height: 120px;
+  margin: 0 auto;
+}
+
+.hsi__dots {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--hsi-faint);
+  -webkit-mask-image: radial-gradient(circle, #000 35%, transparent 72%);
+  mask-image: radial-gradient(circle, #000 35%, transparent 72%);
+}
+
+.hsi__mark {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border-radius: 15px;
+  background: linear-gradient(to bottom, #71717a, #3f3f46);
+  color: #ffffff;
+  box-shadow:
+    0 0 0 1px rgb(39 39 42 / 0.4),
+    inset 0 1px 0 rgb(255 255 255 / 0.25),
+    inset 0 -2px 4px rgb(0 0 0 / 0.25),
+    0 2px 4px rgb(0 0 0 / 0.12),
+    0 10px 20px -8px rgb(0 0 0 / 0.45);
+}
+
+.hsi__mark svg {
+  display: block;
+  width: 26px;
+  height: 26px;
+}
+
+/* ---------- 标题区 ---------- */
+
+.hsi__head {
+  margin-top: 4px;
+  text-align: center;
+}
+
+.hsi__title {
+  margin: 0;
+  color: var(--hsi-title);
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.hsi__lede {
+  max-width: 30ch;
+  margin: 6px auto 0;
+  color: var(--hsi-muted);
+  font-size: 14px;
+  line-height: 1.45;
+  text-wrap: balance;
+}
+
+.hsi__notice {
+  margin-top: 14px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--success-bg);
+  color: var(--success);
+  font-size: 13px;
+  text-align: center;
+}
+
+.hsi__error {
+  margin: 2px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* ---------- 表单 ---------- */
+
+.hsi__form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 22px;
+}
+
+.hsi__field {
+  --autofill-bg: var(--hsi-well);
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--hsi-well);
+  box-shadow: 0 0 0 1px transparent;
+  transition:
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+.hsi__field:focus-within {
+  --autofill-bg: var(--hsi-well-focus);
+  background: var(--hsi-well-focus);
+  box-shadow:
+    0 0 0 1px var(--hsi-ring),
+    0 0 0 4px var(--hsi-halo);
+}
+
+.hsi__field-icon {
+  display: flex;
+  padding-left: 14px;
+  color: var(--hsi-faint);
+  pointer-events: none;
+  transition: color 0.2s ease;
+}
+
+.hsi__field-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.hsi__field:focus-within .hsi__field-icon {
+  color: var(--hsi-icon-on);
+}
+
+.hsi__input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--hsi-ink);
+  font-size: 15px;
+  outline: none;
+}
+
+.hsi__input::placeholder {
+  color: var(--hsi-muted);
+  opacity: 1;
+}
+
+.hsi__input:-webkit-autofill {
+  -webkit-box-shadow: 0 0 0 1000px var(--autofill-bg) inset;
+  -webkit-text-fill-color: var(--hsi-ink);
+  transition: background-color 9999s;
+}
+
+.hsi__trailing {
+  padding-right: 6px;
+}
+
+.hsi__peek {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--hsi-faint);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+
+.hsi__peek-icon {
+  display: grid;
+}
+
+.hsi__peek-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+.hsi__submit-row {
+  margin-top: 8px;
+}
+
+.hsi__submit {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 44px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 12px;
+  background: var(--hsi-button);
+  color: var(--hsi-button-ink);
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.12),
+    0 1px 2px rgb(0 0 0 / 0.2),
+    0 6px 16px -6px rgb(0 0 0 / 0.45);
+  transition: background-color 0.2s ease;
+}
+
+.hsi__submit:disabled {
+  cursor: default;
+}
+
+.hsi__submit-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hsi__spinner {
+  width: 16px;
+  height: 16px;
+  animation: hsi-spin 0.7s linear infinite;
+}
+
+@keyframes hsi-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+.hsi__foot {
+  margin: 0;
+  padding: 13px 16px;
+  color: var(--hsi-muted);
+  font-size: 12.5px;
+  line-height: 18px;
+  text-align: center;
+}
+
+@media (hover: hover) {
+  .hsi__field:hover:not(:focus-within) {
+    background: var(--hsi-well-hover);
+  }
+
+  .hsi__peek:hover {
+    color: var(--hsi-icon-on);
+  }
+
+  .hsi__submit:not(:disabled):hover {
+    background: var(--hsi-button-hover);
+  }
+}
+
+.hsi__peek:focus-visible {
+  outline: 2px solid var(--hsi-ring);
+  outline-offset: 0;
+}
+
+.hsi__submit:focus-visible {
+  outline: 2px solid var(--hsi-button);
+  outline-offset: 2px;
+}
+
+@media (min-width: 400px) {
+  .hsi__card {
+    padding: 20px 28px 28px;
+  }
+
+  .hsi__title {
+    font-size: 24px;
+  }
+
+  .hsi__lede {
+    max-width: none;
+  }
+}
+
+@media (min-width: 640px) {
+  .hsi {
+    padding-right: 24px;
+    padding-left: 24px;
+  }
+}
+
+@media (max-height: 640px) {
+  .hsi__card {
+    padding-top: 12px;
+    padding-bottom: 20px;
+  }
+
+  .hsi__halo {
+    width: 100px;
+    height: 100px;
+  }
+
+  .hsi__form {
+    margin-top: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hsi__spinner {
+    animation-duration: 1.6s;
+  }
+}

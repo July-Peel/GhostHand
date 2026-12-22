@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Activity, ArrowLeft, ArrowUp, BatteryCharging, Camera, Check, ChevronDown, CircleAlert, Copy, Download, Info, LoaderCircle, Music2, Plug, PlugZap, Plus, Send, Shield, Terminal, Trash2, X, Zap } from 'lucide-react'
+import { Activity, ArrowLeft, ArrowUp, BatteryCharging, Camera, Check, CircleAlert, Copy, Download, Info, LoaderCircle, Music2, Plug, PlugZap, Plus, Shield, Terminal, Trash2, X, Zap } from 'lucide-react'
 import { api, devicesKey, errorText, FREE_CHAT_ID, messagesKey } from './api'
 import type { Command, ConfirmCard, Device, MediaCard, Message, Session, StatusCard, TaskAction, TaskCard } from './api'
 import { Battery, Connection, Details, DeviceIcon, Panel, desktops, helpers } from './device-ui'
@@ -16,6 +16,10 @@ import { TerminalModal, terminalShellNames } from './terminal-modal'
 import type { TerminalShell } from './terminal-modal'
 import { useDraftsStore } from './state/drafts'
 import type { DraftAttachment } from './state/drafts'
+import { PinChips } from './components/pin-ui/Chips'
+import { PromptComposer } from './components/pin-ui/PromptComposer'
+import { PinTaskCard } from './components/pin-ui/TaskCard'
+import type { PinTaskTone } from './components/pin-ui/models'
 
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const stateText: Record<TaskCard['state'], string> = {
@@ -504,29 +508,39 @@ export function Conversation({ device, devices, commands, session, opened, back,
           {messages.map(message => <MessageItem key={message.id} message={message} device={device} session={session} mentionTokens={mentionTokens} />)}
         </div>
       </div>
-      <form className="composer" aria-label="发送消息" onSubmit={submitForm}>
-        <div className="composer-inner">
-          {availableCommands.length > 0 && (
-            <div className="quick-commands" aria-label="快捷指令">
-              {availableCommands.map(command => {
-                const Icon = commandIcons[command.capability]
-                return (
-                  <button type="button" className="quick-command" key={command.slash} onClick={() => submit(command.slash)} disabled={send.isPending || preparing}>
-                    <Icon size={15} />{command.title}
-                  </button>
-                )
-              })}
-            </div>
-          )}
-          {(imageError || send.isError) && <p className="inline-error" role="alert">{imageError || errorText(send.error)}</p>}
-          <div
-            className={'composer-field' + (dragging ? ' is-dragging' : '')}
-            onDragOver={dragImages}
-            onDragLeave={event => {
-              if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
-            }}
-            onDrop={dropImages}
-          >
+      <PromptComposer
+        onSubmit={submitForm}
+        badgeLabel={isFreeChat ? `直连 · ${device.os_version || '大模型'}` : `${device.name} · ${device.platform}`}
+        canSend={Boolean(draft.trim() || pendingImages.length > 0) && !clear.isPending && !preparing}
+        sending={send.isPending}
+        dragging={dragging}
+        onDragOver={dragImages}
+        onDragLeave={event => {
+          if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
+        }}
+        onDrop={dropImages}
+        quickCommandsSlot={availableCommands.length > 0 ? (
+          <PinChips
+            compact
+            ariaLabel="快捷指令"
+            value={null}
+            onSelect={slash => submit(slash)}
+            items={availableCommands.map(command => {
+              const Icon = commandIcons[command.capability]
+              return {
+                id: command.slash,
+                label: command.title,
+                icon: <Icon size={14} aria-hidden="true" />,
+                disabled: send.isPending || preparing,
+              }
+            })}
+          />
+        ) : undefined}
+        errorSlot={(imageError || send.isError) ? (
+          <p className="inline-error" role="alert">{imageError || errorText(send.error)}</p>
+        ) : undefined}
+        popoverSlot={(
+          <>
             {activeMention && (
               <div className="mention-menu">
                 <div className="mention-heading">引用设备</div>
@@ -562,62 +576,57 @@ export function Conversation({ device, devices, commands, session, opened, back,
                 ))}
               </ul>
             )}
-            {pendingImages.length > 0 && (
-              <div className="composer-attachments" aria-label="待发送图片">
-                {pendingImages.map(image => (
-                  <div className="composer-thumb" key={image.id}>
-                    <button type="button" className="composer-thumb-preview" onClick={() => setImagePreview(image)} aria-label={'预览 ' + image.file.name}>
-                      <img src={image.preview} alt={image.file.name} />
-                    </button>
-                    <button
-                      type="button" className="composer-thumb-remove" disabled={send.isPending} aria-label={'移除 ' + image.file.name}
-                      onClick={() => { removeStoredImage(device.id, image.id); setImageError('') }}
-                    ><X size={13} /></button>
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="composer-controls">
-              <textarea
-                ref={composerRef}
-                aria-label="消息内容" rows={2} maxLength={2000} value={draft}
-                aria-controls={activeMention ? mentionListID : undefined}
-                aria-activedescendant={activeMention ? `${mentionListID}-${activeMentionIndex}` : undefined}
-                placeholder={isFreeChat ? '输入消息，键入 @ 引用设备' : '描述设备任务，键入 @ 引用设备或 / 查看指令'}
-                onChange={event => { setDraft(event.target.value); dismissSlash(false); updateMention(event.currentTarget, true); setImageError('') }}
-                onSelect={event => updateMention(event.currentTarget)}
-                onFocus={event => updateMention(event.currentTarget)}
-                onBlur={() => setMentionCursor(null)}
-                onKeyDown={composerKey}
-                onPaste={pasteImages}
-              />
-              <div className="composer-toolbar">
-                <input
-                  ref={fileInputRef} type="file" accept={acceptedChatImages} multiple hidden
-                  onChange={event => {
-                    const files = Array.from(event.currentTarget.files ?? [])
-                    event.currentTarget.value = ''
-                    void addImages(files)
-                  }}
-                />
-                <button
-                  type="button" className="icon-button attach-button" disabled={send.isPending || clear.isPending || preparing}
-                  title="添加图片（也支持直接 Ctrl+V 粘贴）" aria-label="添加图片" onClick={() => fileInputRef.current?.click()}
-                >
-                  {preparing ? <LoaderCircle size={17} className="spin" /> : <Plus size={18} />}
+          </>
+        )}
+        attachmentsSlot={pendingImages.length > 0 ? (
+          <div className="composer-attachments" aria-label="待发送图片">
+            {pendingImages.map(image => (
+              <div className="composer-thumb" key={image.id}>
+                <button type="button" className="composer-thumb-preview" onClick={() => setImagePreview(image)} aria-label={'预览 ' + image.file.name}>
+                  <img src={image.preview} alt={image.file.name} />
                 </button>
                 <button
-                  type="submit" className="primary-button send-button" aria-label="发送消息"
-                  disabled={(!draft.trim() && pendingImages.length === 0) || send.isPending || clear.isPending || preparing}
-                >
-                  {send.isPending ? <LoaderCircle size={16} className="spin" /> : <Send size={16} />}
-                </button>
+                  type="button" className="composer-thumb-remove" disabled={send.isPending} aria-label={'移除 ' + image.file.name}
+                  onClick={() => { removeStoredImage(device.id, image.id); setImageError('') }}
+                ><X size={13} /></button>
               </div>
-            </div>
+            ))}
           </div>
-          <p className="composer-hint">Enter 发送 · Shift + Enter 换行</p>
-        </div>
-      </form>
+        ) : undefined}
+        inputSlot={(
+          <textarea
+            ref={composerRef}
+            aria-label="消息内容" rows={2} maxLength={2000} value={draft}
+            aria-controls={activeMention ? mentionListID : undefined}
+            aria-activedescendant={activeMention ? `${mentionListID}-${activeMentionIndex}` : undefined}
+            placeholder={isFreeChat ? '输入消息，键入 @ 引用设备' : '描述设备任务，键入 @ 引用设备或 / 查看指令'}
+            onChange={event => { setDraft(event.target.value); dismissSlash(false); updateMention(event.currentTarget, true); setImageError('') }}
+            onSelect={event => updateMention(event.currentTarget)}
+            onFocus={event => updateMention(event.currentTarget)}
+            onBlur={() => setMentionCursor(null)}
+            onKeyDown={composerKey}
+            onPaste={pasteImages}
+          />
+        )}
+        leadingToolsSlot={(
+          <>
+            <input
+              ref={fileInputRef} type="file" accept={acceptedChatImages} multiple hidden
+              onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? [])
+                event.currentTarget.value = ''
+                void addImages(files)
+              }}
+            />
+            <button
+              type="button" className="icon-button attach-button" disabled={send.isPending || clear.isPending || preparing}
+              title="添加图片（也支持直接 Ctrl+V 粘贴）" aria-label="添加图片" onClick={() => fileInputRef.current?.click()}
+            >
+              {preparing ? <LoaderCircle size={17} className="spin" /> : <Plus size={18} />}
+            </button>
+          </>
+        )}
+      />
       {imagePreview && <ImagePreview src={imagePreview.preview} name={imagePreview.file.name} close={() => setImagePreview(null)} />}
       {!isFreeChat && !onOpenDetails && details && <Details
         key={device.id}
@@ -760,36 +769,37 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
   const elapsed = card.started_at === null ? null : Math.max(card.elapsed_ms, (card.finished_at ?? now) - card.started_at) / 1000
   const pendingText = { pause: '正在暂停', resume: '正在继续', cancel: '终止中', force: '强制终止中' }
   const error = card.error_code && card.state === 'failed' ? taskErrors[card.error_code] ?? card.error_code : null
+  const statusTone: PinTaskTone =
+    card.state === 'succeeded' ? 'green'
+      : card.state === 'failed' ? 'red'
+      : card.state === 'running' ? 'violet'
+      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired'].includes(card.state) ? 'amber'
+      : 'gray'
+  const hasActions = (controllable && !card.control && (card.state === 'running' || card.state === 'paused'))
+    || canCancel || (device.is_demo && card.state === 'queued')
+    || awaitingForce
+    || (card.source !== 'chat' && (card.state === 'failed' || card.state === 'expired'))
+
   return (
-    <article className="message-card task-card" aria-label={card.title}>
-      <header className="card-header">
-        <span className="card-icon"><Activity size={18} /></span>
-        <div><h2>{card.title}</h2>{device.is_demo && <p>模拟任务</p>}</div>
-        <span className={'task-state ' + card.state} role="status">
-          {card.state === 'succeeded' && <Check size={13} />}{card.control ? pendingText[card.control] : stateText[card.state]}
-        </span>
-      </header>
-      <div className="task-progress">
-        <progress aria-label="任务进度" max={stepTotal} value={stepIndex} />
-        <div>
-          <span>{stepIndex}/{stepTotal}{subtitle && ' · ' + subtitle}</span>
-          {elapsed !== null && <span>{elapsed.toFixed(1)} s</span>}
-        </div>
-      </div>
-      <footer className="task-actions">
-        <details open={remoteSteps.length > 0 || undefined}>
-          <summary>步骤记录 <ChevronDown size={14} /></summary>
-          <ol className="timeline">
-            {card.timeline.map(event => (
-              <li key={event.seq}>
-                <span>{[event.step_name, event.detail !== event.step_name && event.detail,
-                  event.step_name && stepText[event.status]].filter(Boolean).join(' · ')}</span>
-                <time>{(event.attempt > 0 || event.step_key === 'remote_tool') && event.status !== 'running'
-                  ? (event.elapsed_ms / 1000).toFixed(2) + ' s' : timeFormat.format(event.created_at)}</time>
-              </li>
-            ))}
-          </ol>
-        </details>
+    <PinTaskCard
+      title={card.title}
+      subtitle={device.is_demo ? '模拟任务' : undefined}
+      statusLabel={card.control ? pendingText[card.control] : stateText[card.state]}
+      statusTone={statusTone}
+      stepDone={stepIndex}
+      stepTotal={stepTotal}
+      progressNote={subtitle || undefined}
+      elapsedText={elapsed !== null ? `${elapsed.toFixed(1)} s` : null}
+      defaultStepsOpen={remoteSteps.length > 0}
+      steps={card.timeline.map(event => ({
+        key: event.seq,
+        label: [event.step_name, event.detail !== event.step_name && event.detail, event.step_name && stepText[event.status]].filter(Boolean).join(' · '),
+        done: event.status === 'succeeded',
+        meta: (event.attempt > 0 || event.step_key === 'remote_tool') && event.status !== 'running'
+          ? (event.elapsed_ms / 1000).toFixed(2) + ' s'
+          : timeFormat.format(event.created_at),
+      }))}
+      actions={hasActions ? (
         <div className="task-controls">
           {controllable && !card.control && card.state === 'running' &&
             <button className="text-button" type="button" disabled={control.isPending} onClick={() => control.mutate('pause')}>暂停</button>}
@@ -802,10 +812,14 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
           {card.source !== 'chat' && (card.state === 'failed' || card.state === 'expired') &&
             <button className="text-button" type="button" disabled={control.isPending} onClick={() => control.mutate('retry')}>重试</button>}
         </div>
-      </footer>
-      {card.stalled && <p className="inline-error" role="status"><CircleAlert size={15} />疑似卡住，暂未收到任务心跳。</p>}
-      {(control.isError || error) && <p className="inline-error" role="alert"><CircleAlert size={15} />{control.isError ? errorText(control.error) : error}</p>}
-    </article>
+      ) : undefined}
+      alerts={(card.stalled || control.isError || error) ? (
+        <>
+          {card.stalled && <p className="inline-error" role="status"><CircleAlert size={15} />疑似卡住，暂未收到任务心跳。</p>}
+          {(control.isError || error) && <p className="inline-error" role="alert"><CircleAlert size={15} />{control.isError ? errorText(control.error) : error}</p>}
+        </>
+      ) : undefined}
+    />
   )
 }
 
