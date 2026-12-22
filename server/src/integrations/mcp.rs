@@ -1,6 +1,7 @@
 //! Authenticated MCP inventory and status resources. Only expose registered, non-revoked devices.
 use crate::agents::inventory::FREE_CHAT_DEVICE_ID;
-use crate::db::{DbError, SqliteStore};
+use crate::agents::outbox::enqueue_outbox_in_tx;
+use crate::db::DbError;
 use crate::AppState;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -740,28 +741,8 @@ pub(crate) async fn dispatch_device_mcp_tool(
         title: format!("MCP:{internal_name}"),
         expires_at,
     };
-    if let Err(err) = peer
-        .send_zero_seq(gh_protocol::MessageType::TaskAssign, &assign)
-        .await
-    {
-        return Err(format!("向设备下发任务失败：{err}"));
-    }
-
-    let raw_args = match serde_json::value::to_raw_value(&args) {
-        Ok(raw) => raw,
-        Err(e) => {
-            let _ = peer
-                .send_zero_seq(
-                    gh_protocol::MessageType::McpTaskFinish,
-                    &gh_protocol::TaskControl {
-                        task_id: task_id.clone(),
-                        force: false,
-                    },
-                )
-                .await;
-            return Err(format!("序列化工具参数失败：{e}"));
-        }
-    };
+    let raw_args = serde_json::value::to_raw_value(&args)
+        .map_err(|e| format!("序列化工具参数失败：{e}"))?;
     let call = gh_protocol::MCPCall {
         call_id: call_id.clone(),
         task_id: task_id.clone(),
@@ -778,33 +759,58 @@ pub(crate) async fn dispatch_device_mcp_tool(
         approved,
         window_id: String::new(),
     };
-    if let Err(err) = peer
-        .send_zero_seq(gh_protocol::MessageType::McpToolCall, &call)
-        .await
-    {
-        let _ = peer
-            .send_zero_seq(
-                gh_protocol::MessageType::McpTaskFinish,
-                &gh_protocol::TaskControl {
-                    task_id: task_id.clone(),
-                    force: false,
-                },
-            )
-            .await;
-        return Err(format!("向设备下发工具调用失败：{err}"));
+    // Core requires positive, consecutive sequence numbers on all three task
+    // frames. Commit the pair together, bound to the peer that owns the reply.
+    let generation = peer.conn_gen;
+    let dev = device_id.to_owned();
+    let queued = state.stores.main.write(move |tx| {
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices d
+             JOIN device_credentials c ON c.device_id=d.id
+             WHERE d.id=?1 AND d.conn_gen=?2 AND d.task_protocol>=2
+               AND d.conn_state IN ('online','unstable') AND d.is_demo=0 AND c.revoked_at IS NULL
+               AND EXISTS(SELECT 1 FROM json_each(d.mcp_tools) t
+                          WHERE json_extract(t.value,'$.name')=?3))",
+            rusqlite::params![dev, generation, call.tool_name],
+            |r| r.get(0),
+        )?;
+        if !current {
+            return Ok(false);
+        }
+        enqueue_outbox_in_tx(tx, &dev, gh_protocol::MessageType::TaskAssign, &assign)?;
+        enqueue_outbox_in_tx(tx, &dev, gh_protocol::MessageType::McpToolCall, &call)?;
+        Ok(true)
+    }).await.map_err(|_| "设备工具调用入队失败。")?;
+    if !queued {
+        return Err("设备连接或授权发生变化，已取消工具调用。".into());
     }
+    peer.wake_outbox();
 
     let waited = tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), rx).await;
-    // 统一在全部退出路径（成功、断连、超时、取消）幂等清理 pending 并释放 Core 侧临时任务槽位（Doc 08 §13）。
-    let _ = peer
-        .send_zero_seq(
-            gh_protocol::MessageType::McpTaskFinish,
-            &gh_protocol::TaskControl {
-                task_id,
-                force: false,
-            },
-        )
-        .await;
+    let dev = device_id.to_owned();
+    let completed = matches!(&waited, Ok(Ok(_)));
+    let cleanup = state.stores.main.write(move |tx| {
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND conn_gen=?2)",
+            rusqlite::params![dev, generation], |r| r.get(0),
+        )?;
+        if !current {
+            return Ok(());
+        }
+        let ctrl = gh_protocol::TaskControl { task_id, force: false };
+        let kind = if completed {
+            gh_protocol::MessageType::McpTaskFinish
+        } else {
+            crate::workbench::tasks::replace_pending_commands(tx, &dev, &ctrl)?;
+            gh_protocol::MessageType::TaskCancel
+        };
+        enqueue_outbox_in_tx(tx, &dev, kind, &ctrl)?;
+        Ok(())
+    }).await;
+    if let Err(err) = cleanup {
+        tracing::warn!(device_id, error = %err, "could not release temporary MCP task");
+    }
+    peer.wake_outbox();
 
     let res = match waited {
         Ok(Ok(r)) => r,

@@ -392,7 +392,8 @@ pub async fn run_single_connection(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_tx.close()).await;
     });
 
-    if welcome.need_caps {
+    // A stable protocol ID cannot tell the controller what changed while offline.
+    if welcome.need_caps || !fresh {
         let _ = send_reply(
             journal,
             &outbound,
@@ -512,7 +513,7 @@ pub async fn run_single_connection(
                     !cfg.service_mode,
                     &snap,
                 ));
-                if next_caps.hash != caps.hash {
+                if serde_json::to_vec(&next_caps.report).ok() != serde_json::to_vec(&caps.report).ok() {
                     caps = next_caps;
                     let _ = send_reply(journal, &outbound, MessageType::CapsReport, caps.as_ref(), true).await;
                 }

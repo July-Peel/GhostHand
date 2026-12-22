@@ -42,6 +42,21 @@ pub(crate) fn reconcile_tasks(
     use crate::workbench::{reports::append_task_event_in_tx, tasks::replace_pending_commands};
     let mut deferred = Vec::new();
     use rusqlite::{params, OptionalExtension};
+    if !hello.fresh {
+        // Cross-device MCP calls have no persistent task on the target. Their
+        // waiter belonged to the previous connection. Preserve sequence numbers
+        // while withdrawing even assignments the old peer never acknowledged.
+        tx.execute(
+            "UPDATE outbox SET envelope_json=json_set(envelope_json,
+                '$.type','task.cancel',
+                '$.payload',json_object('task_id',json_extract(envelope_json,'$.payload.task_id')))
+             WHERE device_id=?1
+               AND json_extract(envelope_json,'$.type') IN ('task.assign','mcp.tool_call')
+               AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.device_id=?1
+                   AND t.id=json_extract(outbox.envelope_json,'$.payload.task_id'))",
+            [device],
+        )?;
+    }
     if !hello.fresh && !hello.task_inventory {
         return Ok(deferred);
     }

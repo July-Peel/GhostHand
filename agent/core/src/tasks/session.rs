@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use gh_protocol::{
-    now_unix_ms, sha256_hex, CapabilitiesReport, Capability, CapsReportPayload, ErrorCode, Lane,
+    now_unix_ms, CapabilitiesReport, Capability, CapsReportPayload, ErrorCode, Lane,
     MCPCall, MCPResource, MCPResult, MCPTool, Platform, TaskAssignment, TaskResultPayload,
     TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT,
     TOOL_BROWSER_TABS, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
@@ -616,20 +616,14 @@ pub fn capabilities(
         flows_cached: vec![],
         resources,
     };
-    let hash_seed = serde_json::to_vec(&json!({
-        "platform": platform.as_str(),
-        "helper_state": native.helper_state,
-        "browser_bridge_ready": native.browser_bridge_ready,
-        "capabilities": report.capabilities,
-        "tools": report.tools,
-        "resources": report.resources.iter().map(|r| &r.uri).collect::<Vec<_>>(),
-    }))
-    .unwrap_or_default();
-
-    CapabilitiesReport {
-        hash: sha256_hex(&hash_seed),
-        report,
-    }
+    // hello.caps_hash 与 caps.report.hash 共用协议标识。交互启动的桌面端
+    // 没有服务管理器，不能声明仅托管安装支持的升级和卸载能力。
+    let hash = if interactive && matches!(platform, Platform::Windows | Platform::Linux) {
+        gh_protocol::task_capabilities_hash(platform)
+    } else {
+        crate::platform::platform_caps_hash(platform).to_owned()
+    };
+    CapabilitiesReport { hash, report }
 }
 
 /// 构造标准化的 `TaskResultPayload` 任务结果载荷。

@@ -44,7 +44,7 @@ pub fn build_free_chat_tools() -> Vec<MCPTool> {
         },
         addressed_tool(
             TOOL_STATUS,
-            "查询指定设备最近上报的状态，离线快照不代表实时状态。",
+            "查询指定设备状态。支持实时查询时返回节点采样数据，否则返回最近上报的快照。Core 进程占用与整机占用需区分。",
             "read_only",
             json!({
                 "type": "object",

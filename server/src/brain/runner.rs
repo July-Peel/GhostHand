@@ -1074,22 +1074,26 @@ async fn execute_cross_device_tool_call(
         if let Err(e)=gh_protocol::validate_base_tool(tool_name,arguments.to_string().as_bytes()){
             return json!({"device_id":id,"error":e}).to_string();
         }
-        let connected=peer_opt.is_some() && matches!(conn_state.as_str(),"online"|"unstable");
-        return json!({
-            "device_id": id,
-            "name": name,
-            "platform": platform,
-            "arch": arch,
-            "os_version": os_ver,
-            "conn_state": conn_state,
-            "helper_state": helper_state,
-            "desktop_state": desktop_state,
-            "battery_pct": battery_pct,
-            "charging": charging.map(|v| v != 0),
-            "last_seen_at": last_seen_at,
-            "source": if connected {"connected_snapshot"} else {"last_reported_snapshot"},
-        })
-        .to_string();
+        let connected = peer_opt.is_some() && matches!(conn_state.as_str(), "online" | "unstable");
+        let live_status = connected && crate::integrations::mcp::live_capabilities(state, Some(&id))
+            .await.iter().any(|caps| caps.tools.iter().any(|tool| tool.name == tool_name));
+        if !live_status {
+            return json!({
+                "device_id": id,
+                "name": name,
+                "platform": platform,
+                "arch": arch,
+                "os_version": os_ver,
+                "conn_state": conn_state,
+                "helper_state": helper_state,
+                "desktop_state": desktop_state,
+                "battery_pct": battery_pct,
+                "charging": charging.map(|v| v != 0),
+                "last_seen_at": last_seen_at,
+                "source": if connected {"connected_snapshot"} else {"last_reported_snapshot"},
+            })
+            .to_string();
+        }
     }
 
     let ssh_ready = state
@@ -1129,6 +1133,10 @@ async fn execute_cross_device_tool_call(
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("device_id".into(), json!(id));
                 obj.insert("device_name".into(), json!(name));
+                if tool_name == gh_protocol::TOOL_STATUS {
+                    obj.insert("source".into(), json!("live"));
+                    obj.insert("conn_state".into(), json!(conn_state));
+                }
             } else {
                 val = json!({ "device_id": id, "device_name": name, "result": val });
             }

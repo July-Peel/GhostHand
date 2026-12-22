@@ -42,6 +42,45 @@ type OpenedSession = (
     u64, u64, bool, bool, String, String, Option<DesktopPolicy>, Vec<gh_protocol::TaskControl>,
 );
 
+// Early 2.0 Core builds put a snapshot digest in both protocol identifier fields.
+// Always ask those clients for the actual report, including on a resumed session.
+fn uses_legacy_snapshot(version: &str, hash: &str) -> bool {
+    version == "2.0.0-alpha.1"
+        && hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn legacy_snapshot_supports_brain(
+    platform: &str,
+    helper: &str,
+    report: &CapabilitiesReport,
+) -> bool {
+    let payload = &report.report;
+    if !matches!(platform, "linux" | "windows" | "android")
+        || !payload.capabilities.iter().any(|cap| {
+            cap.id == gh_protocol::BRAIN_TASK_CAPABILITY && cap.version == 1
+                && cap.lane == gh_protocol::Lane::Ui && !cap.disabled_by_default
+        })
+    {
+        return false;
+    }
+    // Reproduce the old Core's serialization. The browser flag was local to the
+    // native bridge and was never included in the report itself.
+    let mut snapshot = serde_json::json!({
+        "platform": platform,
+        "helper_state": helper,
+        "browser_bridge_ready": false,
+        "capabilities": payload.capabilities,
+        "tools": payload.tools,
+        "resources": payload.resources.iter().map(|r| &r.uri).collect::<Vec<_>>(),
+    });
+    [false, true].into_iter().any(|ready| {
+        snapshot["browser_bridge_ready"] = serde_json::json!(ready);
+        serde_json::to_vec(&snapshot)
+            .is_ok_and(|bytes| gh_protocol::sha256_hex(&bytes) == report.hash)
+    })
+}
+
 #[derive(Clone)]
 pub struct AgentHub {
     peers: Arc<RwLock<HashMap<String, ConnectedPeer>>>,
@@ -958,7 +997,27 @@ impl AgentHub {
             return Err(rusqlite::Error::InvalidQuery);
         }
         let dev = device_id.to_owned();
-        let hash = report.hash.clone();
+        let (version, hash, platform, helper, mut protocol): (String, String, String, String, i64) =
+            tx.query_row(
+                "SELECT agent_ver, COALESCE(caps_hash,''), platform, helper_state, task_protocol
+                 FROM devices WHERE id=?1 AND conn_gen=?2",
+                params![dev, conn_gen],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        if uses_legacy_snapshot(&version, &hash) {
+            // Only recover task support. A digest never grants update/uninstall or
+            // authorizes any tool absent from the current per-device report.
+            protocol = if (protocol == 2 || report.hash == hash)
+                && legacy_snapshot_supports_brain(&platform, &helper, report)
+            {
+                2
+            } else {
+                0
+            };
+        } else if report.hash != hash {
+            // A replayed report cannot change the protocol negotiated in hello.
+            return Ok(());
+        }
         let caps =
             serde_json::to_string(&report.report.capabilities).unwrap_or_else(|_| "[]".into());
         let tools = serde_json::to_string(&report.report.tools).unwrap_or_else(|_| "[]".into());
@@ -967,9 +1026,9 @@ impl AgentHub {
 
         tx.execute(
             "UPDATE devices
-                     SET caps_hash = ?1, caps_json = ?2, mcp_tools = ?3, mcp_resources = ?4
+                     SET task_protocol = ?1, caps_json = ?2, mcp_tools = ?3, mcp_resources = ?4
                      WHERE id = ?5 AND conn_gen=?6",
-            params![hash, caps, tools, resources, dev, conn_gen],
+            params![protocol, caps, tools, resources, dev, conn_gen],
         )?;
         Ok(())
     }
@@ -1361,8 +1420,10 @@ impl AgentHub {
                 let missing_caps:bool=tx.query_row(
                     "SELECT COALESCE(caps_json,'[]')='[]' AND COALESCE(mcp_tools,'[]')='[]'
                      FROM devices WHERE id=?1",[&dev],|r|r.get(0)).map_err(|_|())?;
-                let need_caps = old_caps_hash != caps_hash || fresh || music_engine_ready || missing_caps;
-                if old_caps_hash!=caps_hash || fresh{
+                let refresh_caps = old_caps_hash != caps_hash || fresh
+                    || uses_legacy_snapshot(&agent_ver, &caps_hash);
+                let need_caps = refresh_caps || music_engine_ready || missing_caps;
+                if refresh_caps {
                     tx.execute("UPDATE devices SET caps_json='[]',mcp_tools='[]',mcp_resources='[]' WHERE id=?1",[&dev]).map_err(|_|())?;
                 }
 
