@@ -180,8 +180,8 @@ kbd { color: var(--subtle); font: 11px/1.1 Inter, system-ui, sans-serif; border:
 .sidebar-note { padding: 14px 8px; color: var(--subtle); font-size: 13px; }
 .sidebar-note svg { display: inline-block; vertical-align: middle; }
 
-.chat-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-.chat-header { display: flex; align-items: center; gap: 11px; min-height: 73px; padding: 12px 22px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.chat-pane { flex: 1; height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.chat-header { flex: none; display: flex; align-items: center; gap: 11px; min-height: 73px; padding: 12px 22px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .chat-header > .device-icon { width: 40px; height: 40px; }
 .chat-title { min-width: 0; flex: 1; }
 .chat-title > div, .chat-title p, .chat-header-actions { display: flex; align-items: center; gap: 8px; }
@@ -404,7 +404,7 @@ kbd { color: var(--subtle); font: 11px/1.1 Inter, system-ui, sans-serif; border:
 .confirmation-image { display: block; margin: 0 14px 12px; }
 .confirmation-image img { display: block; max-width: 100%; max-height: 200px; border-radius: 6px; }
 
-.composer { border-top: 1px solid var(--line); background: var(--surface); }
+.composer { flex: none; border-top: 1px solid var(--line); background: var(--surface); }
 .composer-inner { display: grid; gap: 8px; max-width: 900px; margin: 0 auto; padding: 12px 24px max(10px, env(safe-area-inset-bottom)); }
 .quick-commands { display: flex; align-items: center; gap: 7px; overflow-x: auto; scrollbar-width: none; padding: 2px; margin: -2px; }
 .quick-command { display: inline-flex; flex: none; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; border: 1px solid var(--line); color: var(--dim); font-size: 12px; font-weight: 550; }
@@ -485,6 +485,8 @@ dialog::backdrop { background: var(--scrim); }
 .settings-reset-prompt { justify-self: start; }
 .settings-model-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
 .settings-model-row button { min-height: 39px; white-space: nowrap; }
+.agent-section .settings-model-row input { width: 100%; min-height: 39px; padding: 6px 9px; color: var(--text); background: var(--canvas); border: 1px solid var(--line); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+label.secondary-button { cursor: pointer; }
 .settings-hint, .settings-saved { font-size: 13px; }
 .settings-hint { color: var(--subtle); }
 .settings-saved { color: var(--success); }

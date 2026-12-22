@@ -341,6 +341,8 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         .await
         .unwrap();
     assert_eq!(linux_files.status().as_u16(), 200);
+    let linux_files_json: Value = linux_files.json().await.unwrap();
+    assert_eq!(linux_files_json, json!([]));
 
     // 验证 Agent 端安全边界：未鉴权禁止访问私钥/发行包/上传/音源脚本/TTS/日志票据与安装清单。
     let anon = reqwest::Client::new();
@@ -666,7 +668,17 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
     }));
     assert!(msgs.iter().any(|m| m["type"].as_str() == Some("status_card")));
 
-    // 4. 上传 Linux Core 安装包（构造合法 64 位 ELF 头）-> 发起 agent.update -> Agent 收到带 Ed25519 签名的 core-binary 清单并凭设备凭证下载字节。
+    // 4. 校验三平台配对文件清单默认均返回空数组，随后上传 Linux Core 安装包（构造合法 64 位 ELF 头）-> 发起 agent.update -> Agent 收到带 Ed25519 签名的 core-binary 清单并凭设备凭证下载字节。
+    for platform in ["windows", "linux", "android"] {
+        let resp = client
+            .get(format!("{base}/api/pairing/{platform}/files"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body, json!([]));
+    }
     let mut fake_core = vec![0u8; 96];
     fake_core[0..4].copy_from_slice(b"\x7fELF");
     fake_core[4] = 2; // ELFCLASS64
@@ -683,6 +695,17 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         .await
         .unwrap();
     assert_eq!(upload_resp.status().as_u16(), 201);
+    let linux_files_after = client
+        .get(format!("{base}/api/pairing/linux/files"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(linux_files_after.status().as_u16(), 200);
+    let linux_files_after_json: Value = linux_files_after.json().await.unwrap();
+    let uploaded_arr = linux_files_after_json.as_array().expect("pairing files must be JSON array");
+    assert_eq!(uploaded_arr.len(), 1);
+    assert_eq!(uploaded_arr[0]["name"].as_str(), Some("ghosthand-core"));
+    assert_eq!(uploaded_arr[0]["size"].as_u64(), Some(fake_core.len() as u64));
 
     let upd_resp = client
         .post(format!("{base}/api/devices/{device_id}/operations"))

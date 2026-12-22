@@ -243,7 +243,7 @@ internal object AndroidOpsHandlers {
                     writeRoot(target.path, content, append, false)
                 } else if (append) {
                     target.parentFile?.mkdirs()
-                    target.outputStream(append = true).use { it.write(content) }
+                    java.io.FileOutputStream(target, true).use { it.write(content) }
                 } else {
                     target.parentFile?.mkdirs()
                     target.outputStream().use { it.write(content) }
@@ -731,7 +731,7 @@ internal object AndroidOpsHandlers {
 
     private fun writeRoot(path: String, content: ByteArray, append: Boolean, createOnly: Boolean) {
         val quoted = "'" + path.replace("'", "'\\''") + "'"
-        File(path).parent?.path?.let { parent ->
+        File(path).parent?.let { parent ->
             val parentQuoted = "'" + parent.replace("'", "'\\''") + "'"
             if (!Shell.cmd("mkdir -p $parentQuoted").exec().isSuccess) {
                 throw IllegalStateException("write_failed")

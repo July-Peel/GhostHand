@@ -542,16 +542,25 @@ fn map_install_error(err: crate::agents::InstallError) -> ApiError {
     }
 }
 
+/// 筛选某平台目录中已实际上传的安装包条目，按 Go v1 契约返回 JSON 数组。
+fn uploaded_platform_files(
+    platform: crate::agents::InstallPlatform,
+    dir: &std::path::Path,
+) -> Json<Value> {
+    let (files, _) = crate::agents::build_platform_manifest(platform, dir);
+    let uploaded: Vec<_> = files.into_iter().filter(|entry| entry.present).collect();
+    Json(serde_json::to_value(uploaded).unwrap_or_else(|_| json!([])))
+}
+
 /// 列出 Windows 配对安装包文件清单。
 async fn get_pairing_windows_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    let (files, complete) = crate::agents::build_platform_manifest(
+    uploaded_platform_files(
         crate::agents::InstallPlatform::Windows,
         &state.agent_keys.windows_install_dir(),
-    );
-    Json(json!({ "files": files, "complete": complete }))
+    )
 }
 
 /// 上传 Windows 配对安装包文件（校验 AMD64 PE32+ 格式并返回 201 Created）。
@@ -579,11 +588,10 @@ async fn get_pairing_linux_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    let (files, complete) = crate::agents::build_platform_manifest(
+    uploaded_platform_files(
         crate::agents::InstallPlatform::Linux,
         &state.agent_keys.linux_install_dir(),
-    );
-    Json(json!({ "files": files, "complete": complete }))
+    )
 }
 
 /// 上传 Linux 配对安装包文件（校验 64 位 ELF 格式并返回 201 Created）。
@@ -611,11 +619,10 @@ async fn get_pairing_android_files(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
 ) -> Json<Value> {
-    let (files, complete) = crate::agents::build_platform_manifest(
+    uploaded_platform_files(
         crate::agents::InstallPlatform::Android,
         &state.agent_keys.android_install_dir(),
-    );
-    Json(json!({ "files": files, "complete": complete }))
+    )
 }
 
 /// 上传 Android 配对安装包文件（区分 ARM64 ELF、APK 与模块 ZIP，返回 201 Created）。

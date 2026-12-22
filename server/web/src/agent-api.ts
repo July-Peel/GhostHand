@@ -177,10 +177,32 @@ const uploadInstallerFile = async <Name extends string>(platform: string, name: 
   })
 }
 
+/**
+ * 归一化各平台安装包清单响应：同时兼容裸数组与 `{ files }` 包装结构，并过滤未上传条目。
+ */
+function normalizeInstallerFiles<Name extends string>(raw: unknown): InstallerFile<Name>[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && Array.isArray((raw as { files?: unknown }).files))
+      ? (raw as { files: unknown[] }).files
+      : []
+  const result: InstallerFile<Name>[] = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue
+    const entry = item as { name?: unknown; size?: unknown; present?: unknown }
+    if (entry.present === false) continue
+    if (typeof entry.name === 'string' && typeof entry.size === 'number') {
+      result.push({ name: entry.name as Name, size: entry.size })
+    }
+  }
+  return result
+}
+
 export const agentAPI = {
   getPairing: (signal: AbortSignal) => request<Pairing>('/api/pairing', { signal }),
   rotatePairingKey: (csrf: string) => request<Pairing>('/api/pairing/rotate', post({}, csrf)),
-  windowsInstallerFiles: (signal: AbortSignal) => request<WindowsInstallerFile[]>('/api/pairing/windows/files', { signal }),
+  windowsInstallerFiles: async (signal: AbortSignal) =>
+    normalizeInstallerFiles<WindowsInstallerName>(await request<unknown>('/api/pairing/windows/files', { signal })),
   uploadWindowsInstallerFile: async (name: WindowsInstallerName, file: File, csrf: string, onProgress: (percent: number) => void) => {
     if (file.name.toLowerCase() !== name.toLowerCase()) throw new Error(`请选择 ${name}。`)
     if (file.size > 256 * 1024 * 1024) throw new Error('单个 EXE 不能超过 256 MiB。')
@@ -206,10 +228,12 @@ export const agentAPI = {
       xhr.send(file)
     })
   },
-  linuxInstallerFiles: (signal: AbortSignal) => request<LinuxInstallerFile[]>('/api/pairing/linux/files', { signal }),
+  linuxInstallerFiles: async (signal: AbortSignal) =>
+    normalizeInstallerFiles<LinuxInstallerName>(await request<unknown>('/api/pairing/linux/files', { signal })),
   uploadLinuxInstallerFile: (name: LinuxInstallerName, file: File, csrf: string, progress: (percent: number) => void) =>
     uploadInstallerFile('linux', name, file, csrf, progress),
-  androidInstallerFiles: (signal: AbortSignal) => request<AndroidInstallerFile[]>('/api/pairing/android/files', { signal }),
+  androidInstallerFiles: async (signal: AbortSignal) =>
+    normalizeInstallerFiles<AndroidInstallerName>(await request<unknown>('/api/pairing/android/files', { signal })),
   uploadAndroidInstallerFile: (name: AndroidInstallerName, file: File, csrf: string, progress: (percent: number) => void) =>
     uploadInstallerFile('android', name, file, csrf, progress),
   androidInstallerURL: (name: AndroidInstallerName) => '/api/pairing/android/download/' + encodeURIComponent(name),
