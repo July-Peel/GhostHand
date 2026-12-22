@@ -223,9 +223,7 @@ pub fn plan_chat_calls(
                     } else {
                         target_id == current_device_id || allowed_mention_ids.contains(&target_id)
                     };
-                    let plan_error = if !is_free_chat && target_id != current_device_id && call.tool_name != TOOL_STATUS {
-                        Some("本轮引用仅允许查询目标设备最近上报的状态。".into())
-                    } else if allowed {
+                    let plan_error = if allowed {
                         None
                     } else {
                         Some(format!(

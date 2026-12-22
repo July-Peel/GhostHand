@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,7 +18,8 @@ namespace GhostHand.Helper;
 /// 元素句柄（data-gh-id）在所属文档内有效，跨 frame 的句柄由 frame_id 隔离。
 internal static class ChromeBridgeClient
 {
-    private const string DebugEndpoint = "http://127.0.0.1:9222";
+    private const int DefaultDebugPort = 9222;
+    private static volatile int _activeDebugPort = DefaultDebugPort;
     private const int MaxResultBytes = 256 * 1024;
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(58);
@@ -27,38 +30,100 @@ internal static class ChromeBridgeClient
 
     private sealed record CachedResponse(string Fingerprint, string Payload, long ExpiresAt);
     private sealed record InFlightResponse(string Fingerprint, Task<CachedResponse> Completion);
-    private sealed record BridgeOwner(int ProcessId, long StartTicks, string Browser);
+    private sealed record BridgeOwner(int ProcessId, long StartTicks, string Browser, int Port = DefaultDebugPort);
     private sealed record ElementBinding(string Target, string Url, long NavigationGeneration, string Selector, long ExpiresAt);
     private sealed record PageSnapshot(string Url, long NavigationGeneration);
     private sealed record TabSelection(string Endpoint, JsonElement Tab, string Handle);
     private sealed record FrameNode(int FrameId, int ParentFrameId, string Url, string DocumentId, string CdpId);
 
+    /// 返回当前受控浏览器活跃的回环 DevTools 调试地址。
+    private static string ActiveDebugEndpoint() => $"http://127.0.0.1:{_activeDebugPort}";
+
+    /// 优先使用指定端口或默认 9222，被其他进程占用时向操作系统动态申请空闲回环端口。
+    private static int AllocateFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    /// 检查给定浏览器已登记的受控实例是否仍存活并返回其调试端口。
+    private static bool TryGetAliveOwnerPort(string browser, out int port)
+    {
+        port = DefaultDebugPort;
+        try
+        {
+            var path = OwnerPath(browser);
+            if (!File.Exists(path)) return false;
+            var owner = JsonSerializer.Deserialize<BridgeOwner>(File.ReadAllText(path));
+            if (owner is null || owner.Browser != browser) return false;
+            using var process = System.Diagnostics.Process.GetProcessById(owner.ProcessId);
+            if (process.HasExited || process.StartTime.ToUniversalTime().Ticks != owner.StartTicks)
+                return false;
+            port = owner.Port is >= 1024 and <= 65535 ? owner.Port : DefaultDebugPort;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool IsAvailable()
     {
-        var version = ProbeVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
-        if (version is null) return false;
-        return (OwnerIsAlive("chrome") && ProductMatches("chrome", version.Value)) ||
-               (OwnerIsAlive("edge") && ProductMatches("edge", version.Value));
+        foreach (var candidate in new[] { "chrome", "edge" })
+        {
+            if (TryGetAliveOwnerPort(candidate, out var port))
+            {
+                var version = ProbeVersionAsync(port, CancellationToken.None).GetAwaiter().GetResult();
+                if (version is not null && ProductMatches(candidate, version.Value))
+                {
+                    _activeDebugPort = port;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// <summary>判断指定浏览器的受控实例是否正在运行并已由本 Helper 接管。</summary>
     public static bool IsAvailableFor(string browser)
     {
         var canonical = NormalizeBrowser(browser);
-        var version = ProbeVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
-        return version is not null && OwnerIsAlive(canonical) && ProductMatches(canonical, version.Value);
+        if (!TryGetAliveOwnerPort(canonical, out var port)) return false;
+        var version = ProbeVersionAsync(port, CancellationToken.None).GetAwaiter().GetResult();
+        if (version is not null && ProductMatches(canonical, version.Value))
+        {
+            _activeDebugPort = port;
+            return true;
+        }
+        return false;
     }
 
-    /// 启动独立的受控浏览器（独立 user-data-dir 与 DevTools 端口），不触碰用户正常浏览器会话。
+    /// 启动独立的受控浏览器（独立 user-data-dir 与回环 DevTools 端口），9222 冲突时自动切换空闲回环端口，不触碰用户正常浏览器会话。
     public static async Task<bool> EnsureControlledBrowserAsync(string browser, CancellationToken token)
     {
         var canonical = NormalizeBrowser(browser);
-        var running = await ProbeVersionAsync(token);
-        if (running is not null)
+        if (TryGetAliveOwnerPort(canonical, out var existingPort))
         {
-            if (!ProductMatches(canonical, running.Value) || !OwnerIsAlive(canonical))
-                throw new CaptureException("E_BROWSER_ENDPOINT_CONFLICT");
-            return true;
+            var alive = await ProbeVersionAsync(existingPort, token);
+            if (alive is not null && ProductMatches(canonical, alive.Value))
+            {
+                _activeDebugPort = existingPort;
+                return true;
+            }
+        }
+        var targetPort = DefaultDebugPort;
+        var occupied = await ProbeVersionAsync(DefaultDebugPort, token);
+        if (occupied is not null)
+        {
+            if (ProductMatches(canonical, occupied.Value) && OwnerIsAlive(canonical))
+            {
+                _activeDebugPort = DefaultDebugPort;
+                return true;
+            }
+            // 默认 9222 端口被其他非本 Helper 进程占用时，动态分配独立回环端口避免冲突。
+            targetPort = AllocateFreeLoopbackPort();
         }
         var executable = ChromeExtensionInstaller.FindExecutableForBridge(canonical);
         if (executable is null) throw new CaptureException("E_BROWSER_NOT_INSTALLED");
@@ -73,7 +138,7 @@ internal static class ChromeBridgeClient
         foreach (var arg in new[]
                  {
                      "--remote-debugging-address=127.0.0.1",
-                     "--remote-debugging-port=9222",
+                     $"--remote-debugging-port={targetPort}",
                      $"--user-data-dir={profile}",
                      "--no-first-run",
                      "--no-default-browser-check",
@@ -88,17 +153,18 @@ internal static class ChromeBridgeClient
             ?? throw new CaptureException("E_BROWSER_LAUNCH_FAILED");
         try
         {
-            var owner = new BridgeOwner(process.Id, process.StartTime.ToUniversalTime().Ticks, canonical);
+            var owner = new BridgeOwner(process.Id, process.StartTime.ToUniversalTime().Ticks, canonical, targetPort);
             await File.WriteAllTextAsync(OwnerPath(canonical), JsonSerializer.Serialize(owner), token);
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
             while (DateTime.UtcNow < deadline)
             {
                 token.ThrowIfCancellationRequested();
-                var version = await ProbeVersionAsync(token);
+                var version = await ProbeVersionAsync(targetPort, token);
                 if (version is not null)
                 {
                     if (!ProductMatches(canonical, version.Value))
                         throw new CaptureException("E_BROWSER_ENDPOINT_CONFLICT");
+                    _activeDebugPort = targetPort;
                     return true;
                 }
                 if (process.HasExited) throw new CaptureException("E_BROWSER_LAUNCH_FAILED");
@@ -246,7 +312,7 @@ internal static class ChromeBridgeClient
                 var selection = await ResolveTargetForTabAsync(args, token);
                 var targetId = selection.Tab.GetProperty("id").GetString() ?? "";
                 using var response = await Http.GetAsync(
-                    DebugEndpoint + "/json/activate/" + Uri.EscapeDataString(targetId), token);
+                    ActiveDebugEndpoint() + "/json/activate/" + Uri.EscapeDataString(targetId), token);
                 if (!response.IsSuccessStatusCode) throw new CaptureException("E_BROWSER_TAB_NOT_FOUND");
                 return SanitizeTab(selection.Tab);
             }
@@ -304,7 +370,7 @@ internal static class ChromeBridgeClient
                 var selection = await ResolveTargetForTabAsync(args, token);
                 var targetId = selection.Tab.GetProperty("id").GetString() ?? "";
                 using var response = await Http.GetAsync(
-                    DebugEndpoint + "/json/close/" + Uri.EscapeDataString(targetId), token);
+                    ActiveDebugEndpoint() + "/json/close/" + Uri.EscapeDataString(targetId), token);
                 if (!response.IsSuccessStatusCode) throw new CaptureException("E_BROWSER_TAB_NOT_FOUND");
                 SelectedFrames.TryRemove(TabId(selection.Tab), out _);
                 return new { closed = TabId(selection.Tab) };
@@ -388,7 +454,7 @@ internal static class ChromeBridgeClient
     private static async Task<(string Endpoint, JsonElement Tab)> OpenTabAsync(string url, CancellationToken token)
     {
         using var response = await Http.PutAsync(
-            DebugEndpoint + "/json/new?" + Uri.EscapeDataString(url), null, token);
+            ActiveDebugEndpoint() + "/json/new?" + Uri.EscapeDataString(url), null, token);
         if (!response.IsSuccessStatusCode) throw new CaptureException("E_BROWSER_BRIDGE_UNAVAILABLE");
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
         var tab = document.RootElement.Clone();
@@ -435,7 +501,7 @@ internal static class ChromeBridgeClient
 
     private static async Task<JsonElement[]> ListTabsAsync(CancellationToken token)
     {
-        using var response = await Http.GetAsync(DebugEndpoint + "/json/list", token);
+        using var response = await Http.GetAsync(ActiveDebugEndpoint() + "/json/list", token);
         if (!response.IsSuccessStatusCode) throw new CaptureException("E_BROWSER_BRIDGE_UNAVAILABLE");
         using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
         return document.RootElement.EnumerateArray()
@@ -669,11 +735,12 @@ internal static class ChromeBridgeClient
         throw last ?? new CaptureException("E_BROWSER_NAVIGATION_TIMEOUT");
     }
 
-    private static async Task<JsonElement?> ProbeVersionAsync(CancellationToken token)
+    /// 探测指定回环端口上的 DevTools `/json/version` 接口。
+    private static async Task<JsonElement?> ProbeVersionAsync(int port, CancellationToken token)
     {
         try
         {
-            using var response = await Http.GetAsync(DebugEndpoint + "/json/version", token);
+            using var response = await Http.GetAsync($"http://127.0.0.1:{port}/json/version", token);
             if (!response.IsSuccessStatusCode) return null;
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
             return doc.RootElement.Clone();

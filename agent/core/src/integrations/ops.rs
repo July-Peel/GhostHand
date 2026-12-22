@@ -65,12 +65,31 @@ pub async fn handle_core_operation(
             Err(err) => fail_decision(op.id, reply_kind, err),
         },
         MessageType::AgentUninstall => {
+            if matches!(platform, Platform::Android) {
+                return match execute_native_rpc_op(native, "agent.uninstall", &op.id).await {
+                    Ok(detail) => CoreOpDecision {
+                        outcome: OperationOutcome {
+                            id: op.id,
+                            success: true,
+                            detail,
+                        },
+                        reply_kind,
+                        request_process_restart: true,
+                        post_ack_uninstall: true,
+                    },
+                    Err(err) => fail_decision(op.id, reply_kind, err),
+                };
+            }
             if cfg.service_mode && matches!(platform, Platform::Windows | Platform::Linux) {
+                if matches!(platform, Platform::Windows) && native.snapshot().helper_state == "ready" {
+                    // 在发送卸载回执前尽力通知交互桌面 Helper 清理浏览器扩展注册与状态。
+                    let _ = execute_native_rpc_op(native, "browser.ext_uninstall", &op.id).await;
+                }
                 CoreOpDecision {
                     outcome: OperationOutcome {
                         id: op.id,
                         success: true,
-                        detail: "stage=accepted: 已落盘卸载意图并受理远程卸载请求，将在可靠回执排空后移除本地系统服务".into(),
+                        detail: "stage=accepted: 已落盘卸载意图并受理远程卸载请求，将在可靠回执排空后移除本地系统服务与运行残留".into(),
                     },
                     reply_kind,
                     request_process_restart: true,

@@ -91,5 +91,33 @@ pub struct ServerSshTempDir {
     pub dir: PathBuf,
 }
 
+/// 控制器直连 SSH 执行远程工具或交互终端时所需的已校验运行上下文模型（随 `Drop` 自动销毁临时凭据目录）。
+pub struct DirectSshLaunchContext {
+    /// 目标 SSH 主机地址。
+    pub host: String,
+    /// 目标 SSH 端口。
+    pub port: u16,
+    /// 目标登录用户名。
+    pub username: String,
+    /// 认证方式（`password` / `private_key`）。
+    pub auth_kind: String,
+    /// 已验证的远端系统版本摘要。
+    pub os_version: String,
+    /// 已验证的远端架构名称。
+    pub arch: String,
+    /// 已校验的规范化主机指纹。
+    pub host_key_fp: String,
+    /// 独立隔离的临时凭据目录守卫。
+    pub temp_dir: ServerSshTempDir,
+    /// 临时 `known_hosts` 文件路径。
+    pub known_hosts: PathBuf,
+    /// 临时私钥文件路径（仅私钥认证模式存在）。
+    pub key_file: Option<PathBuf>,
+    /// 临时 `SSH_ASKPASS` 脚本路径（仅密码认证模式存在）。
+    pub askpass_file: Option<PathBuf>,
+    /// 仅存于内存、通过 `GH_SSH_ASKPASS_SECRET` 传递给子进程的密码（私钥模式为空）。
+    pub askpass_secret: String,
+}
+
 /// SSH 凭据表的单行读取结果：host、port、username、auth_kind、密文、宿主节点 ID 与已登记主机指纹。
 pub type SshCredentialRow = (String, i64, String, String, Vec<u8>, String, String);

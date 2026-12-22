@@ -135,30 +135,49 @@ pub async fn execute_core_or_native_tool(
         TOOL_PROCESSES => exec_process_list(args).await,
         TOOL_PROCESS_MANAGE => exec_process_manage(args).await,
         TOOL_SHELL_EXEC => {
-            // Privileged Windows identities must cross the native service/helper
-            // boundary. Running the command locally and changing the result
-            // metadata would silently fabricate an elevation.
-            if cfg!(windows)
-                && args
+            // 严格遵守合法权限边界：不做未授权提权；仅允许在已具备对应身份时直接执行，
+            // 或经交互桌面 Helper 走标准系统 UAC 授权流程（且动态对齐命令超时，不写死 30s）。
+            if cfg!(windows) {
+                if let Some(requested) = args
                     .get("run_as")
                     .and_then(Value::as_str)
-                    .is_some_and(|identity| !identity.eq_ignore_ascii_case("current"))
-            {
-                let snap = native.snapshot();
-                if snap.helper_state != "ready" || !snap.supports_tool(TOOL_SHELL_EXEC) {
-                    return Err("E_CAP_UNSUPPORTED".into());
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("current"))
+                {
+                    let current_priv = windows_privilege_label();
+                    if requested.eq_ignore_ascii_case("system") {
+                        if current_priv != "system" {
+                            return Err("E_CAP_UNSUPPORTED".into());
+                        }
+                        return exec_shell(args).await;
+                    }
+                    if requested.eq_ignore_ascii_case("admin") && current_priv != "admin" {
+                        let snap = native.snapshot();
+                        if snap.helper_state != "ready" || !snap.supports_tool(TOOL_SHELL_EXEC) {
+                            return Err("E_CAP_UNSUPPORTED".into());
+                        }
+                        let cmd_timeout = args
+                            .get("timeout_sec")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(60)
+                            .clamp(1, 600);
+                        let payload = json!({
+                            "call_id": call.call_id,
+                            "task_id": call.task_id,
+                            "tool_name": TOOL_SHELL_EXEC,
+                            "arguments": Value::Object(args.clone()),
+                            "approved": call.approved,
+                        });
+                        let reply = native
+                            .call_method(
+                                "mcp.call",
+                                payload,
+                                Duration::from_secs(cmd_timeout.saturating_add(15)),
+                            )
+                            .await?;
+                        return unwrap_native_tool_reply(reply);
+                    }
                 }
-                let payload = json!({
-                    "call_id": call.call_id,
-                    "task_id": call.task_id,
-                    "tool_name": TOOL_SHELL_EXEC,
-                    "arguments": Value::Object(args.clone()),
-                    "approved": call.approved,
-                });
-                let reply = native
-                    .call_method("mcp.call", payload, Duration::from_secs(30))
-                    .await?;
-                return unwrap_native_tool_reply(reply);
             }
             exec_shell(args).await
         }
@@ -1121,13 +1140,13 @@ pub async fn exec_script(args: &serde_json::Map<String, Value>) -> Result<Value,
     let script_path = path_raw.map(expand_shell_path).unwrap_or_default();
 
     if cfg!(windows) {
-        exec_script_windows(interp, content, script_path, &extra_args, cwd_opt, timeout_sec).await
+        exec_script_windows(interp, content, script_path, &extra_args, cwd_opt, timeout_sec, keep_file).await
     } else {
         exec_script_unix(interp, content, script_path, &extra_args, cwd_opt, timeout_sec, keep_file).await
     }
 }
 
-/// Windows `script.run`（Go `runWindowsScript`）。
+/// Windows `script.run`（Go `runWindowsScript`）：支持 `keep_file=false` 在执行结束后清理脚本文件。
 #[allow(clippy::too_many_arguments)]
 async fn exec_script_windows(
     mut interp: String,
@@ -1136,6 +1155,7 @@ async fn exec_script_windows(
     extra_args: &[String],
     cwd: Option<&str>,
     timeout_sec: u64,
+    keep_file: Option<bool>,
 ) -> Result<Value, String> {
     if interp == "auto" {
         interp = if script_path.is_empty() {
@@ -1220,7 +1240,7 @@ async fn exec_script_windows(
         return Err(format!("脚本文件不存在: {script_path}"));
     }
 
-    let out = match interp.as_str() {
+    let exec_res = match interp.as_str() {
         "powershell" | "pwsh" => {
             let quoted: Vec<String> = extra_args
                 .iter()
@@ -1235,7 +1255,7 @@ async fn exec_script_windows(
             command.push_str("; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }");
             let (exe, argv, raw_cmd) = build_windows_shell_invocation(&interp, &command)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            run_shell_process(&exe, &refs, raw_cmd.as_deref(), cwd, timeout_sec).await?
+            run_shell_process(&exe, &refs, raw_cmd.as_deref(), cwd, timeout_sec).await
         }
         "cmd" => {
             let mut command = format!("call \"{}\"", script_path.replace('"', "\"\""));
@@ -1245,7 +1265,7 @@ async fn exec_script_windows(
             }
             let (exe, argv, raw_cmd) = build_windows_shell_invocation("cmd", &command)?;
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            run_shell_process(&exe, &refs, raw_cmd.as_deref(), cwd, timeout_sec).await?
+            run_shell_process(&exe, &refs, raw_cmd.as_deref(), cwd, timeout_sec).await
         }
         _ => {
             let exe = resolve_windows_exe(&["python.exe", "python3.exe"])
@@ -1253,10 +1273,18 @@ async fn exec_script_windows(
             let mut argv = vec![script_path.clone()];
             argv.extend(extra_args.iter().cloned());
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            run_shell_process(&exe, &refs, None, cwd, timeout_sec).await?
+            run_shell_process(&exe, &refs, None, cwd, timeout_sec).await
         }
     };
-    Ok(marshal_shell_result(out, &interp, &script_path, &windows_privilege_label()))
+    // 对齐 Go `runWindowsScript`：显式传入 `keep_file=false` 时清理已执行的脚本文件。
+    let removed = if !script_path.is_empty() && keep_file == Some(false) {
+        fs::remove_file(&script_path).is_ok()
+    } else {
+        false
+    };
+    let out = exec_res?;
+    let shown_path = if removed { "" } else { script_path.as_str() };
+    Ok(marshal_shell_result(out, &interp, shown_path, &windows_privilege_label()))
 }
 
 /// 解析 Windows PowerShell 可执行文件（powershell/pwsh）。

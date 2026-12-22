@@ -1184,69 +1184,17 @@ pub async fn run_single_connection(
                             let kind = env.msg_type;
                             let native = ctx.native_helper.clone();
                             let out = outbound.clone();
-                            let server_url = cfg.server.clone();
-                            let dev_id = cfg.device_id.clone();
-                            let dev_tok = cfg.token.clone();
+                            let cfg_cloned = cfg.clone();
                             tokio::spawn(async move {
-                                let method = match kind {
-                                    MessageType::RdpPreflight => "rdp.preflight",
-                                    MessageType::RdpUnlock => "rdp.unlock",
-                                    _ => "rdp.lock",
-                                };
-                                let mut params = serde_json::to_value(&req).unwrap_or_default();
-                                if kind == MessageType::RdpUnlock {
-                                    if let Some(obj) = params.as_object_mut() {
-                                        obj.insert("server_url".into(), serde_json::json!(server_url));
-                                        obj.insert("device_id".into(), serde_json::json!(dev_id));
-                                        obj.insert("device_token".into(), serde_json::json!(dev_tok));
-                                    }
-                                }
-                                let result = match native
-                                    .call_method(
-                                        method,
-                                        params,
-                                        std::time::Duration::from_secs(
-                                            if kind == MessageType::RdpUnlock { 75 } else { 45 },
-                                        ),
-                                    )
-                                    .await
-                                {
-                                    Ok(val) => {
-                                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                                        let code = val
-                                            .get("code")
-                                            .and_then(|v| v.as_str())
-                                            .and_then(|raw| {
-                                                serde_json::from_value::<ErrorCode>(
-                                                    serde_json::json!(raw),
-                                                )
-                                                .ok()
-                                            });
-                                        gh_protocol::DesktopResult {
-                                            operation_id: req.operation_id,
-                                            kind,
-                                            ok,
-                                            stage: val
-                                                .get("stage")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("done")
-                                                .to_owned(),
-                                            code,
-                                            detail: serde_json::value::to_raw_value(&val).ok(),
-                                        }
-                                    }
-                                    Err(err) => gh_protocol::DesktopResult {
-                                        operation_id: req.operation_id,
-                                        kind,
-                                        ok: false,
-                                        stage: "ipc".into(),
-                                        code: Some(ErrorCode::Internal),
-                                        detail: serde_json::value::to_raw_value(&serde_json::json!({
-                                            "error": err
-                                        }))
-                                        .ok(),
-                                    },
-                                };
+                                // 在 Core（Windows Session 0 服务上下文）执行合法授权 RDP 预检与解锁，
+                                // 锁屏优先使用交互桌面 Helper 并在未就绪时由 Session 0 Core 兜底。
+                                let result = crate::integrations::execute_core_rdp_operation(
+                                    &cfg_cloned,
+                                    &native,
+                                    kind,
+                                    req,
+                                )
+                                .await;
                                 if let Ok(e) = Envelope::new(MessageType::RdpResult, &result) {
                                     if let Ok(raw) = serde_json::to_string(&e) {
                                         let _ = out.send_normal(raw).await;

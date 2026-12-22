@@ -16,7 +16,10 @@ use gh_protocol::{new_id, now_unix_ms, sha256_hex, token_hash, MessageType, MAX_
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-use crate::fleet::terminal::{parse_terminal_shell, relay_terminal_websocket};
+use crate::fleet::terminal::{
+    parse_terminal_shell, relay_direct_ssh_terminal_websocket, relay_terminal_websocket,
+    relay_terminal_websocket_for,
+};
 use crate::fleet::terminal_models::TerminalWsQuery;
 use crate::http::agent_auth::{
     extract_bearer_token, is_install_origin_allowed, verify_agent_credentials,
@@ -803,30 +806,87 @@ async fn get_device_terminal_ws(
         return Err(ApiError::conflict("此设备不支持远程终端。"));
     }
 
-    let Some(peer) = state.hub.get_peer(&device) else {
+    if let Some(peer) = state.hub.get_peer(&device) {
+        let session_id = new_id();
+        let events_rx = peer
+            .register_terminal(session_id.clone())
+            .map_err(|reason| {
+                if reason == "busy" {
+                    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
+                } else {
+                    ApiError::conflict("此设备不支持远程终端。")
+                }
+            })?;
+
+        let token = session.token;
+        let st = state.clone();
+        return Ok(ws
+            .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+            .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+            .on_upgrade(move |socket| {
+                relay_terminal_websocket(
+                    socket, st, peer, session_id, events_rx, shell, cols, rows, token,
+                )
+            }));
+    }
+
+    // 兼容 SSH 受管设备（直连或宿主节点中转）的交互式 Web 终端入口。
+    let Some(ssh_rec) = state.ssh_sessions.get(&device) else {
         return Err(ApiError::conflict("设备离线。"));
     };
-    let session_id = new_id();
-    let events_rx = peer
-        .register_terminal(session_id.clone())
-        .map_err(|reason| {
-            if reason == "busy" {
-                ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
-            } else {
-                ApiError::conflict("此设备不支持远程终端。")
-            }
-        })?;
-
+    if ssh_rec.phase != gh_protocol::SshSessionPhase::Ready || ssh_rec.host_key_fp.is_empty() {
+        return Err(ApiError::conflict("SSH 会话尚未就绪或未通过主机指纹核验。"));
+    }
     let token = session.token;
     let st = state.clone();
-    Ok(ws
-        .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
-        .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
-        .on_upgrade(move |socket| {
-            relay_terminal_websocket(
-                socket, st, peer, session_id, events_rx, shell, cols, rows, token,
-            )
-        }))
+    match ssh_rec.mode {
+        crate::fleet::SshTransportMode::HostAgent {
+            host_agent_id,
+            host_conn_gen,
+            ..
+        } => {
+            let Some(host_peer) = state
+                .hub
+                .get_peer(&host_agent_id)
+                .filter(|p| p.conn_gen == host_conn_gen)
+            else {
+                return Err(ApiError::conflict("目标 SSH 设备的托管宿主节点当前离线。"));
+            };
+            let session_id = new_id();
+            let events_rx = host_peer
+                .register_terminal(session_id.clone())
+                .map_err(|reason| {
+                    if reason == "busy" {
+                        ApiError::new(StatusCode::TOO_MANY_REQUESTS, "宿主节点已达到终端会话上限。")
+                    } else {
+                        ApiError::conflict("托管宿主节点不支持远程终端。")
+                    }
+                })?;
+            let target_id = device.clone();
+            let generation = ssh_rec.generation;
+            Ok(ws
+                .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+                .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+                .on_upgrade(move |socket| {
+                    relay_terminal_websocket_for(
+                        socket, st, host_peer, session_id, events_rx, shell, cols, rows, token,
+                        target_id, generation,
+                    )
+                }))
+        }
+        crate::fleet::SshTransportMode::Direct => {
+            let target_id = device.clone();
+            let generation = ssh_rec.generation;
+            Ok(ws
+                .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+                .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
+                .on_upgrade(move |socket| {
+                    relay_direct_ssh_terminal_websocket(
+                        socket, st, target_id, generation, cols, rows, token,
+                    )
+                }))
+        }
+    }
 }
 
 async fn check_windows_peer(state:&AppState,device:&str,generation:u64,require_unlocked:bool)->Result<(),ApiError>{

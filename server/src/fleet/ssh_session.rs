@@ -19,8 +19,8 @@ use tokio::process::Command;
 
 use crate::fleet::ssh::{disconnect_ssh_device, SshError};
 use crate::fleet::ssh_session_models::{
-    ServerSshTempDir, SshCredentialRow, SshReconnectOutcome, SshSessionManager, SshSessionRecord,
-    SshTransportMode,
+    DirectSshLaunchContext, ServerSshTempDir, SshCredentialRow, SshReconnectOutcome,
+    SshSessionManager, SshSessionRecord, SshTransportMode,
 };
 use crate::http::session::AppState;
 
@@ -745,4 +745,598 @@ async fn persist_ssh_error(state: &AppState, device_id: &str, err_msg: &str, use
         })
         .await;
     state.events.device_changed(device_id.to_owned());
+}
+
+/// 为直连模式 SSH 设备构建隔离临时 `known_hosts` 与认证文件上下文（复用与认证相同的权限加固策略）。
+pub async fn prepare_direct_ssh_context(
+    state: &AppState,
+    device_id: &str,
+    expected_gen: u64,
+) -> Result<DirectSshLaunchContext, String> {
+    let Some(rec) = state.ssh_sessions.get(device_id) else {
+        return Err("目标 SSH 设备未连接。".into());
+    };
+    if rec.mode != SshTransportMode::Direct
+        || rec.phase != SshSessionPhase::Ready
+        || rec.generation != expected_gen
+        || rec.host_key_fp.is_empty()
+        || rec.known_host_line.is_empty()
+    {
+        return Err("直连 SSH 会话状态或连接代已变更。".into());
+    }
+
+    let dev = device_id.to_owned();
+    let row: Option<SshCredentialRow> = state
+        .stores
+        .main
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT host, port, username, auth_kind, secret_ciphertext,
+                        COALESCE(host_agent_id, ''), COALESCE(host_key_fp, '')
+                 FROM device_ssh_credentials s WHERE s.device_id = ?1
+                   AND s.host_agent_id IS NULL
+                   AND EXISTS (SELECT 1 FROM device_credentials c WHERE c.device_id=s.device_id AND c.revoked_at IS NULL)",
+                params![dev],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+        })
+        .await
+        .map_err(|_| "读取 SSH 凭据失败。".to_owned())?;
+
+    let Some((host, port_i64, username, auth_kind, ciphertext, _, stored_fp_raw)) = row else {
+        return Err("SSH 设备凭据不存在或已撤销。".into());
+    };
+    let stored_fp = normalize_host_key_fingerprint(&stored_fp_raw);
+    if stored_fp.is_empty()
+        || stored_fp != rec.host_key_fp
+        || host != rec.host
+        || port_i64 as u16 != rec.port
+        || username != rec.username
+    {
+        return Err("SSH 连接配置或主机指纹已变更，请重新连接。".into());
+    }
+
+    let aad = format!("device-ssh-v1:{device_id}");
+    let secret_bytes = state
+        .cipher
+        .open(aad.as_bytes(), &ciphertext)
+        .map_err(|_| "SSH 凭据解密失败。".to_owned())?;
+    let secret = String::from_utf8(secret_bytes).map_err(|_| "SSH 凭据格式无效。".to_owned())?;
+    if secret.is_empty() {
+        return Err("SSH 凭据为空。".into());
+    }
+
+    let dir = std::env::temp_dir().join(format!("gh-srv-ssh-op-{}", new_id()));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    let temp_dir = ServerSshTempDir { dir: dir.clone() };
+    #[cfg(windows)]
+    secure_windows_credential_file(&dir).map_err(|e| e.to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    }
+
+    let known_hosts = dir.join("known_hosts");
+    fs::write(&known_hosts, format!("{}\n", rec.known_host_line))
+        .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    #[cfg(windows)]
+    secure_windows_credential_file(&known_hosts).map_err(|e| e.to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&known_hosts, fs::Permissions::from_mode(0o600))
+            .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    }
+
+    let (key_file, askpass_file, askpass_secret) = if auth_kind == SSH_AUTH_PRIVATE_KEY {
+        let kf = dir.join("id_key");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut key = options
+            .open(&kf)
+            .map_err(|_| E_SSH_PRIVATE_KEY_INVALID.to_owned())?;
+        #[cfg(windows)]
+        secure_windows_credential_file(&kf).map_err(|e| e.to_owned())?;
+        std::io::Write::write_all(&mut key, secret.as_bytes())
+            .map_err(|_| E_SSH_PRIVATE_KEY_INVALID.to_owned())?;
+        (Some(kf), None, String::new())
+    } else if auth_kind == SSH_AUTH_PASSWORD {
+        let af = if cfg!(windows) {
+            let p = dir.join("askpass.cmd");
+            let body = "@echo off\r\npowershell -NoProfile -Command \"[Environment]::GetEnvironmentVariable('GH_SSH_ASKPASS_SECRET')\"\r\n";
+            fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED.to_owned())?;
+            #[cfg(windows)]
+            secure_windows_credential_file(&p).map_err(|e| e.to_owned())?;
+            p
+        } else {
+            let p = dir.join("askpass.sh");
+            let body = "#!/bin/sh\nprintf '%s' \"$GH_SSH_ASKPASS_SECRET\"\n";
+            fs::write(&p, body).map_err(|_| E_SSH_AUTH_FAILED.to_owned())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| E_SSH_AUTH_FAILED.to_owned())?;
+            }
+            p
+        };
+        (None, Some(af), secret)
+    } else {
+        return Err(E_SSH_AUTH_FAILED.to_owned());
+    };
+
+    Ok(DirectSshLaunchContext {
+        host: rec.host,
+        port: rec.port,
+        username: rec.username,
+        auth_kind,
+        os_version: rec.os_version,
+        arch: rec.arch,
+        host_key_fp: rec.host_key_fp,
+        temp_dir,
+        known_hosts,
+        key_file,
+        askpass_file,
+        askpass_secret,
+    })
+}
+
+/// 在直连 SSH 上下文中执行一条带超时与输出上限保护的远端 Shell 命令。
+async fn run_direct_ssh_command(
+    ctx: &DirectSshLaunchContext,
+    remote_cmd: &str,
+    timeout_sec: u64,
+) -> Result<(i32, String, String), String> {
+    const MAX_DIRECT_SSH_OUTPUT_BYTES: usize = 180 << 10;
+    let port_s = ctx.port.to_string();
+    let target = format!("{}@{}", ctx.username, ctx.host);
+    let kh_opt = format!("UserKnownHostsFile={}", ctx.known_hosts.to_string_lossy());
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-p",
+        &port_s,
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        &kh_opt,
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-o",
+        "LogLevel=ERROR",
+    ]);
+    if let Some(ref kf) = ctx.key_file {
+        cmd.args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            &kf.to_string_lossy(),
+        ]);
+    } else if let Some(ref af) = ctx.askpass_file {
+        cmd.args([
+            "-o",
+            "BatchMode=no",
+            "-o",
+            "PreferredAuthentications=password,keyboard-interactive",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "NumberOfPasswordPrompts=1",
+        ]);
+        cmd.env("SSH_ASKPASS", af);
+        cmd.env("GH_SSH_ASKPASS_SECRET", &ctx.askpass_secret);
+        cmd.env("SSH_ASKPASS_REQUIRE", "force");
+        cmd.env("DISPLAY", "ghosthand:0");
+    }
+    cmd.arg(&target)
+        .arg("--")
+        .arg(remote_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let out = tokio::time::timeout(Duration::from_secs(timeout_sec.clamp(2, 600)), cmd.output())
+        .await
+        .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT.to_owned())?
+        .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    let stdout = String::from_utf8_lossy(
+        &out.stdout[..out.stdout.len().min(MAX_DIRECT_SSH_OUTPUT_BYTES)],
+    )
+    .into_owned();
+    let stderr = String::from_utf8_lossy(
+        &out.stderr[..out.stderr.len().min(MAX_DIRECT_SSH_OUTPUT_BYTES)],
+    )
+    .into_owned();
+    Ok((out.status.code().unwrap_or(-1), stdout, stderr))
+}
+
+/// 对传给远端 POSIX Shell 的单个参数做单引号安全转义。
+fn direct_shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// 在控制器直连 SSH 会话上执行 8 项标准远程 MCP 工具（对齐 Go `sshrunner/tools.go`）。
+pub async fn execute_direct_ssh_tool(
+    state: &AppState,
+    device_id: &str,
+    expected_gen: u64,
+    tool_name: &str,
+    args_val: serde_json::Value,
+    approved: bool,
+    timeout_sec: u64,
+) -> Result<gh_protocol::MCPResult, String> {
+    let args = args_val
+        .as_object()
+        .ok_or_else(|| "E_TOOL_ARGUMENTS".to_owned())?;
+    let ctx = prepare_direct_ssh_context(state, device_id, expected_gen).await?;
+
+    let result_json = match tool_name {
+        gh_protocol::TOOL_STATUS => {
+            let (code, stdout, stderr) = run_direct_ssh_command(&ctx, "uname -a && uptime", 15).await?;
+            if code != 0 {
+                return Err(format!("{}: {}", gh_protocol::E_SSH_REMOTE_FAILED, stderr));
+            }
+            json!({
+                "platform": "linux",
+                "os_version": ctx.os_version,
+                "arch": ctx.arch,
+                "host_key_fp": ctx.host_key_fp,
+                "uptime": stdout.trim(),
+                "status": "ready",
+            })
+        }
+        gh_protocol::TOOL_FS_LIST => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let limit = args
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 500);
+            let recursive = args
+                .get("recursive")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let pattern = args
+                .get("pattern")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let cmd = if recursive {
+                match pattern {
+                    Some(pat) => format!(
+                        "find {} -name {} | head -n {}",
+                        direct_shell_quote(path),
+                        direct_shell_quote(pat),
+                        limit
+                    ),
+                    None => format!("find {} | head -n {}", direct_shell_quote(path), limit),
+                }
+            } else {
+                match pattern {
+                    Some(pat) => format!(
+                        "find {} -maxdepth 1 -name {} | head -n {}",
+                        direct_shell_quote(path),
+                        direct_shell_quote(pat),
+                        limit
+                    ),
+                    None => format!("ls -la {} | head -n {}", direct_shell_quote(path), limit + 1),
+                }
+            };
+            let (code, stdout, stderr) = run_direct_ssh_command(&ctx, &cmd, 20).await?;
+            if code != 0 {
+                return Err(format!("{}: {}", gh_protocol::E_SSH_REMOTE_FAILED, stderr));
+            }
+            json!({ "path": path, "output": stdout })
+        }
+        gh_protocol::TOOL_FS_READ => {
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let offset = args
+                .get("offset_line")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .max(1);
+            let max_lines = args
+                .get("max_lines")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(200)
+                .clamp(1, 2000);
+            let end_line = offset.saturating_add(max_lines).saturating_sub(1);
+            let cmd = format!("sed -n '{offset},{end_line}p' {}", direct_shell_quote(path));
+            let (code, stdout, stderr) = run_direct_ssh_command(&ctx, &cmd, 20).await?;
+            if code != 0 {
+                return Err(format!("{}: {}", gh_protocol::E_SSH_REMOTE_FAILED, stderr));
+            }
+            json!({ "path": path, "offset_line": offset, "content": stdout })
+        }
+        gh_protocol::TOOL_FS_WRITE => {
+            if !approved {
+                return Err("E_CONFIRM_REQUIRED".into());
+            }
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let content = args
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let append = args.get("mode").and_then(serde_json::Value::as_str) == Some("append");
+            let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+            let redir = if append { ">>" } else { ">" };
+            let cmd = format!(
+                "mkdir -p \"$(dirname {})\" && printf '%s' {} | base64 -d {redir} {}",
+                direct_shell_quote(path),
+                direct_shell_quote(&b64),
+                direct_shell_quote(path)
+            );
+            let (code, _, stderr) = run_direct_ssh_command(&ctx, &cmd, 25).await?;
+            if code != 0 {
+                return Err(format!("{}: {}", gh_protocol::E_SSH_REMOTE_FAILED, stderr));
+            }
+            json!({
+                "status": "ok",
+                "path": path,
+                "bytes_written": content.len(),
+                "mode": if append { "append" } else { "overwrite" },
+            })
+        }
+        gh_protocol::TOOL_PROCESSES => {
+            let limit = args
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 300);
+            let cmd = format!(
+                "ps -eo pid,ppid,user,%cpu,rss,stat,comm | head -n {}",
+                limit + 1
+            );
+            let (code, stdout, stderr) = run_direct_ssh_command(&ctx, &cmd, 15).await?;
+            if code != 0 {
+                return Err(format!("{}: {}", gh_protocol::E_SSH_REMOTE_FAILED, stderr));
+            }
+            json!({ "output": stdout })
+        }
+        gh_protocol::TOOL_PROCESS_MANAGE => {
+            let action = args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            if action != "service_status" && !approved {
+                return Err("E_CONFIRM_REQUIRED".into());
+            }
+            let cmd = match action {
+                "kill" => {
+                    if let Some(pid) = args
+                        .get("pid")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|p| *p >= 1)
+                    {
+                        format!("kill -TERM {pid}")
+                    } else if let Some(name) = args
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        format!("pkill -TERM -x {}", direct_shell_quote(name))
+                    } else {
+                        return Err("E_TOOL_ARGUMENTS".into());
+                    }
+                }
+                "kill_tree" => {
+                    let pid = args
+                        .get("pid")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|p| *p >= 1)
+                        .ok_or("E_TOOL_ARGUMENTS")?;
+                    format!("kill -TERM -{pid} || kill -KILL {pid}")
+                }
+                "service_status" | "service_start" | "service_stop" | "service_restart" => {
+                    let name = args
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("E_TOOL_ARGUMENTS")?;
+                    let sub = match action {
+                        "service_status" => "is-active",
+                        "service_start" => "start",
+                        "service_stop" => "stop",
+                        _ => "restart",
+                    };
+                    format!(
+                        "if command -v systemctl >/dev/null 2>&1; then systemctl {sub} {n}; elif command -v rc-service >/dev/null 2>&1; then rc-service {n} {a}; else service {n} {a}; fi",
+                        n = direct_shell_quote(name),
+                        a = if action == "service_status" { "status" } else { sub }
+                    )
+                }
+                _ => return Err("E_TOOL_ARGUMENTS".into()),
+            };
+            let (code, stdout, stderr) = run_direct_ssh_command(&ctx, &cmd, 25).await?;
+            json!({ "action": action, "exit_code": code, "stdout": stdout, "stderr": stderr })
+        }
+        gh_protocol::TOOL_SHELL_EXEC => {
+            if !approved {
+                return Err("E_CONFIRM_REQUIRED".into());
+            }
+            let command = args
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let req_timeout = args
+                .get("timeout_sec")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(60)
+                .clamp(1, 600);
+            let cwd_prefix = args
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| format!("cd {} && ", direct_shell_quote(d)))
+                .unwrap_or_default();
+            let full = format!("{cwd_prefix}{command}");
+            let (code, stdout, stderr) =
+                run_direct_ssh_command(&ctx, &full, req_timeout.min(timeout_sec)).await?;
+            json!({ "exit_code": code, "stdout": stdout, "stderr": stderr })
+        }
+        gh_protocol::TOOL_SCRIPT_RUN => {
+            if !approved {
+                return Err("E_CONFIRM_REQUIRED".into());
+            }
+            let content = args
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let path = args
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if content.is_none() && path.is_none() {
+                return Err("E_TOOL_ARGUMENTS".into());
+            }
+            let req_timeout = args
+                .get("timeout_sec")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(120)
+                .clamp(1, 600);
+            let raw_interp = args
+                .get("interpreter")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("auto");
+            let interp = match raw_interp {
+                "" | "auto" => {
+                    if path.is_some_and(|p| p.ends_with(".py")) {
+                        "python3"
+                    } else {
+                        "/bin/sh"
+                    }
+                }
+                "sh" => "/bin/sh",
+                "bash" => "/bin/bash",
+                "ash" => "/bin/ash",
+                "python" | "python3" => "python3",
+                other => return Err(format!("interpreter_not_found: {other}")),
+            };
+            let keep_file = args
+                .get("keep_file")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            let cwd_prefix = args
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| format!("cd {} && ", direct_shell_quote(d)))
+                .unwrap_or_default();
+            let extra_args: String = args
+                .get("args")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(|a| format!(" {}", direct_shell_quote(a)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let full = match (path, content) {
+                (Some(p), Some(c)) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(c.as_bytes());
+                    let cleanup = if keep_file {
+                        String::new()
+                    } else {
+                        format!("; rc=$?; rm -f {}; exit $rc", direct_shell_quote(p))
+                    };
+                    format!(
+                        "{cwd_prefix}mkdir -p \"$(dirname {q})\" && printf '%s' {b} | base64 -d > {q} && chmod 700 {q} && {interp} {q}{extra_args}{cleanup}",
+                        q = direct_shell_quote(p),
+                        b = direct_shell_quote(&b64)
+                    )
+                }
+                (Some(p), None) => {
+                    let cleanup = if keep_file {
+                        String::new()
+                    } else {
+                        format!("; rc=$?; rm -f {}; exit $rc", direct_shell_quote(p))
+                    };
+                    format!(
+                        "{cwd_prefix}{interp} {}{extra_args}{cleanup}",
+                        direct_shell_quote(p)
+                    )
+                }
+                (None, Some(c)) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(c.as_bytes());
+                    format!(
+                        "{cwd_prefix}printf '%s' {} | base64 -d | {interp}",
+                        direct_shell_quote(&b64)
+                    )
+                }
+                (None, None) => unreachable!(),
+            };
+            let (code, stdout, stderr) =
+                run_direct_ssh_command(&ctx, &full, req_timeout.min(timeout_sec)).await?;
+            json!({ "exit_code": code, "stdout": stdout, "stderr": stderr })
+        }
+        _ => return Err("E_CAP_UNSUPPORTED".into()),
+    };
+
+    // 执行完成后复核直连会话代号，避免旧代回执污染新会话。
+    if !state
+        .ssh_sessions
+        .get(device_id)
+        .is_some_and(|r| r.generation == expected_gen && r.phase == SshSessionPhase::Ready)
+    {
+        return Err("SSH 会话已变更，已丢弃旧回执。".into());
+    }
+
+    Ok(gh_protocol::MCPResult {
+        task_id: String::new(),
+        call_id: new_id(),
+        data: serde_json::value::to_raw_value(&result_json).ok(),
+        attachment_id: String::new(),
+        error: String::new(),
+    })
 }

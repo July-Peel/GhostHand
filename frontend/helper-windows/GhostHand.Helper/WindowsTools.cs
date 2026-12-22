@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
@@ -224,6 +225,7 @@ internal sealed class WindowsTools
         };
     }
 
+    /// 在交互桌面 Helper 中按合法权限边界执行单次受控命令（非 UAC 路径直连标准输出管道；需要管理员确认时通过标准 UAC 包装脚本捕获输出，绝不绕过 UAC）。
     private static object ShellExec(JsonElement args, bool approved, CancellationToken token)
     {
         if (!approved) throw new CaptureException("E_APPROVAL_REQUIRED");
@@ -232,47 +234,168 @@ internal sealed class WindowsTools
         var requested = String(args, "run_as").Trim().ToLowerInvariant();
         if (requested.Length == 0) requested = "current";
         if (requested is not ("current" or "admin" or "system")) throw new CaptureException("E_TOOL_ARGUMENTS");
-        if (requested == "system" && !WindowsIdentity.GetCurrent().IsSystem)
+
+        var currentIdentity = ActualIdentity();
+        if (requested == "system" && currentIdentity != "system")
             throw new CaptureException("E_CAP_UNSUPPORTED");
+
         var shell = String(args, "shell").Trim().ToLowerInvariant();
+        if (shell.Length == 0) shell = "powershell";
+        if (shell is not ("powershell" or "pwsh" or "cmd"))
+            throw new CaptureException("E_TOOL_ARGUMENTS");
+
         var executable = shell is "powershell" or "pwsh" ? (shell == "pwsh" ? "pwsh.exe" : "powershell.exe") : "cmd.exe";
-        var shellArgs = shell is "powershell" or "pwsh"
-            ? $"-NoProfile -NonInteractive -Command {Quote(command)}"
-            : $"/D /S /C {Quote(command)}";
-        var timeout = Number(args, "timeout_sec", 60);
-        timeout = Math.Clamp(timeout, 1, 600);
+        var timeout = Math.Clamp(Number(args, "timeout_sec", 60), 1, 600);
         var dir = Environment.ExpandEnvironmentVariables(String(args, "cwd").Trim());
         if (dir.Length > 0 && !Directory.Exists(dir)) throw new CaptureException("E_TOOL_ARGUMENTS");
+        var workDir = dir.Length == 0 ? Environment.CurrentDirectory : dir;
+
+        const int MaxStdoutBytes = 180 * 1024;
+        const int MaxStderrBytes = 90 * 1024;
+        var started = Environment.TickCount64;
+        var needsUacPrompt = requested == "admin" && currentIdentity == "current";
+
+        // 路径 A：当前进程已具备所需合法权限时，使用标准输出/错误管道（无重定向失效问题）。
+        if (!needsUacPrompt)
+        {
+            var psi = new ProcessStartInfo(executable)
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                WorkingDirectory = workDir,
+                CreateNoWindow = true,
+            };
+            if (shell is "powershell" or "pwsh")
+            {
+                var wrapped = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; " + command;
+                psi.ArgumentList.Add("-NoLogo");
+                psi.ArgumentList.Add("-NoProfile");
+                psi.ArgumentList.Add("-NonInteractive");
+                psi.ArgumentList.Add("-ExecutionPolicy");
+                psi.ArgumentList.Add("Bypass");
+                psi.ArgumentList.Add("-Command");
+                psi.ArgumentList.Add(wrapped);
+            }
+            else
+            {
+                psi.Arguments = $"/D /S /C \"chcp 65001 >nul & {command}\"";
+            }
+
+            using var process = Process.Start(psi) ?? throw new CaptureException("E_EXEC_FAILED");
+            var outTask = Task.Run(() => ReadBoundedStream(process.StandardOutput, MaxStdoutBytes));
+            var errTask = Task.Run(() => ReadBoundedStream(process.StandardError, MaxStderrBytes));
+            var exited = process.WaitForExit(timeout * 1000);
+            if (!exited)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                try { process.WaitForExit(2000); } catch { }
+            }
+            var (stdoutText, outTrunc) = outTask.GetAwaiter().GetResult();
+            var (stderrText, errTrunc) = errTask.GetAwaiter().GetResult();
+            var elapsed = Environment.TickCount64 - started;
+            if (!exited)
+            {
+                if (stderrText.Length == 0) stderrText = "命令执行超时已被终止";
+                return new
+                {
+                    exit_code = -1,
+                    stdout = stdoutText,
+                    stderr = stderrText,
+                    duration_ms = elapsed,
+                    truncated = outTrunc || errTrunc,
+                    timed_out = true,
+                    shell,
+                    run_as = currentIdentity
+                };
+            }
+            token.ThrowIfCancellationRequested();
+            return new
+            {
+                exit_code = process.ExitCode,
+                stdout = stdoutText,
+                stderr = stderrText,
+                duration_ms = elapsed,
+                truncated = outTrunc || errTrunc,
+                shell,
+                run_as = currentIdentity
+            };
+        }
+
+        // 路径 B：交互用户请求管理员执行时，通过标准 UAC (`Verb = "runas"`) 运行临时包装脚本并可靠捕获输出与退出码。
+        if (!DesktopCapture.IsDefaultDesktop())
+            throw new CaptureException("E_DESKTOP_LOCKED");
+
         var outputDir = Path.Combine(Path.GetTempPath(), "GhostHand", "shell");
         Directory.CreateDirectory(outputDir);
         var id = Guid.NewGuid().ToString("N");
         var stdoutPath = Path.Combine(outputDir, id + ".out");
         var stderrPath = Path.Combine(outputDir, id + ".err");
-        var started = Environment.TickCount64;
-        var runAs = requested == "admin" ? "admin" : ActualIdentity();
+        var wrapperPath = Path.Combine(outputDir, id + (shell == "cmd" ? ".cmd" : ".ps1"));
         try
         {
-            var psi = new ProcessStartInfo(executable, shellArgs)
+            if (shell == "cmd")
+            {
+                var body = $"@echo off\r\nchcp 65001 >nul\r\n(\r\n{command}\r\n) 1>\"{stdoutPath}\" 2>\"{stderrPath}\"\r\nexit /b %ERRORLEVEL%\r\n";
+                File.WriteAllText(wrapperPath, body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
+            else
+            {
+                var outEsc = stdoutPath.Replace("'", "''");
+                var errEsc = stderrPath.Replace("'", "''");
+                var body =
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n" +
+                    "$OutputEncoding = [System.Text.Encoding]::UTF8\r\n" +
+                    $"& {{\r\n{command}\r\n}} 1> '{outEsc}' 2> '{errEsc}'\r\n" +
+                    "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\r\n";
+                File.WriteAllText(wrapperPath, body, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            }
+
+            var wrapperArgs = shell == "cmd"
+                ? $"/D /S /C \"\"{wrapperPath}\"\""
+                : $"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{wrapperPath}\"";
+            var psi = new ProcessStartInfo(executable, wrapperArgs)
             {
                 UseShellExecute = true,
-                WorkingDirectory = dir.Length == 0 ? Environment.CurrentDirectory : dir,
+                WorkingDirectory = workDir,
                 WindowStyle = ProcessWindowStyle.Hidden,
-                Verb = requested == "admin" ? "runas" : string.Empty,
+                Verb = "runas",
             };
-            psi.Arguments += $" > {Quote(stdoutPath)} 2> {Quote(stderrPath)}";
             using var process = Process.Start(psi) ?? throw new CaptureException("E_EXEC_FAILED");
             if (!process.WaitForExit(timeout * 1000))
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
                 var elapsed = Environment.TickCount64 - started;
-                var err = ReadLimited(stderrPath);
-                if (err.Length == 0) err = "命令执行超时已被终止";
-                return new { exit_code = -1, stdout = ReadLimited(stdoutPath), stderr = err, duration_ms = elapsed,
-                    truncated = false, timed_out = true, shell, run_as = runAs };
+                var (stdoutText, outTrunc) = ReadLimitedFile(stdoutPath, MaxStdoutBytes);
+                var (stderrText, errTrunc) = ReadLimitedFile(stderrPath, MaxStderrBytes);
+                if (stderrText.Length == 0) stderrText = "命令执行超时已被终止";
+                return new
+                {
+                    exit_code = -1,
+                    stdout = stdoutText,
+                    stderr = stderrText,
+                    duration_ms = elapsed,
+                    truncated = outTrunc || errTrunc,
+                    timed_out = true,
+                    shell,
+                    run_as = "admin"
+                };
             }
             token.ThrowIfCancellationRequested();
-            return new { exit_code = process.ExitCode, stdout = ReadLimited(stdoutPath), stderr = ReadLimited(stderrPath),
-                duration_ms = Environment.TickCount64 - started, truncated = false, shell, run_as = runAs };
+            var (okOut, okOutTrunc) = ReadLimitedFile(stdoutPath, MaxStdoutBytes);
+            var (okErr, okErrTrunc) = ReadLimitedFile(stderrPath, MaxStderrBytes);
+            return new
+            {
+                exit_code = process.ExitCode,
+                stdout = okOut,
+                stderr = okErr,
+                duration_ms = Environment.TickCount64 - started,
+                truncated = okOutTrunc || okErrTrunc,
+                shell,
+                run_as = "admin"
+            };
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
@@ -280,6 +403,7 @@ internal sealed class WindowsTools
         }
         finally
         {
+            try { File.Delete(wrapperPath); } catch { }
             try { File.Delete(stdoutPath); } catch { }
             try { File.Delete(stderrPath); } catch { }
         }
@@ -288,12 +412,52 @@ internal sealed class WindowsTools
             ? "system"
             : new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)
                 ? "admin" : "current";
-        static string Quote(string value) => "\"" + value.Replace("\"", "\\\"") + "\"";
-        static string ReadLimited(string path)
+
+        static (string Text, bool Truncated) ReadBoundedStream(StreamReader reader, int maxBytes)
         {
-            if (!File.Exists(path)) return string.Empty;
-            var text = File.ReadAllText(path);
-            return text[..Math.Min(text.Length, 64 * 1024)];
+            var sb = new StringBuilder();
+            var buffer = new char[4096];
+            var totalBytes = 0;
+            var truncated = false;
+            int read;
+            while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (truncated) continue;
+                var chunkBytes = Encoding.UTF8.GetByteCount(buffer, 0, read);
+                if (totalBytes + chunkBytes <= maxBytes)
+                {
+                    sb.Append(buffer, 0, read);
+                    totalBytes += chunkBytes;
+                }
+                else
+                {
+                    var remaining = Math.Max(0, maxBytes - totalBytes);
+                    if (remaining > 0)
+                    {
+                        var bytes = Encoding.UTF8.GetBytes(buffer, 0, read);
+                        sb.Append(Encoding.UTF8.GetString(bytes, 0, Math.Min(remaining, bytes.Length)));
+                    }
+                    truncated = true;
+                }
+            }
+            return (sb.ToString(), truncated);
+        }
+
+        static (string Text, bool Truncated) ReadLimitedFile(string path, int maxBytes)
+        {
+            if (!File.Exists(path)) return (string.Empty, false);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var truncated = fs.Length > maxBytes;
+            var toRead = (int)Math.Min(fs.Length, maxBytes);
+            var buf = new byte[toRead];
+            var offset = 0;
+            while (offset < toRead)
+            {
+                var n = fs.Read(buf, offset, toRead - offset);
+                if (n <= 0) break;
+                offset += n;
+            }
+            return (Encoding.UTF8.GetString(buf, 0, offset), truncated);
         }
     }
 

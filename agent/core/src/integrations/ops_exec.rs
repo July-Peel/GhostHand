@@ -139,9 +139,21 @@ pub async fn execute_agent_update(
         Platform::Linux => {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("无法获取当前 Core 可执行文件路径：{e}"))?;
+            let backup_path = linux_previous_backup_path(&exe);
+            // 先保存可回滚副本，再按是否处于 systemd/OpenRC 托管选择带健康观察期自动回滚脚本或原子替换。
+            if let Ok(current_bytes) = fs::read(&exe) {
+                let _ = atomic_write_executable(&backup_path, &current_bytes);
+            }
+            if let Some(manager) = detect_linux_service_manager() {
+                stage_linux_supervised_update(&exe, &release.id, &bytes, manager)?;
+                return Ok(format!(
+                    "stage=staged: 已校验并暂存 Linux Core（{}），已由 {} 启动带 120s 健康确认与失败自动回滚的平滑切换",
+                    release.id, manager
+                ));
+            }
             atomic_write_executable(&exe, &bytes)?;
             Ok(format!(
-                "stage=staged: 已验证并原子替换 Linux Core 二进制（{}），即将重启由服务管理器恢复生效",
+                "stage=staged: 已验证并保留旧版备份后原子替换 Linux Core 二进制（{}），即将重启生效",
                 release.id
             ))
         }
@@ -193,10 +205,25 @@ pub async fn execute_android_apk_update(
     Ok(format!("已验证并移交 Android APK 升级包 {}", release.version))
 }
 
-/// 执行 Windows Launcher 版本回滚：将 `versions.json` 的 `active` 原子切换回已存在的 `previous` 版本。
+/// 执行版本回滚：Windows 切换 Launcher `versions.json` 至已确认 `previous` 版本；Linux 原子恢复 `.previous` 备份二进制。
 pub fn execute_agent_rollback(platform: &Platform, op: &Operation) -> Result<String, String> {
+    if matches!(platform, Platform::Linux) {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前 Core 可执行文件路径：{e}"))?;
+        let backup = linux_previous_backup_path(&exe);
+        if !backup.is_file() || backup.ancestors().any(Path::is_symlink) {
+            return Err("未发现可回退的 Linux 历史备份版本，保持当前版本运行".into());
+        }
+        let bytes = fs::read(&backup)
+            .map_err(|e| format!("读取 Linux 历史备份二进制失败：{e}"))?;
+        atomic_write_executable(&exe, &bytes)?;
+        return Ok(format!(
+            "stage=rollback_requested: 已原子恢复 Linux 历史版本（op={}），即将重启生效",
+            op.id
+        ));
+    }
     if !matches!(platform, Platform::Windows) {
-        return Err("仅 Windows 节点支持版本回滚操作".into());
+        return Err("仅 Windows 与 Linux 节点支持版本回滚操作".into());
     }
     let root = resolve_launcher_root();
     let versions_path = root.join("runtime").join("versions.json");
@@ -297,6 +324,8 @@ pub async fn confirmed_core_outcome(
 ) -> Option<gh_protocol::OperationOutcome> {
     let matched = gh_protocol::is_valid_ulid(expected);
     if *platform == Platform::Linux && matched {
+        // 若由 Linux 监控更新脚本拉起，写入 `ready` 标记使守护脚本确认升级并清理临时目录。
+        mark_linux_update_ready();
         return Some(gh_protocol::OperationOutcome {
             id: expected.to_owned(),
             success: true,
@@ -379,15 +408,22 @@ pub fn write_core_health_confirm(core_sha256: &str) {
     }
 }
 
-/// 在已向控制端发送 ACK 之后执行平台服务卸载（仅服务模式下调用）。
+/// 在已向控制端发送 ACK 之后执行平台服务卸载与残留清理（仅服务模式下调用）。
 pub fn run_post_ack_uninstall(platform: &Platform) {
     match platform {
         Platform::Linux => {
             if let Err(err) = crate::platform::linux::uninstall_linux_service() {
                 tracing::warn!(error = %err, "linux service uninstall failed");
             }
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = fs::remove_file(linux_previous_backup_path(&exe));
+                if let Some(parent) = exe.parent() {
+                    let _ = fs::remove_dir_all(parent.join(".gh-update-stage"));
+                }
+            }
         }
         Platform::Windows => {
+            // 1. 停止并移除系统服务注册。
             for service in ["GhostHandSvc", "GhostHandAgent"] {
                 let _ = std::process::Command::new("sc.exe")
                     .args(["stop", service])
@@ -396,8 +432,172 @@ pub fn run_post_ack_uninstall(platform: &Platform) {
                     .args(["delete", service])
                     .status();
             }
+            // 2. 清理 Chrome / Edge Native Messaging 扩展宿主注册表键。
+            for reg_key in [
+                r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ghosthand.nativemessage",
+                r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.ghosthand.nativemessage",
+            ] {
+                let _ = std::process::Command::new("reg.exe")
+                    .args(["delete", reg_key, "/f"])
+                    .status();
+            }
+            // 3. 终止关联辅助进程（保留当前 Core 进程直至退出收尾）。
+            for img in ["GhostHand.Helper.exe", "wfreerdp.exe"] {
+                let _ = std::process::Command::new("taskkill.exe")
+                    .args(["/F", "/T", "/IM", img])
+                    .status();
+            }
+            // 4. 清理运行态与日志、临时文件（严禁跟随符号链接/重解析点）。
+            let root = resolve_launcher_root();
+            for sub in ["runtime", "logs"] {
+                let dir = root.join(sub);
+                if dir.exists() && !dir.ancestors().any(Path::is_symlink) && !dir.is_symlink() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+            let temp_gh = std::env::temp_dir().join("GhostHand");
+            if temp_gh.exists() && !temp_gh.is_symlink() {
+                let _ = fs::remove_dir_all(&temp_gh);
+            }
+        }
+        Platform::Android => {
+            for path in [
+                Path::new("/data/adb/ghosthand/tmp"),
+                Path::new("/data/adb/ghosthand/runtime/op_intent.json"),
+            ] {
+                if path.is_dir() && !path.is_symlink() {
+                    let _ = fs::remove_dir_all(path);
+                } else if path.is_file() && !path.is_symlink() {
+                    let _ = fs::remove_file(path);
+                }
+            }
         }
         _ => {}
+    }
+}
+
+/// 返回 Linux Core 二进制同目录下的上一版本回滚备份路径。
+fn linux_previous_backup_path(exe: &Path) -> PathBuf {
+    let name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ghosthand-core");
+    exe.with_file_name(format!("{name}.previous"))
+}
+
+/// 检测 Linux 宿主是否存在可托管的 `systemd` 或 `OpenRC` 服务管理器。
+fn detect_linux_service_manager() -> Option<&'static str> {
+    if Path::new("/run/systemd/system").exists()
+        && Path::new("/etc/systemd/system/ghosthand-core.service").exists()
+    {
+        return Some("systemd");
+    }
+    if Path::new("/etc/init.d/ghosthand-core").exists() {
+        return Some("openrc");
+    }
+    None
+}
+
+/// 在 Linux 上落盘候选二进制与带 120s 健康确认自动回滚脚本（对齐 Go `update_linux.sh`）并后台拉起。
+fn stage_linux_supervised_update(
+    exe: &Path,
+    release_id: &str,
+    bytes: &[u8],
+    manager: &str,
+) -> Result<(), String> {
+    let parent = exe
+        .parent()
+        .ok_or_else(|| "无法推导 Linux Core 所在目录".to_owned())?;
+    let stage = parent.join(".gh-update-stage").join(release_id);
+    if stage.ancestors().any(Path::is_symlink) {
+        return Err("更新暂存路径包含非法符号链接".into());
+    }
+    fs::create_dir_all(&stage).map_err(|e| format!("创建 Linux 更新暂存目录失败：{e}"))?;
+    let candidate = stage.join("ghosthand-core");
+    atomic_write_executable(&candidate, bytes)?;
+    let apply_script = stage.join("apply.sh");
+    let script_body = r#"#!/bin/sh
+set -eu
+manager=$1
+core=$2
+stage=$3
+candidate="$stage/ghosthand-core"
+backup="$stage/previous"
+stopping=0
+replaced=0
+service_action() {
+    if [ "$manager" = systemd ]; then
+        systemctl "$1" ghosthand-core.service
+    else
+        rc-service ghosthand-core "$1"
+    fi
+}
+finish() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    if [ "$status" -ne 0 ] && [ "$stopping" -eq 1 ]; then
+        if [ "$replaced" -eq 1 ]; then
+            service_action stop || true
+            if [ -f "$stage/ready" ]; then
+                status=0
+            else
+                mv -f "$backup" "$core" || exit "$status"
+            fi
+        fi
+        service_action start || exit 1
+    fi
+    rm -f "$candidate" "$backup" "$stage/ready" "$stage/apply.sh"
+    rmdir "$stage" 2>/dev/null || true
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+cp -f "$core" "$backup"
+stopping=1
+service_action stop
+mv -f "$candidate" "$core"
+chmod 0755 "$core"
+replaced=1
+service_action start
+count=0
+while [ "$count" -lt 120 ]; do
+    [ ! -f "$stage/ready" ] || exit 0
+    count=$((count + 1))
+    sleep 1
+done
+[ -f "$stage/ready" ]
+"#;
+    atomic_write_executable(&apply_script, script_body.as_bytes())?;
+    std::process::Command::new("/bin/sh")
+        .arg(&apply_script)
+        .arg(manager)
+        .arg(exe)
+        .arg(&stage)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("启动 Linux 监控更新脚本失败：{e}"))?;
+    Ok(())
+}
+
+/// Linux 新版本握手通过后，向所有活跃更新暂存目录写入 `ready` 确认文件以终止回滚倒计时。
+fn mark_linux_update_ready() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    let stage_root = parent.join(".gh-update-stage");
+    let Ok(entries) = fs::read_dir(&stage_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.is_dir() && !dir.is_symlink() {
+            let _ = fs::write(dir.join("ready"), b"ready\n");
+        }
     }
 }
 

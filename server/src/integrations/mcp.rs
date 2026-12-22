@@ -555,22 +555,89 @@ pub(crate) async fn live_capabilities(state:&AppState,target:Option<&str>)->Vec<
         rows.collect::<rusqlite::Result<Vec<_>>>()
     }).await.unwrap_or_default();
     let specs=gh_protocol::canonical_external_tools();
+    const SSH_TOOL_NAMES: &[&str] = &[
+        gh_protocol::TOOL_STATUS,
+        gh_protocol::TOOL_FS_LIST,
+        gh_protocol::TOOL_FS_READ,
+        gh_protocol::TOOL_FS_WRITE,
+        gh_protocol::TOOL_SHELL_EXEC,
+        gh_protocol::TOOL_SCRIPT_RUN,
+        gh_protocol::TOOL_PROCESSES,
+        gh_protocol::TOOL_PROCESS_MANAGE,
+    ];
     rows.into_iter().filter_map(|(id,generation,protocol,raw,res)|{
-        let peer=state.hub.get_peer(&id).filter(|p|p.conn_gen==generation)?;
-        let reported:Vec<gh_protocol::MCPTool>=serde_json::from_str(&raw).ok()?;
-        let mut tools=Vec::new();
-        for spec in &specs {
-            if spec.origin==gh_protocol::CanonicalToolOrigin::Server || !reported.iter().any(|t|t.name==spec.internal_name) {continue;}
-            if protocol<2 && !(gh_protocol::is_audio_tool_name(spec.internal_name) && peer.music_jobs_v1) {continue;}
-            if gh_protocol::is_browser_tool(spec.internal_name) && !peer.browser_supported {continue;}
-            // Descriptions and schemas are controller data, never device-supplied instructions.
-            tools.push(gh_protocol::MCPTool{
-                name:spec.internal_name.into(),description:spec.description.into(),risk_level:spec.risk_level.into(),
-                input_schema:serde_json::value::to_raw_value(&spec.base_schema).ok()?,
-            });
+        if let Some(peer) = state.hub.get_peer(&id).filter(|p| p.conn_gen == generation) {
+            let reported: Vec<gh_protocol::MCPTool> = serde_json::from_str(&raw).ok()?;
+            let mut tools = Vec::new();
+            for spec in &specs {
+                if spec.origin == gh_protocol::CanonicalToolOrigin::Server
+                    || !reported.iter().any(|t| t.name == spec.internal_name)
+                {
+                    continue;
+                }
+                if protocol < 2
+                    && !(gh_protocol::is_audio_tool_name(spec.internal_name) && peer.music_jobs_v1)
+                {
+                    continue;
+                }
+                if gh_protocol::is_browser_tool(spec.internal_name) && !peer.browser_supported {
+                    continue;
+                }
+                // Descriptions and schemas are controller data, never device-supplied instructions.
+                tools.push(gh_protocol::MCPTool {
+                    name: spec.internal_name.into(),
+                    description: spec.description.into(),
+                    risk_level: spec.risk_level.into(),
+                    input_schema: serde_json::value::to_raw_value(&spec.base_schema).ok()?,
+                });
+            }
+            let resources = serde_json::from_str(&res).unwrap_or_default();
+            return Some(LiveCapabilities { generation, tools, resources });
         }
-        let resources=serde_json::from_str(&res).unwrap_or_default();
-        Some(LiveCapabilities{generation,tools,resources})
+        // 已就绪的 SSH 受管设备（直连或经在线宿主节点中转）按标准 SSH 8 工具集动态暴露能力。
+        let ssh_rec = state.ssh_sessions.get(&id)?;
+        if ssh_rec.phase != gh_protocol::SshSessionPhase::Ready || ssh_rec.host_key_fp.is_empty() {
+            return None;
+        }
+        if let crate::fleet::SshTransportMode::HostAgent {
+            ref host_agent_id,
+            host_conn_gen,
+            ..
+        } = ssh_rec.mode
+        {
+            if !state
+                .hub
+                .get_peer(host_agent_id)
+                .is_some_and(|p| p.conn_gen == host_conn_gen)
+            {
+                return None;
+            }
+        }
+        let mut tools = Vec::new();
+        for spec in &specs {
+            if SSH_TOOL_NAMES.contains(&spec.internal_name) {
+                tools.push(gh_protocol::MCPTool {
+                    name: spec.internal_name.into(),
+                    description: spec.description.into(),
+                    risk_level: spec.risk_level.into(),
+                    input_schema: serde_json::value::to_raw_value(&spec.base_schema).ok()?,
+                });
+            }
+        }
+        let resources = gh_protocol::CANONICAL_DEVICE_RESOURCES
+            .iter()
+            .filter(|r| matches!(r.suffix, "status" | "processes"))
+            .map(|r| gh_protocol::MCPResource {
+                uri: format!("ghosthand://device/{}", r.suffix),
+                name: r.name.to_owned(),
+                mime_type: r.mime_type.to_owned(),
+            })
+            .collect();
+        Some(LiveCapabilities {
+            generation: ssh_rec.generation,
+            tools,
+            resources,
+        })
     }).collect()
 }
 
@@ -584,51 +651,66 @@ pub(crate) async fn dispatch_device_mcp_tool(
     timeout_sec: u64,
 ) -> Result<gh_protocol::MCPResult, String> {
     let timeout_sec=timeout_sec.clamp(1,1800);
-    // 若目标设备为通过宿主节点代理的活跃 SSH 会话，经宿主节点下发 `ssh.mcp_call` 并由 `SshMcpResult` 回传（Doc 08 §3）。
+    // 若目标设备为活跃 SSH 会话（直连或宿主节点代理），按模式分派到真实 SSH 执行器。
     if let Some(ssh_rec) = state.ssh_sessions.get(device_id) {
-        if let crate::fleet::SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } = ssh_rec.mode {
-            if ssh_rec.phase != gh_protocol::SshSessionPhase::Ready || ssh_rec.host_key_fp.is_empty() {
-                return Err("SSH 会话尚未通过主机身份核验。".into());
+        if ssh_rec.phase != gh_protocol::SshSessionPhase::Ready || ssh_rec.host_key_fp.is_empty() {
+            return Err("SSH 会话尚未通过主机身份核验。".into());
+        }
+        match ssh_rec.mode {
+            crate::fleet::SshTransportMode::Direct => {
+                let res = crate::fleet::execute_direct_ssh_tool(
+                    state,
+                    device_id,
+                    ssh_rec.generation,
+                    internal_name,
+                    args,
+                    approved,
+                    timeout_sec,
+                )
+                .await?;
+                return checked_reply(res);
             }
-            let Some(host_peer) = state.hub.get_peer(&host_agent_id).filter(|peer| peer.conn_gen == host_conn_gen) else {
-                return Err("目标 SSH 设备的托管宿主节点当前离线。".into());
-            };
-            let task_id = crate::workbench::reports::new_task_id();
-            let call_id = gh_protocol::new_id();
-            let rx = host_peer
-                .register_scoped_pending(call_id.clone(), Some(task_id.clone()), crate::agents::peer::ReplySource::Ssh { target: device_id.to_owned(), generation: ssh_rec.generation })
-                .map_err(str::to_owned)?;
-            let raw_args = serde_json::value::to_raw_value(&args)
-                .map_err(|e| format!("序列化工具参数失败：{e}"))?;
-            let payload = gh_protocol::SshMcpCallPayload {
-                call_id: call_id.clone(),
-                target_device_id: device_id.to_owned(),
-                task_id,
-                generation: ssh_rec.generation,
-                tool_name: internal_name.to_owned(),
-                arguments: raw_args,
-                approved,
-            };
-            if let Err(err) = host_peer
-                .send_zero_seq(gh_protocol::MessageType::SshMcpCall, &payload)
-                .await
-            {
-                return Err(format!("向宿主节点下发 SSH 工具调用失败：{err}"));
+            crate::fleet::SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } => {
+                let Some(host_peer) = state.hub.get_peer(&host_agent_id).filter(|peer| peer.conn_gen == host_conn_gen) else {
+                    return Err("目标 SSH 设备的托管宿主节点当前离线。".into());
+                };
+                let task_id = crate::workbench::reports::new_task_id();
+                let call_id = gh_protocol::new_id();
+                let rx = host_peer
+                    .register_scoped_pending(call_id.clone(), Some(task_id.clone()), crate::agents::peer::ReplySource::Ssh { target: device_id.to_owned(), generation: ssh_rec.generation })
+                    .map_err(str::to_owned)?;
+                let raw_args = serde_json::value::to_raw_value(&args)
+                    .map_err(|e| format!("序列化工具参数失败：{e}"))?;
+                let payload = gh_protocol::SshMcpCallPayload {
+                    call_id: call_id.clone(),
+                    target_device_id: device_id.to_owned(),
+                    task_id,
+                    generation: ssh_rec.generation,
+                    tool_name: internal_name.to_owned(),
+                    arguments: raw_args,
+                    approved,
+                };
+                if let Err(err) = host_peer
+                    .send_zero_seq(gh_protocol::MessageType::SshMcpCall, &payload)
+                    .await
+                {
+                    return Err(format!("向宿主节点下发 SSH 工具调用失败：{err}"));
+                }
+                let waited = tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), rx).await;
+                let res = match waited {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(_)) => return Err("宿主节点在 SSH 工具执行期间断开连接。".into()),
+                    Err(_) => return Err(format!("等待 SSH 工具 {} 执行超时。", internal_name)),
+                };
+                if !res.error.is_empty() {
+                    return Err(format_mcp_error_code(&res.error));
+                }
+                if !state.hub.get_peer(&host_agent_id).is_some_and(|p|p.conn_gen==host_conn_gen)
+                    || !state.ssh_sessions.get(device_id).is_some_and(|r|r.generation==ssh_rec.generation && r.phase==gh_protocol::SshSessionPhase::Ready) {
+                    return Err("SSH 会话已变更，已丢弃旧回执。".into());
+                }
+                return checked_reply(res);
             }
-            let waited = tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), rx).await;
-            let res = match waited {
-                Ok(Ok(r)) => r,
-                Ok(Err(_)) => return Err("宿主节点在 SSH 工具执行期间断开连接。".into()),
-                Err(_) => return Err(format!("等待 SSH 工具 {} 执行超时。", internal_name)),
-            };
-            if !res.error.is_empty() {
-                return Err(format_mcp_error_code(&res.error));
-            }
-            if !state.hub.get_peer(&host_agent_id).is_some_and(|p|p.conn_gen==host_conn_gen)
-                || !state.ssh_sessions.get(device_id).is_some_and(|r|r.generation==ssh_rec.generation && r.phase==gh_protocol::SshSessionPhase::Ready) {
-                return Err("SSH 会话已变更，已丢弃旧回执。".into());
-            }
-            return checked_reply(res);
         }
     }
 
