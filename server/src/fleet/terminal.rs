@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{SinkExt, StreamExt};
 use gh_protocol::{
     clamp_terminal_dimensions, MessageType, SshSessionPhase, TerminalFrame, TerminalShell,
@@ -16,6 +17,50 @@ use tokio::sync::mpsc;
 use crate::agents::peer::ConnectedPeer;
 use crate::fleet::terminal_models::{TerminalWsCommand, TerminalWsEvent};
 use crate::http::session::AppState;
+
+/// 每个 PTY 读取块独立编码，但一个 UTF-8 字符可能跨越多个读取块。
+#[derive(Default)]
+struct TerminalOutput {
+    pending: Vec<u8>,
+}
+
+impl TerminalOutput {
+    fn decode(&mut self, data: &str) -> Result<String, ()> {
+        if data.len() > TERMINAL_CHUNK_SIZE.div_ceil(3) * 4 {
+            return Err(());
+        }
+        let carry = self.pending.len();
+        STANDARD.decode_vec(data, &mut self.pending).map_err(|_| ())?;
+        if self.pending.len() - carry > TERMINAL_CHUNK_SIZE {
+            return Err(());
+        }
+        let mut bytes = self.pending.as_slice();
+        let mut text = String::with_capacity(bytes.len());
+        loop {
+            match std::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let (valid, rest) = bytes.split_at(err.valid_up_to());
+                    text.push_str(&String::from_utf8_lossy(valid));
+                    if let Some(len) = err.error_len() {
+                        text.push('\u{fffd}');
+                        bytes = &rest[len..];
+                    } else {
+                        // 仅保留不完整字符的 1～3 个字节，等下一帧补全。
+                        let consumed = self.pending.len() - rest.len();
+                        self.pending.drain(..consumed);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(text)
+    }
+}
 
 /// 解析浏览器终端查询参数中的 Shell 类型。
 pub fn parse_terminal_shell(raw: &str) -> Option<TerminalShell> {
@@ -105,15 +150,26 @@ pub async fn relay_terminal_websocket_for(
     }
 
     // 2. 双向转发循环，并每 20 秒复核浏览器登录会话是否有效（注销或过期立即切断，对齐 Stage 5 F07）。
+    let mut output = TerminalOutput::default();
     let mut session_check = tokio::time::interval(Duration::from_secs(20));
     session_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
-            biased;
             ev = events_rx.recv() => {
                 match ev {
-                    Some(event) => {
+                    Some(mut event) => {
+                        if peer.terminal_base64 && event.kind == "output" {
+                            match output.decode(&event.data) {
+                                Ok(text) if text.is_empty() => continue,
+                                Ok(text) => event.data = text,
+                                Err(()) => {
+                                    event.kind = "exit".into();
+                                    event.data.clear();
+                                    event.error = "节点返回的终端数据编码无效或超出大小限制。".into();
+                                }
+                            }
+                        }
                         let is_exit = event.kind == "exit";
                         if send_ws_event(&mut ws_tx, &event).await.is_err() || is_exit {
                             break;
@@ -170,7 +226,11 @@ pub async fn relay_terminal_websocket_for(
                                 shell: None,
                                 cols: 0,
                                 rows: 0,
-                                data: cmd.data,
+                                data: if peer.terminal_base64 {
+                                    STANDARD.encode(cmd.data.as_bytes())
+                                } else {
+                                    cmd.data
+                                },
                                 exit_code: None,
                                 error: String::new(),
                             };

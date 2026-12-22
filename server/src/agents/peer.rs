@@ -126,6 +126,8 @@ pub struct ConnectedPeer {
     mcp_pending: PendingMap,
     pub music_download_manage: bool,
     pub terminal_operations: bool,
+    /// Rust Core 2.x 用 Base64 传输 PTY 字节，旧版 Go Core 直接收发文本。
+    pub(crate) terminal_base64: bool,
     tx: mpsc::Sender<String>,
     close_tx: watch::Sender<bool>,
     outbox_notify: Arc<Notify>,
@@ -168,6 +170,7 @@ impl ConnectedPeer {
             mcp_pending: Default::default(),
             music_download_manage,
             terminal_operations,
+            terminal_base64: false,
             tx,
             close_tx,
             outbox_notify,

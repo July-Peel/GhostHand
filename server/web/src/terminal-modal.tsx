@@ -136,6 +136,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   const listeners = new AbortController()
   const { signal } = listeners
   let socket: WebSocket | undefined
+  let connectTimer: number | undefined
   let ended = false
   let cellWidth = 8
   let offset = 0
@@ -183,6 +184,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   function finish(text: string) {
     if (ended) return
     ended = true
+    window.clearTimeout(connectTimer)
     pending = []
     pendingSize = 0
     notice('')
@@ -253,8 +255,12 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
       finish('无法连接设备终端。')
       return
     }
+    connectTimer = window.setTimeout(() => {
+      if (socket?.readyState === WebSocket.CONNECTING) finish('终端连接超时，请检查网络和设备状态后重连。')
+    }, 15000)
     socket.addEventListener('open', () => {
       if (ended) return
+      window.clearTimeout(connectTimer)
       updateStatus({ state: 'connected', text: '已连接' })
       if (cols !== buffer.columns || rows !== buffer.rows) send({ type: 'resize', cols: buffer.columns, rows: buffer.rows })
       const queued = pending
@@ -450,6 +456,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     listeners.abort()
     observer.disconnect()
     cancelAnimationFrame(opening)
+    window.clearTimeout(connectTimer)
     cancelAnimationFrame(drawing)
     window.clearInterval(blinker)
     window.clearTimeout(compositionTimer)

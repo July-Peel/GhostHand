@@ -21,11 +21,11 @@ export function TerminalPage({ device }: { device: Device }) {
 
   // Explicit navigation guard while terminal connection is active (Stage 2 §1).
   useEffect(() => {
-    if (status.state !== 'connected') return
+    if (!online || status.state !== 'connected') return
     return registerGuard(() =>
-      window.confirm(`设备「${device.name}」的远程终端仍在连接中，离开页面将关闭本次终端会话。确定离开吗？`),
+      window.confirm(`设备「${device.name}」的远程终端已连接，离开页面将关闭本次终端会话。确定离开吗？`),
     )
-  }, [status.state, device.name, registerGuard])
+  }, [online, status.state, device.name, registerGuard])
 
   return (
     <div className="terminal-page">
@@ -33,8 +33,8 @@ export function TerminalPage({ device }: { device: Device }) {
         <div className="terminal-page-title">
           <Terminal size={17} aria-hidden="true" />
           <h1>远程终端 · {device.name}</h1>
-          <span className={`probe-stage-pill tone-${status.state === 'connected' ? 'ok' : status.state === 'connecting' ? 'warn' : 'neutral'}`}>
-            {status.state === 'connected' ? '会话连接中' : status.state === 'connecting' ? '连接中' : '已断开'}
+          <span className={`probe-stage-pill tone-${!online ? 'neutral' : status.state === 'connected' ? 'ok' : status.state === 'connecting' ? 'warn' : 'neutral'}`}>
+            {!online ? '设备离线' : status.state === 'connected' ? '已连接' : status.state === 'connecting' ? '连接中' : '已断开'}
           </span>
         </div>
 

@@ -377,6 +377,8 @@ impl AgentHub {
             close_tx,
             Arc::clone(&outbox_notify),
         );
+        // 按当前宿主连接选择终端协议。不能通过内容猜测，普通文本也可能是合法的 Base64。
+        peer.terminal_base64 = hello.agent_version.trim().trim_start_matches('v').starts_with("2.");
         peer.browser_supported =
             hello.desktop_operations && hello.platform == gh_protocol::Platform::Windows && !is_ssh;
         peer.music_engine_ready = hello.music_engine_ready && !is_ssh;
