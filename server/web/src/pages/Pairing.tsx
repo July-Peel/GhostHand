@@ -1,8 +1,8 @@
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LoaderCircle } from 'lucide-react'
 import { agentAPI, androidInstallerNames, linuxInstallerNames, windowsInstallerNames } from '../agent-api'
-import type { SSHAuthKind } from '../agent-api'
+import type { AndroidInstallerFile, InstallerFile, LinuxInstallerFile, SSHAuthKind, WindowsInstallerFile } from '../agent-api'
 import { devicesKey, errorText, FREE_CHAT_ID } from '../api'
 import type { Device, Session } from '../api'
 import { connections } from '../device-ui'
@@ -12,6 +12,43 @@ import { DynamicDropZone } from '../components/pin-ui/DynamicDropZone'
 
 const pairingPlatforms = ['Windows', 'Linux', 'Android', 'SSH'] as const
 const platformLabels: Record<Device['platform'], string> = { windows: 'Windows', linux: 'Linux', android: 'Android', chat: '闲聊' }
+const windowsInstallerFilesKey = ['pairing', 'windows-files'] as const
+const linuxInstallerFilesKey = ['pairing', 'linux-files'] as const
+const androidInstallerFilesKey = ['pairing', 'android-files'] as const
+
+/**
+ * 生成安装包上传状态与错误信息的唯一键（按平台与文件名隔离，支持多文件并行上传）。
+ */
+function installerUploadKey(kind: 'windows' | 'linux' | 'android', name: string) {
+  return `${kind}:${name}`
+}
+
+/**
+ * 汇总指定平台当前正在并行上传的文件数量、平均进度与提示文案，供拖拽上传区展示。
+ */
+function summarizePlatformUploads(
+  kind: 'windows' | 'linux' | 'android',
+  uploadProgress: Record<string, number>,
+  totalSlots: number,
+) {
+  const prefix = `${kind}:`
+  const entries = Object.entries(uploadProgress).filter(([key]) => key.startsWith(prefix))
+  const count = entries.length
+  const pct = count > 0
+    ? Math.round(entries.reduce((sum, [, value]) => sum + value, 0) / count)
+    : 0
+  const label = count > 1
+    ? `正在并行上传 ${count} 个文件`
+    : count === 1
+      ? `正在上传 ${entries[0][0].slice(prefix.length)}`
+      : '正在上传'
+  return {
+    uploading: count > 0,
+    allBusy: count >= totalSlots,
+    pct,
+    label,
+  }
+}
 
 /** Standalone Add Device / Pairing page (`/devices/new`, zero `showModal`, Stage 2 §1 & B01). */
 export function PairingPage({ session, devices }: { session: Session; devices: Device[] }) {
@@ -22,14 +59,15 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
   const [confirmRotate, setConfirmRotate] = useState(false)
   const [copied, setCopied] = useState<'key' | 'svc' | 'linux' | null>(null)
   const [uploadError, setUploadError] = useState('')
-  const [uploadingName, setUploadingName] = useState('')
-  const [uploadPct, setUploadPct] = useState(0)
+  const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({})
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
+  const inFlightRef = useRef<Set<string>>(new Set())
 
   const pairing = useQuery({ queryKey: ['pairing'], queryFn: ({ signal }) => agentAPI.getPairing(signal), gcTime: 0 })
-  const winFiles = useQuery({ queryKey: ['pairing', 'windows-files'], queryFn: ({ signal }) => agentAPI.windowsInstallerFiles(signal) })
-  const linuxFiles = useQuery({ queryKey: ['pairing', 'linux-files'], queryFn: ({ signal }) => agentAPI.linuxInstallerFiles(signal) })
+  const winFiles = useQuery({ queryKey: windowsInstallerFilesKey, queryFn: ({ signal }) => agentAPI.windowsInstallerFiles(signal) })
+  const linuxFiles = useQuery({ queryKey: linuxInstallerFilesKey, queryFn: ({ signal }) => agentAPI.linuxInstallerFiles(signal) })
   const androidFiles = useQuery({
-    queryKey: ['pairing', 'android-files'],
+    queryKey: androidInstallerFilesKey,
     queryFn: ({ signal }) => agentAPI.androidInstallerFiles(signal),
     enabled: platform === 'Android',
   })
@@ -81,39 +119,71 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
     }
   }
 
+  /**
+   * 上传单个平台安装包文件，按文件独立维护上传进度与错误，允许多个文件并行上传互不阻塞。
+   */
   async function handleUpload(kind: 'windows' | 'linux' | 'android', name: string, file: File) {
-    setUploadError('')
-    setUploadingName(name)
-    setUploadPct(0)
+    const key = installerUploadKey(kind, name)
+    if (inFlightRef.current.has(key)) return
+    inFlightRef.current.add(key)
+    setRowErrors(prev => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    setUploadProgress(prev => ({ ...prev, [key]: 0 }))
+
+    const onProgress = (percent: number) => {
+      setUploadProgress(prev => (prev[key] === percent ? prev : { ...prev, [key]: percent }))
+    }
+
     try {
       if (kind === 'windows') {
-        await agentAPI.uploadWindowsInstallerFile(name as typeof windowsInstallerNames[number], file, session.csrf_token, setUploadPct)
-        await client.invalidateQueries({ queryKey: ['pairing', 'windows-files'] })
+        const savedFile = await agentAPI.uploadWindowsInstallerFile(name as typeof windowsInstallerNames[number], file, session.csrf_token, onProgress)
+        await client.cancelQueries({ queryKey: windowsInstallerFilesKey, exact: true })
+        client.setQueryData<WindowsInstallerFile[]>(windowsInstallerFilesKey, files =>
+          files ? [...files.filter(item => item.name !== name), savedFile] : [savedFile])
+        void client.invalidateQueries({ queryKey: windowsInstallerFilesKey, exact: true })
       } else if (kind === 'linux') {
-        await agentAPI.uploadLinuxInstallerFile(name as typeof linuxInstallerNames[number], file, session.csrf_token, setUploadPct)
-        await client.invalidateQueries({ queryKey: ['pairing', 'linux-files'] })
+        const savedFile = await agentAPI.uploadLinuxInstallerFile(name as typeof linuxInstallerNames[number], file, session.csrf_token, onProgress)
+        await client.cancelQueries({ queryKey: linuxInstallerFilesKey, exact: true })
+        client.setQueryData<LinuxInstallerFile[]>(linuxInstallerFilesKey, files =>
+          files ? [...files.filter(item => item.name !== name), savedFile] : [savedFile])
+        void client.invalidateQueries({ queryKey: linuxInstallerFilesKey, exact: true })
       } else {
-        await agentAPI.uploadAndroidInstallerFile(name as typeof androidInstallerNames[number], file, session.csrf_token, setUploadPct)
-        await client.invalidateQueries({ queryKey: ['pairing', 'android-files'] })
+        const savedFile = await agentAPI.uploadAndroidInstallerFile(name as typeof androidInstallerNames[number], file, session.csrf_token, onProgress)
+        await client.cancelQueries({ queryKey: androidInstallerFilesKey, exact: true })
+        client.setQueryData<AndroidInstallerFile[]>(androidInstallerFilesKey, files =>
+          files ? [...files.filter(item => item.name !== name), savedFile] : [savedFile])
+        void client.invalidateQueries({ queryKey: androidInstallerFilesKey, exact: true })
       }
     } catch (err) {
-      setUploadError(errorText(err))
+      setRowErrors(prev => ({ ...prev, [key]: errorText(err) }))
     } finally {
-      setUploadingName('')
+      inFlightRef.current.delete(key)
+      setUploadProgress(prev => {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
     }
   }
 
   /**
-   * 处理通过 Pin-UI DynamicDropZone 拖拽或批量选择的平台安装包文件，自动按精确文件名匹配上传。
+   * 处理通过 Pin-UI DynamicDropZone 拖拽或批量选择的平台安装包文件，按文件名匹配后并发上传。
    */
   async function handleZoneDrop(kind: 'windows' | 'linux' | 'android', files: File[]) {
     if (files.length === 0) return
+    setUploadError('')
     const expected = kind === 'windows'
       ? windowsInstallerNames
       : kind === 'linux'
         ? linuxInstallerNames
         : androidInstallerNames
     const unmatched: string[] = []
+    const matchedByName = new Map<string, File>()
     for (const file of files) {
       const targetName = kind === 'linux'
         ? linuxInstallerNames[0]
@@ -122,16 +192,95 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
         unmatched.push(file.name)
         continue
       }
-      await handleUpload(kind, targetName, file)
+      matchedByName.set(targetName, file)
     }
     if (unmatched.length > 0) {
       setUploadError(`未识别的安装文件名：${unmatched.join('、')}。请使用对应平台规定的文件名（${expected.join(' / ')}）。`)
     }
+    if (matchedByName.size === 0) return
+    await Promise.all(
+      Array.from(matchedByName.entries(), ([targetName, file]) => handleUpload(kind, targetName, file)),
+    )
+  }
+
+  /**
+   * 渲染单条安装包文件行：上传期间展示绿色背景进度填充条与百分比状态，非上传态可随时独立触发上传或替换。
+   */
+  function renderInstallerRow<Name extends string>({
+    kind,
+    name,
+    saved,
+    statusLoaded,
+    accept,
+    downloadURL,
+  }: {
+    kind: 'windows' | 'linux' | 'android'
+    name: Name
+    saved: InstallerFile<Name> | undefined
+    statusLoaded: boolean
+    accept?: string
+    downloadURL?: string
+  }) {
+    const key = installerUploadKey(kind, name)
+    const pct = uploadProgress[key]
+    const uploading = pct !== undefined
+    const rowError = rowErrors[key]
+    const action = saved ? '替换' : '上传'
+
+    const control = uploading ? (
+      <span
+        className="pairing-file-progress"
+        role="progressbar"
+        aria-label={`${name} 上传进度`}
+        aria-valuenow={pct}
+        aria-valuetext={pct === 100 ? '100%，正在保存' : undefined}
+      >
+        {pct === 100 ? '100% · 保存中' : `${pct}%`}
+      </span>
+    ) : (
+      <label className="secondary-button">
+        {action}
+        <input
+          type="file"
+          accept={accept}
+          hidden
+          onChange={e => {
+            const file = e.currentTarget.files?.[0]
+            e.currentTarget.value = ''
+            if (file) void handleUpload(kind, name, file)
+          }}
+        />
+      </label>
+    )
+
+    return (
+      <li key={name}>
+        {uploading && <div className="pairing-file-fill" aria-hidden="true" style={{ width: `${pct}%` }} />}
+        <div className="pairing-file-label">
+          <strong>{name}</strong>
+          <span aria-live="polite">
+            {saved ? `已上传 · ${(saved.size / (1024 * 1024)).toFixed(1)} MiB` : statusLoaded ? '未上传' : '—'}
+          </span>
+        </div>
+        {downloadURL ? (
+          <div className="agent-actions">
+            {control}
+            {saved && <a className="text-button" href={downloadURL} download>下载</a>}
+          </div>
+        ) : (
+          control
+        )}
+        {rowError && <p role="alert">{rowError}</p>}
+      </li>
+    )
   }
 
   const details = pairing.data
   const winReady = winFiles.isSuccess && windowsInstallerNames.every(n => winFiles.data.some(f => f.name === n))
   const linuxReady = linuxFiles.isSuccess && linuxInstallerNames.every(n => linuxFiles.data.some(f => f.name === n))
+  const winUploadState = summarizePlatformUploads('windows', uploadProgress, windowsInstallerNames.length)
+  const linuxUploadState = summarizePlatformUploads('linux', uploadProgress, linuxInstallerNames.length)
+  const androidUploadState = summarizePlatformUploads('android', uploadProgress, androidInstallerNames.length)
 
   return (
     <div className="page-scroll">
@@ -157,41 +306,23 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
               <DynamicDropZone
                 accept=".exe"
                 multiple
-                disabled={Boolean(uploadingName)}
-                uploading={Boolean(uploadingName)}
-                uploadPct={uploadPct}
+                disabled={winUploadState.allBusy}
+                uploading={winUploadState.uploading}
+                uploadPct={winUploadState.pct}
                 idleLabel="拖拽或点击上传 Windows 三个 .exe 安装包"
                 overLabel="松开即可开始上传"
-                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                uploadingLabel={winUploadState.label}
                 doneLabel="安装包上传完成"
                 onDrop={files => void handleZoneDrop('windows', files)}
               />
               <ul className="pairing-files">
-                {windowsInstallerNames.map(name => {
-                  const saved = winFiles.data?.find(f => f.name === name)
-                  return (
-                    <li key={name}>
-                      <div className="pairing-file-label">
-                        <strong>{name}</strong>
-                        <span>{saved ? `已上传 · ${(saved.size / (1024 * 1024)).toFixed(1)} MiB` : '未上传'}</span>
-                      </div>
-                      <label className="secondary-button">
-                        {uploadingName === name ? `上传 ${uploadPct}%` : saved ? '替换' : '上传'}
-                        <input
-                          type="file"
-                          accept=".exe"
-                          hidden
-                          disabled={Boolean(uploadingName)}
-                          onChange={e => {
-                            const file = e.currentTarget.files?.[0]
-                            e.currentTarget.value = ''
-                            if (file) void handleUpload('windows', name, file)
-                          }}
-                        />
-                      </label>
-                    </li>
-                  )
-                })}
+                {windowsInstallerNames.map(name => renderInstallerRow({
+                  kind: 'windows',
+                  name,
+                  saved: winFiles.data?.find(f => f.name === name),
+                  statusLoaded: winFiles.isSuccess,
+                  accept: '.exe',
+                }))}
               </ul>
               {winReady && details?.windows_install_command ? (
                 <>
@@ -214,40 +345,22 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
               <h3>Linux 静态 Core 二进制</h3>
               <DynamicDropZone
                 multiple={false}
-                disabled={Boolean(uploadingName)}
-                uploading={Boolean(uploadingName)}
-                uploadPct={uploadPct}
+                disabled={linuxUploadState.allBusy}
+                uploading={linuxUploadState.uploading}
+                uploadPct={linuxUploadState.pct}
                 idleLabel="拖拽或点击上传 Linux ghosthand-core"
                 overLabel="松开即可上传 Core"
-                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                uploadingLabel={linuxUploadState.label}
                 doneLabel="上传完成"
                 onDrop={files => void handleZoneDrop('linux', files)}
               />
               <ul className="pairing-files">
-                {linuxInstallerNames.map(name => {
-                  const saved = linuxFiles.data?.find(f => f.name === name)
-                  return (
-                    <li key={name}>
-                      <div className="pairing-file-label">
-                        <strong>{name}</strong>
-                        <span>{saved ? `已上传 · ${(saved.size / (1024 * 1024)).toFixed(1)} MiB` : '未上传'}</span>
-                      </div>
-                      <label className="secondary-button">
-                        {uploadingName === name ? `上传 ${uploadPct}%` : saved ? '替换' : '上传'}
-                        <input
-                          type="file"
-                          hidden
-                          disabled={Boolean(uploadingName)}
-                          onChange={e => {
-                            const file = e.currentTarget.files?.[0]
-                            e.currentTarget.value = ''
-                            if (file) void handleUpload('linux', name, file)
-                          }}
-                        />
-                      </label>
-                    </li>
-                  )
-                })}
+                {linuxInstallerNames.map(name => renderInstallerRow({
+                  kind: 'linux',
+                  name,
+                  saved: linuxFiles.data?.find(f => f.name === name),
+                  statusLoaded: linuxFiles.isSuccess,
+                }))}
               </ul>
               {linuxReady && details?.linux_install_command && (
                 <>
@@ -268,43 +381,23 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
               <h3>Android 安装包（ARM64 Root）</h3>
               <DynamicDropZone
                 multiple
-                disabled={Boolean(uploadingName)}
-                uploading={Boolean(uploadingName)}
-                uploadPct={uploadPct}
+                disabled={androidUploadState.allBusy}
+                uploading={androidUploadState.uploading}
+                uploadPct={androidUploadState.pct}
                 idleLabel="拖拽或点击上传 APK / 模块 ZIP / Core"
                 overLabel="松开即可开始上传"
-                uploadingLabel={uploadingName ? `正在上传 ${uploadingName}` : '正在上传'}
+                uploadingLabel={androidUploadState.label}
                 doneLabel="上传完成"
                 onDrop={files => void handleZoneDrop('android', files)}
               />
               <ul className="pairing-files">
-                {androidInstallerNames.map(name => {
-                  const saved = androidFiles.data?.find(f => f.name === name)
-                  return (
-                    <li key={name}>
-                      <div className="pairing-file-label">
-                        <strong>{name}</strong>
-                        <span>{saved ? `已上传 · ${(saved.size / (1024 * 1024)).toFixed(1)} MiB` : '未上传'}</span>
-                      </div>
-                      <div className="agent-actions">
-                        <label className="secondary-button">
-                          {uploadingName === name ? `上传 ${uploadPct}%` : saved ? '替换' : '上传'}
-                          <input
-                            type="file"
-                            hidden
-                            disabled={Boolean(uploadingName)}
-                            onChange={e => {
-                              const file = e.currentTarget.files?.[0]
-                              e.currentTarget.value = ''
-                              if (file) void handleUpload('android', name, file)
-                            }}
-                          />
-                        </label>
-                        {saved && <a className="text-button" href={agentAPI.androidInstallerURL(name)} download>下载</a>}
-                      </div>
-                    </li>
-                  )
-                })}
+                {androidInstallerNames.map(name => renderInstallerRow({
+                  kind: 'android',
+                  name,
+                  saved: androidFiles.data?.find(f => f.name === name),
+                  statusLoaded: androidFiles.isSuccess,
+                  downloadURL: agentAPI.androidInstallerURL(name),
+                }))}
               </ul>
             </section>
           )}

@@ -4,6 +4,9 @@
 **/data
 **/.env
 **/.env.*
+target
+backend
 frontend
 doc
 计划文档
+示范文件
