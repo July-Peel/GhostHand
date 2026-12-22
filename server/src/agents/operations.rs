@@ -590,6 +590,9 @@ fn stage_signed_release(
             "更新包二进制格式校验失败，请重新上传合法平台安装包",
         ));
     }
+    if platform == Platform::Linux && crate::agents::install::validate_linux_elf64(&bytes).ok() != Some(arch) {
+        return Err(DeviceOpError::Invalid("Linux Core 安装包与节点 CPU 架构不匹配"));
+    }
     let digest = sha256_hex(&bytes);
     let dest_dir = keys.core_updates_dir();
     fs::create_dir_all(&dest_dir).map_err(|_| DeviceOpError::Invalid("无法创建更新包暂存目录"))?;

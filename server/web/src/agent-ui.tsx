@@ -758,7 +758,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
             <time>{formatDate(op.finished_at ?? op.created_at)}</time>
             {op.kind === 'agent.uninstall' && op.state === 'succeeded' && <span>节点退出后无法回报最终清理结果。</span>}
             {op.kind === 'agent.update' && op.state === 'succeeded' && <span>{op.detail}</span>}
-            {op.state === 'failed' && <span>{op.detail}</span>}
+            {(op.state === 'failed' || op.state === 'unknown') && <span>{op.detail}</span>}
             {op.log_available && <a className="text-button" href={agentAPI.logURL(device.id, op.id)}>下载日志</a>}
           </li>)}
         </ul>}

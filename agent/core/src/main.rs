@@ -107,7 +107,9 @@ async fn main() -> ExitCode {
 
             // In `--service` mode (launched by Go or Rust Launcher), closing stdin signals graceful exit
             // and JSON lines carry Windows SCM `ServiceEvent` notifications (Stage 4 C02 / F03).
-            if cfg.service_mode {
+            // Linux systemd/OpenRC services normally have stdin connected to /dev/null.
+            // Only a Windows launcher owns the lifetime of the service via this pipe.
+            if cfg.service_mode && platform == gh_protocol::Platform::Windows {
                 let tx_stdin = shutdown_tx.clone();
                 let helper_bridge = Arc::clone(&ctx.native_helper);
                 tokio::spawn(async move {

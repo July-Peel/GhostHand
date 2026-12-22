@@ -1,7 +1,16 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -lt 2 ]; then
+# Older pairing pages generated named flags instead of positional arguments.
+if [ "${1:-}" = "--server" ] && [ "${3:-}" = "--key" ]; then
+    if [ "$#" -eq 4 ]; then
+        set -- "$2" "$4"
+    elif [ "$#" -eq 6 ] && [ "$5" = "--fingerprint" ]; then
+        set -- "$2" "$4" "$6"
+    fi
+fi
+
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ] || [ -z "${2:-}" ]; then
     echo "Usage: install.sh <server> <node_key> [fingerprint]" >&2
     exit 1
 fi
@@ -104,14 +113,20 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 chmod 0755 "$INSTALL_DIR"
 chmod 0700 "$CONFIG_DIR"
 
+cp "$BIN_TMP" "${INSTALL_DIR}/ghosthand-core.new"
+chmod 0755 "${INSTALL_DIR}/ghosthand-core.new"
+if [ "$("${INSTALL_DIR}/ghosthand-core.new" --check-core-update linux)" != "core-binary" ]; then
+    rm -f "${INSTALL_DIR}/ghosthand-core.new"
+    echo "Cannot run the uploaded Linux Core on $ARCH. Check the package architecture." >&2
+    exit 1
+fi
+
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl stop ghosthand-core.service 2>/dev/null || true
 elif command -v rc-service >/dev/null 2>&1; then
     rc-service ghosthand-core stop 2>/dev/null || true
 fi
 
-cp "$BIN_TMP" "${INSTALL_DIR}/ghosthand-core.new"
-chmod 0755 "${INSTALL_DIR}/ghosthand-core.new"
 mv -f "${INSTALL_DIR}/ghosthand-core.new" "${INSTALL_DIR}/ghosthand-core"
 
 ENV_FILE="${CONFIG_DIR}/agent.env"

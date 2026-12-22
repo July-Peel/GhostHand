@@ -145,7 +145,7 @@ pub async fn execute_agent_update(
                 let _ = atomic_write_executable(&backup_path, &current_bytes);
             }
             if let Some(manager) = detect_linux_service_manager() {
-                stage_linux_supervised_update(&exe, &release.id, &bytes, manager)?;
+                stage_linux_supervised_update(&exe, &op.id, &release.sha256, &bytes, manager)?;
                 return Ok(format!(
                     "stage=staged: 已校验并暂存 Linux Core（{}），已由 {} 启动带 120s 健康确认与失败自动回滚的平滑切换",
                     release.id, manager
@@ -320,12 +320,20 @@ pub fn clear_durable_op_intent() {
 pub async fn confirmed_core_outcome(
     platform: &Platform,
     expected: &str,
+    running_sha256: &str,
     fresh: bool,
 ) -> Option<gh_protocol::OperationOutcome> {
     let matched = gh_protocol::is_valid_ulid(expected);
     if *platform == Platform::Linux && matched {
-        // 若由 Linux 监控更新脚本拉起，写入 `ready` 标记使守护脚本确认升级并清理临时目录。
-        mark_linux_update_ready();
+        let exe = std::env::current_exe().ok()?;
+        if let Err(err) = mark_linux_update_ready(exe.parent()?, expected, running_sha256) {
+            tracing::warn!(error = %err, "Linux Core update confirmation failed");
+            return Some(gh_protocol::OperationOutcome {
+                id: expected.to_owned(),
+                success: false,
+                detail: format!("Linux Core 未能确认升级，监控脚本将尝试回滚：{err}"),
+            });
+        }
         return Some(gh_protocol::OperationOutcome {
             id: expected.to_owned(),
             success: true,
@@ -501,18 +509,20 @@ fn detect_linux_service_manager() -> Option<&'static str> {
 /// 在 Linux 上落盘候选二进制与带 120s 健康确认自动回滚脚本（对齐 Go `update_linux.sh`）并后台拉起。
 fn stage_linux_supervised_update(
     exe: &Path,
-    release_id: &str,
+    operation_id: &str,
+    expected_sha256: &str,
     bytes: &[u8],
     manager: &str,
 ) -> Result<(), String> {
     let parent = exe
         .parent()
         .ok_or_else(|| "无法推导 Linux Core 所在目录".to_owned())?;
-    let stage = parent.join(".gh-update-stage").join(release_id);
+    let stage = linux_update_dir(parent, operation_id);
     if stage.ancestors().any(Path::is_symlink) {
         return Err("更新暂存路径包含非法符号链接".into());
     }
-    fs::create_dir_all(&stage).map_err(|e| format!("创建 Linux 更新暂存目录失败：{e}"))?;
+    fs::create_dir(&stage).map_err(|e| format!("创建 Linux 更新暂存目录失败：{e}"))?;
+    atomic_write_file(&stage.join("expected"), expected_sha256.as_bytes())?;
     let candidate = stage.join("ghosthand-core");
     atomic_write_executable(&candidate, bytes)?;
     let apply_script = stage.join("apply.sh");
@@ -546,7 +556,7 @@ finish() {
         fi
         service_action start || exit 1
     fi
-    rm -f "$candidate" "$backup" "$stage/ready" "$stage/apply.sh"
+    rm -f "$candidate" "$backup" "$stage/expected" "$stage/ready" "$stage/apply.sh"
     rmdir "$stage" 2>/dev/null || true
     exit "$status"
 }
@@ -568,7 +578,15 @@ done
 [ -f "$stage/ready" ]
 "#;
     atomic_write_executable(&apply_script, script_body.as_bytes())?;
-    std::process::Command::new("/bin/sh")
+    // systemctl stop kills every process in the service cgroup, including a direct child.
+    let mut worker = if manager == "systemd" {
+        let mut cmd = std::process::Command::new("systemd-run");
+        cmd.args(["--quiet", "--collect", "--property=RuntimeMaxSec=5min", "--", "/bin/sh"]);
+        cmd
+    } else {
+        std::process::Command::new("/bin/sh")
+    };
+    let mut child = worker
         .arg(&apply_script)
         .arg(manager)
         .arg(exe)
@@ -578,27 +596,50 @@ done
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("启动 Linux 监控更新脚本失败：{e}"))?;
+    if manager == "systemd" && !child.wait().map_err(|e| e.to_string())?.success() {
+        return Err("systemd 未能启动 Linux 更新监控服务。".into());
+    }
     Ok(())
 }
 
-/// Linux 新版本握手通过后，向所有活跃更新暂存目录写入 `ready` 确认文件以终止回滚倒计时。
-fn mark_linux_update_ready() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(parent) = exe.parent() else {
-        return;
-    };
-    let stage_root = parent.join(".gh-update-stage");
-    let Ok(entries) = fs::read_dir(&stage_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if dir.is_dir() && !dir.is_symlink() {
-            let _ = fs::write(dir.join("ready"), b"ready\n");
-        }
+// Shared with the Go 0.4.x updater. The operation ID is distinct from the release ID.
+fn linux_update_dir(parent: &Path, operation_id: &str) -> PathBuf {
+    parent.join(format!(".ghosthand-core-update-{operation_id}"))
+}
+
+fn mark_linux_update_ready(parent: &Path, operation_id: &str, running_sha256: &str) -> Result<(), String> {
+    let stage = linux_update_dir(parent, operation_id);
+    if stage.is_symlink() || stage.join("expected").is_symlink() {
+        return Err("更新暂存路径包含非法符号链接".into());
     }
+    if !stage.try_exists().map_err(|e| e.to_string())? {
+        // A manual replacement or an already cleaned-up trial has no waiting supervisor.
+        return Ok(());
+    }
+    let expected = fs::read_to_string(stage.join("expected")).map_err(|e| e.to_string())?;
+    if expected != running_sha256 || expected.len() != 64 {
+        return Err("运行中的 Core 摘要与暂存记录不匹配".into());
+    }
+    atomic_write_file(&stage.join("ready"), b"ready\n")
+}
+
+#[cfg(test)]
+#[test]
+fn linux_update_only_confirms_the_matching_go_trial() {
+    let root = tempfile::tempdir().unwrap();
+    let id = gh_protocol::new_id();
+    let stage = root.path().join(format!(".ghosthand-core-update-{id}"));
+    let other = linux_update_dir(root.path(), &gh_protocol::new_id());
+    let digest = "a".repeat(64);
+    for dir in [&stage, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("expected"), &digest).unwrap();
+    }
+    assert!(mark_linux_update_ready(root.path(), &id, &"b".repeat(64)).is_err());
+    assert!(!stage.join("ready").exists());
+    mark_linux_update_ready(root.path(), &id, &digest).unwrap();
+    assert!(stage.join("ready").is_file());
+    assert!(!other.join("ready").exists());
 }
 
 /// 校验运维指令附带的发行清单与 Ed25519 签名。

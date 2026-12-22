@@ -496,19 +496,26 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         .unwrap();
     let csrf = login_resp["csrf_token"].as_str().unwrap().to_owned();
 
+    let pairing: Value = client.get(format!("{base}/api/pairing"))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(pairing["linux_install_command"], format!(
+        "curl -fsSL '{base}/api/agent/install/linux/install.sh' | sh -s -- '{base}' 'test-fixed-node-key-0123456789'"
+    ));
+
     let device_token = new_token();
+    let mut enrollment = json!({
+        "key": "test-fixed-node-key-0123456789",
+        "machine_id": "legacy-go-machine-0001",
+        "token": device_token,
+        "name": "旧版节点",
+        "group": "回归",
+        "platform": "linux",
+        "arch": "amd64",
+        "os_version": "Debian 12"
+    });
     let pair_resp: Value = client
         .post(format!("{base}/api/agent/pair"))
-        .json(&json!({
-            "key": "test-fixed-node-key-0123456789",
-            "machine_id": "legacy-go-machine-0001",
-            "token": device_token,
-            "name": "旧版节点",
-            "group": "回归",
-            "platform": "linux",
-            "arch": "amd64",
-            "os_version": "Debian 12"
-        }))
+        .json(&enrollment)
         .send()
         .await
         .unwrap()
@@ -527,7 +534,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         music_verify_max_script_size: 0,
         device_id: device_id.clone(),
         token: device_token.clone(),
-        agent_version: "1.9.0-go".into(),
+        agent_version: "0.4.0".into(),
         core_sha256: "0".repeat(64),
         platform: Platform::Linux,
         last_ack: 0,
@@ -736,6 +743,67 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
     assert_eq!(dl_resp.status().as_u16(), 200);
     assert_eq!(dl_resp.bytes().await.unwrap().as_ref(), fake_core.as_slice());
 
+    // Go 0.4.x stops without a staging receipt. The new Linux process re-pairs
+    // before its first hello. Only a matching running image can finish the trial.
+    drop(ws);
+    let mut restarted = hello;
+    restarted.token = new_token();
+    restarted.agent_version = "2.0.0-alpha.1".into();
+    restarted.core_sha256 = expected_sha;
+    enrollment["token"] = json!(restarted.token);
+    let rejoined: Value = client.post(format!("{base}/api/agent/pair"))
+        .json(&enrollment).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rejoined["device_id"], device_id);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let hello_env = Envelope::new(MessageType::Hello, &restarted).unwrap();
+    ws.send(WsMessage::Text(serde_json::to_string(&hello_env).unwrap())).await.unwrap();
+    let w_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let w_env: Envelope = serde_json::from_str(&w_txt).unwrap();
+    let welcome: WelcomePayload = w_env.parse_payload().unwrap();
+    assert_eq!(welcome.core_update_id, upd_op.id);
+    let mut receipt = Envelope::new(MessageType::AgentUpdateResult, &OperationOutcome {
+        id: upd_op.id.clone(),
+        success: true,
+        detail: "stage=confirmed: 新进程已连接".into(),
+    }).unwrap();
+    receipt.seq = 1;
+    ws.send(WsMessage::Text(serde_json::to_string(&receipt).unwrap())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let history: Value = client.get(format!("{base}/api/devices/{device_id}/connection"))
+                .send().await.unwrap().json().await.unwrap();
+            let op = &history["operations"][0];
+            assert_eq!(op["id"], upd_op.id);
+            if op["state"] == "succeeded" { break; }
+            assert_eq!(op["state"], "queued");
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    }).await.expect("Linux update confirmation");
+
+    // A restart back into the previous image must not be reported as a successful update.
+    let update: Value = client.post(format!("{base}/api/devices/{device_id}/operations"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "kind": "agent.update" }))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    drop(ws);
+    restarted.token = new_token();
+    restarted.core_sha256 = "0".repeat(64);
+    enrollment["token"] = json!(restarted.token);
+    client.post(format!("{base}/api/agent/pair")).json(&enrollment)
+        .send().await.unwrap().error_for_status().unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let hello_env = Envelope::new(MessageType::Hello, &restarted).unwrap();
+    ws.send(WsMessage::Text(serde_json::to_string(&hello_env).unwrap())).await.unwrap();
+    let w_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let w_env: Envelope = serde_json::from_str(&w_txt).unwrap();
+    let welcome: WelcomePayload = w_env.parse_payload().unwrap();
+    assert!(welcome.core_update_id.is_empty());
+    let history: Value = client.get(format!("{base}/api/devices/{device_id}/connection"))
+        .send().await.unwrap().json().await.unwrap();
+    let op = &history["operations"][0];
+    assert_eq!(op["id"], update["id"]);
+    assert_eq!(op["state"], "unknown");
+    assert!(!op["detail"].as_str().unwrap().is_empty());
     drop(ws);
     srv.stop().await;
 }

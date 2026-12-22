@@ -403,7 +403,7 @@ pub async fn run_single_connection(
         .await;
     }
     let check_update = crate::integrations::confirmed_core_outcome(
-        &platform, &welcome.core_update_id, fresh,
+        &platform, &welcome.core_update_id, &hello.core_sha256, fresh,
     );
     tokio::pin!(check_update);
     let mut checking_update = healthy;
