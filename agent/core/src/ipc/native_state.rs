@@ -59,6 +59,8 @@ impl NativeHelperBridge {
             outbound: RwLock::new(None),
             state_notify: Arc::new(Notify::new()),
             pending: PendingIpcRequests::new(),
+            music_events: tokio::sync::watch::channel(None).0,
+            speech_events: tokio::sync::watch::channel(None).0,
         }
     }
 
@@ -67,10 +69,46 @@ impl NativeHelperBridge {
         Arc::clone(&self.state_notify)
     }
 
+    /// 记录原生 Helper/APK 推送的 `audio.state_changed` 事件并唤醒音频运行时等待者。
+    pub fn publish_audio_event(&self, instance_id: u64, event: gh_protocol::AudioState) {
+        let st = self.state.read().expect("native helper state lock");
+        if st.instance_id != instance_id || st.helper_state != "ready" || !st.audio_ready {
+            return;
+        }
+        let channel = match event.channel.as_str() {
+            "music" => &self.music_events,
+            "tts" => &self.speech_events,
+            _ => return,
+        };
+        channel.send_if_modified(|slot| {
+            if let Some((_, last)) = slot.as_ref() {
+                if last.session_id == event.session_id && (last.revision > event.revision
+                    || (last.revision == event.revision &&
+                        matches!(last.state.as_str(), "ended" | "stopped" | "error"))) {
+                    return false;
+                }
+            }
+            *slot = Some((instance_id, event));
+            true
+        });
+    }
+
+    pub fn audio_events(&self, channel: &str) -> tokio::sync::watch::Receiver<Option<(u64, gh_protocol::AudioState)>> {
+        if channel == "tts" { self.speech_events.subscribe() } else { self.music_events.subscribe() }
+    }
+
+    // The state write lock serializes teardown against registration and response matching.
+    fn release_instance(&self, instance: u64) {
+        *self.outbound.write().expect("native outbound lock") = None;
+        self.pending.clear_instance(instance);
+        self.music_events.send_replace(None);
+        self.speech_events.send_replace(None);
+    }
+
     /// 为已通过认证的原生客户端实例绑定单写者出站发送通道。
     pub fn attach_writer(&self, instance_id: u64, tx: mpsc::Sender<String>) {
-        let cur = self.state.read().expect("native helper state lock").instance_id;
-        if cur == instance_id && instance_id > 0 {
+        let st = self.state.read().expect("native helper state lock");
+        if st.instance_id == instance_id && instance_id > 0 && st.helper_state == "ready" {
             *self.outbound.write().expect("native outbound lock") = Some((instance_id, tx));
         }
     }
@@ -126,6 +164,7 @@ impl NativeHelperBridge {
         {
             let mut st = self.state.write().expect("native helper state lock");
             old_instance = st.instance_id;
+            self.release_instance(old_instance);
             next_instance = old_instance.saturating_add(1);
             st.instance_id = next_instance;
             st.helper_state = "ready".to_owned();
@@ -139,10 +178,7 @@ impl NativeHelperBridge {
             st.supported_tools = supported_tools;
             st.last_heartbeat_ms = now_unix_ms();
         }
-        if old_instance > 0 {
-            self.pending.drop_instance(old_instance).await;
-        }
-        self.state_notify.notify_waiters();
+        self.state_notify.notify_one();
         next_instance
     }
 
@@ -156,7 +192,7 @@ impl NativeHelperBridge {
         let changed;
         {
             let mut st = self.state.write().expect("native helper state lock");
-            if st.instance_id != instance_id || instance_id == 0 {
+            if st.instance_id != instance_id || instance_id == 0 || st.helper_state != "ready" {
                 return false;
             }
             let prev_ds = st.desktop_state.clone();
@@ -176,7 +212,7 @@ impl NativeHelperBridge {
             changed = prev_ds != st.desktop_state || prev_acc != st.accessibility_ready;
         }
         if changed {
-            self.state_notify.notify_waiters();
+            self.state_notify.notify_one();
         }
         true
     }
@@ -195,7 +231,7 @@ impl NativeHelperBridge {
         let changed;
         {
             let mut st = self.state.write().expect("native helper state lock");
-            if st.instance_id != instance_id || instance_id == 0 {
+            if st.instance_id != instance_id || instance_id == 0 || st.helper_state != "ready" {
                 return false;
             }
             let prev_methods = st.supported_methods.clone();
@@ -212,7 +248,7 @@ impl NativeHelperBridge {
                 || prev_acc != st.accessibility_ready;
         }
         if changed {
-            self.state_notify.notify_waiters();
+            self.state_notify.notify_one();
         }
         true
     }
@@ -232,15 +268,9 @@ impl NativeHelperBridge {
             st.browser_bridge_ready = false;
             st.supported_methods.clear();
             st.supported_tools.clear();
+            self.release_instance(instance_id);
         }
-        {
-            let mut out = self.outbound.write().expect("native outbound lock");
-            if out.as_ref().is_some_and(|(id, _)| *id == instance_id) {
-                *out = None;
-            }
-        }
-        self.pending.drop_instance(instance_id).await;
-        self.state_notify.notify_waiters();
+        self.state_notify.notify_one();
     }
 
     /// 响应 Windows Launcher 通过 stdin 转发的系统会话/电源事件并同步刷新桌面状态。
@@ -264,6 +294,8 @@ impl NativeHelperBridge {
                     st.browser_bridge_ready = false;
                     st.supported_methods.clear();
                     st.supported_tools.clear();
+                    st.accessibility_ready = false;
+                    self.release_instance(st.instance_id);
                 }
                 "power_suspend" => {
                     st.desktop_state = "screen_off".to_owned();
@@ -271,7 +303,7 @@ impl NativeHelperBridge {
                 _ => return,
             }
         }
-        self.state_notify.notify_waiters();
+        self.state_notify.notify_one();
     }
 
     /// 通过生产单写者通道向已连接的 C# Helper / Kotlin APK 发送 JSON-RPC 2.0 请求并等待实例隔离响应。
@@ -291,6 +323,8 @@ impl NativeHelperBridge {
         let Some((req_id, rx)) = self.register_request(instance_id).await else {
             return Err("E_HELPER_UNAVAILABLE".into());
         };
+        let _pending = self.pending.guard(instance_id, req_id);
+        let deadline = tokio::time::Instant::now() + timeout;
         let line = format!(
             "{}\n",
             json!({
@@ -300,12 +334,16 @@ impl NativeHelperBridge {
                 "params": params
             })
         );
-        if tx.send(line).await.is_err() {
+        if tokio::time::timeout_at(deadline, tx.send(line)).await.map_err(|_| "E_TIMEOUT".to_owned())?.is_err() {
             self.on_disconnected(instance_id).await;
             return Err("E_HELPER_DISCONNECTED".into());
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(reply)) => {
+                let current = self.snapshot();
+                if current.instance_id != instance_id || current.helper_state != "ready" {
+                    return Err("E_HELPER_DISCONNECTED".into());
+                }
                 if let Some(err) = reply.get("error") {
                     let msg = err
                         .get("message")
@@ -344,16 +382,18 @@ impl NativeHelperBridge {
 
     /// 在当前活跃实例上登记一个带实例隔离的 IPC 挂起请求，返回 `(req_id, rx)`。
     pub async fn register_request(&self, instance_id: u64) -> Option<(u64, oneshot::Receiver<Value>)> {
-        let cur = self.state.read().expect("native helper state lock").instance_id;
-        if cur == 0 || cur != instance_id {
+        let st = self.state.read().expect("native helper state lock");
+        if instance_id == 0 || st.instance_id != instance_id || st.helper_state != "ready" {
             return None;
         }
-        Some(self.pending.register(instance_id).await)
+        Some(self.pending.register_now(instance_id))
     }
 
     /// 完成对应实例的挂起请求；若来自已失效旧实例则安全丢弃，避免污染新实例请求。
     pub async fn complete_request(&self, instance_id: u64, req_id: u64, payload: Value) -> bool {
-        self.pending.complete(instance_id, req_id, payload).await
+        let st = self.state.read().expect("native helper state lock");
+        st.instance_id == instance_id && st.helper_state == "ready"
+            && self.pending.resolve(instance_id, req_id, payload)
     }
 }
 

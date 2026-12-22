@@ -3,12 +3,10 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use gh_protocol::{
-    now_unix_ms, ProbeAppliedPayload, ProbeConfigurePayload, ProbeTargetSpec,
-};
+use gh_protocol::{now_unix_ms, ProbeAppliedPayload, ProbeConfigurePayload, ProbeTargetSpec};
 
 use crate::db::{DbError, SqliteStore};
-use crate::probe::targets::{list_device_targets, StoredProbeTarget};
+use crate::probe::targets::{read_device_targets, StoredProbeTarget};
 
 /// 运行时每设备探针执行态（严禁跨重启默认运行；精确校验 revision 与 host_enabled，T3 修复）。
 #[derive(Debug, Clone)]
@@ -40,11 +38,28 @@ impl ProbeRuntimeRegistry {
     }
 
     pub fn get(&self, device_id: &str) -> Option<RuntimeProbeState> {
-        self.states.read().expect("probe runtime lock").get(device_id).cloned()
+        self.states
+            .read()
+            .expect("probe runtime lock")
+            .get(device_id)
+            .cloned()
     }
 
     pub fn invalidate(&self, device_id: &str) {
-        self.states.write().expect("probe runtime lock").remove(device_id);
+        self.states
+            .write()
+            .expect("probe runtime lock")
+            .remove(device_id);
+    }
+
+    pub(crate) fn invalidate_generation(&self, device_id: &str, conn_gen: u64) {
+        let mut states = self.states.write().expect("probe runtime lock");
+        if states
+            .get(device_id)
+            .is_some_and(|p| p.conn_gen == conn_gen)
+        {
+            states.remove(device_id);
+        }
     }
 
     /// 构建下发给节点的全量 `probe.configure` 快照，并在 `force_pause_degraded=true`（如指标库降级）时
@@ -58,30 +73,35 @@ impl ProbeRuntimeRegistry {
         force_pause_degraded: bool,
     ) -> Result<ProbeConfigurePayload, DbError> {
         let dev = device_id.to_owned();
-        let cfg = main
+        let (cfg, active_targets) = main
             .read(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT enabled, host_enabled, period_ms, revision
+                // Both queries must observe the same revision, including target retirement.
+                let tx = conn.unchecked_transaction()?;
+                let mut stmt = tx.prepare(
+                    "SELECT enabled, host_enabled AND EXISTS(
+                         SELECT 1 FROM json_each(fields_json) WHERE value='host_v1'
+                     ), period_ms, revision
                      FROM device_probe_config WHERE device_id = ?1",
                 )?;
-                let mut rows = stmt.query([dev])?;
-                if let Some(r) = rows.next()? {
-                    Ok((
+                let mut rows = stmt.query([&dev])?;
+                let cfg = if let Some(r) = rows.next()? {
+                    (
                         r.get::<_, i64>(0)? != 0,
                         r.get::<_, i64>(1)? != 0,
                         r.get::<_, i64>(2)? as u32,
                         r.get::<_, i64>(3)? as u64,
-                    ))
+                    )
                 } else {
-                    Ok((false, false, 15_000u32, 0u64))
-                }
+                    (false, false, 15_000u32, 0u64)
+                };
+                let targets = read_device_targets(&tx, &dev, false)?;
+                Ok((cfg, targets))
             })
             .await?;
 
         let (desired_enabled, desired_host_enabled, period_ms, revision) = cfg;
         let enabled = desired_enabled && !force_pause_degraded;
         let host_enabled = enabled && desired_host_enabled;
-        let active_targets = list_device_targets(main, device_id, false).await?;
 
         // 租期至少为协商心跳的 3 倍且不低于 90 秒（阶段 1 §4.2）。
         let lease_ms = ((heartbeat_sec.max(30) as u64) * 3 * 1000).max(90_000);
@@ -108,10 +128,19 @@ impl ProbeRuntimeRegistry {
 
         let mut map = self.states.write().expect("probe runtime lock");
         let prev = map.get(device_id).cloned();
-        // 仅同 conn_gen 且同 revision 的续租可保留 running 状态；配置版本变化时必须等待新回执（T3 修复）。
-        let same_rev_renewal = prev
+        if prev
             .as_ref()
-            .is_some_and(|p| p.conn_gen == conn_gen && p.revision == revision && p.enabled == enabled);
+            .is_some_and(|p| (p.conn_gen, p.revision) > (conn_gen, revision))
+        {
+            return Err(DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        // 仅同 conn_gen 且同 revision 的续租可保留 running 状态；配置版本变化时必须等待新回执（T3 修复）。
+        let same_rev_renewal = prev.as_ref().is_some_and(|p| {
+            p.conn_gen == conn_gen
+                && p.revision == revision
+                && p.enabled == enabled
+                && p.host_enabled == host_enabled
+        });
 
         map.insert(
             device_id.to_owned(),
@@ -120,8 +149,11 @@ impl ProbeRuntimeRegistry {
                 revision,
                 enabled,
                 host_enabled,
-                configured_at: prev.as_ref().filter(|_| same_rev_renewal)
-                    .map(|p| p.configured_at).unwrap_or_else(now_unix_ms),
+                configured_at: prev
+                    .as_ref()
+                    .filter(|_| same_rev_renewal)
+                    .map(|p| p.configured_at)
+                    .unwrap_or_else(now_unix_ms),
                 acknowledged: same_rev_renewal && prev.as_ref().is_some_and(|p| p.acknowledged),
                 degraded: force_pause_degraded,
                 lease_expires_at: if enabled {
@@ -133,7 +165,10 @@ impl ProbeRuntimeRegistry {
                 host_running: host_enabled
                     && same_rev_renewal
                     && prev.as_ref().is_some_and(|p| p.host_running),
-                error_code: prev.as_ref().filter(|_| same_rev_renewal).and_then(|p| p.error_code.clone()),
+                error_code: prev
+                    .as_ref()
+                    .filter(|_| same_rev_renewal)
+                    .and_then(|p| p.error_code.clone()),
                 target_effective_intervals: if enabled && same_rev_renewal {
                     prev.as_ref()
                         .map(|p| p.target_effective_intervals.clone())
@@ -141,8 +176,11 @@ impl ProbeRuntimeRegistry {
                 } else {
                     HashMap::new()
                 },
-                target_errors: prev.as_ref().filter(|_| same_rev_renewal)
-                    .map(|p| p.target_errors.clone()).unwrap_or_default(),
+                target_errors: prev
+                    .as_ref()
+                    .filter(|_| same_rev_renewal)
+                    .map(|p| p.target_errors.clone())
+                    .unwrap_or_default(),
                 allowed_targets: allowed_map,
             },
         );
@@ -171,12 +209,15 @@ impl ProbeRuntimeRegistry {
             return None;
         }
         let mut seen = std::collections::HashSet::new();
-        if (ack.running && !state.enabled) || (ack.host_running && !state.host_enabled)
+        if (ack.running && !state.enabled)
+            || (ack.host_running && !state.host_enabled)
             || ack.targets.iter().any(|t| {
                 !state.allowed_targets.contains_key(&t.target_id)
                     || !seen.insert(&t.target_id)
-                    || (t.error_code.is_none() && !(5000..=3_600_000).contains(&t.effective_interval_ms))
-            }) {
+                    || (t.error_code.is_none()
+                        && !(5000..=3_600_000).contains(&t.effective_interval_ms))
+            })
+        {
             return None;
         }
         state.acknowledged = ack.error_code.is_none();

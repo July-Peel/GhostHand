@@ -149,7 +149,7 @@ pub async fn load_previous_visual_attachment(
             let Some((prev_text, prev_task_id, prev_created_at)) = prev else {
                 return Ok(None);
             };
-            if now.saturating_sub(prev_created_at) > PREV_VISUAL_WINDOW_MS {
+            if !(0..=PREV_VISUAL_WINDOW_MS).contains(&now.saturating_sub(prev_created_at)) {
                 return Ok(None);
             }
             let trimmed = prev_text.trim();
@@ -157,8 +157,10 @@ pub async fn load_previous_visual_attachment(
                 if let Some(tid) = prev_task_id {
                     return conn
                         .query_row(
-                            "SELECT id FROM attachments WHERE task_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                            params![tid],
+                            "SELECT a.id FROM attachments a JOIN tasks t ON t.id=a.task_id
+                             WHERE a.task_id=?1 AND t.device_id=?2 AND a.upload_id GLOB 'user_*'
+                             ORDER BY a.upload_id DESC LIMIT 1",
+                            params![tid, dev],
                             |r| r.get(0),
                         )
                         .optional();
@@ -172,15 +174,17 @@ pub async fn load_previous_visual_attachment(
                 let tid = prev_task_id.unwrap_or_default();
                 return conn
                     .query_row(
-                        "SELECT json_extract(m.payload_json, '$.id')
+                        "SELECT a.id
                          FROM chat_messages m
-                         JOIN tasks t ON t.id = m.task_id
+                         JOIN tasks t ON t.id = m.task_id AND t.device_id=m.device_id
+                         JOIN attachments a ON a.task_id=t.id AND a.id=CASE WHEN json_valid(m.payload_json)
+                            THEN json_extract(m.payload_json, '$.id') END
                          WHERE m.device_id = ?1
                            AND t.source = 'quick'
                            AND t.capability = 'screen.capture'
                            AND m.type = 'media'
                            AND json_valid(m.payload_json)
-                           AND (t.id = ?2 OR (?2 = '' AND t.created_at >= ?3))
+                           AND (t.id = ?2 OR (?2 = '' AND t.created_at = ?3))
                          ORDER BY m.id DESC LIMIT 1",
                         params![dev, tid, prev_created_at],
                         |r| r.get::<_, Option<String>>(0),
@@ -206,18 +210,24 @@ pub async fn load_previous_visual_attachment(
 }
 
 /// 当模型、服务地址或系统指令变化时，读取最近 20 条可迁移的纯文本聊天记录保留基本上下文（对齐 Go `previousChatText`）。
-pub async fn load_previous_chat_text(main: &SqliteStore, device_id: &str) -> Vec<Value> {
+pub async fn load_previous_chat_text(
+    main: &SqliteStore,
+    device_id: &str,
+    task_id: &str,
+) -> Result<Vec<Value>, crate::db::DbError> {
     let dev = device_id.to_owned();
+    let tid = task_id.to_owned();
     let rows = main
         .read(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT sender, substr(text, 1, 2000)
-                 FROM chat_messages
-                 WHERE device_id = ?1 AND type = 'text' AND sender IN ('user', 'agent') AND trim(text) <> ''
-                 ORDER BY id DESC
-                 LIMIT 20",
+                "SELECT m.sender, substr(m.text, 1, 2000)
+                 FROM chat_messages m LEFT JOIN tasks t ON t.id=m.task_id AND t.device_id=m.device_id
+                 WHERE m.device_id=?1 AND m.type='text' AND m.sender IN ('user','agent') AND trim(m.text)<>''
+                   AND m.id < (SELECT MIN(id) FROM chat_messages WHERE device_id=?1 AND task_id=?2 AND sender='user')
+                   AND (m.task_id IS NULL OR (t.source IN ('brain','chat') AND t.state='succeeded'))
+                 ORDER BY m.id DESC LIMIT 20",
             )?;
-            let mapped = stmt.query_map(params![dev], |r| {
+            let mapped = stmt.query_map(params![dev, tid], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             let mut out = Vec::new();
@@ -226,14 +236,18 @@ pub async fn load_previous_chat_text(main: &SqliteStore, device_id: &str) -> Vec
             }
             Ok(out)
         })
-        .await
-        .unwrap_or_default();
+        .await?;
 
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .rev()
         .map(|(sender, text)| {
-            let role = if sender == "user" { "user" } else { "assistant" };
+            let role = if sender == "user" {
+                "user"
+            } else {
+                "assistant"
+            };
             json!({ "role": role, "content": text })
         })
-        .collect()
+        .collect())
 }

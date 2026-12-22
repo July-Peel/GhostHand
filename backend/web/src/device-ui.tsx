@@ -125,7 +125,7 @@ export function Details({ device, csrf, close, onToggleAutoApprove, policyPendin
         <div><dt>架构</dt><dd>{device.arch}</dd></div>
         <div><dt>分组</dt><dd>{device.group}</dd></div>
         <div><dt>最后在线</dt><dd>{dateFormat.format(device.last_seen_at)}</dd></div>
-        {onToggleAutoApprove && (
+        {onToggleAutoApprove && device.platform !== 'android' && !device.revoked && (
           <div>
             <dt>执行策略</dt>
             <dd>

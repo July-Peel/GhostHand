@@ -12,106 +12,164 @@ use windows::{
 };
 
 use super::native::ActivePlayer;
-use super::tts_prep::{atomic_save_audio_file, prepare_tts_speak_input};
+use super::tts_prep::prepare_tts_speak_input;
 use super::CoreAudioRuntime;
+use super::TtsSpeakInput;
 use crate::config::CoreConfig;
 use crate::ipc::NativeHelperBridge;
 
-const FAILED: &str = "E_TTS_SYNTHESIS";
+const FAILED: &str = "E_TTS_SYNTH_FAILED";
 const PLAYER: &str = "E_PLAYER_UNAVAILABLE";
 const INVALID: &str = "E_TOOL_ARGUMENTS";
 type Result<T> = std::result::Result<T, &'static str>;
 
-/// 合成单段语音 MP3 载荷（支持控制端代理与本地 Edge 协议直连）。
-async fn synthesize(
-    cfg: &CoreConfig,
+/// Immutable per-session settings. Only an explicit export retains synthesized MP3s.
+struct SpeechPlan {
+    cfg: CoreConfig,
     settings: TtsConfigSyncPayload,
-    input: SpeechInput,
-) -> Result<Vec<u8>> {
-    if settings.provider == "server_proxy" && settings.edge_endpoint.starts_with("wss://") {
-        use base64::Engine;
-        let mut response = crate::transport::connect::build_controller_http_client(cfg)
-            .map_err(|_| FAILED)?
-            .post(format!(
-                "{}/api/agent/tts/synthesize",
-                cfg.server.trim_end_matches('/')
-            ))
-            .header("X-GhostHand-Device", &cfg.device_id)
-            .bearer_auth(&cfg.token)
-            .json(&input)
-            .send()
-            .await
-            .map_err(|_| FAILED)?;
-        if !response.status().is_success() {
+    input: TtsSpeakInput,
+    cache: Vec<tokio::sync::OnceCell<Arc<[u8]>>>,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+impl SpeechPlan {
+    async fn synthesize(&self, index: usize) -> Result<Arc<[u8]>> {
+        let input = SpeechInput {
+            text: self.input.chunks.get(index).ok_or(INVALID)?.clone(),
+            style: self.input.style_preset.clone(),
+            voice: self.input.voice.clone(),
+            rate: self.input.rate.clone(),
+            pitch: self.input.pitch.clone(),
+        };
+        let audio =
+            super::helper_backend::synthesize_chunk(&self.cfg, self.settings.clone(), input)
+                .await
+                .map_err(|_| FAILED)?
+                .audio;
+        if audio.len() > 8 << 20
+            || !(audio.starts_with(b"ID3")
+                || (audio.len() > 2 && audio[0] == 255 && audio[1] & 224 == 224))
+        {
             return Err(FAILED);
         }
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-            if data.len() + chunk.len() > 12 << 20 {
-                return Err(FAILED);
-            }
-            data.extend_from_slice(&chunk);
+        if self.input.save_audio_path.is_some()
+            && self
+                .bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_add(audio.len()).filter(|v| *v <= 128 << 20)
+                })
+                .is_err()
+        {
+            return Err(FAILED);
         }
-        let result: Value = serde_json::from_slice(&data).map_err(|_| FAILED)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(result["audio"].as_str().ok_or(FAILED)?)
-            .map_err(|_| FAILED)
-    } else {
-        gh_tts::speech::synthesize(settings, input)
+        Ok(audio.into())
+    }
+
+    async fn chunk(&self, index: usize) -> Result<Arc<[u8]>> {
+        if self.input.save_audio_path.is_none() {
+            return self.synthesize(index).await;
+        }
+        let cell = self.cache.get(index).ok_or(INVALID)?;
+        cell.get_or_try_init(|| self.synthesize(index))
             .await
-            .map(|s| s.audio)
-            .map_err(|_| FAILED)
+            .cloned()
+    }
+
+    async fn prepare(&self, index: usize) -> Result<ActivePlayer> {
+        let bytes = self.chunk(index).await?;
+        tokio::task::spawn_blocking(move || ActivePlayer::prepare(&bytes, "audio/mpeg"))
+            .await
+            .map_err(|_| PLAYER)?
+            .map_err(|_| PLAYER)
     }
 }
 
-/// 保留全部分段播放器的分段朗读队列，支持 `next_chunk`/`prev_chunk` 随机切段、音量与跑马灯状态控制。
+/// Keep just the current WinRT player. A staged replacement owns no callbacks until accepted.
 pub(super) struct SpeechQueue {
     id: String,
     title: String,
-    players: Vec<ActivePlayer>,
+    plan: Arc<SpeechPlan>,
+    active: ActivePlayer,
+    revision: u64,
+    events: tokio::sync::watch::Sender<(u64, bool)>,
+    detach: Option<Box<dyn FnOnce() + Send>>,
     index: usize,
     volume: i32,
     marquee_mode: String,
     restore: Option<(String, i32, Option<f64>)>,
 }
 
+impl Drop for SpeechQueue {
+    fn drop(&mut self) {
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
+    }
+}
+
 impl SpeechQueue {
-    /// 启动当前索引分段的播放并返回播放结束通知通道。
-    fn start_current(&self) -> Result<tokio::sync::mpsc::Receiver<bool>> {
-        let player = &self.players.get(self.index).ok_or(PLAYER)?.player;
+    fn start_current(&mut self) -> Result<()> {
+        if let Some(detach) = self.detach.take() {
+            detach();
+        }
+        self.revision += 1;
+        let revision = self.revision;
+        let player = &self.active.player;
         let _ = player
             .PlaybackSession()
             .and_then(|s| s.SetPosition(TimeSpan { Duration: 0 }));
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let tx = self.events.clone();
         let done = tx.clone();
-        player
+        let ended = player
             .MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
                 move |_, _| {
-                    let _ = done.try_send(true);
+                    done.send_if_modified(|event| {
+                        if event.0 >= revision {
+                            return false;
+                        }
+                        *event = (revision, true);
+                        true
+                    });
                     Ok(())
                 },
             ))
             .map_err(|_| PLAYER)?;
-        player
+        let failed = player
             .MediaFailed(
                 &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(move |_, _| {
-                    let _ = tx.try_send(false);
+                    tx.send_if_modified(|event| {
+                        if event.0 >= revision {
+                            return false;
+                        }
+                        *event = (revision, false);
+                        true
+                    });
                     Ok(())
                 }),
             )
-            .map_err(|_| PLAYER)?;
+            .map_err(|_| {
+                let _ = player.RemoveMediaEnded(ended);
+                PLAYER
+            })?;
+        let previous = player.clone();
+        self.detach = Some(Box::new(move || {
+            let _ = previous.RemoveMediaEnded(ended);
+            let _ = previous.RemoveMediaFailed(failed);
+        }));
         player
             .SetVolume(self.volume as f64 / 100.0)
             .map_err(|_| PLAYER)?;
         player.Play().map_err(|_| PLAYER)?;
-        Ok(rx)
+        Ok(())
     }
 
-    /// 暂停当前正在播放的分段，供切换前后段时使用。
-    fn pause_current(&self) {
-        if let Some(p) = self.players.get(self.index) {
-            let _ = p.player.Pause();
+    fn switch_to(&mut self, index: usize, active: ActivePlayer) -> Result<()> {
+        if let Some(detach) = self.detach.take() {
+            detach();
         }
+        self.active = active;
+        self.index = index;
+        self.start_current()
     }
 
     /// 朗读结束或取消后按原始会话代恢复背景音乐音量或播放状态。
@@ -148,83 +206,54 @@ impl CoreAudioRuntime {
         native: &Arc<NativeHelperBridge>,
         args: &Value,
     ) -> Result<Value> {
-        use futures_util::{stream, StreamExt, TryStreamExt};
         let settings = self.tts.settings();
-        let prep = prepare_tts_speak_input(args, &settings, native).await?;
-
+        let mut prep = prepare_tts_speak_input(args, &settings, native).await?;
         let generation = self.speech_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let save_needed = prep.save_audio_path.is_some();
-
-        let voice = prep.voice.clone();
-        let rate = prep.rate.clone();
-        let pitch = prep.pitch.clone();
-        let style_preset = prep.style_preset.clone();
-        let build = |chunk_text: String| {
-            let settings = settings.clone();
-            let input = SpeechInput {
-                text: chunk_text,
-                style: style_preset.clone(),
-                voice: voice.clone(),
-                rate: rate.clone(),
-                pitch: pitch.clone(),
-            };
-            async move {
-                let audio = synthesize(cfg, settings, input).await?;
-                if audio.len() > 8 << 20
-                    || !(audio.starts_with(b"ID3")
-                        || (audio.len() > 2 && audio[0] == 255 && audio[1] & 224 == 224))
-                {
-                    return Err(FAILED);
-                }
-                let raw_copy = if save_needed { Some(audio.clone()) } else { None };
-                let player = tokio::task::spawn_blocking(move || {
-                    ActivePlayer::prepare(vec![audio], "audio/mpeg")
-                })
-                .await
-                .map_err(|_| PLAYER)?
-                .map_err(|_| PLAYER)?;
-                Ok::<_, &'static str>((player, raw_copy))
-            }
-        };
-
-        let built: Vec<(ActivePlayer, Option<Vec<u8>>)> = stream::iter(prep.chunks)
-            .map(build)
-            .buffered(2)
-            .try_collect()
-            .await?;
-
-        let mut players = Vec::with_capacity(built.len());
-        let mut raw_chunks = Vec::new();
-        for (p, raw) in built {
-            players.push(p);
-            if let Some(bytes) = raw {
-                raw_chunks.push(bytes);
-            }
-        }
-
-        let saved_audio_path = if let Some(ref save_path) = prep.save_audio_path {
-            let _ = atomic_save_audio_file(save_path, &raw_chunks)?;
-            Some(save_path.to_string_lossy().into_owned())
+        prep.voice = if prep.voice.trim().is_empty() {
+            settings.voice.clone()
         } else {
-            None
+            gh_tts::voice_id(&prep.voice)
         };
-
+        if prep.rate.trim().is_empty() {
+            prep.rate = if prep.style_preset == "poetry" {
+                "-8%".into()
+            } else {
+                settings.rate.clone()
+            };
+        }
+        if prep.pitch.trim().is_empty() {
+            prep.pitch.clone_from(&settings.pitch);
+        }
+        let count = prep.chunks.len();
+        let plan = Arc::new(SpeechPlan {
+            cfg: cfg.clone(),
+            settings,
+            input: prep,
+            cache: (0..count).map(|_| tokio::sync::OnceCell::new()).collect(),
+            bytes: Default::default(),
+        });
+        let prep = &plan.input;
+        let active = plan.prepare(0).await?;
+        let mut slot = self.speech.lock().map_err(|_| PLAYER)?;
+        if self.speech_generation.load(Ordering::SeqCst) != generation {
+            return Err("E_CANCELLED");
+        }
         let id = format!("tts_{}", gh_protocol::new_id());
-        let count = players.len();
+        let (events, mut rx) = tokio::sync::watch::channel((0u64, false));
         let mut queue = SpeechQueue {
+            events,
+            revision: 0,
+            detach: None,
             id: id.clone(),
             title: prep.title.clone(),
-            players,
+            active,
+            plan: Arc::clone(&plan),
             index: 0,
             volume: prep.volume_pct,
             marquee_mode: prep.marquee_mode.clone(),
             restore: None,
         };
 
-        let mut slot = self.speech.lock().map_err(|_| PLAYER)?;
-        if self.speech_generation.load(Ordering::SeqCst) != generation {
-            return Err("E_CANCELLED");
-        }
         if let Some(old) = slot.take() {
             old.restore_music(self);
         }
@@ -255,37 +284,107 @@ impl CoreAudioRuntime {
             }
         }
 
-        let mut rx = match queue.start_current() {
-            Ok(rx) => rx,
-            Err(e) => {
-                queue.restore_music(self);
-                return Err(e);
-            }
-        };
+        if let Err(e) = queue.start_current() {
+            queue.restore_music(self);
+            return Err(e);
+        }
+        self.speech_outcome.lock().expect("speech outcome").take();
         *slot = Some(queue);
         drop(slot);
 
         let weak = Arc::downgrade(self);
         let current = id.clone();
+        let work = self.work.acquire();
         tokio::spawn(async move {
+            let _work = work;
             loop {
-                let ended = rx.recv().await;
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let (revision, ended) = *rx.borrow_and_update();
                 let Some(audio) = weak.upgrade() else { break };
-                let Ok(mut guard) = audio.speech.lock() else {
-                    break;
-                };
-                let Some(q) = guard.as_mut().filter(|q| q.id == current) else {
-                    break;
-                };
-                if ended == Some(true) && q.index + 1 < q.players.len() {
-                    q.index += 1;
-                    if let Ok(next) = q.start_current() {
-                        rx = next;
+                let (plan, index) = {
+                    let Ok(guard) = audio.speech.lock() else {
+                        break;
+                    };
+                    let Some(q) = guard.as_ref().filter(|q| q.id == current) else {
+                        break;
+                    };
+                    if q.revision != revision {
                         continue;
                     }
-                }
-                if let Some(q) = guard.take() {
-                    q.restore_music(&audio);
+                    (Arc::clone(&q.plan), q.index)
+                };
+                let finished = ended && index + 1 == plan.input.chunks.len();
+                let next = if ended && !finished {
+                    tokio::select! {
+                        biased;
+                        changed = rx.changed() => {
+                            if changed.is_err() { break; }
+                            // The user switched chunks and the new one has already ended.
+                            rx.mark_changed();
+                            continue;
+                        }
+                        player = plan.prepare(index + 1) => Some(player),
+                    }
+                } else {
+                    None
+                };
+                let save = {
+                    let Ok(mut guard) = audio.speech.lock() else {
+                        break;
+                    };
+                    let Some(q) = guard.as_mut().filter(|q| q.id == current) else {
+                        break;
+                    };
+                    if q.revision != revision {
+                        continue;
+                    }
+                    let failure = match next {
+                        Some(Ok(player)) => match q.switch_to(index + 1, player) {
+                            Ok(()) => continue,
+                            Err(e) => Some(e),
+                        },
+                        Some(Err(e)) => Some(e),
+                        None if !ended => Some("E_PLAYBACK_DECODE_FAILED"),
+                        None => None,
+                    };
+                    let save = finished && plan.input.save_audio_path.is_some();
+                    let status = if finished { "ended" } else { "error" };
+                    let mut outcome = json!({
+                        "session_id":current, "title":q.title, "status":status, "state":status,
+                        "chunk_index":q.index, "total_chunks":plan.input.chunks.len()
+                    });
+                    if let Some(code) = failure {
+                        outcome["error_code"] = json!(code);
+                    }
+                    if save {
+                        outcome["save_state"] = json!("pending");
+                    }
+                    *audio.speech_outcome.lock().expect("speech outcome") = Some(outcome);
+                    if let Some(q) = guard.take() {
+                        q.restore_music(&audio);
+                    }
+                    save
+                };
+                if save {
+                    let result = audio.save_speech(&current, &plan).await;
+                    let mut outcome = audio.speech_outcome.lock().expect("speech outcome");
+                    if let Some(row) = outcome
+                        .as_mut()
+                        .filter(|v| v["session_id"].as_str() == Some(current.as_str()))
+                    {
+                        match result {
+                            Ok(()) => {
+                                row["save_state"] = json!("completed");
+                                row["saved_audio_path"] = json!(plan.input.save_audio_path);
+                            }
+                            Err(code) => {
+                                row["save_state"] = json!("failed");
+                                row["error_code"] = json!(code);
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -301,16 +400,55 @@ impl CoreAudioRuntime {
             "music_policy": prep.music_policy,
             "volume_pct": prep.volume_pct,
             "marquee_mode": prep.marquee_mode,
-            "saved_audio_path": saved_audio_path,
+            "save_audio_path": prep.save_audio_path,
+            "voice": prep.voice, "pitch": prep.pitch, "rate": prep.rate,
+            "total_chars": prep.cleaned_text.chars().count(),
+            "music_policy_applied": prep.music_policy,
         }))
     }
 
-    /// 执行全量 `tts.control` 指令：覆盖 `status` / `pause` / `resume` / `stop` / `next_chunk`(`next`) / `prev_chunk`(`prev`) / `seek` / `volume` / `marquee`。
-    pub(crate) fn speech_control(&self, args: &Value) -> Result<Value> {
+    async fn save_speech(self: &Arc<Self>, id: &str, plan: &SpeechPlan) -> Result<()> {
+        let path = plan.input.save_audio_path.clone().ok_or(INVALID)?;
+        let mut chunks = Vec::with_capacity(plan.input.chunks.len());
+        for i in 0..plan.input.chunks.len() {
+            if !self
+                .speech_outcome
+                .lock()
+                .expect("speech outcome")
+                .as_ref()
+                .is_some_and(|v| v["session_id"].as_str() == Some(id))
+            {
+                return Err("E_CANCELLED");
+            }
+            chunks.push(plan.chunk(i).await?);
+        }
+        self.publish_speech(id, path, chunks).await
+    }
+
+    pub(crate) async fn speech_control(&self, args: &Value) -> Result<Value> {
         let action = args["action"].as_str().ok_or(INVALID)?;
+        let target = if matches!(action, "next_chunk" | "prev_chunk") {
+            let slot = self.speech.lock().map_err(|_| PLAYER)?;
+            let q = slot.as_ref().ok_or(PLAYER)?;
+            let index = if action == "next_chunk" {
+                (q.index + 1).min(q.plan.input.chunks.len() - 1)
+            } else {
+                q.index.saturating_sub(1)
+            };
+            (index != q.index).then(|| (Arc::clone(&q.plan), q.revision, index))
+        } else {
+            None
+        };
+        let prepared = if let Some((plan, revision, index)) = target {
+            let player = plan.prepare(index).await?;
+            Some((plan, revision, index, player))
+        } else {
+            None
+        };
         let mut slot = self.speech.lock().map_err(|_| PLAYER)?;
         if action == "stop" {
             self.speech_generation.fetch_add(1, Ordering::SeqCst);
+            self.speech_outcome.lock().expect("speech outcome").take();
             if let Some(old) = slot.take() {
                 old.restore_music(self);
             }
@@ -318,54 +456,46 @@ impl CoreAudioRuntime {
         }
         let Some(q) = slot.as_mut() else {
             return if action == "status" {
-                Ok(json!({ "status": "stopped" }))
+                Ok(self
+                    .speech_outcome
+                    .lock()
+                    .expect("speech outcome")
+                    .clone()
+                    .unwrap_or_else(|| json!({ "status": "stopped" })))
             } else {
                 Err(PLAYER)
             };
         };
 
         match action {
-            "next" | "next_chunk" => {
-                if q.index + 1 >= q.players.len() {
-                    return Err("E_TTS_CHUNK_BOUNDARY");
+            "next_chunk" | "prev_chunk" => {
+                if let Some((plan, revision, index, player)) = prepared {
+                    if !Arc::ptr_eq(&plan, &q.plan) || revision != q.revision {
+                        return Err("E_CANCELLED");
+                    }
+                    if let Err(e) = q.switch_to(index, player) {
+                        if let Some(old) = slot.take() {
+                            old.restore_music(self);
+                        }
+                        return Err(e);
+                    }
                 }
-                q.pause_current();
-                q.index += 1;
-                let _ = q.start_current()?;
-            }
-            "prev" | "prev_chunk" => {
-                if q.index == 0 {
-                    return Err("E_TTS_CHUNK_BOUNDARY");
-                }
-                q.pause_current();
-                q.index -= 1;
-                let _ = q.start_current()?;
             }
             "marquee" => {
                 let mode = args["marquee_mode"]
                     .as_str()
                     .filter(|m| {
-                        matches!(
-                            *m,
-                            "flash_then_banner" | "full" | "banner_only" | "silent"
-                        )
+                        matches!(*m, "flash_then_banner" | "full" | "banner_only" | "silent")
                     })
                     .ok_or(INVALID)?;
                 q.marquee_mode = mode.to_owned();
             }
             _ => {
-                let player = &q.players.get(q.index).ok_or(PLAYER)?.player;
+                let player = &q.active.player;
                 let session = player.PlaybackSession().map_err(|_| PLAYER)?;
                 match action {
                     "pause" => player.Pause(),
                     "resume" => player.Play(),
-                    "seek" => session.SetPosition(TimeSpan {
-                        Duration: args["position_ms"]
-                            .as_i64()
-                            .filter(|p| *p >= 0)
-                            .and_then(|p| p.checked_mul(10000))
-                            .ok_or(INVALID)?,
-                    }),
                     "volume" => {
                         let v = args["volume_pct"]
                             .as_i64()
@@ -375,6 +505,15 @@ impl CoreAudioRuntime {
                         q.volume = v as i32;
                         Ok(())
                     }
+                    "seek" => {
+                        let duration = args["position_ms"]
+                            .as_i64()
+                            .filter(|v| (0..=86_400_000).contains(v))
+                            .ok_or(INVALID)?;
+                        session.SetPosition(TimeSpan {
+                            Duration: duration * 10000,
+                        })
+                    }
                     "status" => Ok(()),
                     _ => return Err(INVALID),
                 }
@@ -382,7 +521,7 @@ impl CoreAudioRuntime {
             }
         }
 
-        let player = &q.players.get(q.index).ok_or(PLAYER)?.player;
+        let player = &q.active.player;
         let session = player.PlaybackSession().map_err(|_| PLAYER)?;
         let status = match session.PlaybackState().map_err(|_| PLAYER)? {
             MediaPlaybackState::Playing => "playing",
@@ -394,7 +533,7 @@ impl CoreAudioRuntime {
             "session_id": q.id,
             "title": q.title,
             "chunk_index": q.index,
-            "total_chunks": q.players.len(),
+            "total_chunks": q.plan.input.chunks.len(),
             "position_ms": session.Position().map_err(|_| PLAYER)?.Duration / 10000,
             "duration_ms": session.NaturalDuration().map_err(|_| PLAYER)?.Duration / 10000,
             "volume_pct": q.volume,

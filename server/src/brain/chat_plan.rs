@@ -44,7 +44,7 @@ pub fn build_free_chat_tools() -> Vec<MCPTool> {
         },
         addressed_tool(
             TOOL_STATUS,
-            "查询指定在线设备的最新状态信息。",
+            "查询指定设备最近上报的状态，离线快照不代表实时状态。",
             "read_only",
             json!({
                 "type": "object",
@@ -142,6 +142,23 @@ pub fn plan_chat_calls(
         .enumerate()
         .map(|(idx, call)| {
             let mut args = call.arguments;
+            // An explicit but malformed address must never default to the current device.
+            if args.get("device_id").is_some_and(|v| {
+                !v.as_str().is_some_and(|s| {
+                    let id = s.trim();
+                    !id.is_empty() && id.chars().count() <= 80 && !id.chars().any(char::is_control)
+                })
+            }) {
+                return PlannedChatCall {
+                    original_index: idx,
+                    call_id: call.call_id,
+                    api_name: call.api_name,
+                    tool_name: call.tool_name,
+                    target_device_id: String::new(),
+                    arguments: args,
+                    plan_error: Some("目标设备标识无效。".to_owned()),
+                };
+            }
             let requested_target = args
                 .as_object_mut()
                 .and_then(|m| m.remove("device_id"))
@@ -185,7 +202,8 @@ pub fn plan_chat_calls(
                     Some(None) => Err(format!(
                         "存在多台名为「{raw_target}」的同名设备，请使用明确设备 ID。"
                     )),
-                    None => Ok(raw_target),
+                    None if raw_target==current_device_id || allowed_mention_ids.contains(&raw_target)=>Ok(raw_target),
+                    None => Err("目标设备不存在或已不可用。".to_owned()),
                 },
             };
 
@@ -205,7 +223,9 @@ pub fn plan_chat_calls(
                     } else {
                         target_id == current_device_id || allowed_mention_ids.contains(&target_id)
                     };
-                    let plan_error = if allowed {
+                    let plan_error = if !is_free_chat && target_id != current_device_id && call.tool_name != TOOL_STATUS {
+                        Some("本轮引用仅允许查询目标设备最近上报的状态。".into())
+                    } else if allowed {
                         None
                     } else {
                         Some(format!(
@@ -256,6 +276,10 @@ pub fn merge_addressed_device_tools(
             require_device,
         );
         if let Some(existing) = merged.get_mut(&t.name) {
+            if t.name==TOOL_STATUS {
+                *existing=addr_tool;
+                continue;
+            }
             // 若同名工具在不同设备上存在更高风险标记，必须按更高风险处理以强制审批。
             if is_high_risk_level(&addr_tool.risk_level) {
                 existing.risk_level = addr_tool.risk_level;
@@ -271,21 +295,122 @@ pub fn merge_addressed_device_tools(
         .collect()
 }
 
-/// 判断工具风险级别是否属于高风险（兼容 `"high"` 与 `"high_risk"` 两种标记）。
-pub fn is_high_risk_level(risk: &str) -> bool {
-    risk.eq_ignore_ascii_case("high") || risk.eq_ignore_ascii_case("high_risk")
+/// Use the controller's canonical classification even if a device reports a lower risk.
+pub(crate) fn controller_risk(tool: &str) -> &'static str {
+    static RISKS: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    RISKS
+        .get_or_init(|| {
+            gh_protocol::canonical_external_tools()
+                .into_iter()
+                .map(|spec| (spec.internal_name, spec.risk_level))
+                .collect()
+        })
+        .get(tool)
+        .copied()
+        .unwrap_or("high")
 }
 
-/// 判断规划后的调用列表是否必须串行执行（包含人工确认、高风险操作或涉及少于 2 台不同设备时串行，对齐 Go `runChatCalls`）。
+fn contains_sensitive_text(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "bearer ",
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+        "password=",
+        "passwd=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "-----begin private key",
+        "-----begin openssh private key",
+    ]
+    .iter()
+    .any(|marker| lower.contains(*marker))
+}
+
+pub(crate) fn safe_approval_text(raw: &str) -> String {
+    if contains_sensitive_text(raw) {
+        return "说明中含有敏感信息，已隐藏。请核实具体操作后再决定。".to_owned();
+    }
+    super::session_context::limit_utf8_chars(raw, 4096)
+}
+
+pub(crate) fn approval_arguments(value: &serde_json::Value) -> serde_json::Value {
+    let mut args = value.clone();
+    fn redact(value: &mut Value) {
+        match value {
+            Value::String(raw) if contains_sensitive_text(raw) => *raw = "[已隐藏]".into(),
+            Value::Array(items) => items.iter_mut().for_each(redact),
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+                    if [
+                        "password",
+                        "passwd",
+                        "secret",
+                        "token",
+                        "cookie",
+                        "credential",
+                        "apikey",
+                        "privatekey",
+                        "accesskey",
+                        "authorization",
+                        "sessionid",
+                    ]
+                    .iter()
+                    .any(|part| key.contains(*part))
+                        || matches!(
+                            key.as_str(),
+                            "auth"
+                                | "headers"
+                                | "env"
+                                | "environment"
+                                | "body"
+                                | "clipboard"
+                                | "text"
+                                | "content"
+                                | "value"
+                        )
+                    {
+                        *item = json!("[已隐藏]");
+                    } else if let Some(raw) = item
+                        .as_str()
+                        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    {
+                        *item = json!(url::Url::parse(raw)
+                            .map(|u| u.origin().ascii_serialization())
+                            .unwrap_or_default());
+                    } else {
+                        redact(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    redact(&mut args);
+    args
+}
+
+/// 判断工具风险级别是否属于高风险（兼容 `"high"`、`"high_risk"` 与 Go 风险级 `"system"`）。
+pub fn is_high_risk_level(risk: &str) -> bool {
+    risk.eq_ignore_ascii_case("high")
+        || risk.eq_ignore_ascii_case("high_risk")
+        || risk.eq_ignore_ascii_case("system")
+}
+
+/// 仅只读请求可跨设备并发，审批和交互步骤始终保持模型给出的原序。
 pub fn should_serialize_calls(
     planned: &[PlannedChatCall],
     tool_risks: &HashMap<String, String>,
 ) -> bool {
-    if planned.iter().any(|c| {
-        c.tool_name == TOOL_CONFIRM
-            || tool_risks
-                .get(&c.tool_name)
-                .is_some_and(|r| is_high_risk_level(r))
+    if planned.iter().filter(|c|c.plan_error.is_none()).any(|c| {
+        let risk=tool_risks.get(&c.tool_name).map(String::as_str).unwrap_or_else(||controller_risk(&c.tool_name));
+        risk!="read_only" || controller_risk(&c.tool_name)!="read_only"
+            || c.arguments["from_clipboard"]==true || c.arguments.get("file_path").is_some()
+            || c.arguments.get("save_audio_path").is_some() || c.arguments["overwrite"]==true
     }) {
         return true;
     }

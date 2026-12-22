@@ -66,7 +66,7 @@ impl TtsRuntime {
         voice_override: Option<&str>,
         policy_override: Option<&str>,
     ) -> Result<TtsSpeechPlan, &'static str> {
-        let chunks = split_tts_chunks(text, 240);
+        let chunks = split_tts_chunks(text, 300);
         if chunks.is_empty() {
             return Err("speech text is empty");
         }

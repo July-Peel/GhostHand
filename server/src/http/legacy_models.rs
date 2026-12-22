@@ -88,6 +88,10 @@ pub struct PushMusicSourcesRequest {
     pub device_ids: Vec<String>,
     #[serde(default)]
     pub source_ids: Vec<String>,
+    #[serde(default)]
+    pub sync_offline: Option<bool>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// 设备级音源绑定与同步状态摘要模型。
@@ -104,6 +108,9 @@ pub struct MusicDeviceSyncSummary {
     pub applied_bundle_hash: String,
     pub detail: String,
     pub last_sync_detail: String,
+    pub operation_id: String,
+    pub applied_at: Option<i64>,
+    pub desired_sources: Vec<serde_json::Value>,
     pub loaded_sources: serde_json::Value,
     pub source_ids: Vec<String>,
 }

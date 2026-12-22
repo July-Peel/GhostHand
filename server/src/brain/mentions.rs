@@ -1,5 +1,5 @@
 //! Resolve explicit device references for the current model input only.
-use crate::db::SqliteStore;
+use crate::AppState;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -26,11 +26,11 @@ fn boundary(ch: char) -> bool {
         )
 }
 
-pub(super) async fn resolve(db: &SqliteStore, current: &str, prompt: &str) -> Vec<Value> {
+pub(super) async fn resolve(state: &AppState, current: &str, prompt: &str) -> Vec<Value> {
     if !prompt.contains('@') {
         return vec![];
     }
-    let Ok(list) = crate::integrations::mcp::devices(db).await else {
+    let Ok(list) = crate::integrations::mcp::devices(state).await else {
         return vec![];
     };
     let mut names = HashMap::new();
@@ -76,7 +76,7 @@ pub(super) async fn resolve(db: &SqliteStore, current: &str, prompt: &str) -> Ve
                     refs.push(json!({"device_id":id,"name":d["name"],"platform":d["platform"],"arch":d["arch"],
                         "conn_state":d["conn_state"],"os_version":d["os_version"],"desktop_state":d["desktop_state"],
                         "battery_pct":d["battery_pct"],"charging":d["charging"],"last_seen_at":d["last_seen_at"],
-                        "mcp_ready":d["mcp_ready"],"task_state":d["task_state"]}));
+                        "source":d["source"],"mcp_ready":d["mcp_ready"],"task_state":d["task_state"]}));
                 }
             } else {
                 refs.push(json!({"name":name,"error":"同名设备，请先询问设备 ID。"}));

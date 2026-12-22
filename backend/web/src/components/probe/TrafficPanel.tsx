@@ -21,9 +21,12 @@ export function TrafficPanel({
   latest: HostSnapshot | null
   points: HostHistoryPoint[]
 }) {
-  const validPoints = points.filter(p => p.rx_bps !== null || p.tx_bps !== null)
-  const peakRx = validPoints.reduce((acc, p) => Math.max(acc, p.rx_bps ?? 0), 0)
-  const peakTx = validPoints.reduce((acc, p) => Math.max(acc, p.tx_bps ?? 0), 0)
+  function peak(field: 'rx_bps' | 'tx_bps') {
+    return points.reduce<number | null>((max, point) => {
+      const rate = point[field]
+      return rate !== null && Number.isFinite(rate) && (max === null || rate > max) ? rate : max
+    }, null)
+  }
 
   return (
     <div className="host-traffic-panel">
@@ -31,8 +34,8 @@ export function TrafficPanel({
       <dl className="host-kv-grid">
         <div><dt>当前下行</dt><dd>{formatMBps(latest?.rx_bps)}</dd></div>
         <div><dt>当前上行</dt><dd>{formatMBps(latest?.tx_bps)}</dd></div>
-        <div><dt>窗口峰值下行</dt><dd>{validPoints.length > 0 ? formatMBps(peakRx) : '—'}</dd></div>
-        <div><dt>窗口峰值上行</dt><dd>{validPoints.length > 0 ? formatMBps(peakTx) : '—'}</dd></div>
+        <div><dt>窗口峰值下行</dt><dd>{formatMBps(peak('rx_bps'))}</dd></div>
+        <div><dt>窗口峰值上行</dt><dd>{formatMBps(peak('tx_bps'))}</dd></div>
         <div><dt>累计接收</dt><dd>{formatGiB(latest?.rx_total_bytes)}</dd></div>
         <div><dt>累计发送</dt><dd>{formatGiB(latest?.tx_total_bytes)}</dd></div>
       </dl>

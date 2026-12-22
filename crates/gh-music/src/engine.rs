@@ -6,12 +6,10 @@ use gh_js_host::{
     evaluate_lx_music_url, JsExecutionLimits, JsHostEngine, LxUrlRequest, SandboxJsHost,
     ScriptNetworkPolicy,
 };
-use gh_protocol::{
-    now_unix_ms, sha256_hex, LoadedMusicSourceStatus, MusicSourceItem, MAX_MUSIC_SCRIPT,
-};
+use gh_protocol::{sha256_hex, LoadedMusicSourceStatus, MusicSourceItem, MAX_MUSIC_SCRIPT};
 use serde_json::{json, Value};
 
-use crate::catalog::{kg, kw, mg, tx, wy, PlatformMusicInfo};
+use crate::catalog::{decode_catalog, PlatformMusicInfo};
 use crate::engine_models::{EngineDownloadOutput, EngineSearchOutput, MediaError, RustMediaEngine};
 use crate::integrity::{detect_audio_format, looks_like_text_error_body, verify_audio_integrity};
 use crate::intent::parse_search_intent;
@@ -37,6 +35,9 @@ impl MediaError {
             Self::SourceInvalid => "E_MUSIC_SOURCE_INVALID",
             Self::SourceUrlRejected => "E_MUSIC_SOURCE_URL",
             Self::DownloadFailed => "E_MUSIC_DOWNLOAD_FAILED",
+            Self::LocalIo(_) => "E_MUSIC_LOCAL_IO",
+            Self::Trial => "E_MUSIC_TRIAL",
+            Self::RateLimited => "E_MUSIC_RATE_LIMIT",
             Self::Busy => "E_MUSIC_BUSY",
             Self::Timeout => "E_MUSIC_TIMEOUT",
             Self::RequiresStreaming => "E_REQUIRES_STREAMING",
@@ -94,10 +95,16 @@ impl RustMediaEngine {
         if cleaned.trim().is_empty() {
             return Err(MediaError::SourceInvalid);
         }
-        let host = SandboxJsHost::new();
-        let report = host
-            .init_source(cleaned, &JsExecutionLimits::default())
-            .map_err(|_| MediaError::SourceInvalid)?;
+        let report = gh_js_host::init_dynamic_lx_source(
+            cleaned,
+            &self.policy,
+            &JsExecutionLimits::default(),
+        )
+        .await
+        .map_err(|_| MediaError::SourceInvalid)?;
+        if report.sources.is_empty() && report.update_alert.is_none() {
+            return Err(MediaError::SourceInvalid);
+        }
         Ok(json!({
             "script": cleaned,
             "sha256": sha256_hex(cleaned.as_bytes()),
@@ -106,120 +113,67 @@ impl RustMediaEngine {
         }))
     }
 
-    /// 动作 2（`verify`）：在纯 Rust 沙盒中真实初始化音源脚本并按平台生成详细能力与可用性报告。
-    pub async fn verify_script(
-        &self,
-        script: &str,
-        requested_platforms: &[String],
-        check_lossless: bool,
-        environment: &str,
-    ) -> Result<Value, MediaError> {
-        let host = SandboxJsHost::new();
-        let limits = JsExecutionLimits::default();
-        let init = host
-            .init_source(script, &limits)
-            .map_err(|_| MediaError::SourceInvalid)?;
-
-        let mut platform_reports = BTreeMap::new();
-        let target_platforms: Vec<String> = if requested_platforms.is_empty() {
-            init.sources.keys().cloned().collect()
-        } else {
-            requested_platforms.to_vec()
-        };
-
-        let mut passed_count = 0usize;
-        for plat in &target_platforms {
-            if let Some(caps) = init.sources.get(plat) {
-                let has_music_url = caps.actions.iter().any(|a| a == "musicUrl");
-                let has_lossless = caps.qualitys.iter().any(|q| {
-                    QualityTier::from_wire(q).is_some_and(QualityTier::is_lossless_or_above)
-                });
-                let ok = has_music_url && (!check_lossless || has_lossless);
-                if ok {
-                    passed_count += 1;
-                }
-                platform_reports.insert(
-                    plat.clone(),
-                    json!({
-                        "platform": plat,
-                        "declared": true,
-                        "ok": ok,
-                        "actions": caps.actions,
-                        "qualitys": caps.qualitys,
-                        "lossless_supported": has_lossless,
-                        "detail": if ok {
-                            "沙盒初始化通过，能力声明完整"
-                        } else if !has_music_url {
-                            "未声明 musicUrl 能力"
-                        } else {
-                            "未声明无损（flac 及以上）音质能力"
-                        }
-                    }),
-                );
-            } else {
-                platform_reports.insert(
-                    plat.clone(),
-                    json!({
-                        "platform": plat,
-                        "declared": false,
-                        "ok": false,
-                        "detail": "脚本未声明支持该平台"
-                    }),
-                );
-            }
-        }
-
-        let status = if passed_count > 0 && passed_count == target_platforms.len() {
-            "verified"
-        } else if passed_count > 0 {
-            "partial"
-        } else {
-            "failed"
-        };
-
-        Ok(json!({
-            "engine": host.engine_name(),
-            "environment": environment,
-            "status": status,
-            "init_ms": init.init_ms,
-            "metadata": init.metadata,
-            "sources": init.sources,
-            "platforms": platform_reports,
-            "checked_at": now_unix_ms(),
-        }))
-    }
-
     /// 动作 3（`load`）：批量加载并验证音源脚本包，返回每条音源的确定性加载结果与能力清单。
-    pub fn load_sources(&self, sources: &[MusicSourceItem]) -> Value {
-        let host = SandboxJsHost::new();
-        let limits = JsExecutionLimits::default();
+    pub async fn load_sources(&self, sources: &[MusicSourceItem]) -> Value {
+        // Four at a time leaves room for all 16 sources inside the load deadline.
+        // Borrow scripts so cancelling a batch drops the outstanding VM futures.
         let mut statuses = Vec::with_capacity(sources.len());
-        for src in sources {
-            match host.init_source(&src.script, &limits) {
-                Ok(report) => statuses.push(LoadedMusicSourceStatus {
-                    id: src.id.clone(),
-                    name: if src.name.is_empty() {
-                        report.metadata.name
-                    } else {
-                        src.name.clone()
-                    },
-                    sha256: src.sha256.clone(),
-                    state: "loaded".into(),
-                    init_ms: report.init_ms,
-                    sources: report.sources,
-                    update_alert: None,
-                    error: String::new(),
-                }),
-                Err(err) => statuses.push(LoadedMusicSourceStatus {
-                    id: src.id.clone(),
-                    name: src.name.clone(),
-                    sha256: src.sha256.clone(),
-                    state: "failed".into(),
-                    init_ms: 0,
-                    sources: BTreeMap::new(),
-                    update_alert: None,
-                    error: err.to_string(),
-                }),
+        for group in sources.chunks(4) {
+            let init = |index: usize| async move {
+                let src = group.get(index)?;
+                let limits = JsExecutionLimits::default();
+                Some(gh_js_host::init_dynamic_lx_source(&src.script, &self.policy, &limits).await)
+            };
+            let (a, b, c, d) = tokio::join!(init(0), init(1), init(2), init(3));
+            for (src, result) in group.iter().zip([a, b, c, d].into_iter().flatten()) {
+                match result {
+                    Ok(report) if report.sources.is_empty() || !report.has_handler => {
+                        let deprecated = report.sources.is_empty() && report.update_alert.is_some();
+                        statuses.push(LoadedMusicSourceStatus {
+                            id: src.id.clone(),
+                            name: src.name.clone(),
+                            sha256: src.sha256.clone(),
+                            init_ms: report.init_ms,
+                            sources: report.sources,
+                            update_alert: report.update_alert,
+                            state: if deprecated { "deprecated" } else { "failed" }.into(),
+                            error: if deprecated {
+                                "音源要求更新"
+                            } else {
+                                "音源未声明可用平台或未注册请求处理器"
+                            }
+                            .into(),
+                        });
+                    }
+                    Ok(report) => statuses.push(LoadedMusicSourceStatus {
+                        id: src.id.clone(),
+                        name: if src.name.is_empty() {
+                            report.metadata.name
+                        } else {
+                            src.name.clone()
+                        },
+                        sha256: src.sha256.clone(),
+                        state: "loaded".into(),
+                        init_ms: report.init_ms,
+                        sources: report.sources,
+                        update_alert: report.update_alert,
+                        error: String::new(),
+                    }),
+                    Err(err) => statuses.push(LoadedMusicSourceStatus {
+                        id: src.id.clone(),
+                        name: src.name.clone(),
+                        sha256: src.sha256.clone(),
+                        state: "failed".into(),
+                        init_ms: 0,
+                        sources: BTreeMap::new(),
+                        update_alert: None,
+                        error: match err {
+                            gh_js_host::JsHostError::Interrupted => "音源初始化超时或被中断",
+                            _ => "音源初始化失败",
+                        }
+                        .into(),
+                    }),
+                }
             }
         }
         json!({ "sources": statuses })
@@ -232,6 +186,19 @@ impl RustMediaEngine {
         platform_arg: &str,
         page: u32,
         limit: u32,
+    ) -> Result<EngineSearchOutput, MediaError> {
+        self.search_available(keyword, platform_arg, page, limit, None, None)
+            .await
+    }
+
+    pub(crate) async fn search_available(
+        &self,
+        keyword: &str,
+        platform_arg: &str,
+        page: u32,
+        limit: u32,
+        available: Option<&Value>,
+        registry: Option<std::sync::Arc<crate::RegistrySnapshot>>,
     ) -> Result<EngineSearchOutput, MediaError> {
         let kw = keyword.trim();
         if kw.is_empty() || kw.chars().count() > 200 {
@@ -257,13 +224,100 @@ impl RustMediaEngine {
         let mut raw_candidates: Vec<(TrackCandidate, PlatformMusicInfo)> = Vec::new();
         let mut warnings = Vec::new();
 
+        let mut queries = tokio::task::JoinSet::new();
+        let mut order = 0usize;
+        let script_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
         for plat in platforms {
-            match self.search_single_platform(plat, kw, page, limit).await {
-                Ok(items) => raw_candidates.extend(items),
-                Err(msg) => warnings.push(format!("{}: {msg}", plat.as_str())),
+            if let Some(list) = available.and_then(Value::as_array) {
+                if !list.iter().any(|key| key.as_str() == Some(plat.as_str())) {
+                    continue;
+                }
+            }
+            // Share the active registry, including scripts, across the workers.
+            let mut catalogs = vec![None];
+            if let Some(snapshot) = &registry {
+                for (idx, source) in snapshot.sources.iter().enumerate() {
+                    if source
+                        .capabilities
+                        .get(plat.as_str())
+                        .is_some_and(|c| c.actions.iter().any(|a| a == "musicSearch"))
+                    {
+                        catalogs.push(Some((snapshot.clone(), idx)));
+                    }
+                }
+            }
+            for catalog in catalogs {
+                let engine = self.clone();
+                let query = kw.to_owned();
+                let slots = script_slots.clone();
+                order += 1;
+                queries.spawn(async move {
+                    let scripted = catalog.is_some();
+                    let ms = if scripted {
+                        8000
+                    } else if plat == MusicPlatform::Tx {
+                        3500
+                    } else {
+                        7000
+                    };
+                    let until = deadline
+                        .min(tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+                    let result = tokio::time::timeout_at(until, async {
+                        if let Some((snapshot, idx)) = catalog {
+                            let _permit = slots.acquire().await.map_err(|_| "busy".to_string())?;
+                            engine
+                                .search_script(
+                                    &snapshot.sources[idx].script,
+                                    plat,
+                                    &query,
+                                    page,
+                                    limit,
+                                )
+                                .await
+                        } else {
+                            engine.search_public(plat, &query, page, limit).await
+                        }
+                    })
+                    .await;
+                    (order, plat, scripted, result)
+                });
             }
         }
-
+        if queries.is_empty() {
+            return Err(MediaError::NoSource);
+        }
+        let mut total = 0usize;
+        let mut groups = BTreeMap::new();
+        while let Some(joined) = queries.join_next().await {
+            match joined {
+                Ok((idx, _, _, Ok(Ok((items, count))))) => {
+                    total = total.saturating_add(count);
+                    groups.insert(idx, items);
+                }
+                Ok((_, plat, scripted, err)) => {
+                    let label = if scripted {
+                        "音源搜索"
+                    } else {
+                        "曲库查询"
+                    };
+                    let cause = if err.is_err() { "超时" } else { "失败" };
+                    warnings.push(format!("{}: {label}{cause}", plat.as_str()));
+                }
+                Err(_) => warnings.push("all: 曲库查询中断".into()),
+            }
+        }
+        // Keep the display row and its native IDs from the same first matching catalog.
+        let mut seen = std::collections::HashSet::new();
+        for group in groups.into_values() {
+            raw_candidates.extend(
+                group
+                    .into_iter()
+                    .filter(|(track, _)| seen.insert(track.track_id.clone())),
+            );
+        }
+        warnings.sort();
+        warnings.dedup();
         let candidates_only: Vec<TrackCandidate> =
             raw_candidates.iter().map(|(c, _)| c.clone()).collect();
         let intent = parse_search_intent(kw);
@@ -273,7 +327,7 @@ impl RustMediaEngine {
             .map(|(c, info)| (c.track_id, info))
             .collect();
 
-        let total = ranked.len();
+        let total = total.max(meta_by_id.len());
         let out_candidates: Vec<Value> = ranked
             .into_iter()
             .take(limit as usize)
@@ -291,6 +345,7 @@ impl RustMediaEngine {
                     "album": cand.album,
                     "duration_ms": cand.duration_ms,
                     "version_tag": cand.version_tag,
+                    "available_qualities": cand.qualities,
                     "music_info": lx_info,
                 })
             })
@@ -316,11 +371,9 @@ impl RustMediaEngine {
         if sources.is_empty() {
             return Err(MediaError::NoSource);
         }
-        let requested_quality =
-            QualityTier::from_wire(quality_str).unwrap_or(QualityTier::Flac);
+        let requested_quality = QualityTier::from_wire(quality_str).unwrap_or(QualityTier::Flac);
 
-        let mut ordered_sources = sources.to_vec();
-        ordered_sources.sort_by_key(|s| s.priority);
+        let ordered_sources = ordered_for_platform(sources, platform);
 
         let quality_chain = quality_fallback_chain(requested_quality);
         for src in &ordered_sources {
@@ -353,14 +406,53 @@ impl RustMediaEngine {
     }
 
     /// 执行单个音乐平台的官方公共搜索 API 调用并用已有平台解析器转换为标准曲目对象。
-    async fn search_single_platform(
+    pub(crate) async fn search_single_platform(
         &self,
         platform: MusicPlatform,
         keyword: &str,
         page: u32,
         limit: u32,
     ) -> Result<Vec<(TrackCandidate, PlatformMusicInfo)>, String> {
-        let encoded_kw = url::form_urlencoded::byte_serialize(keyword.as_bytes()).collect::<String>();
+        self.search_public(platform, keyword, page, limit)
+            .await
+            .map(|(items, _)| items)
+    }
+
+    pub(crate) async fn search_script(
+        &self,
+        script: &str,
+        platform: MusicPlatform,
+        keyword: &str,
+        page: u32,
+        limit: u32,
+    ) -> Result<(crate::catalog::CatalogRows, usize), String> {
+        let req = LxUrlRequest {
+            platform: platform.as_str().into(),
+            action: "musicSearch".into(),
+            quality: String::new(),
+            music_info: json!({"keyword":keyword,"page":page,"limit":limit,"pagesize":limit}),
+        };
+        let body = gh_js_host::run_dynamic_lx_request(
+            script,
+            &req,
+            &self.policy,
+            &JsExecutionLimits::default(),
+            Default::default(),
+        )
+        .await
+        .map_err(|_| "音源搜索失败".to_owned())?;
+        Ok(decode_catalog(platform, &body, limit as usize))
+    }
+
+    async fn search_public(
+        &self,
+        platform: MusicPlatform,
+        keyword: &str,
+        page: u32,
+        limit: u32,
+    ) -> Result<(crate::catalog::CatalogRows, usize), String> {
+        let encoded_kw =
+            url::form_urlencoded::byte_serialize(keyword.as_bytes()).collect::<String>();
         let offset = (page.saturating_sub(1)) * limit;
         let (url, headers): (String, Vec<(String, String)>) = match platform {
             MusicPlatform::Wy => (
@@ -374,20 +466,21 @@ impl RustMediaEngine {
             ),
             MusicPlatform::Kg => (
                 format!(
-                    "https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={encoded_kw}&page={page}&pagesize={limit}"
+                    "https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1&keyword={encoded_kw}&hifiquality=0&pagesize={limit}&PrivilegeFilter=0&page={page}"
                 ),
                 vec![("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into())],
             ),
             MusicPlatform::Kw => (
                 format!(
-                    "https://search.kuwo.cn/r.s?all={encoded_kw}&ft=music&rformat=json&encoding=utf8&pn={}&rn={limit}",
+                    "https://search.kuwo.cn/r.s?all={encoded_kw}&ft=music&rformat=json&encoding=utf8&client=kt&mobi=1&newver=1&vermerge=1&pn={}&rn={limit}",
                     page.saturating_sub(1)
                 ),
-                vec![("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into())],
+                vec![("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into()),
+                    ("Referer".into(),"https://www.kuwo.cn/".into())],
             ),
             MusicPlatform::Tx => (
                 format!(
-                    "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={encoded_kw}&p={page}&n={limit}&format=json"
+                    "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={encoded_kw}&p={page}&n={limit}&format=json&new_json=1"
                 ),
                 vec![
                     ("Referer".into(), "https://y.qq.com/".into()),
@@ -411,60 +504,10 @@ impl RustMediaEngine {
             return Err(format!("HTTP {status}"));
         }
         let val: Value = serde_json::from_slice(&body).map_err(|e| format!("invalid json: {e}"))?;
-        let mut out = Vec::new();
-        match platform {
-            MusicPlatform::Wy => {
-                if let Some(arr) = val["result"]["songs"].as_array() {
-                    for raw in arr {
-                        if let Some(cand) = wy::parse_wy_song(raw) {
-                            let info = info_from_candidate(&cand, raw);
-                            out.push((cand, info));
-                        }
-                    }
-                }
-            }
-            MusicPlatform::Tx => {
-                if let Some(arr) = val["data"]["song"]["list"].as_array() {
-                    for raw in arr {
-                        if let Some(cand) = tx::parse_tx_song(raw) {
-                            let info = info_from_candidate(&cand, raw);
-                            out.push((cand, info));
-                        }
-                    }
-                }
-            }
-            MusicPlatform::Kg => {
-                if let Some(arr) = val["data"]["info"].as_array() {
-                    for raw in arr {
-                        if let Some(cand) = kg::parse_kg_song(raw) {
-                            let info = info_from_candidate(&cand, raw);
-                            out.push((cand, info));
-                        }
-                    }
-                }
-            }
-            MusicPlatform::Kw => {
-                if let Some(arr) = val["abslist"].as_array() {
-                    for raw in arr {
-                        if let Some(cand) = kw::parse_kw_song(raw) {
-                            let info = info_from_candidate(&cand, raw);
-                            out.push((cand, info));
-                        }
-                    }
-                }
-            }
-            MusicPlatform::Mg => {
-                if let Some(arr) = val["songResultData"]["result"].as_array() {
-                    for raw in arr {
-                        if let Some(cand) = mg::parse_mg_song(raw) {
-                            let info = info_from_candidate(&cand, raw);
-                            out.push((cand, info));
-                        }
-                    }
-                }
-            }
+        if platform == MusicPlatform::Tx && val.get("code").is_some_and(|v| v != 0 && v != "0") {
+            return Err("QQ 音乐曲库请求失败".into());
         }
-        Ok(out)
+        Ok(decode_catalog(platform, &val, limit as usize))
     }
 
     /// 逐跳验证重定向、有界流式下载音频并执行容器魔数与码率完整性校验。
@@ -478,21 +521,32 @@ impl RustMediaEngine {
     ) -> Result<EngineDownloadOutput, MediaError> {
         let mut dl_policy = self.policy.clone();
         dl_policy.max_response_bytes = MAX_ENGINE_AUDIO_BYTES;
-        let client = dl_policy
-            .build_http_client()
-            .map_err(|_| MediaError::DownloadFailed)?;
         let mut current = dl_policy
             .validate_url(raw_url)
             .map_err(|_| MediaError::DownloadFailed)?;
 
+        let origin = current.origin();
         let mut resp = None;
         for hop in 0..=dl_policy.max_redirects.min(10) {
-            dl_policy
-                .validate_resolved_host(&current)
+            let client = dl_policy
+                .client_for_url(&current)
                 .await
                 .map_err(|_| MediaError::DownloadFailed)?;
             let mut req = client.get(current.clone());
             for (k, v) in extra_headers {
+                if current.origin() != origin
+                    || matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "host"
+                            | "range"
+                            | "if-range"
+                            | "proxy-authorization"
+                            | "content-length"
+                            | "transfer-encoding"
+                    )
+                {
+                    continue;
+                }
                 req = req.header(k.as_str(), v.as_str());
             }
             let r = req.send().await.map_err(|_| MediaError::DownloadFailed)?;
@@ -532,11 +586,7 @@ impl RustMediaEngine {
         let mut chunks = Vec::new();
         let mut header_probe = Vec::with_capacity(64);
         let mut total_received = 0usize;
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|_| MediaError::DownloadFailed)?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(|_| MediaError::DownloadFailed)? {
             total_received += chunk.len();
             if total_received > MAX_ENGINE_AUDIO_BYTES {
                 return Err(MediaError::RequiresStreaming);
@@ -595,10 +645,8 @@ impl RustMediaEngine {
         if sources.is_empty() {
             return Err(MediaError::NoSource);
         }
-        let requested_quality =
-            QualityTier::from_wire(quality_str).unwrap_or(QualityTier::Flac);
-        let mut ordered = sources.to_vec();
-        ordered.sort_by_key(|s| s.priority);
+        let requested_quality = QualityTier::from_wire(quality_str).unwrap_or(QualityTier::Flac);
+        let ordered = ordered_for_platform(sources, platform);
         let chain = quality_fallback_chain(requested_quality);
         for src in &ordered {
             for &q in &chain {
@@ -621,6 +669,82 @@ impl RustMediaEngine {
         Err(MediaError::DownloadFailed)
     }
 
+    /// Only use the selected source's lyric action, under the same network policy as playback.
+    pub async fn track_lyric(
+        &self,
+        source: &MusicSourceItem,
+        platform: &str,
+        quality: QualityTier,
+        music_info: &Value,
+    ) -> Option<String> {
+        self.lyric_from_script(&source.script, platform, quality, music_info)
+            .await
+    }
+
+    pub async fn choice_lyric(&self, choice: &crate::AudioChoice<'_>) -> Option<String> {
+        let caps = choice.source.capabilities.get(choice.platform)?;
+        if !caps.actions.iter().any(|action| action == "lyric") {
+            return None;
+        }
+        self.lyric_from_script(
+            &choice.source.script,
+            choice.platform,
+            choice.resolved.quality,
+            &choice.music_info,
+        )
+        .await
+    }
+
+    async fn lyric_from_script(
+        &self,
+        script: &str,
+        platform: &str,
+        quality: QualityTier,
+        music_info: &Value,
+    ) -> Option<String> {
+        let request = LxUrlRequest {
+            platform: platform.into(),
+            action: "lyric".into(),
+            quality: quality.as_str().into(),
+            music_info: music_info.clone(),
+        };
+        let limits = JsExecutionLimits::default();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let value = gh_js_host::run_dynamic_lx_request(
+                script,
+                &request,
+                &self.policy,
+                &limits,
+                Default::default(),
+            )
+            .await
+            .ok()?;
+            let text = value["lyric"]
+                .as_str()
+                .or_else(|| value["lrc"].as_str())
+                .or_else(|| value["url"].as_str())
+                .or_else(|| value.as_str())?
+                .trim();
+            let text = if text.starts_with("https://") || text.starts_with("http://") {
+                let mut policy = self.policy.clone();
+                policy.max_response_bytes = 256 << 10;
+                let (status, _, body) = policy
+                    .fetch_bytes(reqwest::Method::GET, text, &[], None)
+                    .await
+                    .ok()?;
+                if status != 200 {
+                    return None;
+                }
+                String::from_utf8(body).ok()?
+            } else {
+                text.to_owned()
+            };
+            (text.len() <= 256 << 10 && !crate::parse_lrc(&text).is_empty()).then_some(text)
+        })
+        .await;
+        result.ok().flatten()
+    }
+
     /// 零整曲内存驻留的流式音频落盘引擎：支持 `Range`/`If-Range` 206 真断点续传、首包魔数即时回调与流式 SHA-256 校验（对齐 H02.5）。
     pub async fn stream_audio_to_file<FHead, FProg>(
         &self,
@@ -636,120 +760,145 @@ impl RustMediaEngine {
     {
         let mut dl_policy = self.policy.clone();
         dl_policy.max_response_bytes = 512 << 20;
-        let client = dl_policy
-            .build_http_client()
-            .map_err(|_| MediaError::DownloadFailed)?;
+        dl_policy.timeout_ms = dl_policy.timeout_ms.max(300_000);
         let mut current = dl_policy
             .validate_url(raw_url)
             .map_err(|_| MediaError::DownloadFailed)?;
 
-        let try_resume = opts.resume_offset > 0
+        let original_origin = current.origin();
+        let mut resume = opts.resume_offset > 0
             && opts
-                .expected_etag
-                .as_deref()
-                .is_some_and(|e| !e.is_empty() && !e.starts_with("W/"));
-
-        let mut resp = None;
-        for hop in 0..=dl_policy.max_redirects.min(10) {
-            dl_policy
-                .validate_resolved_host(&current)
+                .expected_total
+                .is_some_and(|n| opts.resume_offset < n && n <= 512 << 20)
+            && opts.expected_etag.as_deref().is_some_and(is_strong_etag);
+        let mut redirects = 0;
+        // A bad range response is discarded. Retry exactly once without conditional headers.
+        let (mut resp, resumed, expected_total, resp_etag) = loop {
+            if gh_js_host::is_trial_audio_url(current.as_str()) {
+                return Err(MediaError::Trial);
+            }
+            let client = dl_policy
+                .client_for_url(&current)
                 .await
                 .map_err(|_| MediaError::DownloadFailed)?;
-            let mut req = client.get(current.clone());
+            let mut req = client
+                .get(current.clone())
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
             for (k, v) in extra_headers {
+                let key = k.to_ascii_lowercase();
+                if matches!(
+                    key.as_str(),
+                    "range"
+                        | "if-range"
+                        | "host"
+                        | "accept-encoding"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "proxy-authorization"
+                ) || (current.origin() != original_origin
+                    && !matches!(key.as_str(), "user-agent" | "accept"))
+                {
+                    continue;
+                }
                 req = req.header(k.as_str(), v.as_str());
             }
-            if try_resume {
-                req = req.header(
-                    reqwest::header::RANGE,
-                    format!("bytes={}-", opts.resume_offset),
-                );
-                if let Some(etag) = opts.expected_etag.as_deref() {
-                    req = req.header(reqwest::header::IF_RANGE, etag);
-                }
+            if resume {
+                req = req
+                    .header(
+                        reqwest::header::RANGE,
+                        format!("bytes={}-", opts.resume_offset),
+                    )
+                    .header(
+                        reqwest::header::IF_RANGE,
+                        opts.expected_etag.as_deref().unwrap_or_default(),
+                    );
             }
-            let r = req.send().await.map_err(|_| MediaError::DownloadFailed)?;
+            let r = tokio::time::timeout(std::time::Duration::from_secs(15), req.send())
+                .await
+                .map_err(|_| MediaError::Timeout)?
+                .map_err(|_| MediaError::DownloadFailed)?;
             if r.status().is_redirection() {
-                if hop == dl_policy.max_redirects.min(10) {
+                if redirects >= dl_policy.max_redirects.min(10) {
                     return Err(MediaError::DownloadFailed);
                 }
-                let loc = r
+                redirects += 1;
+                let location = r
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
                     .ok_or(MediaError::DownloadFailed)?;
-                let next = current.join(loc).map_err(|_| MediaError::DownloadFailed)?;
+                let next = current
+                    .join(location)
+                    .map_err(|_| MediaError::DownloadFailed)?;
                 current = dl_policy
                     .validate_url(next.as_str())
                     .map_err(|_| MediaError::DownloadFailed)?;
                 continue;
             }
-            if !r.status().is_success() {
-                return Err(MediaError::DownloadFailed);
-            }
-            resp = Some(r);
-            break;
-        }
-        let mut resp = resp.ok_or(MediaError::DownloadFailed)?;
-        let status = resp.status().as_u16();
-        let resp_etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .filter(|t| !t.is_empty() && !t.starts_with("W/"))
-            .map(str::to_owned);
-        let content_range = resp
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-
-        // 核对 206 Partial Content 与强 ETag / Content-Range 起点，任何不一致则安全降级从 0 重建。
-        let (resumed, expected_total) = if try_resume && status == 206 {
-            let parsed = content_range.as_deref().and_then(parse_content_range_hdr);
-            let etag_ok = match (opts.expected_etag.as_deref(), resp_etag.as_deref()) {
-                (Some(a), Some(b)) => a == b,
-                (Some(_), None) => true,
-                _ => false,
-            };
-            match parsed {
-                Some((start, _end, total))
-                    if etag_ok
-                        && start == opts.resume_offset
-                        && opts.expected_total.map_or(true, |t| t == total) =>
+            let etag = r
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| is_strong_etag(v))
+                .map(str::to_owned);
+            let len = r.content_length();
+            match r.status().as_u16() {
+                200 if !r.headers().contains_key(reqwest::header::CONTENT_RANGE)
+                    && !len.is_some_and(|n| n == 0 || n > 512 << 20) =>
                 {
-                    (true, Some(total))
+                    break (r, false, len, etag)
+                }
+                429 => return Err(MediaError::RateLimited),
+                206 | 416 if resume => {
+                    let range = r
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(parse_content_range_hdr);
+                    if r.status().as_u16() == 206
+                        && etag == opts.expected_etag
+                        && range.is_some_and(|(start, end, total)| {
+                            start == opts.resume_offset
+                                && end + 1 == total
+                                && Some(total) == opts.expected_total
+                                && len.map_or(true, |n| n == total - start)
+                        })
+                    {
+                        break (r, true, opts.expected_total, etag);
+                    }
+                    resume = false;
                 }
                 _ => return Err(MediaError::DownloadFailed),
             }
-        } else {
-            (false, resp.content_length())
         };
 
         if let Some(parent) = opts.target_path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|_| MediaError::DownloadFailed)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         let mut hasher = Sha256::new();
         let mut header_probe = Vec::with_capacity(64);
         let mut written: u64 = 0;
 
+        if opts
+            .target_path
+            .ancestors()
+            .any(std::path::Path::is_symlink)
+        {
+            return Err(MediaError::LocalIo(std::io::Error::other(
+                "invalid local audio cache",
+            )));
+        }
         let mut file = if resumed {
             let mut existing = tokio::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&opts.target_path)
-                .await
-                .map_err(|_| MediaError::DownloadFailed)?;
+                .await?;
             let mut buf = vec![0u8; 64 * 1024];
             let mut prefix_len: u64 = 0;
             loop {
-                let n = existing
-                    .read(&mut buf)
-                    .await
-                    .map_err(|_| MediaError::DownloadFailed)?;
+                let n = existing.read(&mut buf).await?;
                 if n == 0 {
                     break;
                 }
@@ -761,24 +910,51 @@ impl RustMediaEngine {
                 prefix_len += n as u64;
             }
             if prefix_len != opts.resume_offset {
-                return Err(MediaError::DownloadFailed);
+                return Err(MediaError::LocalIo(std::io::Error::other(
+                    "invalid local audio cache",
+                )));
             }
-            existing
-                .seek(std::io::SeekFrom::End(0))
-                .await
-                .map_err(|_| MediaError::DownloadFailed)?;
+            existing.seek(std::io::SeekFrom::End(0)).await?;
             written = prefix_len;
             existing
         } else {
+            if opts.target_path.exists() {
+                if opts.resume_offset == 0 || !opts.target_path.is_file() {
+                    return Err(MediaError::LocalIo(std::io::Error::other(
+                        "invalid local audio cache",
+                    )));
+                }
+                tokio::fs::remove_file(&opts.target_path).await?;
+            }
             tokio::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .open(&opts.target_path)
-                .await
-                .map_err(|_| MediaError::DownloadFailed)?
+                .await?
         };
 
+        let check_head = |header: &[u8]| -> Result<Option<crate::AudioIntegrityVerdict>, MediaError> {
+            if let Some(size) = expected_total {
+                let verdict = verify_audio_integrity(
+                    header,
+                    size,
+                    opts.expected_duration_ms,
+                    None,
+                    opts.quality,
+                );
+                if !verdict.valid {
+                    return Err(
+                        if verdict.quality_evidence == crate::QualityEvidence::SuspectedPreview {
+                            MediaError::Trial
+                        } else {
+                            MediaError::DownloadFailed
+                        },
+                    );
+                }
+                return Ok(Some(verdict));
+            }
+            Ok(None)
+        };
         let mut head_notified = false;
         if resumed && header_probe.len() >= 16 {
             if looks_like_text_error_body(&header_probe) {
@@ -786,23 +962,26 @@ impl RustMediaEngine {
             }
             let fmt = detect_audio_format(&header_probe);
             if fmt.extension() != "bin" {
+                let estimate=check_head(&header_probe)?;
                 head_notified = true;
                 on_head(VerifiedAudioHead {
+                    estimate,
                     format: fmt.extension().into(),
                     mime_type: fmt.mime_type().into(),
                     total_bytes: expected_total,
-                    strong_etag: resp_etag.clone().or_else(|| opts.expected_etag.clone()),
+                    strong_etag: resp_etag.clone(),
                     resumed: true,
                 });
             }
         }
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|_| MediaError::DownloadFailed)?
+        while let Some(chunk) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), resp.chunk())
+                .await
+                .map_err(|_| MediaError::Timeout)?
+                .map_err(|_| MediaError::DownloadFailed)?
         {
-            if written.saturating_add(chunk.len() as u64) > (512 << 20) {
+            if written.saturating_add(chunk.len() as u64) > expected_total.unwrap_or(512 << 20) {
                 return Err(MediaError::DownloadFailed);
             }
             if header_probe.len() < 64 {
@@ -817,8 +996,10 @@ impl RustMediaEngine {
                 if fmt.extension() == "bin" {
                     return Err(MediaError::DownloadFailed);
                 }
+                let estimate=check_head(&header_probe)?;
                 head_notified = true;
                 on_head(VerifiedAudioHead {
+                    estimate,
                     format: fmt.extension().into(),
                     mime_type: fmt.mime_type().into(),
                     total_bytes: expected_total,
@@ -826,20 +1007,17 @@ impl RustMediaEngine {
                     resumed,
                 });
             }
-            file.write_all(&chunk)
-                .await
-                .map_err(|_| MediaError::DownloadFailed)?;
+            file.write_all(&chunk).await?;
             hasher.update(&chunk);
             written += chunk.len() as u64;
             on_progress(written, expected_total);
         }
 
-        file.flush()
-            .await
-            .map_err(|_| MediaError::DownloadFailed)?;
-        if written == 0 {
+        file.flush().await?;
+        if written == 0 || expected_total.is_some_and(|total| total != written) {
             return Err(MediaError::DownloadFailed);
         }
+        file.sync_all().await?;
         let fmt = detect_audio_format(&header_probe);
         if fmt.extension() == "bin" || looks_like_text_error_body(&header_probe) {
             return Err(MediaError::DownloadFailed);
@@ -856,10 +1034,17 @@ impl RustMediaEngine {
             if !resumed {
                 let _ = tokio::fs::remove_file(&opts.target_path).await;
             }
-            return Err(MediaError::DownloadFailed);
+            return Err(
+                if verdict.quality_evidence == crate::QualityEvidence::SuspectedPreview {
+                    MediaError::Trial
+                } else {
+                    MediaError::DownloadFailed
+                },
+            );
         }
         if !head_notified {
             on_head(VerifiedAudioHead {
+                estimate:Some(verdict.clone()),
                 format: fmt.extension().into(),
                 mime_type: fmt.mime_type().into(),
                 total_bytes: expected_total.or(Some(written)),
@@ -872,7 +1057,7 @@ impl RustMediaEngine {
             total_written: written,
             total_bytes: expected_total.or(Some(written)),
             resumed,
-            strong_etag: resp_etag.or_else(|| opts.expected_etag.clone()),
+            strong_etag: resp_etag,
             sha256: hex::encode(hasher.finalize()),
             format: fmt.extension().into(),
             mime_type: fmt.mime_type().into(),
@@ -883,8 +1068,20 @@ impl RustMediaEngine {
     }
 }
 
+/// Only a quoted HTTP entity tag can identify a byte-for-byte representation.
+pub fn is_strong_etag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    bytes.len() >= 2
+        && bytes.len() <= 1024
+        && bytes[0] == b'"'
+        && bytes[bytes.len() - 1] == b'"'
+        && bytes[1..bytes.len() - 1]
+            .iter()
+            .all(|&b| b == 0x21 || (0x23..=0x7e).contains(&b))
+}
+
 /// 解析 HTTP `Content-Range: bytes start-end/total` 头用于真 206 断点续传校验。
-fn parse_content_range_hdr(val: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_content_range_hdr(val: &str) -> Option<(u64, u64, u64)> {
     let rest = val.trim().strip_prefix("bytes ")?;
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_s, end_s) = range_part.split_once('-')?;
@@ -894,17 +1091,22 @@ fn parse_content_range_hdr(val: &str) -> Option<(u64, u64, u64)> {
     (start <= end && end < total).then_some((start, end, total))
 }
 
-/// 从解析出的 `TrackCandidate` 与平台原始 JSON 条目构造标准 `PlatformMusicInfo`。
-fn info_from_candidate(cand: &TrackCandidate, raw: &Value) -> PlatformMusicInfo {
-    PlatformMusicInfo {
-        platform: cand.platform,
-        song_id: cand.song_id.clone(),
-        title: cand.title.clone(),
-        artist: cand.artist.clone(),
-        album: cand.album.clone(),
-        duration_ms: cand.duration_ms,
-        extra: raw.clone(),
-    }
+fn ordered_for_platform<'a>(
+    sources: &'a [MusicSourceItem],
+    platform: &str,
+) -> Vec<&'a MusicSourceItem> {
+    let mut ordered: Vec<_> = sources.iter().collect();
+    ordered.sort_by_key(|s| {
+        let rank = if s.failed_platforms.iter().any(|p| p == platform) {
+            2
+        } else if s.verified_platforms.iter().any(|p| p == platform) {
+            0
+        } else {
+            1
+        };
+        (rank, s.priority)
+    });
+    ordered
 }
 
 /// 生成按请求音质向下优雅降级的音质尝试链（对齐 G03）。
@@ -926,9 +1128,9 @@ fn quality_fallback_chain(requested: QualityTier) -> Vec<QualityTier> {
 mod tests {
     use super::*;
 
-    /// 验证纯 Rust 引擎在无 Go 环境下即可完成音源初始化验证与批量加载。
+    /// 仅声明平台、没有请求处理器的脚本不能被当成已验证音源。
     #[tokio::test]
-    async fn rust_media_engine_verifies_and_loads_without_go() {
+    async fn declaration_without_handler_is_not_playable() {
         let engine = RustMediaEngine::from_env();
         assert!(engine.is_ready());
         let script = r#"
@@ -946,20 +1148,22 @@ globalThis.lx.send(lx.EVENT_NAMES.inited, {
             .verify_script(script, &["wy".into()], true, "desktop")
             .await
             .unwrap();
-        assert_eq!(report["status"].as_str(), Some("verified"));
-        assert_eq!(report["platforms"]["wy"]["ok"].as_bool(), Some(true));
+        assert_eq!(report["status"].as_str(), Some("failed"));
+        assert_eq!(report["declared_caps"]["wy"]["actions"][0], "musicUrl");
 
-        let loaded = engine.load_sources(&[MusicSourceItem {
-            id: "src_1".into(),
-            name: "测试源".into(),
-            version: "2.0.0".into(),
-            priority: 1,
-            sha256: sha256_hex(script.as_bytes()),
-            script: script.into(),
-            fetch_url: String::new(),
-            verified_platforms: vec!["wy".into()],
-            failed_platforms: Vec::new(),
-        }]);
-        assert_eq!(loaded["sources"][0]["state"].as_str(), Some("loaded"));
+        let loaded = engine
+            .load_sources(&[MusicSourceItem {
+                id: "src_1".into(),
+                name: "测试源".into(),
+                version: "2.0.0".into(),
+                priority: 1,
+                sha256: sha256_hex(script.as_bytes()),
+                script: script.into(),
+                fetch_url: String::new(),
+                verified_platforms: vec!["wy".into()],
+                failed_platforms: Vec::new(),
+            }])
+            .await;
+        assert_eq!(loaded["sources"][0]["state"].as_str(), Some("failed"));
     }
 }

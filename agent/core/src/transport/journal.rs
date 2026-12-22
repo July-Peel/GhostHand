@@ -49,6 +49,9 @@ impl ConnectionJournal {
         if self.outbox.len() >= MAX_OUTBOX_ENTRIES {
             return Err("reliable outbox queue is full");
         }
+        if self.next_out_seq >= i64::MAX as u64 {
+            return Err("reliable sequence exhausted");
+        }
         self.next_out_seq += 1;
         env.seq = self.next_out_seq;
         env.ack = self.peer_ack;
@@ -56,24 +59,16 @@ impl ConnectionJournal {
         Ok(env)
     }
 
-    /// 兼容旧调用方的可靠帧分配入口。
-    ///
-    /// 新代码必须使用 [`try_alloc_reliable`].  队列满时这个兼容入口返回未分配
-    /// 的原始帧，绝不覆盖或删除任何仍待 ACK 的帧。
-    pub fn alloc_reliable(&mut self, mut env: Envelope) -> Envelope {
-        match self.try_alloc_reliable(env.clone()) {
-            Ok(frame) => frame,
-            Err(_) => {
-                env.ack = self.peer_ack;
-                env
-            }
-        }
+    /// Compatibility entry point with explicit backpressure.
+    pub fn alloc_reliable(&mut self, env: Envelope) -> Result<Envelope, &'static str> {
+        self.try_alloc_reliable(env)
     }
 
     pub fn ack_from_peer(&mut self, ack: u64) {
-        if ack > self.outbound_ack {
-            self.outbound_ack = ack;
+        if ack <= self.outbound_ack || ack > self.next_out_seq {
+            return;
         }
+        self.outbound_ack = ack;
         while self.outbox.front().is_some_and(|(seq, _)| *seq <= ack) {
             self.outbox.pop_front();
         }
@@ -90,6 +85,7 @@ impl ConnectionJournal {
     }
 
     pub fn pending_results(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
         self.outbox
             .iter()
             .filter(|(_, e)| e.msg_type == gh_protocol::MessageType::TaskResult)
@@ -98,6 +94,7 @@ impl ConnectionJournal {
                     .ok()
                     .map(|t| t.task_id)
             })
+            .filter(|id| seen.insert(id.clone()))
             .collect()
     }
 
@@ -114,7 +111,7 @@ impl ConnectionJournal {
         if env.seq == 0 {
             return true;
         }
-        if env.seq <= self.peer_ack || self.seen_ids.iter().any(|id| id == &env.id) {
+        if env.seq <= self.peer_ack || env.seq > i64::MAX as u64 {
             return false;
         }
         if env.seq != self.peer_ack + 1 {
@@ -122,6 +119,10 @@ impl ConnectionJournal {
             return false;
         }
         self.peer_ack = env.seq;
+        // A replay at a fresh sequence still occupies a slot but must not run twice.
+        if self.seen_ids.iter().any(|id| id == &env.id) {
+            return false;
+        }
         self.seen_ids.push_back(env.id.clone());
         while self.seen_ids.len() > MAX_INBOX_IDS {
             self.seen_ids.pop_front();
@@ -228,7 +229,9 @@ impl TaskJournal {
     pub fn default_path(audio_root: &Path) -> PathBuf {
         if let Ok(root) = std::env::var("GH_LAUNCHER_ROOT") {
             if !root.trim().is_empty() {
-                return PathBuf::from(root).join("runtime").join("task_journal.json");
+                return PathBuf::from(root)
+                    .join("runtime")
+                    .join("task_journal.json");
             }
         }
         audio_root.join("task_journal.json")
@@ -240,11 +243,11 @@ impl TaskJournal {
     }
 
     pub fn mark_uncertain(&mut self, task_id: &str) {
-        if let Some(e) = self.entries.get_mut(task_id) {
-            e.uncertain_external_action = true;
-            e.state = "unknown".to_owned();
-            e.updated_at = gh_protocol::now_unix_ms();
-        }
+        let entry = self.entries.entry(task_id.to_owned())
+            .or_insert_with(|| TaskJournalEntry::new(task_id, "unknown", 0));
+        entry.uncertain_external_action = true;
+        entry.state = "unknown".to_owned();
+        entry.updated_at = gh_protocol::now_unix_ms();
         self.persist();
     }
 
@@ -262,23 +265,21 @@ impl TaskJournal {
     }
 
     /// 记录上传阶段，并拒绝任何从终态回退到非终态的迟到转换。
-    pub fn set_upload_stage(
-        &mut self,
-        task_id: &str,
-        stage: UploadStage,
-        upload_id: &str,
-    ) -> bool {
+    pub fn set_upload_stage(&mut self, task_id: &str, stage: UploadStage, upload_id: &str) -> bool {
         let Some(entry) = self.entries.get_mut(task_id) else {
             return false;
         };
+        if !upload_id.is_empty() && !entry.upload_id.is_empty() && entry.upload_id != upload_id {
+            return false;
+        }
         if let Some(current) = entry.upload_stage.as_ref() {
-            if current.is_terminal() && !stage.is_terminal() {
-                return false;
+            if current.is_terminal() {
+                return *current == stage;
             }
-            if *current == UploadStage::Committed && stage != UploadStage::Committed {
-                return false;
-            }
-            if *current == UploadStage::Cancelled && stage != UploadStage::Cancelled {
+            if *current == UploadStage::Uploading
+                && matches!(stage, UploadStage::Requested | UploadStage::Ticketed)
+                || *current == UploadStage::Ticketed && stage == UploadStage::Requested
+            {
                 return false;
             }
         }
@@ -296,8 +297,16 @@ impl TaskJournal {
         let Some(entry) = self.entries.get_mut(task_id) else {
             return false;
         };
-        if entry.upload_stage == Some(UploadStage::Cancelled) {
+        if attachment_id.trim().is_empty() || entry.uncertain_external_action {
             return false;
+        }
+        if entry
+            .upload_stage
+            .as_ref()
+            .is_some_and(UploadStage::is_terminal)
+        {
+            return entry.upload_stage == Some(UploadStage::Committed)
+                && entry.attachment_id == attachment_id;
         }
         entry.upload_stage = Some(UploadStage::Committed);
         entry.attachment_id = attachment_id.to_owned();
@@ -310,12 +319,25 @@ impl TaskJournal {
     /// 将上传标记为失败并保留本代 upload_id，供审计和迟到结果校验。
     pub fn mark_upload_failed(&mut self, task_id: &str, error: &str) {
         if let Some(entry) = self.entries.get_mut(task_id) {
-            if entry.upload_stage == Some(UploadStage::Cancelled) {
+            if entry
+                .upload_stage
+                .as_ref()
+                .is_some_and(UploadStage::is_terminal)
+            {
                 return;
             }
             entry.upload_stage = Some(UploadStage::Failed);
             entry.state = "failed".to_owned();
-            entry.upload_error = error.to_owned();
+            entry.upload_error = if error.starts_with("E_")
+                && error.len() <= 80
+                && error
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                error.to_owned()
+            } else {
+                "E_UPLOAD".into()
+            };
             entry.updated_at = gh_protocol::now_unix_ms();
         }
         self.persist();
@@ -324,6 +346,13 @@ impl TaskJournal {
     /// 取消任务上传，阻止之后到达的截图结果把任务重新标记为成功。
     pub fn cancel_upload(&mut self, task_id: &str) {
         if let Some(entry) = self.entries.get_mut(task_id) {
+            if entry
+                .upload_stage
+                .as_ref()
+                .is_some_and(UploadStage::is_terminal)
+            {
+                return;
+            }
             entry.upload_stage = Some(UploadStage::Cancelled);
             entry.state = "cancelled".to_owned();
             entry.updated_at = gh_protocol::now_unix_ms();
@@ -366,13 +395,22 @@ impl TaskJournal {
             return;
         };
         let tmp = path.with_extension(format!("json.{}.tmp", gh_protocol::new_id()));
-        if fs::write(&tmp, raw).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(path);
-            let _ = fs::rename(&tmp, path);
+        let Ok(mut file) = options.open(&tmp) else {
+            tracing::warn!("could not open task journal temporary file");
+            return;
+        };
+        let persisted = std::io::Write::write_all(&mut file, &raw).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) = persisted.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(&tmp);
+            tracing::error!(%error, "could not replace task journal");
         }
     }
 }

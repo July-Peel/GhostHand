@@ -4,30 +4,29 @@
 /// boundaries (`。`, `！`, `？`, `\n`, `.`, `!`, `?`).
 pub fn split_tts_chunks(input: &str, max_chars: usize) -> Vec<String> {
     let limit = max_chars.max(1);
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
+    let normalized = input.replace("\r\n", "\n");
+    let chars: Vec<_> = normalized.chars().collect();
+    let mut remaining = chars.as_slice();
     let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-
-    for ch in trimmed.chars() {
-        current.push(ch);
-        current_len += 1;
-        let is_break = matches!(ch, '。' | '！' | '？' | '\n' | '.' | '!' | '?');
-        if current_len >= limit || (is_break && current_len >= limit / 2) {
-            let piece = current.trim();
-            if !piece.is_empty() {
-                chunks.push(piece.to_owned());
+    while !remaining.is_empty() {
+        let mut stop = remaining.len().min(limit);
+        if remaining.len() > limit {
+            // Go scans backwards from rune 299 down to 150. A short final
+            // segment is never split just because it contains punctuation.
+            if let Some(last) = (limit / 2..limit).rev().find(|&idx| {
+                matches!(
+                    remaining[idx],
+                    '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' | '\n'
+                )
+            }) {
+                stop = last + 1;
             }
-            current.clear();
-            current_len = 0;
         }
-    }
-    let rest = current.trim();
-    if !rest.is_empty() {
-        chunks.push(rest.to_owned());
+        let piece: String = remaining[..stop].iter().collect();
+        if !piece.trim().is_empty() {
+            chunks.push(piece.trim().to_owned());
+        }
+        remaining = &remaining[stop..];
     }
     chunks
 }

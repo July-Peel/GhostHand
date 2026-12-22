@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gh_probe::{normalize_host, HostCollector, MAX_INTERVAL_MS, MAX_TIMEOUT_MS, MIN_INTERVAL_MS, MIN_TIMEOUT_MS};
+use gh_probe::{
+    normalize_host, HostCollector, MAX_INTERVAL_MS, MAX_TIMEOUT_MS, MIN_INTERVAL_MS, MIN_TIMEOUT_MS,
+};
 use gh_protocol::{
     ProbeAppliedPayload, ProbeConfigurePayload, ProbeTargetApplied, ProbeTargetSpec,
 };
@@ -113,6 +115,29 @@ impl ProbeSupervisor {
             };
         }
 
+        // Validate target count ceiling and lease bounds.
+        if cfg.enabled
+            && (cfg.targets.len() > MAX_TARGETS_PER_DEVICE
+                || !(15_000..=810_000).contains(&cfg.lease_ms)
+                || cfg
+                    .targets
+                    .iter()
+                    .map(|t| &t.target_id)
+                    .collect::<HashSet<_>>()
+                    .len()
+                    != cfg.targets.len())
+        {
+            let reply = ProbeAppliedPayload {
+                revision: cfg.revision,
+                running: st.enabled && (!st.targets.is_empty() || st.host_sampler.is_some()),
+                host_running: st.host_sampler.is_some(),
+                targets: Self::collect_applied_targets(&st),
+                error_code: Some("E_PROBE_INVALID_CONFIG".into()),
+            };
+            let _ = self.reporter.send_applied(&reply).await;
+            return reply;
+        }
+
         // Same revision: identical params => renew lease only; different params => reject (Stage 4 C04).
         if let Some(ref prev) = st.last_config {
             if cfg.revision == st.last_revision {
@@ -126,7 +151,8 @@ impl ProbeSupervisor {
                     }
                     let reply = ProbeAppliedPayload {
                         revision: cfg.revision,
-                        running: st.enabled && (!st.targets.is_empty() || st.host_sampler.is_some()),
+                        running: st.enabled
+                            && (!st.targets.is_empty() || st.host_sampler.is_some()),
                         host_running: st.host_sampler.is_some(),
                         targets: Self::collect_applied_targets(&st),
                         error_code: None,
@@ -136,7 +162,8 @@ impl ProbeSupervisor {
                 } else {
                     let reply = ProbeAppliedPayload {
                         revision: cfg.revision,
-                        running: st.enabled && (!st.targets.is_empty() || st.host_sampler.is_some()),
+                        running: st.enabled
+                            && (!st.targets.is_empty() || st.host_sampler.is_some()),
                         host_running: st.host_sampler.is_some(),
                         targets: Self::collect_applied_targets(&st),
                         error_code: Some("E_PROBE_REVISION_CONFLICT".into()),
@@ -163,29 +190,14 @@ impl ProbeSupervisor {
             return reply;
         }
 
-        // Validate target count ceiling and lease bounds.
-        if cfg.targets.len() > MAX_TARGETS_PER_DEVICE || cfg.lease_ms < 15_000 {
-            self.stop_locked(&mut st).await;
-            st.last_revision = cfg.revision;
-            st.last_config = Some(cfg.clone());
-            let reply = ProbeAppliedPayload {
-                revision: cfg.revision,
-                running: false,
-                host_running: false,
-                targets: Vec::new(),
-                error_code: Some("E_PROBE_INVALID_CONFIG".into()),
-            };
-            let _ = self.reporter.send_applied(&reply).await;
-            return reply;
-        }
-
         st.enabled = true;
         st.last_revision = cfg.revision;
         st.last_config = Some(cfg.clone());
         self.arm_lease_locked(&mut st, cfg.lease_ms);
 
         // Reconcile targets by `target_id` (Stage 4 C03.1 #3).
-        let incoming_ids: HashSet<String> = cfg.targets.iter().map(|t| t.target_id.clone()).collect();
+        let incoming_ids: HashSet<String> =
+            cfg.targets.iter().map(|t| t.target_id.clone()).collect();
         let removed_ids: Vec<String> = st
             .targets
             .keys()
@@ -376,6 +388,8 @@ impl ProbeSupervisor {
             let mut inner = sup.inner.lock().await;
             if inner.lease_deadline.is_some_and(|d| Instant::now() >= d) {
                 tracing::warn!("probe lease expired on monotonic clock; stopping all probe tasks");
+                // Detach our own handle before stop_locked cancels outstanding timers.
+                inner.lease_watchdog.take();
                 sup.stop_locked(&mut inner).await;
             }
         }));

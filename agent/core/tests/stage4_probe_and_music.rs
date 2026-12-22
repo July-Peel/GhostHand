@@ -279,13 +279,18 @@ async fn persistent_download_verifies_flac_writes_lrc_prevents_overwrite_and_rec
     assert!(!trunc_path.exists());
 
     // Verify search generation race protection on CoreAudioRuntime
-    let runtime = CoreAudioRuntime::open(Platform::Windows, dir.path().join("audio"), true);
+    let runtime = std::sync::Arc::new(CoreAudioRuntime::open(
+        Platform::Windows,
+        dir.path().join("audio"),
+        true,
+    ));
+    let native = std::sync::Arc::new(ghosthand_core::ipc::NativeHelperBridge::new(&Platform::Windows));
     // 未接入真实音源执行的 music.search / music.play 必须明确返回 ok=false，禁止假成功（M1 修复）。
     let search_res = runtime.handle_web_music_request(&serde_json::json!({
         "request_id": "mreq_search_1",
         "action": "music.search",
         "args": { "keyword": "春三月" }
-    })).await;
+    }), &native, true).await;
     assert_eq!(search_res.get("ok").and_then(|v| v.as_bool()), Some(false));
     assert!(search_res.get("error_code").and_then(|v| v.as_str()).is_some());
     let g1 = runtime.next_search_generation();

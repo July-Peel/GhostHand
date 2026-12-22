@@ -7,7 +7,7 @@ use gh_protocol::MCPTool;
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::brain::models::{BrainToolCall, BrainTurnOutcome};
+use crate::brain::models::{BrainToolCall, BrainTurnOutcome, PersistedLlmSession};
 
 /// 将用户配置的 LLM Base URL 规范化为 `/v1/responses` 完整接口地址（对齐 Go `brain.endpointFor`）。
 pub fn resolve_responses_url(raw_endpoint: &str) -> Result<String, String> {
@@ -92,7 +92,7 @@ pub async fn call_openai_responses(
     input_items: &[Value],
     tools: &[Value],
     name_map: &HashMap<String, String>,
-    session_id: &str,
+    session: &mut PersistedLlmSession,
 ) -> Result<BrainTurnOutcome, String> {
     let url = resolve_responses_url(base_url)?;
     let mut body = json!({
@@ -105,7 +105,7 @@ pub async fn call_openai_responses(
         body["tools"] = Value::Array(tools.to_vec());
     }
 
-    let parsed = request(&url, api_key, &body, session_id).await?;
+    let parsed = request(&url, api_key, body, session, false).await?;
     if parsed
         .get("status")
         .and_then(Value::as_str)
@@ -148,10 +148,11 @@ pub async fn call_openai_responses(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_owned();
-                    let raw_args = item
-                        .get("arguments")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("{}");
+                    let raw_args = match item.get("arguments") {
+                        None => "{}",
+                        Some(Value::String(args)) => args,
+                        _ => return Err("模型返回了无效的工具参数。".into()),
+                    };
                     let arguments = serde_json::from_str::<Value>(raw_args)
                         .ok()
                         .filter(Value::is_object)
@@ -188,20 +189,7 @@ pub async fn call_openai_responses(
     if calls.is_empty() && reply_parts.iter().all(|v| v.trim().is_empty()) {
         return Err("模型没有返回有效内容。".into());
     }
-    let usage = parsed.get("usage");
-    let input_tokens = usage
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let cached_tokens = usage
-        .and_then(|u| u.pointer("/input_tokens_details/cached_tokens"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let output_tokens = usage
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-
+    let (input_tokens, cached_tokens, output_tokens) = usage(&parsed);
     Ok(BrainTurnOutcome {
         text: reply_parts.join("\n"),
         calls,
@@ -213,12 +201,84 @@ pub async fn call_openai_responses(
 
 pub(super) const OVERFLOW: &str = "模型上下文长度超出限制。";
 pub(super) const NO_VISION: &str = "当前模型不支持图片输入。";
+fn usage(response: &Value) -> (i64, i64, i64) {
+    let usage = &response["usage"];
+    let tokens = |v: &Value| v.as_i64().unwrap_or_default().max(0);
+    let input = tokens(&usage["input_tokens"]);
+    let cached = tokens(&usage["input_tokens_details"]["cached_tokens"])
+        .max(tokens(&usage["cached_tokens"]))
+        .min(input);
+    (input, cached, tokens(&usage["output_tokens"]))
+}
+
+struct RequestFailure {
+    message: String,
+    status: u16,
+    names_cache_key: bool,
+}
+
+impl From<&str> for RequestFailure {
+    fn from(message: &str) -> Self {
+        Self {
+            message: message.to_owned(),
+            status: 0,
+            names_cache_key: false,
+        }
+    }
+}
+
 pub(super) async fn request(
+    url: &str,
+    key: &str,
+    mut body: Value,
+    session: &mut PersistedLlmSession,
+    compact: bool,
+) -> Result<Value, String> {
+    let keyed = !session.session_id.is_empty() && session.cache_key_supported != 0;
+    if keyed {
+        body["prompt_cache_key"] = json!(session.session_id);
+    }
+    let mut result = send(url, key, &body, &session.session_id).await;
+    if keyed {
+        match &result {
+            Ok(_) => session.cache_key_supported = 1,
+            Err(e)
+                if matches!(e.status, 400 | 422)
+                    && e.message != OVERFLOW
+                    && (e.names_cache_key || session.cache_key_supported == -1) =>
+            {
+                let named = e.names_cache_key;
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("prompt_cache_key");
+                }
+                let retry = send(url, key, &body, &session.session_id).await;
+                if named || retry.is_ok() {
+                    session.cache_key_supported = 0;
+                    result = retry;
+                }
+            }
+            _ => {}
+        }
+    }
+    let parsed = result.map_err(|e| {
+        if compact && matches!(e.status, 400 | 404 | 405 | 422 | 501) && e.message != OVERFLOW {
+            session.compact_supported = 0;
+        }
+        e.message
+    })?;
+    let (input, cached, output) = usage(&parsed);
+    session.total_input_tokens = session.total_input_tokens.saturating_add(input);
+    session.total_cached_tokens = session.total_cached_tokens.saturating_add(cached);
+    session.total_output_tokens = session.total_output_tokens.saturating_add(output);
+    Ok(parsed)
+}
+
+async fn send(
     url: &str,
     key: &str,
     body: &Value,
     session_id: &str,
-) -> Result<Value, String> {
+) -> Result<Value, RequestFailure> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
         .redirect(reqwest::redirect::Policy::none())
@@ -260,14 +320,21 @@ pub(super) async fn request(
         {
             return Err(OVERFLOW.into());
         }
-        if matches!(status.as_u16(), 400 | 422)
+        let names_cache_key =
+            detail.contains("prompt_cache_key") || detail.contains("prompt cache key");
+        if !names_cache_key
+            && matches!(status.as_u16(), 400 | 422)
             && ["input_image", "image_url", "vision", "image input"]
                 .iter()
                 .any(|s| detail.contains(s))
         {
             return Err(NO_VISION.into());
         }
-        return Err(format!("模型接口返回 HTTP {status}。"));
+        return Err(RequestFailure {
+            message: format!("模型接口返回 HTTP {status}。"),
+            status: status.as_u16(),
+            names_cache_key,
+        });
     }
     serde_json::from_slice(&data).map_err(|_| "模型接口返回了无法解析的 JSON。".into())
 }

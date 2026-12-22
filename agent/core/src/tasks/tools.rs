@@ -82,7 +82,6 @@ pub fn allowed_tools_for_platform(platform: &Platform) -> &'static [&'static str
             TOOL_PROCESS_MANAGE,
             TOOL_SHELL_EXEC,
             TOOL_SCRIPT_RUN,
-            TOOL_TERMINAL_OPEN,
             TOOL_FS_LIST,
             TOOL_FS_READ,
             TOOL_FS_WRITE,

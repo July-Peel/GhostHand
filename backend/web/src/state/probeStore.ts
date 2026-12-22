@@ -70,6 +70,7 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
       delete merged[scopedDeviceId]
     }
     for (const [deviceId, incoming] of Object.entries(entries)) {
+      if (scopedDeviceId && deviceId !== scopedDeviceId) continue
       const existing = state.summaries[deviceId]
       // Old snapshot revision must never overwrite a newer configuration revision (Stage 2 B04).
       if (existing && incoming.revision < existing.revision) {
@@ -78,7 +79,25 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
       }
       merged[deviceId] = incoming
     }
+    const latestSamples = { ...state.latestSamples }
+    const tcpCursors = { ...state.tcpCursors }
+    const hostSnapshots = { ...state.hostSnapshots }
+    const hostCursors = { ...state.hostCursors }
+    const stale = (id: string, revision: number) =>
+      (!scopedDeviceId || scopedDeviceId === id) &&
+      (!merged[id]?.enabled || merged[id].revision > revision)
+    for (const [key, sample] of Object.entries(latestSamples)) {
+      if (!stale(sample.device_id, sample.revision)) continue
+      delete latestSamples[key]
+      delete tcpCursors[key]
+    }
+    for (const [id, sample] of Object.entries(hostSnapshots)) {
+      if (!stale(id, sample.revision)) continue
+      delete hostSnapshots[id]
+      delete hostCursors[id]
+    }
     return {
+      latestSamples, tcpCursors, hostSnapshots, hostCursors,
       summaries: merged,
       deltaVersion: state.deltaVersion + 1,
     }
@@ -87,6 +106,9 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
   applyTcpDelta: delta => {
     const key = sampleKey(delta.device_id, delta.target_id)
     const state = get()
+    const configuration = state.summaries[delta.device_id]
+    if (configuration && (delta.revision < configuration.revision ||
+      (delta.revision === configuration.revision && !configuration.enabled))) return false
     const prev = state.tcpCursors[key]
     if (prev) {
       // Connection generation takes strict priority; within same gen, dedupe by revision & sample_no.
@@ -122,6 +144,9 @@ export const useProbeStore = create<ProbeStoreState>((set, get) => ({
 
   applyHostDelta: delta => {
     const state = get()
+    const configuration = state.summaries[delta.device_id]
+    if (configuration && (delta.sample.revision < configuration.revision ||
+      (delta.sample.revision === configuration.revision && !configuration.enabled))) return false
     const prev = state.hostCursors[delta.device_id]
     if (prev) {
       if (delta.conn_gen < prev.conn_gen) return false

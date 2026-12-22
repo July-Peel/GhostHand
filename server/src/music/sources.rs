@@ -201,10 +201,42 @@ pub async fn compute_device_desired_bundle(
     main.read(move |conn| desired_bundle(conn, &dev)).await
 }
 
-pub(super) fn desired_bundle(
+pub(crate) fn desired_bundle(
     conn: &rusqlite::Connection,
     dev: &str,
 ) -> rusqlite::Result<(String, Vec<MusicSourceItem>)> {
+    // Go persists the exact pushed script. A library edit must not implicitly
+    // change what a reconnecting device loads. Older Rust rows only held metadata.
+    let saved: Option<(String, String)> = conn.query_row(
+        "SELECT desired_bundle_hash,desired_sources_json FROM device_music_sync_state WHERE device_id=?1",
+        [dev], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    if let Some((hash, raw)) = saved {
+        let mut items: Vec<MusicSourceItem> =
+            serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if !items.is_empty() || hash.is_empty() {
+            if items.len() > gh_protocol::MAX_MUSIC_SOURCES || music_bundle_hash(&items) != hash {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            for item in &mut items {
+                if item.script.is_empty() {
+                    item.script = conn.query_row(
+                        "SELECT script_content FROM music_sources WHERE id=?1 AND script_sha256=?2",
+                        params![item.id, item.sha256],
+                        |r| r.get(0),
+                    )?;
+                }
+                if item.script.len() > MAX_MUSIC_SCRIPT
+                    || sha256_hex(item.script.as_bytes()) != item.sha256
+                {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                item.fetch_url.clear();
+            }
+            items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+            return Ok((hash, items));
+        }
+    }
     let mut stmt = conn.prepare(
         "SELECT s.id, s.name, s.version, COALESCE(d.priority, s.priority), s.script_sha256, s.script_content
          FROM device_music_sources d
@@ -225,7 +257,8 @@ pub(super) fn desired_bundle(
             failed_platforms: vec![],
         })
     })?;
-    let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    refresh_hints(conn, &mut items)?;
     let hash = music_bundle_hash(&items);
     Ok((hash, items))
 }
@@ -235,4 +268,83 @@ fn extract_verify_error(detail_json: &str) -> Option<String> {
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
         .filter(|s| !s.is_empty())
+}
+
+fn refresh_hints(
+    conn: &rusqlite::Connection,
+    sources: &mut [MusicSourceItem],
+) -> rusqlite::Result<()> {
+    for source in sources {
+        let detail: Option<String> = conn
+            .query_row(
+                "SELECT verify_detail_json FROM music_sources WHERE id=?1 AND script_sha256=?2",
+                params![source.id, source.sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(report) = detail.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        else {
+            continue;
+        };
+        let Some(platforms) = report["platforms"].as_object().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        source.verified_platforms.clear();
+        source.failed_platforms.clear();
+        for (platform, result) in platforms {
+            if result["skipped"] == true {
+                continue;
+            }
+            if result["ok"] == true && result["catalog_ok"] != false {
+                source.verified_platforms.push(platform.clone());
+            } else if result["ok"] == false {
+                source.failed_platforms.push(platform.clone());
+            }
+        }
+        source.verified_platforms.sort();
+        source.failed_platforms.sort();
+    }
+    Ok(())
+}
+
+pub(crate) fn set_desired(
+    tx: &rusqlite::Transaction<'_>,
+    device: &str,
+    items: &mut [MusicSourceItem],
+) -> rusqlite::Result<()> {
+    refresh_hints(tx, items)?;
+    items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+    let manifest = serde_json::to_string(items).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    tx.execute("INSERT INTO device_music_sync_state(device_id,desired_bundle_hash,desired_sources_json,
+                last_operation_id,sync_state,updated_at) VALUES(?1,?2,?3,?4,'pending_offline',?5)
+                ON CONFLICT(device_id) DO UPDATE SET desired_bundle_hash=excluded.desired_bundle_hash,
+                desired_sources_json=excluded.desired_sources_json,last_operation_id=excluded.last_operation_id,
+                sync_state='pending_offline',last_sync_detail='',updated_at=excluded.updated_at",
+        params![device,music_bundle_hash(items),manifest,new_id(),now_unix_ms()])?;
+    Ok(())
+}
+
+pub(crate) fn pin_bound_snapshots(
+    tx: &rusqlite::Transaction<'_>,
+    source: &str,
+    remove: bool,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT device_id FROM device_music_sources WHERE source_id=?1 AND enabled=1 ORDER BY device_id")?;
+    let devices = stmt
+        .query_map([source], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    for device in &devices {
+        let (hash, mut items) = desired_bundle(tx, device)?;
+        if remove {
+            items.retain(|i| i.id != source);
+            set_desired(tx, device, &mut items)?;
+        } else {
+            let raw = serde_json::to_string(&items).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            tx.execute("INSERT INTO device_music_sync_state(device_id,desired_bundle_hash,desired_sources_json,updated_at)
+                VALUES(?1,?2,?3,?4) ON CONFLICT(device_id) DO UPDATE SET desired_sources_json=excluded.desired_sources_json",
+                params![device,hash,raw,now_unix_ms()])?;
+        }
+    }
+    Ok(devices)
 }

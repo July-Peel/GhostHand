@@ -57,6 +57,14 @@ pub struct SshStatusDto {
     pub last_error: String,
 }
 
+/// Keep destination components separate from OpenSSH options and command syntax.
+pub(crate) fn valid_ssh_destination(host: &str, user: &str) -> bool {
+    [host, user].iter().all(|s| {
+        !s.is_empty() && s.len() <= 255 && !s.starts_with('-')
+            && !s.chars().any(|c| c.is_control() || c.is_whitespace() || "@'\";|&$<>".contains(c) || c == '\x60')
+    }) && !host.contains(['/', '\\'])
+}
+
 pub async fn create_ssh_device(
     main: &SqliteStore,
     cipher: &SettingsCipher,
@@ -67,6 +75,9 @@ pub async fn create_ssh_device(
     let username = input.username.trim().to_owned();
     if name.is_empty() || host.is_empty() || username.is_empty() || input.secret.is_empty() || input.port == 0 {
         return Err(SshError::Invalid("名称、主机、端口、用户名与凭据均不能为空"));
+    }
+    if !valid_ssh_destination(&host, &username) {
+        return Err(SshError::Invalid("SSH 主机或用户名格式无效"));
     }
     if input.auth_kind != "password" && input.auth_kind != "private_key" {
         return Err(SshError::Invalid("认证方式必须为 password 或 private_key"));
@@ -92,6 +103,7 @@ pub async fn create_ssh_device(
                     "SELECT EXISTS(
                         SELECT 1 FROM devices d
                         WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                          AND EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL)
                           AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
                     )",
                     params![host_agent_id],

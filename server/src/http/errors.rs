@@ -105,6 +105,11 @@ impl From<AuthError> for ApiError {
 impl From<DbError> for ApiError {
     fn from(err: DbError) -> Self {
         match err {
+            DbError::Sqlite(rusqlite::Error::InvalidParameterName(ref key)) if key == "E_BUSY:outbox" => {
+                let mut response = Self::service_unavailable("E_BUSY 设备待确认消息已达上限，请稍后重试。");
+                response.retry_after = Some(5);
+                response
+            }
             DbError::MetricsUnavailable => {
                 Self::service_unavailable("指标存储处于维护或降级状态，请稍后重试。")
             }

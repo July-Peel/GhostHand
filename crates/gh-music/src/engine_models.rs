@@ -33,6 +33,12 @@ pub enum MediaError {
     /// 音频流下载、校验或完整性检查失败。
     #[error("E_MUSIC_DOWNLOAD_FAILED")]
     DownloadFailed,
+    #[error("E_MUSIC_LOCAL_IO")]
+    LocalIo(#[from] std::io::Error),
+    #[error("E_MUSIC_TRIAL")]
+    Trial,
+    #[error("E_MUSIC_RATE_LIMIT")]
+    RateLimited,
     /// 引擎并发槽位已满。
     #[error("E_MUSIC_BUSY")]
     Busy,

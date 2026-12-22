@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use gh_protocol::AudioState;
 use tokio::sync::{mpsc, Notify};
 
 use crate::ipc::requests::PendingIpcRequests;
@@ -43,4 +44,6 @@ pub struct NativeHelperBridge {
     pub(crate) state_notify: Arc<Notify>,
     /// 按连接实例 ID 隔离的待完成 IPC 请求表（断线时批量回收）。
     pub(crate) pending: PendingIpcRequests,
+    pub(crate) music_events: tokio::sync::watch::Sender<Option<(u64, AudioState)>>,
+    pub(crate) speech_events: tokio::sync::watch::Sender<Option<(u64, AudioState)>>,
 }

@@ -97,25 +97,28 @@ pub async fn execute_agent_update(
     platform: &Platform,
     op: &Operation,
 ) -> Result<String, String> {
-    let release = verify_signed_release(cfg, op)?;
+    let release = verify_signed_release(cfg, op, platform, gh_protocol::CORE_UPDATE_COMPONENT)?;
     let bytes = download_and_verify_release_bytes(cfg, release).await?;
 
     match platform {
         Platform::Windows => {
             let root = resolve_launcher_root();
+            let versions_path = root.join("runtime").join("versions.json");
+            let mut state = read_core_versions(&versions_path)?;
+            if !gh_protocol::is_valid_ulid(&release.id) || !gh_protocol::is_valid_ulid(&op.id)
+                || state.trial.is_some() || release.id == state.active {
+                return Err("候选版本标识无效、已启用或仍有试用版本。".into());
+            }
             let ver_dir = root.join("versions").join(&release.id);
+            if ver_dir.ancestors().any(Path::is_symlink) {
+                return Err("候选版本路径无效。".into());
+            }
             fs::create_dir_all(&ver_dir)
                 .map_err(|e| format!("创建候选版本目录失败：{e}"))?;
             let target = ver_dir.join("ghosthand-core.exe");
             atomic_write_file(&target, &bytes)?;
 
-            let versions_path = root.join("runtime").join("versions.json");
-            let mut state = read_core_versions(&versions_path)?;
-            let old_active = if state.active.is_empty() {
-                "base".to_owned()
-            } else {
-                state.active.clone()
-            };
+            let old_active = state.active.clone();
             state.previous = old_active.clone();
             state.active = release.id.clone();
             state.lifecycle_state = "staged".into();
@@ -156,7 +159,7 @@ pub async fn execute_android_apk_update(
     if !matches!(platform, Platform::Android) {
         return Err("仅 Android 节点支持 APK 升级操作".into());
     }
-    let release = verify_signed_release(cfg, op)?;
+    let release = verify_signed_release(cfg, op, platform, gh_protocol::ANDROID_APK_UPDATE_COMPONENT)?;
     if native.snapshot().helper_state != "ready" {
         return Err("Android 原生客户端 IPC 尚未就绪，无法移交 APK 安装".into());
     }
@@ -198,6 +201,9 @@ pub fn execute_agent_rollback(platform: &Platform, op: &Operation) -> Result<Str
     let root = resolve_launcher_root();
     let versions_path = root.join("runtime").join("versions.json");
     let mut state = read_core_versions(&versions_path)?;
+    if state.trial.is_some() || !gh_protocol::is_valid_ulid(&op.id) {
+        return Err("版本试用尚未完成或操作标识无效。".into());
+    }
     let target_ver = state.previous.trim().to_owned();
     if target_ver.is_empty() || target_ver == state.active {
         return Err("未发现可回退的已确认历史版本记录，保持当前版本运行".into());
@@ -207,7 +213,7 @@ pub fn execute_agent_rollback(platform: &Platform, op: &Operation) -> Result<Str
             .join("versions")
             .join(&target_ver)
             .join("ghosthand-core.exe");
-        if !bin.is_file() {
+        if !bin.is_file() || bin.ancestors().any(Path::is_symlink) {
             return Err(format!("历史版本 {} 二进制文件已缺失，无法回滚", target_ver));
         }
     }
@@ -281,14 +287,81 @@ pub fn clear_durable_op_intent() {
     let _ = fs::remove_file(&path);
 }
 
+/// A successful handshake is only one part of a Windows trial. Wait for the
+/// supervisor to commit the result for this exact process version. Never infer
+/// confirmation from the presence of the candidate directory or health file.
+pub async fn confirmed_core_outcome(
+    platform: &Platform,
+    expected: &str,
+    fresh: bool,
+) -> Option<gh_protocol::OperationOutcome> {
+    let matched = gh_protocol::is_valid_ulid(expected);
+    if *platform == Platform::Linux && matched {
+        return Some(gh_protocol::OperationOutcome {
+            id: expected.to_owned(),
+            success: true,
+            detail: "stage=confirmed: 新进程已连接，运行中的 Core 摘要与目标版本一致。".into(),
+        });
+    }
+    if *platform != Platform::Windows { return None; }
+    let version = std::env::var("GH_ACTIVE_VERSION").ok()?;
+    let path = resolve_launcher_root().join("runtime").join("versions.json");
+    let mut trial_id = None;
+    for _ in 0..=185 {
+        let file = path.clone();
+        let state = tokio::task::spawn_blocking(move || read_core_versions(&file))
+            .await.ok()?.ok()?;
+        if state.active != version { return None; }
+        if let Some(trial) = state.trial {
+            if state.lifecycle_state != "trial_running"
+                || (trial.deadline > 0 && trial.deadline <= now_unix_ms())
+                || trial_id.as_ref().is_some_and(|id| id != &trial.id)
+                || (!trial.rollback && trial.id != expected)
+            {
+                return None;
+            }
+            trial_id = Some(trial.id);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let outcome = state.outcomes.last()?;
+        if !gh_protocol::is_valid_ulid(&outcome.id)
+            || trial_id.as_ref().is_some_and(|id| id != &outcome.id)
+            || (matched && outcome.id != expected)
+            || (!matched && !fresh && trial_id.is_none())
+        {
+            return None;
+        }
+        let detail = match (state.lifecycle_state.as_str(), outcome.success) {
+            ("confirmed", true) => "stage=confirmed: Launcher 已确认 Core 健康检查和稳定观察期通过。",
+            ("rolled_back", false) => "stage=rolled_back: 试用未通过，Launcher 已恢复原版本。",
+            _ => return None,
+        };
+        return Some(gh_protocol::OperationOutcome {
+            id: outcome.id.clone(), success: outcome.success, detail: detail.into(),
+        });
+    }
+    None
+}
+
 /// 在完成配置加载与控制端 `welcome` 握手后原子写入健康确认信号 `runtime/health_confirm.json`，供 Launcher 确认试用版本。
 pub fn write_core_health_confirm(core_sha256: &str) {
+    if core_sha256.len() != 64 || !core_sha256.bytes().all(|v| v.is_ascii_hexdigit()) { return; }
     let root = resolve_launcher_root();
     let path = root.join("runtime").join("health_confirm.json");
     let active_version = std::env::var("GH_ACTIVE_VERSION")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "base".to_owned());
+    if active_version != "base" && !gh_protocol::is_valid_ulid(&active_version) { return; }
+    let probe = path.with_extension(format!("{}.probe", gh_protocol::new_id()));
+    let nonce = gh_protocol::new_id();
+    if atomic_write_file(&probe, nonce.as_bytes()).is_err() { return; }
+    let readable = fs::read(&probe).is_ok_and(|bytes| bytes == nonce.as_bytes());
+    if fs::remove_file(&probe).is_err() || !readable {
+        tracing::warn!("launcher runtime directory failed read/write check");
+        return;
+    }
     let signal = CoreHealthConfirmSignal {
         active_version,
         core_version: CORE_VERSION.to_owned(),
@@ -329,11 +402,18 @@ pub fn run_post_ack_uninstall(platform: &Platform) {
 }
 
 /// 校验运维指令附带的发行清单与 Ed25519 签名。
-fn verify_signed_release<'a>(cfg: &CoreConfig, op: &'a Operation) -> Result<&'a Release, String> {
+fn verify_signed_release<'a>(cfg: &CoreConfig, op: &'a Operation, platform: &Platform, component: &str) -> Result<&'a Release, String> {
     let release = op
         .release
         .as_ref()
         .ok_or_else(|| "更新指令缺少签名发行清单".to_owned())?;
+    if !gh_protocol::is_valid_ulid(&op.id) || !gh_protocol::is_valid_ulid(&release.id)
+        || &release.platform != platform || release.arch != crate::identity::current_goarch()
+        || release.component != component || release.version.trim().is_empty()
+        || !(1..=gh_protocol::MAX_CORE_UPDATE_SIZE as i64).contains(&release.size)
+        || release.sha256.len() != 64 || !release.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("更新清单标识、目标平台、组件或文件信息不符合要求。".into());
+    }
     if cfg.update_key.trim().is_empty() {
         return Err("节点未保存控制端更新公钥，拒绝执行更新".into());
     }
@@ -350,22 +430,28 @@ async fn download_and_verify_release_bytes(
     let client = build_controller_http_client(cfg)
         .map_err(|e| format!("构造控制端安全 HTTP 客户端失败：{e}"))?;
     let url = format!("{}/api/agent/core-updates/{}", cfg.server, release.id);
-    let resp = client
+    let mut resp = client
         .get(&url)
         .header("X-GhostHand-Device", &cfg.device_id)
         .header("X-GhostHand-Token", &cfg.token)
         .send()
         .await
         .map_err(|e| format!("下载更新包失败：{e}"))?;
-    if !resp.status().is_success() {
+    if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("下载更新包失败：HTTP {}", resp.status().as_u16()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("读取更新包数据失败：{e}"))?
-        .to_vec();
-    if release.size > 0 && bytes.len() as i64 != release.size {
+    if resp.content_length().is_some_and(|size| size != release.size as u64) {
+        return Err("更新包声明长度与签名清单不符。".into());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(release.size as usize).map_err(|_| "更新包缓冲区分配失败。")?;
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取更新包失败。")? {
+        if chunk.len() > release.size as usize - bytes.len() {
+            return Err("更新包数据超过签名清单指定的大小。".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as i64 != release.size {
         return Err(format!(
             "更新包大小不匹配（预期 {}，实际 {}）",
             release.size,
@@ -479,8 +565,18 @@ fn resolve_launcher_root() -> PathBuf {
 /// 读取 Launcher `versions.json`（文件不存在时返回默认 `base` 状态，损坏时明确报错绝不覆盖）。
 fn read_core_versions(path: &Path) -> Result<CoreVersionsState, String> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("versions.json 已损坏，拒绝覆盖：{e}")),
+        Ok(bytes) => {
+            let state: CoreVersionsState = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("versions.json 已损坏，拒绝覆盖：{e}"))?;
+            let valid = |v: &str| v == "base" || gh_protocol::is_valid_ulid(v);
+            if !valid(&state.active) || (!state.previous.is_empty() && !valid(&state.previous))
+                || state.trial.as_ref().is_some_and(|t|
+                    !gh_protocol::is_valid_ulid(&t.id) || !valid(&t.fallback) || t.fallback == state.active
+                    || (!t.candidate.is_empty() && t.candidate != state.active) || t.deadline < 0) {
+                return Err("版本状态无效，拒绝覆盖。".into());
+            }
+            Ok(state)
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CoreVersionsState {
             active: "base".into(),
             previous: String::new(),
@@ -505,16 +601,19 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
     }
     let tmp = target.with_extension(format!("tmp.{}", gh_protocol::new_id()));
-    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
-    if let Err(err) = fs::rename(&tmp, target) {
-        // Windows 覆盖已存在目标时先尝试删除旧目标再重命名。
-        let _ = fs::remove_file(target);
-        if let Err(err2) = fs::rename(&tmp, target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("原子替换目标文件失败：{err} / {err2}"));
-        }
-    }
-    Ok(())
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)?;
+        #[cfg(unix)]
+        if let Some(dir) = target.parent() { fs::File::open(dir)?.sync_all()?; }
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result.map_err(|e| format!("原子写入失败：{e}"))
 }
 
 /// 在 Unix 平台上写入可执行权限后原子替换目标二进制。

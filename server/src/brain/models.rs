@@ -23,9 +23,12 @@ pub struct BrainTurnOutcome {
 }
 
 /// 持久化于 `device_llm_sessions` 表中的设备级多轮对话上下文模型。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PersistedLlmSession {
     pub session_id: String,
+    /// 与旧版数据库一致。-1 未知，0 不支持，1 支持。
+    pub compact_supported: i64,
+    pub cache_key_supported: i64,
     pub endpoint: String,
     pub model: String,
     pub instructions_hash: String,

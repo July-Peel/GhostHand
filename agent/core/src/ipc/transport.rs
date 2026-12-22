@@ -357,7 +357,17 @@ pub async fn serve_native_connection<R, W>(
                         let _ = out_tx.send(resp).await;
                     }
                 }
-                "audio.state_changed" | "task.control" => {
+                "audio.state_changed" => {
+                    // 将原生播放状态事件投递给音频运行时（按实例/会话/revision 隔离消费），
+                    // 对齐 Go `audioEvent`：驱动播放会话状态机与分段队列推进。
+                    match serde_json::from_value::<gh_protocol::AudioState>(params.clone()) {
+                        Ok(event) => bridge.publish_audio_event(inst, event),
+                        Err(err) => {
+                            tracing::debug!(error = %err, "invalid audio.state_changed payload");
+                        }
+                    }
+                }
+                "task.control" => {
                     tracing::debug!(instance = inst, method, "received native ipc notification");
                 }
                 _ => {}

@@ -10,7 +10,7 @@ use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, ImageReader};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::io::Cursor;
-use tokio::{fs, io::AsyncReadExt, sync::Semaphore};
+use tokio::{fs, io::{AsyncReadExt, AsyncWriteExt}, sync::Semaphore};
 
 pub const MAX_IMAGE: usize = 5 << 20;
 const INVALID: &str = "图片格式或尺寸无效，最多支持 1600 万像素。";
@@ -28,6 +28,7 @@ struct Files {
 #[derive(Clone)]
 pub struct StoredImage {
     files: Files,
+    reservation: String,
     name: String,
     pub size: usize,
     pub digest: String,
@@ -42,6 +43,10 @@ impl StoredImage {
     }
     pub fn insert(&self, tx: &Transaction<'_>, task: &str, upload: &str) -> rusqlite::Result<()> {
         let f = &self.files;
+        // Publication and cancellation of the cleanup reservation are atomic.
+        if tx.execute("DELETE FROM chat_attachment_deletions WHERE id=?1", [&self.reservation])? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         tx.execute("INSERT INTO attachments(id,task_id,upload_id,name,mime,size,sha256,created_at,
             storage_backend,storage_key,thumb_key,storage_ref) VALUES(?1,?2,?3,?4,'image/jpeg',?5,?6,?7,?8,?9,?10,?11)",
             params![f.id,task,upload,self.name,self.size,self.digest,now_unix_ms(),f.kind,f.key,f.thumb,f.reference])?;
@@ -169,19 +174,28 @@ impl Files {
         }
         let dir = state.config.data_dir.join("attachments");
         let path = dir.join(key);
+        if dir.is_symlink() || path.is_symlink() {
+            return Err("附件路径无效。".into());
+        }
         match method {
             "PUT" => {
                 fs::create_dir_all(&dir)
                     .await
                     .map_err(|_| "创建附件目录失败。")?;
-                let tmp = dir.join(format!(".{}.tmp", new_id()));
-                if fs::write(&tmp, data).await.is_err() || fs::rename(&tmp, path).await.is_err() {
-                    let _ = fs::remove_file(tmp).await;
-                    return Err("保存附件失败。".into());
-                }
+                // Only an attachment row makes the random key visible. Keeping
+                // the same key throughout allows interrupted writes to be swept.
+                let mut options = fs::OpenOptions::new();
+                options.create_new(true).write(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                let mut file = options.open(&path).await.map_err(|_| "创建附件失败。")?;
+                file.write_all(&data).await.map_err(|_| "保存附件失败。")?;
+                file.flush().await.map_err(|_| "保存附件失败。")?;
+                file.sync_all().await.map_err(|_| "保存附件失败。")?;
             }
             "GET" => {
                 let mut out = Vec::new();
+                if !path.is_file() { return Err("附件文件不存在。".into()); }
                 let file = fs::File::open(path).await.map_err(|_| "附件文件不存在。")?;
                 file.take(MAX_IMAGE as u64 + 1)
                     .read_to_end(&mut out)
@@ -249,7 +263,18 @@ pub async fn store(
         f.thumb = format!("{month}/ghosthand-{}", f.thumb);
         Dav::new(config.clone())?.prepare(&month).await?;
     }
+    // Reserve cleanup before either PUT. The grace period covers all four
+    // images in one message, including WebDAV retries and the final DB write.
+    let reservation = format!("pending:{:013}:{}", now_unix_ms() + 15 * 60_000, f.id);
+    let pending = reservation.clone();
+    let staged = f.clone();
+    state.stores.main.write(move |tx| {
+        tx.execute("INSERT INTO chat_attachment_deletions(id,storage_backend,storage_key,thumb_key,storage_ref)
+            VALUES(?1,?2,?3,?4,?5)", params![pending,staged.kind,staged.key,staged.thumb,staged.reference])?;
+        Ok(())
+    }).await.map_err(|_| "无法登记附件暂存信息。")?;
     let image = StoredImage {
+        reservation,
         name: raw
             .as_deref()
             .map(name)
@@ -274,13 +299,16 @@ pub async fn store(
 pub async fn rollback(state: &AppState, images: &[StoredImage]) {
     for image in images {
         let f = &image.files;
-        if f.remove(state).await.is_err() {
-            let f = f.clone();
-            if let Err(e)=state.stores.main.write(move|tx|{
-                tx.execute("INSERT OR IGNORE INTO chat_attachment_deletions(id,storage_backend,storage_key,thumb_key,storage_ref)
-                    VALUES(?1,?2,?3,?4,?5)",params![f.id,f.kind,f.key,f.thumb,f.reference])?;
+        if f.remove(state).await.is_ok() {
+            let reservation = image.reservation.clone();
+            if let Err(error) = state.stores.main.write(move |tx| {
+                tx.execute("DELETE FROM chat_attachment_deletions WHERE id=?1", [reservation])?;
                 Ok(())
-            }).await{tracing::warn!(error=%e,"queue attachment rollback failed")}
+            }).await {
+                tracing::warn!(%error, "attachment reservation cleanup deferred");
+            }
+        } else {
+            tracing::warn!("attachment rollback deferred");
         }
     }
 }
@@ -288,16 +316,18 @@ pub async fn rollback(state: &AppState, images: &[StoredImage]) {
 pub async fn read(state: &AppState, id: &str, thumb: bool) -> Result<Option<Vec<u8>>, String> {
     let id = id.to_owned();
     let files=state.stores.main.read(move|db|{
-        db.query_row("SELECT id,storage_backend,storage_key,thumb_key,storage_ref FROM attachments WHERE id=?1",[id],Files::row).optional()
+        db.query_row("SELECT id,storage_backend,storage_key,thumb_key,storage_ref,size,sha256 FROM attachments WHERE id=?1",
+            [id],|row| Ok((Files::row(row)?, row.get::<_, i64>(5)?, row.get::<_, String>(6)?))).optional()
     }).await.map_err(|_|"查询附件失败。")?;
-    let Some(f) = files else { return Ok(None) };
+    let Some((f, size, digest)) = files else { return Ok(None) };
     let key = if thumb && !f.thumb.is_empty() {
         &f.thumb
     } else {
         &f.key
     };
     let data = f.transfer(state, "GET", key, vec![]).await?;
-    if !data.starts_with(&[255, 216, 255]) {
+    if !data.starts_with(&[255, 216, 255])
+        || (key == &f.key && (data.len() as i64 != size || sha256_hex(&data) != digest)) {
         return Err("附件内容无效。".into());
     }
     Ok(Some(data))
@@ -344,11 +374,24 @@ pub fn queue_device(tx: &Transaction<'_>, device: &str) -> rusqlite::Result<()> 
 }
 
 pub async fn retry_deletes(state: &AppState) -> Result<(), crate::db::DbError> {
+    // Expired reservations are uncommitted uploads. Restore the original
+    // attachment ID for WebDAV reference decryption and normal deletion.
+    let now = now_unix_ms();
+    state.stores.main.write(move |tx| {
+        tx.execute("UPDATE chat_attachment_deletions SET id=substr(id,23)
+            WHERE id GLOB 'pending:?????????????:*' AND length(id)=48
+              AND CAST(substr(id,9,13) AS INTEGER)<=?1
+              AND NOT EXISTS(SELECT 1 FROM attachments a WHERE a.id=substr(chat_attachment_deletions.id,23))",
+            [now])?;
+        Ok(())
+    }).await?;
     let mut cursor = String::new();
     loop {
         let batch=state.stores.main.read(move|db|{
             let mut stmt=db.prepare("SELECT id,storage_backend,storage_key,thumb_key,storage_ref FROM chat_attachment_deletions
-                WHERE id>?1 ORDER BY id LIMIT 50")?;
+                WHERE id>?1 AND id NOT LIKE 'pending:%'
+                AND NOT EXISTS(SELECT 1 FROM attachments a WHERE a.id=chat_attachment_deletions.id)
+                ORDER BY id LIMIT 50")?;
             let rows=stmt.query_map([cursor],Files::row)?;
             rows.collect::<Result<Vec<_>,_>>()
         }).await?;

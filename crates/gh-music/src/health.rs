@@ -61,7 +61,9 @@ impl MusicHealthTracker {
     /// Exclude ONLY this specific `(source_sha, platform, song_id)` as preview-only without
     /// penalizing other tracks on the same source (Stage 4 M03 #6).
     pub fn mark_track_preview_only(&self, source_sha: &str, platform: &str, song_id: &str) {
-        self.preview_only.write().expect("preview lock").insert((
+        let mut previews = self.preview_only.write().expect("preview lock");
+        if previews.len() >= 2048 { previews.clear(); }
+        previews.insert((
             source_sha.to_owned(),
             platform.to_owned(),
             song_id.to_owned(),

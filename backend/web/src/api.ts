@@ -86,6 +86,7 @@ export type ConfirmCard = {
   task_id: string
   summary: string
   risk_action: string
+  target_device_id?: string
   attachment_id?: string
   device_name?: string
   decision: 'pending' | 'approved' | 'denied' | 'cancelled'

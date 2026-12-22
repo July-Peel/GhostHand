@@ -28,11 +28,21 @@ pub async fn record_agent_probe_capability(
     fields: &[String],
 ) -> Result<(), DbError> {
     let dev = device_id.to_owned();
+    let fields = fields.to_vec();
+    main.write(move |tx| record_capability_in_tx(tx, &dev, protocol_version, &fields))
+        .await
+}
+
+pub(crate) fn record_capability_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    dev: &str,
+    protocol_version: u32,
+    fields: &[String],
+) -> rusqlite::Result<()> {
     let fields_json = serde_json::to_string(fields).unwrap_or_else(|_| "[]".to_owned());
     let now = now_unix_ms();
-    main.write(move |tx| {
-        tx.execute(
-            "INSERT INTO device_probe_config(
+    tx.execute(
+        "INSERT INTO device_probe_config(
                 device_id, enabled, host_enabled, period_ms, revision,
                 protocol_version, fields_json, capability_seen_at, updated_at
              ) VALUES (?1, 0, 0, 15000, 0, ?2, ?3, ?4, ?4)
@@ -41,11 +51,9 @@ pub async fn record_agent_probe_capability(
                 fields_json = excluded.fields_json,
                 capability_seen_at = excluded.capability_seen_at,
                 updated_at = excluded.updated_at",
-            params![dev, protocol_version as i64, fields_json, now],
-        )?;
-        Ok(())
-    })
-    .await
+        params![dev, protocol_version as i64, fields_json, now],
+    )?;
+    Ok(())
 }
 
 /// Update device probe master toggle (`enabled`), optional `host_enabled`, and `period_ms`.
@@ -99,7 +107,15 @@ pub async fn update_device_probe_config(
                         params![dev, enabled as i64, hen, pms, next_rev, user_id, now],
                     )
                     .map_err(DbError::Sqlite)?;
-                    write_probe_audit(tx, user_id, &dev, "probe.config_update", next_rev, enabled, now)?;
+                    write_probe_audit(
+                        tx,
+                        user_id,
+                        &dev,
+                        "probe.config_update",
+                        next_rev,
+                        enabled,
+                        now,
+                    )?;
                     Ok(next_rev as u64)
                 }
                 Some((cur_en, cur_hen, cur_pms, cur_rev)) => {
@@ -122,7 +138,15 @@ pub async fn update_device_probe_config(
                         params![next_en, next_hen, next_pms, next_rev, user_id, now, dev, cur_rev],
                     )
                     .map_err(DbError::Sqlite)?;
-                    write_probe_audit(tx, user_id, &dev, "probe.config_update", next_rev, enabled, now)?;
+                    write_probe_audit(
+                        tx,
+                        user_id,
+                        &dev,
+                        "probe.config_update",
+                        next_rev,
+                        enabled,
+                        now,
+                    )?;
                     Ok(next_rev as u64)
                 }
             }

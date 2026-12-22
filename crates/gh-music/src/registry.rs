@@ -23,6 +23,8 @@ pub struct ActiveMusicSource {
     pub sha256: String,
     pub script: String,
     pub capabilities: BTreeMap<String, MusicPlatformCaps>,
+    pub verified_platforms: Vec<String>,
+    pub failed_platforms: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,54 +92,71 @@ impl MusicSourceRegistry {
         limits: &JsExecutionLimits,
         reports: Option<&[LoadedMusicSourceStatus]>,
     ) -> MusicSourceSyncResultPayload {
+        self.apply_with_commit(payload, limits, reports, || Ok(()))
+    }
+
+    /// The controller identifies the full bundle, including sources that failed to
+    /// initialize. Persist that exact bundle before publishing either a partial
+    /// registry or an explicit clear, so a failed write leaves the old one usable.
+    pub fn apply_with_commit(
+        &self,
+        payload: &MusicSourceSyncPayload,
+        limits: &JsExecutionLimits,
+        reports: Option<&[LoadedMusicSourceStatus]>,
+        commit: impl FnOnce() -> std::io::Result<()>,
+    ) -> MusicSourceSyncResultPayload {
         let now = now_unix_ms();
-
-        // 显式空包 => 彻底清空已加载音源与新代次宿主（M01）。
-        if payload.sources.is_empty() {
-            let next_gen = self.gen_counter.fetch_add(1, Ordering::SeqCst);
-            *self.js_host.write().expect("registry js_host lock") = Arc::new(SandboxJsHost::new());
-            *self.current.write().expect("registry lock") = Arc::new(RegistrySnapshot {
-                generation: next_gen,
-                bundle_hash: String::new(),
-                sources: Vec::new(),
-                proxy_url: payload.proxy_url.clone(),
-                allowed_hosts: payload.allowed_hosts.clone(),
-            });
-            return MusicSourceSyncResultPayload {
-                operation_id: payload.operation_id.clone(),
-                applied_bundle_hash: String::new(),
-                state: "synced".into(),
-                detail: "cleared all music sources".into(),
-                loaded_sources: Vec::new(),
-                applied_at: now,
-            };
+        let failure = |detail: &str| MusicSourceSyncResultPayload {
+            operation_id: payload.operation_id.clone(),
+            applied_bundle_hash: self.snapshot().bundle_hash.clone(),
+            state: "failed".into(),
+            detail: detail.into(),
+            loaded_sources: Vec::new(),
+            applied_at: 0,
+        };
+        let mut ids = std::collections::HashSet::new();
+        if payload.sources.len() > MAX_MUSIC_SOURCES
+            || music_bundle_hash(&payload.sources) != payload.bundle_hash
+            || payload.sources.iter().any(|item| {
+                item.id.is_empty()
+                    || item.id.len() > 128
+                    || !ids.insert(item.id.as_str())
+                    || item.script.trim().is_empty()
+                    || item.script.len() > MAX_MUSIC_SCRIPT
+                    || sha256_hex(item.script.as_bytes()) != item.sha256
+            })
+        {
+            return failure("音源包数量、标识、脚本或摘要无效，已保留原音源。");
         }
-
-        if payload.sources.len() > MAX_MUSIC_SOURCES {
-            let prev_hash = self.snapshot().bundle_hash.clone();
-            return MusicSourceSyncResultPayload {
-                operation_id: payload.operation_id.clone(),
-                applied_bundle_hash: prev_hash,
-                state: "failed".into(),
-                detail: format!("bundle exceeds max {MAX_MUSIC_SOURCES} sources"),
-                loaded_sources: Vec::new(),
-                applied_at: now,
-            };
-        }
-
-        // 校验下发包声明的完整 `bundle_hash` 是否与实际条目摘要一致（M3 修复）。
-        if !payload.bundle_hash.is_empty() {
-            let expected_bundle = music_bundle_hash(&payload.sources);
-            if expected_bundle != payload.bundle_hash {
-                let prev_hash = self.snapshot().bundle_hash.clone();
-                return MusicSourceSyncResultPayload {
-                    operation_id: payload.operation_id.clone(),
-                    applied_bundle_hash: prev_hash,
-                    state: "failed".into(),
-                    detail: "bundle_hash mismatch; kept previous snapshot".into(),
-                    loaded_sources: Vec::new(),
-                    applied_at: now,
-                };
+        if let Some(reports) = reports {
+            if reports.len() != payload.sources.len()
+                || payload.sources.iter().any(|src| {
+                    !reports.iter().any(|r| {
+                        r.id == src.id
+                            && r.sha256 == src.sha256
+                            && matches!(r.state.as_str(), "loaded" | "failed" | "deprecated")
+                            && (r.state != "loaded" || !r.sources.is_empty())
+                            && r.sources.len() <= 32
+                            && r.sources.iter().all(|(p, c)| {
+                                !p.is_empty()
+                                    && p.len() <= 40
+                                    && !c.actions.is_empty()
+                                    && c.actions.len() <= 16
+                                    && c.qualitys.len() <= 20
+                                    && c.actions.iter().all(|a| {
+                                        matches!(
+                                            a.as_str(),
+                                            "musicUrl" | "lyric" | "musicSearch" | "pic"
+                                        )
+                                    })
+                                    && c.qualitys
+                                        .iter()
+                                        .all(|q| crate::QualityTier::from_wire(q).is_some())
+                            })
+                    })
+                })
+            {
+                return failure("音源加载回执与推送清单不一致。");
             }
         }
 
@@ -145,39 +164,10 @@ impl MusicSourceRegistry {
         let staged_host = Arc::new(SandboxJsHost::new());
         let mut loaded_items: Vec<ActiveMusicSource> = Vec::new();
         let mut statuses: Vec<LoadedMusicSourceStatus> = Vec::new();
-        let mut applied_wire_items: Vec<MusicSourceItem> = Vec::new();
         let mut failed_count = 0usize;
 
         for item in &payload.sources {
-            if item.script.len() > MAX_MUSIC_SCRIPT {
-                failed_count += 1;
-                statuses.push(LoadedMusicSourceStatus {
-                    id: item.id.clone(),
-                    name: item.name.clone(),
-                    sha256: item.sha256.clone(),
-                    state: "failed".into(),
-                    init_ms: 0,
-                    sources: BTreeMap::new(),
-                    update_alert: None,
-                    error: "script exceeds 1 MiB limit".into(),
-                });
-                continue;
-            }
-            let actual_sha = sha256_hex(item.script.as_bytes());
-            if !item.sha256.is_empty() && actual_sha != item.sha256 {
-                failed_count += 1;
-                statuses.push(LoadedMusicSourceStatus {
-                    id: item.id.clone(),
-                    name: item.name.clone(),
-                    sha256: item.sha256.clone(),
-                    state: "failed".into(),
-                    init_ms: 0,
-                    sources: BTreeMap::new(),
-                    update_alert: None,
-                    error: "sha256 checksum mismatch".into(),
-                });
-                continue;
-            }
+            let actual_sha = item.sha256.clone();
             if let Some(reports) = reports {
                 let Some(report) = reports
                     .iter()
@@ -198,12 +188,32 @@ impl MusicSourceRegistry {
                     priority: item.priority,
                     sha256: actual_sha,
                     script: item.script.clone(),
+                    verified_platforms: item.verified_platforms.clone(),
+                    failed_platforms: item.failed_platforms.clone(),
                     capabilities: report.sources.clone(),
                 });
-                applied_wire_items.push(item.clone());
                 continue;
             }
             match staged_host.load_source(&item.id, &item.script, limits) {
+                Ok(report) if report.sources.is_empty() || !report.has_handler => {
+                    failed_count += 1;
+                    let deprecated = report.sources.is_empty() && report.update_alert.is_some();
+                    statuses.push(LoadedMusicSourceStatus {
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        sha256: actual_sha,
+                        init_ms: report.init_ms,
+                        sources: report.sources,
+                        update_alert: report.update_alert,
+                        state: if deprecated { "deprecated" } else { "failed" }.into(),
+                        error: if deprecated {
+                            "音源要求更新"
+                        } else {
+                            "音源未注册请求处理器"
+                        }
+                        .into(),
+                    });
+                }
                 Ok(report) => {
                     statuses.push(LoadedMusicSourceStatus {
                         id: item.id.clone(),
@@ -212,7 +222,7 @@ impl MusicSourceRegistry {
                         state: "loaded".into(),
                         init_ms: report.init_ms,
                         sources: report.sources.clone(),
-                        update_alert: None,
+                        update_alert: report.update_alert,
                         error: String::new(),
                     });
                     loaded_items.push(ActiveMusicSource {
@@ -222,9 +232,10 @@ impl MusicSourceRegistry {
                         priority: item.priority,
                         sha256: actual_sha,
                         script: item.script.clone(),
+                        verified_platforms: item.verified_platforms.clone(),
+                        failed_platforms: item.failed_platforms.clone(),
                         capabilities: report.sources,
                     });
-                    applied_wire_items.push(item.clone());
                 }
                 Err(err) => {
                     failed_count += 1;
@@ -243,28 +254,45 @@ impl MusicSourceRegistry {
         }
 
         // 全部失败时保留旧快照与旧宿主（Stage 4 M01/M3）。
-        if loaded_items.is_empty() {
-            let prev_hash = self.snapshot().bundle_hash.clone();
+        if loaded_items.is_empty() && !payload.sources.is_empty() {
+            let mut failed = failure("没有音源完成初始化，已保留原音源。");
+            for status in statuses.iter().take(4) {
+                let reason = status
+                    .update_alert
+                    .as_ref()
+                    .map(|alert| alert.log.as_str())
+                    .unwrap_or(&status.error);
+                failed.detail.push_str(&format!(
+                    "\n{}：{}",
+                    status.name.chars().take(64).collect::<String>(),
+                    reason.chars().take(160).collect::<String>()
+                ));
+            }
+            return failed;
+        }
+        loaded_items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let loaded_count = loaded_items.len();
+        let applied_hash = payload.bundle_hash.clone();
+        let mut host = self.js_host.write().expect("registry js_host lock");
+        let mut current = self.current.write().expect("registry lock");
+        if let Err(err) = commit() {
             return MusicSourceSyncResultPayload {
                 operation_id: payload.operation_id.clone(),
-                applied_bundle_hash: prev_hash,
+                applied_bundle_hash: current.bundle_hash.clone(),
                 state: "failed".into(),
-                detail: "all sources in bundle failed validation; kept previous snapshot".into(),
-                loaded_sources: statuses,
-                applied_at: now,
+                detail: format!("音源保存失败，已保留原音源。({})", err.kind()),
+                loaded_sources: Vec::new(),
+                applied_at: 0,
             };
         }
-
-        loaded_items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-        let applied_hash = music_bundle_hash(&applied_wire_items);
         let next_gen = self.gen_counter.fetch_add(1, Ordering::SeqCst);
-        *self.js_host.write().expect("registry js_host lock") = staged_host;
-        *self.current.write().expect("registry lock") = Arc::new(RegistrySnapshot {
+        *host = staged_host;
+        *current = Arc::new(RegistrySnapshot {
             generation: next_gen,
             bundle_hash: applied_hash.clone(),
             sources: loaded_items,
             proxy_url: payload.proxy_url.clone(),
-            allowed_hosts: payload.allowed_hosts.clone(),
+            allowed_hosts: Vec::new(),
         });
 
         let state = if failed_count == 0 {
@@ -276,11 +304,7 @@ impl MusicSourceRegistry {
             operation_id: payload.operation_id.clone(),
             applied_bundle_hash: applied_hash,
             state: state.into(),
-            detail: format!(
-                "loaded {}/{} sources",
-                applied_wire_items.len(),
-                payload.sources.len()
-            ),
+            detail: format!("loaded {}/{} sources", loaded_count, payload.sources.len()),
             loaded_sources: statuses,
             applied_at: now,
         }

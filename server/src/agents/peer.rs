@@ -12,6 +12,93 @@ use crate::fleet::terminal_models::TerminalWsEvent;
 /// 单个在线节点允许挂起的最大外部 MCP 即时工具调用数，防止异常客户端耗尽内存（Doc 08 §13）。
 pub const MAX_MCP_PENDING_PER_PEER: usize = 64;
 
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReplySource {
+    Native,
+    Speech,
+    PlaybackStatus,
+    Ssh { target: String, generation: u64 },
+}
+
+struct PendingCall {
+    source: ReplySource,
+    task_id: Option<String>,
+    tx: tokio::sync::oneshot::Sender<gh_protocol::MCPResult>,
+    token: Arc<()>,
+}
+type PendingMap = Arc<std::sync::Mutex<HashMap<(u64, String), PendingCall>>>;
+
+/// Cancelling the caller releases its exact slot, even when a call ID is reused.
+pub struct PendingReply {
+    rx: tokio::sync::oneshot::Receiver<gh_protocol::MCPResult>,
+    pending: PendingMap,
+    key: (u64, String),
+    token: Arc<()>,
+}
+
+impl std::future::Future for PendingReply {
+    type Output = Result<gh_protocol::MCPResult, tokio::sync::oneshot::error::RecvError>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::future::Future::poll(std::pin::Pin::new(&mut self.rx), cx)
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock().expect("pending calls");
+        if map
+            .get(&self.key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.token, &self.token))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+type DesktopSender=tokio::sync::oneshot::Sender<gh_protocol::DesktopResult>;
+#[derive(Default,Clone)]
+pub(crate) struct DesktopQueries(Arc<std::sync::Mutex<HashMap<(u64,String),(MessageType,DesktopSender,Arc<()>)>>>);
+
+pub(crate) struct DesktopSlot {
+    queries: DesktopQueries,
+    key:(u64,String),
+    token:Arc<()>,
+}
+
+impl Drop for DesktopSlot {
+    fn drop(&mut self){
+        let mut map=self.queries.0.lock().expect("desktop queries");
+        if map.get(&self.key).is_some_and(|entry|Arc::ptr_eq(&entry.2,&self.token)){
+            map.remove(&self.key);
+        }
+    }
+}
+
+impl DesktopQueries {
+    pub(crate) fn register(&self,generation:u64,id:&str,kind:MessageType)->Option<(DesktopSlot,tokio::sync::oneshot::Receiver<gh_protocol::DesktopResult>)>{
+        let mut map=self.0.lock().expect("desktop queries");
+        let key=(generation,id.to_owned());
+        let browser=kind==MessageType::BrowserExtStatus;
+        let count=map.values().filter(|entry|(entry.0==MessageType::BrowserExtStatus)==browser).count();
+        if map.contains_key(&key) || count>=if browser {4}else{1} {return None;}
+        let token=Arc::new(());
+        let (tx,rx)=tokio::sync::oneshot::channel();
+        map.insert(key.clone(),(kind,tx,token.clone()));
+        Some((DesktopSlot{queries:self.clone(),key,token},rx))
+    }
+    pub(crate) fn complete(&self,generation:u64,result:gh_protocol::DesktopResult){
+        let key=(generation,result.operation_id.clone());
+        let mut map=self.0.lock().expect("desktop queries");
+        if map.get(&key).is_some_and(|entry|entry.0==result.kind){
+            if let Some((_,tx,_))=map.remove(&key){let _=tx.send(result);}
+        }
+    }
+    pub(crate) fn clear(&self){self.0.lock().expect("desktop queries").clear();}
+}
+
 /// 在线 Agent 会话句柄。
 #[derive(Clone)]
 pub struct ConnectedPeer {
@@ -24,31 +111,19 @@ pub struct ConnectedPeer {
     pub music_engine_ready: bool,
     pub(crate) tts_ready: bool,
     pub verify_max: usize,
+    pub(crate) probe_push: Arc<tokio::sync::Mutex<()>>,
     pub(crate) source_push: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) tts_push: Arc<tokio::sync::Mutex<()>>,
     pub(crate) script_tickets: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub(crate) browser_supported: bool,
-    pub(crate) browser_queries: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<gh_protocol::DesktopResult>>,
-        >,
-    >,
+    pub(crate) desktop_queries: DesktopQueries,
     pub(crate) verify_pending: Arc<
-        tokio::sync::Mutex<
+        std::sync::Mutex<
             HashMap<String, tokio::sync::oneshot::Sender<gh_protocol::MusicSourceVerifyReply>>,
         >,
     >,
     /// 外部 MCP 与跨设备即时工具调用的待返回结果映射表（按 `(conn_gen, call_id)` 隔离，防止迟到结果污染新连接代）。
-    pub(crate) mcp_pending: Arc<
-        tokio::sync::Mutex<
-            HashMap<(u64, String), tokio::sync::oneshot::Sender<gh_protocol::MCPResult>>,
-        >,
-    >,
-    /// RDP 预检/解锁/锁屏操作的待返回结果映射表（按 `operation_id` 索引）。
-    pub(crate) rdp_pending: Arc<
-        tokio::sync::Mutex<
-            HashMap<String, tokio::sync::oneshot::Sender<gh_protocol::DesktopResult>>,
-        >,
-    >,
+    mcp_pending: PendingMap,
     pub music_download_manage: bool,
     pub terminal_operations: bool,
     tx: mpsc::Sender<String>,
@@ -83,13 +158,14 @@ impl ConnectedPeer {
             music_engine_ready: false,
             tts_ready: false,
             verify_max: 0,
+            probe_push: Default::default(),
             source_push: Default::default(),
+            tts_push: Default::default(),
             script_tickets: Default::default(),
             browser_supported: false,
-            browser_queries: Default::default(),
+            desktop_queries: Default::default(),
             verify_pending: Default::default(),
             mcp_pending: Default::default(),
-            rdp_pending: Default::default(),
             music_download_manage,
             terminal_operations,
             tx,
@@ -106,57 +182,108 @@ impl ConnectedPeer {
 
     /// 主动触发当前连接关闭（撤销、删设备或同设备新连接顶替旧连接时调用，T3 修复）。
     pub fn force_close(&self) {
-        let _ = self.close_tx.send(true);
+        self.close_tx.send_replace(true);
+        self.desktop_queries.clear();
+        self.verify_pending.lock().expect("pending verifications").clear();
+        self.mcp_pending.lock().expect("pending calls").clear();
     }
 
     /// 按 `(conn_gen, call_id)` 登记一次外部 MCP 工具调用等待槽位（受单节点上限保护）。
     pub async fn register_mcp_pending(
         &self,
         call_id: String,
-    ) -> Result<tokio::sync::oneshot::Receiver<gh_protocol::MCPResult>, &'static str> {
-        let mut map = self.mcp_pending.lock().await;
-        map.retain(|_, tx| !tx.is_closed());
+    ) -> Result<PendingReply, &'static str> {
+        self.register_task_pending(call_id, None)
+    }
+
+    pub(crate) fn register_task_pending(
+        &self,
+        call_id: String,
+        task_id: Option<String>,
+    ) -> Result<PendingReply, &'static str> {
+        self.register_scoped_pending(call_id, task_id, ReplySource::Native)
+    }
+
+    pub(crate) fn register_scoped_pending(
+        &self,
+        call_id: String,
+        task_id: Option<String>,
+        source: ReplySource,
+    ) -> Result<PendingReply, &'static str> {
+        let mut map = self.mcp_pending.lock().expect("pending calls");
+        if *self.close_tx.borrow() {
+            return Err("目标设备已断开连接。");
+        }
+        let key = (self.conn_gen, call_id);
+        if key.1.is_empty() || map.contains_key(&key) {
+            return Err("MCP 调用标识为空或重复。");
+        }
         if map.len() >= MAX_MCP_PENDING_PER_PEER {
             return Err("目标设备并发 MCP 调用已达上限，请稍后重试。");
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        map.insert((self.conn_gen, call_id), tx);
-        Ok(rx)
+        let token = Arc::new(());
+        map.insert(
+            key.clone(),
+            PendingCall {
+                source,
+                task_id,
+                tx,
+                token: token.clone(),
+            },
+        );
+        Ok(PendingReply {
+            rx,
+            pending: self.mcp_pending.clone(),
+            key,
+            token,
+        })
     }
 
-    /// 将同一连接代 `conn_gen` 返回的 `MCPResult` 精确投递给等待者；旧代迟到结果直接丢弃。
     pub async fn complete_mcp_pending(
         &self,
         conn_gen: u64,
         result: gh_protocol::MCPResult,
     ) -> bool {
+        self.complete_scoped_pending(conn_gen, result, ReplySource::Native)
+    }
+
+    pub(crate) fn complete_scoped_pending(
+        &self,
+        conn_gen: u64,
+        result: gh_protocol::MCPResult,
+        source: ReplySource,
+    ) -> bool {
         if conn_gen != self.conn_gen {
             return false;
         }
-        if let Some(tx) = self
-            .mcp_pending
-            .lock()
-            .await
-            .remove(&(conn_gen, result.call_id.clone()))
-        {
-            let _ = tx.send(result);
-            true
-        } else {
-            false
-        }
+        let key = (conn_gen, result.call_id.clone());
+        let entry = {
+            let mut map = self.mcp_pending.lock().expect("pending calls");
+            if !map.get(&key).is_some_and(|call| {
+                call.source == source
+                    && call
+                        .task_id
+                        .as_ref()
+                        .map_or(true, |id| id == &result.task_id)
+            }) {
+                return false;
+            }
+            map.remove(&key)
+        };
+        entry.is_some_and(|call| call.tx.send(result).is_ok())
     }
 
-    /// 幂等清理指定 `call_id` 的挂起等待槽位（成功、失败、超时、断线或取消路径均须调用）。
     pub async fn remove_mcp_pending(&self, call_id: &str) {
         self.mcp_pending
             .lock()
-            .await
+            .expect("pending calls")
             .remove(&(self.conn_gen, call_id.to_owned()));
     }
 
-    /// 连接断开时清空本连接代全部挂起等待项，立即唤醒所有等待者并释放内存。
     pub async fn clear_mcp_pending(&self) {
-        self.mcp_pending.lock().await.clear();
+        let pending = std::mem::take(&mut *self.mcp_pending.lock().expect("pending calls"));
+        drop(pending);
     }
 
     /// 注册一个交互终端会话路由（受单节点最大并发终端数限制）。
@@ -222,10 +349,18 @@ impl ConnectedPeer {
     /// 发送序列化后的协议信封。
     pub async fn send_envelope(&self, env: &Envelope) -> Result<(), String> {
         let raw = serde_json::to_string(env).map_err(|e| e.to_string())?;
-        self.tx
-            .send(raw)
-            .await
-            .map_err(|_| "peer disconnected".to_owned())
+        if *self.close_tx.borrow() {
+            return Err("peer disconnected".into());
+        }
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), self.tx.send(raw)).await;
+        match sent {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("peer disconnected".to_owned()),
+            Err(_) => {
+                self.force_close();
+                Err("peer send queue full".to_owned())
+            }
+        }
     }
 
     /// 发送 `seq = 0` 控制或扩展帧。
@@ -294,11 +429,17 @@ mod tests {
                     .expect("within cap"),
             );
         }
-        assert!(peer.register_mcp_pending("c-overflow".into()).await.is_err());
+        assert!(peer
+            .register_mcp_pending("c-overflow".into())
+            .await
+            .is_err());
 
         peer.clear_mcp_pending().await;
         for rx_item in holders {
-            assert!(rx_item.await.is_err(), "cleared pending must wake caller with Err");
+            assert!(
+                rx_item.await.is_err(),
+                "cleared pending must wake caller with Err"
+            );
         }
     }
 }

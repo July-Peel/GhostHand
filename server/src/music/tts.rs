@@ -54,6 +54,7 @@ fn overlay(
     value.as_object_mut().unwrap().extend(fields);
     let mut result: TtsConfigSyncPayload =
         serde_json::from_value(value).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    result.voice = gh_tts::voice_id(&result.voice);
     result.config_sha256 = result.compute_hash();
     Ok(result)
 }
@@ -74,7 +75,50 @@ pub async fn load_effective_tts_config(
     device: &str,
 ) -> Result<TtsConfigSyncPayload, DbError> {
     let dev = device.to_owned();
-    main.read(move |conn| effective_in_db(conn, &dev)).await
+    main.read(move |conn| {
+        let tx = conn.unchecked_transaction()?;
+        effective_in_db(&tx, &dev)
+    })
+    .await
+}
+
+pub(crate) async fn preview_config(
+    main: &SqliteStore,
+    device: &str,
+    request: &Value,
+) -> Result<TtsConfigSyncPayload, String> {
+    let dev = device.to_owned();
+    let mut fields = request.as_object().cloned().ok_or("试听参数无效。")?;
+    let keys = json!(default_tts_config());
+    fields.retain(|name, v| {
+        !v.is_null()
+            && name != "config_sha256"
+            && (name == "proxy_url" || keys.get(name).is_some())
+            && !(matches!(name.as_str(), "voice" | "rate") && v.as_str() == Some(""))
+    });
+    let cfg = main
+        .read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if !dev.is_empty() && !super::sync::eligible(&tx, &dev, None)? {
+                return Ok(None);
+            }
+            let base = effective_in_db(&tx, &dev)?;
+            // Do not forward a stored token to a different preview destination.
+            if fields
+                .get("edge_endpoint")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != base.edge_endpoint)
+                && !fields.contains_key("edge_client_token")
+            {
+                fields.insert("edge_client_token".into(), json!(""));
+            }
+            overlay(base, fields).map(Some)
+        })
+        .await
+        .map_err(|_| "语音配置字段类型错误。".to_owned())?
+        .ok_or("设备不存在或不支持语音试听。")?;
+    validate_config(&cfg)?;
+    Ok(cfg)
 }
 
 pub async fn load_global_tts_config(main: &SqliteStore) -> Result<TtsConfigSyncPayload, DbError> {
@@ -87,7 +131,8 @@ pub async fn tts_devices(main: &SqliteStore) -> Result<Vec<Value>, DbError> {
             "SELECT d.id,d.name,t.scope IS NULL,s.config_sha256,s.error,s.synced_at
              FROM devices d LEFT JOIN tts_configs t ON t.scope='device:'||d.id
              LEFT JOIN device_tts_sync_state s ON s.device_id=d.id
-             WHERE d.is_demo=0 AND d.platform IN ('windows','android') ORDER BY d.name,d.id",
+             JOIN device_credentials c ON c.device_id=d.id AND c.revoked_at IS NULL
+             WHERE d.is_demo=0 AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id) AND d.platform IN ('windows','android') ORDER BY d.name,d.id",
         )?;
         let rows = stmt.query_map([], |r| {
             let id: String = r.get(0)?;
@@ -112,6 +157,11 @@ pub async fn save_tts_config(
 ) -> Result<TtsConfigSyncPayload, String> {
     let device = device.to_owned();
     let mut patch = input.as_object().cloned().ok_or("语音配置需要 JSON 对象")?;
+    for key in ["inherit_global", "push_online_devices"] {
+        if patch.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(format!("{key} 必须是布尔值"));
+        }
+    }
     let inherit = patch.remove("inherit_global").is_some_and(|v| v == true);
     patch.remove("config_sha256");
     patch.remove("push_online_devices");
@@ -129,7 +179,9 @@ pub async fn save_tts_config(
         let scope_owned = if device.is_empty() { "global".to_owned() } else { format!("device:{device}") };
         if !device.is_empty() {
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND is_demo=0 AND platform IN ('windows','android'))",
+                "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                WHERE d.id=?1 AND d.is_demo=0 AND c.revoked_at IS NULL
+                AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id) AND d.platform IN ('windows','android'))",
                 [&device], |r| r.get(0),
             ).map_err(db_err)?;
             if !exists { return Err("设备不存在或不支持语音配置".into()); }
@@ -186,6 +238,23 @@ pub async fn save_tts_config(
                 now, raw, user_id,
             ],
         ).map_err(db_err)?;
+        if device.is_empty() {
+            // Validate every effective override in the same transaction. A global
+            // provider switch can invalidate a device-specific endpoint or token.
+            let mut query=tx.prepare(
+                "SELECT d.id,d.name FROM devices d JOIN tts_configs t ON t.scope='device:'||d.id
+                 JOIN device_credentials c ON c.device_id=d.id AND c.revoked_at IS NULL
+                 WHERE d.is_demo=0 AND d.platform IN ('windows','android') AND NOT EXISTS
+                  (SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id)"
+            ).map_err(db_err)?;
+            let mut rows=query.query([]).map_err(db_err)?;
+            while let Some(row)=rows.next().map_err(db_err)? {
+                let id:String=row.get(0).map_err(db_err)?;
+                let name:String=row.get(1).map_err(db_err)?;
+                let effective=effective_in_db(tx,&id).map_err(db_err)?;
+                validate_config(&effective).map_err(|e|format!("设备「{name}」的语音配置无效，{e}"))?;
+            }
+        }
         Ok(cfg)
     }).await.map_err(|e| e.to_string())?
 }

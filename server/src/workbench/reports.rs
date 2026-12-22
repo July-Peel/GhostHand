@@ -55,7 +55,7 @@ pub(crate) fn apply_agent_task_frame(
                              last_heartbeat_at = ?1,
                              stalled = 0
                          WHERE id = ?2 AND device_id = ?3
-                           AND state IN ('queued', 'dispatched')",
+                           AND expires_at>?1 AND assign_seq IS NOT NULL AND state IN ('queued', 'dispatched')",
                     params![now, accepted.task_id, dev],
                 )?;
                 if n > 0 {
@@ -75,30 +75,65 @@ pub(crate) fn apply_agent_task_frame(
         }
         MessageType::TaskProgress => {
             if let Ok(prog) = serde_json::from_str::<TaskProgressPayload>(raw_payload) {
-                let n = tx.execute(
-                        "UPDATE tasks
-                         SET state = CASE WHEN state IN ('queued','dispatched') THEN 'running' ELSE state END,
-                             step_index = ?1,
-                             step_total = CASE WHEN ?2 > 0 THEN ?2 ELSE step_total END,
-                             step_name = ?3,
-                             elapsed_ms = ?4,
-                             last_heartbeat_at = ?5,
-                             stalled = 0,
-                             step_timeout_ms = CASE WHEN ?6 > 0 THEN ?6 ELSE step_timeout_ms END
-                         WHERE id = ?7 AND device_id = ?8
-                           AND state IN ('queued','dispatched','running','paused','waiting_user','cancelling')",
-                        params![
-                            prog.step_index,
-                            prog.step_total,
-                            prog.step_name,
-                            prog.elapsed_ms,
-                            now,
-                            prog.timeout_ms,
-                            prog.task_id,
-                            dev,
-                        ],
+                if !(1..=1000).contains(&prog.step_total)
+                    || !(1..=prog.step_total).contains(&prog.step_index)
+                    || !(1..=100).contains(&prog.attempt)
+                    || prog.status != "running"
+                    || prog.elapsed_ms < 0
+                    || !(0..=600_000).contains(&prog.timeout_ms)
+                    || prog.step_key.is_empty()
+                    || prog.step_key.len() > 40
+                    || prog.step_name.len() > 120
+                    || prog.detail.len() > 512
+                {
+                    return Ok(false);
+                }
+                let previous = tx
+                    .query_row(
+                        "SELECT t.step_index,COALESCE(e.attempt,0),COALESCE(e.seq,0)
+                     FROM tasks t LEFT JOIN task_events e ON e.task_id=t.id AND e.seq=(
+                         SELECT MAX(seq) FROM task_events WHERE task_id=t.id AND attempt>0)
+                     WHERE t.id=?1 AND t.device_id=?2 AND t.assign_seq IS NOT NULL
+                       AND t.state='running' AND t.expires_at>?3",
+                        params![prog.task_id, dev, now],
+                        |r| {
+                            Ok((
+                                r.get::<_, i32>(0)?,
+                                r.get::<_, i32>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((step, attempt, seq)) = previous else {
+                    return Ok(false);
+                };
+                if prog.step_index < step
+                    || prog.step_index > step.saturating_add(1)
+                    || (prog.step_index == step && prog.attempt < attempt)
+                {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE tasks SET step_index=?1,step_total=?2,step_name=?3,elapsed_ms=MAX(elapsed_ms,?4),
+                     last_heartbeat_at=?5,stalled=0,step_timeout_ms=MAX(30000,?6) WHERE id=?7",
+                    params![prog.step_index,prog.step_total,prog.step_name,prog.elapsed_ms,now,prog.timeout_ms,prog.task_id],
+                )?;
+                if step == prog.step_index && attempt == prog.attempt && seq != 0 {
+                    tx.execute("UPDATE task_events SET step_key=?1,step_name=?2,detail=?3,
+                        elapsed_ms=MAX(elapsed_ms,?4) WHERE task_id=?5 AND seq=?6 AND status='running'",
+                        params![prog.step_key,prog.step_name,prog.detail,prog.elapsed_ms,prog.task_id,seq])?;
+                } else {
+                    finish_active_step(
+                        tx,
+                        &prog.task_id,
+                        if step == prog.step_index {
+                            "failed"
+                        } else {
+                            "succeeded"
+                        },
+                        now,
                     )?;
-                if n > 0 {
                     append_task_event_in_tx(
                         tx,
                         &prog.task_id,
@@ -115,26 +150,102 @@ pub(crate) fn apply_agent_task_frame(
         }
         MessageType::TaskHeartbeat => {
             if let Ok(hb) = serde_json::from_str::<TaskStatus>(raw_payload) {
-                let stalled = tx
-                    .query_row(
-                        "SELECT stalled FROM tasks WHERE id=?1 AND device_id=?2",
-                        params![hb.task_id, dev],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                tx.execute(
-                        "UPDATE tasks
-                         SET last_heartbeat_at = ?1,
-                             stalled = 0,
-                             step_index = CASE WHEN ?2 > step_index THEN ?2 ELSE step_index END,
-                             control = CASE WHEN ?5=0 AND (control='pause' AND ?6='paused' OR control='resume' AND ?6='running') THEN '' ELSE control END
-                         WHERE id = ?3 AND device_id = ?4
-                           AND state IN ('running','paused','waiting_user','cancelling')",
-                        params![now,hb.step_index,hb.task_id,dev,hb.heartbeat_only,task_state_to_str(hb.state)],
-                    )?;
-                if hb.heartbeat_only && !stalled {
+                if hb.heartbeat_only != (frame.seq == 0)
+                    || (!hb.heartbeat_only
+                        && !matches!(
+                            hb.state,
+                            TaskState::Running | TaskState::Paused | TaskState::Cancelling
+                        ))
+                {
                     return Ok(false);
+                }
+                let active = tx
+                    .query_row(
+                        "SELECT state,control,stalled FROM tasks WHERE id=?1 AND device_id=?2
+                     AND assign_seq IS NOT NULL AND expires_at>?3
+                     AND state IN ('running','paused','waiting_user','cancelling')",
+                        params![hb.task_id, dev, now],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, bool>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let Some((previous, control, stalled)) = active else {
+                    return Ok(false);
+                };
+                tx.execute(
+                    "UPDATE tasks SET last_heartbeat_at=?1,stalled=0 WHERE id=?2",
+                    params![now, hb.task_id],
+                )?;
+                // Zero-sequence heartbeat frames cannot move steps, acknowledge
+                // controls or resume a suspended approval.
+                if hb.heartbeat_only || previous == "cancelling" {
+                    if !stalled {
+                        return Ok(false);
+                    }
+                } else if hb.state == TaskState::Cancelling {
+                    tx.execute("UPDATE tasks SET state='cancelling',control='cancel',cancel_at=?1 WHERE id=?2",
+                        params![now,hb.task_id])?;
+                    tx.execute(
+                        "UPDATE confirmations SET decision='cancelled',decided_at=?1
+                        WHERE task_id=?2 AND decision='pending'",
+                        params![now, hb.task_id],
+                    )?;
+                    append_task_event_in_tx(
+                        tx,
+                        &hb.task_id,
+                        "control",
+                        "设备控制",
+                        "cancelling",
+                        "设备端请求终止任务",
+                        0,
+                        0,
+                        now,
+                    )?;
+                } else {
+                    let paused = hb.state == TaskState::Paused;
+                    let action = if paused { "pause" } else { "resume" };
+                    if (control.is_empty() || control == action)
+                        && (paused || previous != "waiting_user" || control == "resume")
+                    {
+                        let waiting:bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM confirmations WHERE task_id=?1 AND decision='pending')",
+                            [&hb.task_id], |r|r.get(0))?;
+                        let next = if paused {
+                            "paused"
+                        } else if waiting {
+                            "waiting_user"
+                        } else {
+                            "running"
+                        };
+                        if next != previous || control == action {
+                            tx.execute(
+                                "UPDATE tasks SET state=?1,control='' WHERE id=?2",
+                                params![next, hb.task_id],
+                            )?;
+                            append_task_event_in_tx(
+                                tx,
+                                &hb.task_id,
+                                "control",
+                                "设备控制",
+                                next,
+                                if paused {
+                                    "任务已暂停"
+                                } else if waiting {
+                                    "等待管理员确认"
+                                } else {
+                                    "任务已继续"
+                                },
+                                0,
+                                0,
+                                now,
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -146,23 +257,62 @@ pub(crate) fn apply_agent_task_frame(
                         | TaskState::Failed
                         | TaskState::Cancelled
                         | TaskState::Expired
+                        | TaskState::Unknown
                 ) {
                     return Ok(false);
                 }
-                let final_state = task_state_to_str(res.state);
-                let err_code = res
+                let active = tx.query_row(
+                    "SELECT capability,state,step_index FROM tasks WHERE id=?1 AND device_id=?2
+                     AND assign_seq IS NOT NULL AND expires_at>?3
+                     AND state IN ('queued','dispatched','running','paused','waiting_user','cancelling')",
+                    params![res.task_id,dev,now], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i32>(2)?))
+                ).optional()?;
+                let Some((capability, previous, step)) = active else {
+                    return Ok(false);
+                };
+                if res.state == TaskState::Expired && step != 0 && previous != "cancelling" {
+                    return Ok(false);
+                }
+                let mut final_state = task_state_to_str(res.state);
+                let mut err_code = res
                     .error_code
                     .as_ref()
-                    .and_then(|c| serde_json::to_value(c).ok())
+                    .and_then(|code| serde_json::to_value(code).ok())
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
-                let cap_opt: Option<String> = tx
-                    .query_row(
-                        "SELECT capability FROM tasks WHERE id = ?1 AND device_id = ?2",
-                        params![res.task_id, dev],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
+                if res.state == TaskState::Unknown {
+                    err_code = "E_EXTERNAL_UNKNOWN".into();
+                }
+                let mut card = res.result.as_deref().map(|r| r.get().to_owned());
+                if previous == "cancelling" {
+                    final_state = "cancelled";
+                    err_code = "E_CANCELLED".into();
+                    card = None;
+                } else if capability == "screen.capture" && res.state == TaskState::Succeeded {
+                    let nested = card
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|data| data["attachment_id"].as_str().map(str::to_owned));
+                    let id = if res.attachment_id.is_empty() {
+                        nested.as_deref().unwrap_or("")
+                    } else {
+                        &res.attachment_id
+                    };
+                    let confirmed = !id.is_empty()
+                        && nested.as_deref().map_or(true, |v| v == id)
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM attachments
+                            WHERE id=?1 AND task_id=?2 AND size>0 AND mime LIKE 'image/%')",
+                            params![id, res.task_id],
+                            |r| r.get::<_, bool>(0),
+                        )?;
+                    if confirmed {
+                        card = Some(json!({"attachment_id":id}).to_string());
+                    } else {
+                        final_state = "failed";
+                        err_code = "E_UPLOAD".into();
+                    }
+                }
                 let n = tx.execute(
                         "UPDATE tasks
                          SET state = ?1,
@@ -171,13 +321,16 @@ pub(crate) fn apply_agent_task_frame(
                              last_heartbeat_at = ?3,
                              stalled = 0,
                              control = ''
-                         WHERE id = ?4 AND device_id = ?5
-                           AND state IN ('queued','dispatched','running','paused','waiting_user','cancelling')
-                           AND (source='quick' OR (?1 IN ('failed','expired','cancelled') AND source='brain'))",
+                         WHERE id = ?4 AND device_id = ?5 AND expires_at>?3 AND assign_seq IS NOT NULL
+                           AND (state IN ('queued','dispatched','running','paused','waiting_user')
+                               OR (state='cancelling' AND ?1='cancelled'))
+                           AND (source='quick' OR (?1 IN ('failed','expired','cancelled','unknown') AND source='brain'))",
                         params![final_state, err_code, now, res.task_id, dev],
                     )?;
                 if n > 0 {
                     tx.execute("UPDATE confirmations SET decision='cancelled',decided_at=?1 WHERE task_id=?2 AND decision='pending'",params![now,res.task_id])?;
+                    finish_active_step(tx, &res.task_id, final_state, now)?;
+                    tx.execute("DELETE FROM screenshot_tickets WHERE task_id=?1 AND token_hash NOT LIKE 'used:%'",[&res.task_id])?;
                     let detail = if err_code.is_empty() {
                         format!("任务结束：{final_state}")
                     } else {
@@ -194,33 +347,41 @@ pub(crate) fn apply_agent_task_frame(
                         0,
                         now,
                     )?;
-                    if let Some(cap) = cap_opt {
-                        if res.state == TaskState::Succeeded {
-                            publish_quick_task_result_card(
-                                tx,
-                                &dev,
-                                &res.task_id,
-                                &cap,
-                                res.result.as_deref().map(|r| r.get()),
-                                now,
-                            )?;
-                        }
+                    if final_state == "succeeded" {
+                        publish_quick_task_result_card(
+                            tx,
+                            dev,
+                            &res.task_id,
+                            &capability,
+                            card.as_deref(),
+                            now,
+                        )?;
                     }
                 }
             }
         }
         MessageType::UploadRequest => {
             if let Ok(req) = serde_json::from_str::<ScreenshotRequestPayload>(raw_payload) {
-                let active: bool = tx.query_row(
-                    "SELECT EXISTS(
-                                SELECT 1 FROM tasks
-                                WHERE id = ?1 AND device_id = ?2
-                                  AND state IN ('running','paused','waiting_user')
-                             )",
-                    params![req.task_id, dev],
-                    |r| r.get::<_, i64>(0),
-                )? != 0;
-                if active {
+                if !gh_protocol::is_valid_ulid(&req.request_id)
+                    || (!req.upload_id.is_empty() && !gh_protocol::is_valid_ulid(&req.upload_id))
+                    || (!req.mime.is_empty() && req.mime != "image/jpeg")
+                    || req.size > gh_protocol::MAX_SCREENSHOT_SIZE as u64
+                    || (!req.sha256.is_empty()
+                        && (req.sha256.len() != 64
+                            || !req.sha256.bytes().all(|b| b.is_ascii_hexdigit())))
+                {
+                    return Ok(false);
+                }
+                let deadline: Option<i64> = tx.query_row(
+                    "SELECT expires_at FROM tasks t
+                     WHERE t.id=?1 AND t.device_id=?2 AND t.assign_seq IS NOT NULL
+                       AND t.expires_at>?3 AND t.state IN ('running','paused')
+                       AND ((t.source='quick' AND t.capability='screen.capture')
+                         OR (t.source='brain' AND EXISTS(
+                            SELECT 1 FROM brain_calls b WHERE b.task_id=t.id AND b.id=?4 AND b.tool IN (?5,?6) AND b.result_json IS NULL)))",
+                    params![req.task_id,dev,now,req.upload_id,gh_protocol::TOOL_OBSERVE,gh_protocol::TOOL_BROWSER_ACT], |r| r.get(0),
+                ).optional()?;
+                if let Some(deadline) = deadline {
                     let existing_att: Option<String> = tx
                         .query_row(
                             "SELECT id FROM attachments WHERE task_id = ?1 AND upload_id = ?2",
@@ -239,8 +400,9 @@ pub(crate) fn apply_agent_task_frame(
                         }
                     } else {
                         let raw_tok = new_token();
-                        let tok_digest = token_hash(&raw_tok).unwrap_or_default();
-                        let exp = now + 5 * 60 * 1000;
+                        let tok_digest =
+                            token_hash(&raw_tok).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                        let exp = deadline.min(now.saturating_add(5 * 60 * 1000));
                         tx.execute(
                                 "INSERT INTO screenshot_tickets(task_id, upload_id, token_hash, expires_at)
                                  VALUES (?1, ?2, ?3, ?4)
@@ -265,6 +427,11 @@ pub(crate) fn apply_agent_task_frame(
         }
         MessageType::McpToolResult => {
             if let Ok(res) = serde_json::from_str::<MCPResult>(raw_payload) {
+                if !res.attachment_id.is_empty() && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attachments WHERE id=?1 AND task_id=?2 AND upload_id=?3)",
+                    params![res.attachment_id,res.task_id,res.call_id], |r| r.get::<_,bool>(0))? {
+                    return Ok(false);
+                }
                 let stored = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
                 if tx.execute(
                     "UPDATE brain_calls SET result_json = ?1
@@ -276,6 +443,22 @@ pub(crate) fn apply_agent_task_frame(
                 {
                     return Ok(false);
                 }
+                // Only the first successful result can publish its media. A
+                // duplicate, cancelled or stale call never reaches this point.
+                if res.error.is_empty() && !res.attachment_id.is_empty() {
+                    tx.execute(
+                        "INSERT INTO chat_messages(device_id,sender,type,text,task_id,payload_json,created_at)
+                         SELECT t.device_id,'agent','media','',t.id,
+                                json_object('id',a.id,'name',a.name,'size',a.size),?1
+                         FROM tasks t JOIN attachments a ON a.task_id=t.id
+                         JOIN brain_calls b ON b.task_id=t.id AND b.id=a.upload_id
+                         WHERE t.device_id=?2 AND t.id=?3 AND a.id=?4 AND b.id=?5
+                            AND t.source IN ('brain','chat') AND b.tool IN (?6,?7)
+                            AND a.size>0 AND a.mime='image/jpeg'",
+                        params![now,dev,res.task_id,res.attachment_id,res.call_id,
+                            gh_protocol::TOOL_OBSERVE,gh_protocol::TOOL_BROWSER_ACT],
+                    )?;
+                }
                 tx.execute(
                     "UPDATE tasks SET last_heartbeat_at = ?1, stalled = 0 WHERE id = ?2",
                     params![now, res.task_id],
@@ -286,6 +469,21 @@ pub(crate) fn apply_agent_task_frame(
     }
     crate::workbench::events::record_change_in_tx(tx, dev)?;
     Ok(wrote_outbox)
+}
+
+pub(crate) fn finish_active_step(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    status: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE task_events SET status=?1,elapsed_ms=MAX(elapsed_ms,?2-created_at)
+        WHERE task_id=?3 AND status='running' AND seq=(
+            SELECT MAX(seq) FROM task_events WHERE task_id=?3 AND attempt>0)",
+        params![status, now, task_id],
+    )?;
+    Ok(())
 }
 
 /// 向 `task_events` 表追加一条按 `seq` 递增的任务时间线事件。
@@ -407,10 +605,7 @@ fn publish_quick_task_result_card(
         {
             card["memory"] = mem.clone();
         }
-        if let Some(android) = device
-            .get("android")
-            .or_else(|| parsed.get("android"))
-        {
+        if let Some(android) = device.get("android").or_else(|| parsed.get("android")) {
             card["android"] = android.clone();
         }
         if let Some(disks) = device.get("disks") {

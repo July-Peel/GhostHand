@@ -173,11 +173,23 @@ impl MusicRequestService {
                 let generation = peer_generation.ok_or(MusicRequestError::DeviceUnavailable)?;
                 let online: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
-                     WHERE d.id=?1 AND d.conn_gen=?2 AND d.conn_state='online' AND c.revoked_at IS NULL)",
-                    params![dev, generation], |r| r.get(0),
+                     WHERE d.id=?1 AND d.conn_gen=?2 AND d.conn_state='online' AND c.revoked_at IS NULL
+                       AND d.is_demo=0 AND d.platform IN ('windows','android')
+                       AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id)
+                       AND (?3='download.status' OR EXISTS(
+                           SELECT 1 FROM json_each(d.mcp_tools) m WHERE json_extract(m.value,'$.name')=
+                           CASE WHEN ?3 LIKE 'download.%' THEN 'music.download' ELSE ?3 END)))",
+                    params![dev, generation,action_owned], |r| r.get(0),
                 ).map_err(DbError::Sqlite)?;
                 if !online {
                     return Err(MusicRequestError::DeviceUnavailable);
+                }
+                if action_owned=="download.resume" {
+                    let duplicate:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM music_requests
+                        WHERE user_id=?1 AND device_id=?2 AND job_id=?3 AND action='download.resume'
+                        AND state IN ('accepted','sent','running'))",params![user_id,dev,job_id],|r|r.get(0))
+                        .map_err(DbError::Sqlite)?;
+                    if duplicate {return Err(MusicRequestError::InvalidArguments);}
                 }
                 if action_owned.starts_with("download.") {
                     let owned: bool = tx.query_row(
@@ -262,6 +274,35 @@ impl MusicRequestService {
         Ok(())
     }
 
+    /// Read-only player refreshes must not accumulate durable jobs or create
+    /// SSE feedback loops. The pending reply owns its slot until drop/timeout.
+    pub(crate) async fn playback_status(
+        &self, peer:&crate::agents::ConnectedPeer, user:i64,
+    ) -> Result<Value,String> {
+        if !peer.music_engine_ready || !peer.music_jobs_v1 {
+            return Err("设备不支持播放器状态查询。".into());
+        }
+        let id=format!("mreq_live_{}",new_id());
+        let reply=peer.register_scoped_pending(id.clone(),Some(id.clone()),
+            crate::agents::peer::ReplySource::PlaybackStatus)?;
+        let payload=json!({"request_id":id,"action":"music.control","args":{"action":"status"},
+            "scope_id":format!("web_{user}"),"deadline_ms":now_unix_ms()+4000});
+        let response=tokio::time::timeout(std::time::Duration::from_secs(5),async{
+            peer.send_zero_seq(MessageType::MusicRequest,&payload).await?;
+            reply.await.map_err(|_|"播放器状态查询期间连接已断开。".to_owned())
+        }).await.map_err(|_|"播放器状态查询超时。")??;
+        if !response.error.is_empty() {return Err("设备无法获取播放状态。".into());}
+        let raw:Value=response.data.as_ref().and_then(|v|serde_json::from_str(v.get()).ok())
+            .ok_or("设备未返回播放状态。")?;
+        let mut result=safe_result("music.control",&raw,None).ok_or("播放器状态无效。")?;
+        for key in ["saved_path","resolved_by_source"] {
+            if let Some(obj)=result.as_object_mut() {obj.remove(key);}
+            if let Some(obj)=result.get_mut("playback").and_then(Value::as_object_mut) {obj.remove(key);}
+        }
+        result["request_id"]=json!(id);
+        Ok(result)
+    }
+
     pub(crate) async fn dispatch(
         &self,
         peer: &crate::agents::ConnectedPeer,
@@ -283,7 +324,7 @@ impl MusicRequestService {
         let wire = json!({
             "scope_id":format!("web_{scope}"),
             "request_id": dto.request_id, "action": dto.action, "args": args,
-            "options": options, "job_id": dto.job_id, "deadline_ms": dto.created_at + if matches!(dto.action.as_str(),"music.download"|"download.resume"){150_000}else{30_000},
+            "options": options, "job_id": dto.job_id, "deadline_ms": dto.created_at.saturating_add(gh_protocol::music_action_timeout_ms(&dto.action)),
         });
         if !matches!(
             tokio::time::timeout(
@@ -517,26 +558,23 @@ impl MusicRequestService {
                 "succeeded" => "succeeded",
                 other => other,
             };
-            let saved_path = res
+            let target_path = res
                 .get("saved_path")
                 .or_else(|| res.get("final_path"))
                 .or_else(|| res.get("file_path"))
-                .and_then(|v| v.as_str());
+                .and_then(|v| v.as_str()).filter(|path| !path.is_empty());
+            // Only a completed transfer has published its destination.
+            let saved_path = target_path.filter(|_| state == "succeeded");
+            let parts = target_path.and_then(|path| path.rsplit_once(['/', '\\']));
             let filename = res
                 .get("filename")
                 .and_then(|v| v.as_str())
-                .or_else(|| {
-                    saved_path
-                        .and_then(|p| std::path::Path::new(p).file_name().and_then(|n| n.to_str()))
-                })
+                .or_else(|| parts.map(|(_, name)| name))
                 .unwrap_or("");
             let save_dir = res
                 .get("save_dir")
                 .and_then(|v| v.as_str())
-                .or_else(|| {
-                    saved_path
-                        .and_then(|p| std::path::Path::new(p).parent().and_then(|d| d.to_str()))
-                })
+                .or_else(|| parts.map(|(dir, _)| dir))
                 .unwrap_or("");
             out.push(serde_json::json!({
                 "job_id": r.job_id.unwrap_or_else(|| r.request_id.clone()),
@@ -558,7 +596,7 @@ impl MusicRequestService {
                 "saved_path": saved_path,
                 "verified_sha256": res.get("verified_sha256").or_else(|| res.get("file_sha256")).or_else(|| res.get("sha256")).and_then(|v| v.as_str()),
                 "lyric_warning": res.get("lyric_warning").and_then(|v| v.as_str()),
-                "error_reason": res.get("error_reason").and_then(|v| v.as_str()).or(r.error_code.as_deref()),
+                "error_reason": r.error_code.as_deref().or_else(|| res["error_code"].as_str().filter(|s| s.starts_with("E_") && s.len() <= 80)),
                 "updated_at": r.updated_at,
             }));
         }
@@ -605,12 +643,15 @@ impl MusicRequestService {
                 let mut stmt = tx.prepare(
                 "UPDATE music_requests SET state='unknown', error_code='E_DEADLINE', updated_at=?1
                  WHERE state IN ('accepted','sent','running')
-                   AND updated_at < ?1-CASE WHEN action IN ('music.download','download.resume') THEN 150000 ELSE 30000 END
+                   AND updated_at < ?1-CASE WHEN action IN ('music.download','download.resume') THEN ?2
+                       WHEN action='music.play' THEN ?3 ELSE ?4 END
                    AND COALESCE(json_extract(result_json,'$.state'),'')<>'paused'
                  RETURNING request_id, device_id",
             )?;
                 let rows =
-                    stmt.query_map(params![now], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    stmt.query_map(params![now,gh_protocol::music_action_timeout_ms("music.download"),
+                            gh_protocol::music_action_timeout_ms("music.play"),gh_protocol::music_action_timeout_ms("music.control")],
+                            |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect()
             })
             .await?;
@@ -700,9 +741,29 @@ impl MusicRequestService {
             if let Some(progress) = progress {
                 let original = if action == "download.resume" {
                     let id = request_id.to_owned();
-                    self.main.read(move|db|db.query_row("SELECT a.request_id FROM music_requests a JOIN music_requests b
-                        ON a.device_id=b.device_id AND a.user_id=b.user_id AND a.job_id=b.job_id WHERE b.request_id=?1
-                        AND a.action='music.download' AND a.state='running'",[id],|r|r.get::<_,String>(0)).optional()).await?
+                    // A resume is active only once the device reports actual progress.
+                    // Give the original job the resume timestamp so a newer pause/cancel wins.
+                    let snapshot=progress.to_string();
+                    self.main.write(move|tx|{
+                        let original: Option<(String, i64, bool)> = tx.query_row(
+                            "SELECT a.request_id,b.created_at,
+                             a.state<>'running' OR COALESCE(json_extract(a.result_json,'$.state'),'')='paused'
+                             FROM music_requests a JOIN music_requests b
+                               ON a.device_id=b.device_id AND a.user_id=b.user_id AND a.job_id=b.job_id
+                             JOIN devices d ON b.device_id=d.id
+                             WHERE b.request_id=?1 AND b.action='download.resume' AND b.state='running'
+                               AND d.conn_gen=?2 AND a.action='music.download'
+                               AND a.state IN ('running','failed','unknown') AND a.updated_at<=b.created_at",
+                            params![id,generation],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+                        ).optional()?;
+                        let Some((original,started,transition))=original else {return Ok(None)};
+                        if transition {
+                            tx.execute("UPDATE music_requests SET state='running',error_code=NULL,
+                                updated_at=?1,result_json=?2 WHERE request_id=?3",
+                                params![started,snapshot,original])?;
+                        }
+                        Ok(Some(original))
+                    }).await?
                 } else {
                     None
                 };
@@ -723,7 +784,12 @@ impl MusicRequestService {
             return Ok(());
         }
 
-        let result = safe_result(&action, &payload["result"], job_id.as_deref());
+        let result = safe_result(&action, &payload["result"], job_id.as_deref()).or_else(|| {
+            if payload["ok"]==true || !matches!(action.as_str(),"music.download"|"download.resume"){return None;}
+            let mut last=self.progress_cache.read().expect("progress cache lock").get(request_id).cloned()?;
+            last["state"]=json!("failed");
+            Some(last)
+        });
         let job_state = result.as_ref().and_then(|r| r["state"].as_str());
         let ok =
             payload["ok"] == true && result.is_some() && (action != "music.play" || sid.is_some());
@@ -741,7 +807,10 @@ impl MusicRequestService {
             "failed"
         } else if action == "music.download" {
             download_state.unwrap_or("unknown")
-        } else if action.starts_with("download.") && download_state.is_none() {
+        } else if action.starts_with("download.") && (download_state.is_none()
+            || (action == "download.pause" && job_state != Some("paused"))
+            || (action == "download.cancel" && job_state != Some("cancelled"))
+            || (action == "download.resume" && download_state == Some("failed"))) {
             "failed"
         } else {
             "succeeded"
@@ -763,12 +832,15 @@ impl MusicRequestService {
             _ => None,
         };
         let is_search = action == "music.search";
-        let persisted = if is_search || !ok {
+        let failed_transfer = matches!(action.as_str(),"music.download"|"download.resume")
+            && job_state==Some("failed");
+        let persisted = if is_search || (!ok && !failed_transfer) {
             None
         } else {
             result.as_ref().map(Value::to_string)
         };
-        let reconcile = action.starts_with("download.") && next == "succeeded";
+        // An unsuccessful control can still report a valid final job state (e.g. pause after commit).
+        let reconcile = action.starts_with("download.") && (ok || failed_transfer) && download_state.is_some();
         let (updated, original) = self.main.write(move |tx| {
             let updated = tx.execute(
                 "UPDATE music_requests SET state=?1, session_id=COALESCE(?2,session_id),
@@ -792,7 +864,8 @@ impl MusicRequestService {
                        updated_at=?3, error_code=CASE WHEN ?1='failed' THEN 'E_MUSIC_DOWNLOAD_FAILED' END
                      WHERE user_id=(SELECT user_id FROM music_requests WHERE request_id=?4)
                        AND device_id=?5 AND job_id=?6 AND action='music.download'
-                       AND state IN ('accepted','sent','running','unknown')
+                       AND (state IN ('accepted','sent','running','unknown')
+                            OR (state='failed' AND (SELECT action FROM music_requests WHERE request_id=?4)='download.resume'))
                        AND updated_at <= (SELECT created_at FROM music_requests WHERE request_id=?4)
                      RETURNING request_id",
                     params![download_state, persisted, now, rid, dev, job_id], |r| r.get(0),

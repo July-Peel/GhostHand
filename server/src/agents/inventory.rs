@@ -38,11 +38,12 @@ pub(crate) fn reconcile_tasks(
     device: &str,
     hello: &gh_protocol::HelloPayload,
     now: i64,
-) -> rusqlite::Result<()> {
-    use crate::workbench::{reports::append_task_event_in_tx, tasks::withdraw};
+) -> rusqlite::Result<Vec<gh_protocol::TaskControl>> {
+    use crate::workbench::{reports::append_task_event_in_tx, tasks::replace_pending_commands};
+    let mut deferred = Vec::new();
     use rusqlite::{params, OptionalExtension};
     if !hello.fresh && !hello.task_inventory {
-        return Ok(());
+        return Ok(deferred);
     }
     let valid = |id: &str| {
         id.len() == 34
@@ -51,11 +52,26 @@ pub(crate) fn reconcile_tasks(
                     .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
             })
     };
+    let mut ids = std::collections::HashSet::new();
     if hello.last_ack > i64::MAX as u64
         || hello.running_tasks.len() > 32
         || hello.pending_task_results.len() > 2048
-        || hello.running_tasks.iter().any(|t| !valid(&t.task_id))
-        || hello.pending_task_results.iter().any(|id| !valid(id))
+        || hello.running_tasks.iter().any(|t| {
+            !valid(&t.task_id)
+                || !ids.insert(t.task_id.clone())
+                || matches!(
+                    t.state,
+                    gh_protocol::TaskState::Cancelled
+                        | gh_protocol::TaskState::Expired
+                        | gh_protocol::TaskState::Failed
+                        | gh_protocol::TaskState::Succeeded
+                        | gh_protocol::TaskState::Unknown
+                )
+        })
+        || hello
+            .pending_task_results
+            .iter()
+            .any(|id| !valid(id) || !ids.insert(id.clone()))
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
@@ -74,14 +90,24 @@ pub(crate) fn reconcile_tasks(
         {
             continue;
         }
-        let (state, code) = if prev == "cancelling" {
-            ("cancelled", "E_CANCELLED")
-        } else {
-            ("failed", "E_INTERNAL")
-        };
+        let incomplete = tx.execute(
+            "UPDATE brain_calls SET result_json=json_object('task_id',task_id,'call_id',id,'error','E_EXTERNAL_UNKNOWN')
+             WHERE task_id=?1 AND result_json IS NULL",
+            [&id],
+        )?;
+        let (state, code) =
+            if incomplete > 0 || matches!(prev.as_str(), "running" | "paused" | "waiting_user") {
+                ("unknown", "E_EXTERNAL_UNKNOWN")
+            } else if prev == "cancelling" {
+                ("cancelled", "E_CANCELLED")
+            } else {
+                ("failed", "E_INTERNAL")
+            };
         let detail = "节点重连后已丢失任务上下文，请核对执行结果。";
         if !hello.fresh {
-            withdraw(
+            // The peer no longer knows this task. Suppress stale commands in
+            // place without consuming a new sequence or a free outbox slot.
+            replace_pending_commands(
                 tx,
                 device,
                 &gh_protocol::TaskControl {
@@ -114,25 +140,27 @@ pub(crate) fn reconcile_tasks(
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
-        let Some((state, control)) = row else {
-            continue;
-        };
+        // The controller may have purged a task while its device was offline.
+        // Never allow an unowned assignment to continue after inventory reconciliation.
+        let (state, control) = row.unwrap_or_else(|| ("unknown".to_owned(), String::new()));
         if matches!(
             state.as_str(),
             "cancelled" | "cancelling" | "expired" | "succeeded" | "failed" | "unknown"
         ) {
-            let queued=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE device_id=?1 AND
-                json_extract(envelope_json,'$.payload.task_id')=?2 AND json_extract(envelope_json,'$.type') IN ('task.cancel','mcp.task_finish'))",
-                params![device,id],|r|r.get::<_,bool>(0))?;
-            if !queued {
-                withdraw(
-                    tx,
-                    device,
-                    &gh_protocol::TaskControl {
-                        task_id: id.clone(),
-                        force: control == "force",
-                    },
-                )?;
+            let ctrl = gh_protocol::TaskControl {
+                task_id: id.clone(),
+                force: control == "force",
+            };
+            let replaced = replace_pending_commands(tx, device, &ctrl)?;
+            if replaced == 0 {
+                let queued=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE device_id=?1 AND
+                    json_extract(envelope_json,'$.payload.task_id')=?2 AND json_extract(envelope_json,'$.type') IN ('task.cancel','mcp.task_finish'))",
+                    params![device,id],|r|r.get::<_,bool>(0))?;
+                if !queued {
+                    if !queue_cancel(tx, device, &ctrl)? {
+                        deferred.push(ctrl);
+                    }
+                }
             }
         } else {
             tx.execute(
@@ -141,5 +169,59 @@ pub(crate) fn reconcile_tasks(
             )?;
         }
     }
+    Ok(deferred)
+}
+
+fn queue_cancel(
+    tx: &rusqlite::Transaction<'_>,
+    device: &str,
+    ctrl: &gh_protocol::TaskControl,
+) -> rusqlite::Result<bool> {
+    match super::outbox::enqueue_outbox_in_tx(
+        tx,
+        device,
+        gh_protocol::MessageType::TaskCancel,
+        ctrl,
+    ) {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::InvalidParameterName(name)) if name == "E_BUSY:outbox" => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// A full queue must be allowed to reconnect and receive ACKs. Only retry
+/// cancellations from this connection's bounded inventory, never old actions.
+pub(crate) async fn retry_cancellations(
+    main: &SqliteStore,
+    device: &str,
+    conn_gen: u64,
+    deferred: &mut Vec<gh_protocol::TaskControl>,
+) -> Result<(), DbError> {
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    let dev = device.to_owned();
+    let pending = deferred.clone();
+    let queued = main
+        .write(move |tx| {
+            let current: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1 AND conn_gen=?2)",
+                rusqlite::params![dev, conn_gen],
+                |r| r.get(0),
+            )?;
+            if !current {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            let mut queued = 0;
+            for ctrl in pending {
+                if !queue_cancel(tx, &dev, &ctrl)? {
+                    break;
+                }
+                queued += 1;
+            }
+            Ok(queued)
+        })
+        .await?;
+    deferred.drain(..queued);
     Ok(())
 }

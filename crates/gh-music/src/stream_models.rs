@@ -37,6 +37,8 @@ pub struct StreamToFileOptions {
 /// 边下边写流式下载首包通过容器魔数校验后的元数据通知模型。
 #[derive(Debug, Clone)]
 pub struct VerifiedAudioHead {
+    /// Unknown-length streams have no size-based quality estimate until EOF.
+    pub estimate: Option<crate::AudioIntegrityVerdict>,
     /// 检测到的音频扩展名（如 `flac` / `mp3` / `m4a`）。
     pub format: String,
     /// 检测到的音频 MIME 类型。

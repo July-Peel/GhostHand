@@ -137,7 +137,10 @@ impl VersionsState {
             return Err(LauncherStateError::InvalidState);
         }
         if let Some(ref trial) = self.trial {
-            if !is_valid_ulid(&trial.id) || !valid(&trial.fallback) {
+            if !is_valid_ulid(&trial.id) || !valid(&trial.fallback)
+                || (!trial.candidate.is_empty() && trial.candidate != self.active)
+                || trial.fallback == self.active || trial.deadline < 0
+            {
                 return Err(LauncherStateError::InvalidState);
             }
         }
@@ -157,7 +160,7 @@ impl VersionsState {
         let Some(trial) = self.trial.as_ref() else {
             return false;
         };
-        if !active_version.is_empty() && active_version != self.active {
+        if active_version != self.active || (trial.deadline > 0 && gh_protocol::now_unix_ms() >= trial.deadline) {
             return false;
         }
         let trial_id = trial.id.clone();
@@ -313,7 +316,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
     use std::io::Write;
     let tmp = path.with_extension(format!("json.{}.tmp", gh_protocol::new_id()));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         Ok(())
@@ -326,6 +329,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() { fs::File::open(parent)?.sync_all()?; }
     Ok(())
 }
 

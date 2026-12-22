@@ -226,16 +226,29 @@ fn hydrate_message_dto(
     } else if msg_type == "confirm_card" {
         if let Some(ref mut val) = payload {
             if let Some(cid) = val.get("id").and_then(|v| v.as_str()).map(str::to_owned) {
-                if let Some(decision) = conn
-                    .query_row(
-                        "SELECT decision FROM confirmations WHERE id = ?1",
-                        params![cid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                {
-                    if let Some(obj) = val.as_object_mut() {
+                let record = conn.query_row(
+                    "SELECT CASE WHEN c.decision='pending' AND (c.created_at<=?3-300000
+                               OR t.expires_at<=?3 OR t.state NOT IN ('waiting_user','paused'))
+                           THEN 'cancelled' ELSE c.decision END, t.device_id,
+                           COALESCE(NULLIF(c.target_device_id,''), t.device_id), d.name
+                     FROM confirmations c JOIN tasks t ON t.id=c.task_id
+                     LEFT JOIN devices d ON d.id=COALESCE(NULLIF(c.target_device_id,''), t.device_id)
+                     WHERE c.id=?1 AND c.task_id=?2",
+                    params![cid, task_id, now_unix_ms()],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)),
+                ).optional()?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("device_name");
+                    obj.remove("target_device_id");
+                    if let Some((decision, owner, target, name)) = record {
                         obj.insert("decision".into(), json!(decision));
+                        if target != owner {
+                            obj.insert("device_name".into(), json!(name.as_deref().unwrap_or("设备已删除")));
+                        }
+                        obj.insert("target_device_id".into(), json!(target));
+                    } else {
+                        obj.insert("decision".into(), json!("cancelled"));
                     }
                 }
             }
@@ -418,17 +431,21 @@ pub async fn submit_user_message(
                 tx.execute("INSERT INTO audit_logs(user_id,device_id,action,detail_json,created_at)
                     VALUES(?1,?2,'task.retry',json_object('task_id',?3),?4)",params![user_id,dev,original,now]).map_err(DbError::Sqlite)?;
             }
-            let dev_row: Option<(String, i64, i64)> = tx
+            let dev_row: Option<(String, i64, i64, String, String, bool)> = tx
                 .query_row(
-                    "SELECT platform, is_demo, task_protocol FROM devices WHERE id = ?1",
+                    "SELECT d.platform,d.is_demo,d.task_protocol,COALESCE(d.caps_hash,''),
+                            COALESCE(d.caps_json,'[]'),d.conn_state IN ('online','unstable')
+                     FROM devices d WHERE d.id=?1 AND (d.id='__chat__' OR d.is_demo=1 OR EXISTS(
+                        SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL))",
                     params![dev],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
                 )
                 .optional()
                 .map_err(DbError::Sqlite)?;
-            let Some((platform, is_demo, task_protocol)) = dev_row else {
+            let Some((platform, is_demo, task_protocol, caps_hash, caps_json, connected)) = dev_row else {
                 return Err(ChatError::DeviceNotFound);
             };
+            let device_online = device_online && connected;
 
             tx.execute(
                 "INSERT INTO chat_messages(device_id, sender, type, text, payload_json, created_at)
@@ -555,7 +572,8 @@ pub async fn submit_user_message(
                             params![dev, task_id, card.to_string(), now + 1],
                         )
                         .map_err(DbError::Sqlite)?;
-                    } else if !device_online || task_protocol < 1 {
+                    } else if !device_online || (task_protocol < 1 &&
+                        !super::commands::supports_status_query(&caps_hash,&caps_json,Some(cmd.capability))) {
                         tx.execute(
                             "INSERT INTO chat_messages(device_id, sender, type, text, created_at)
                              VALUES (?1, 'agent', 'text', '设备当前离线或未协商任务能力，无法执行快捷指令。', ?2)",
@@ -712,10 +730,10 @@ pub async fn submit_user_message(
                         expires_at,
                         title: "AI 任务".to_owned(),
                     };
-                    if let Ok(seq) = enqueue_outbox_in_tx(tx, &dev, MessageType::TaskAssign, &assign) {
-                        assign_seq = Some(seq as i64);
-                        wake_outbox = true;
-                    }
+                    let seq = enqueue_outbox_in_tx(tx, &dev, MessageType::TaskAssign, &assign)
+                        .map_err(DbError::Sqlite)?;
+                    assign_seq = Some(seq as i64);
+                    wake_outbox = true;
                 }
                 tx.execute(
                     "INSERT INTO tasks(

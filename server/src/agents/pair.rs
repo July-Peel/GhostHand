@@ -118,20 +118,25 @@ pub async fn redeem_pairing(
 
     let res = main
         .write_result(move |tx| -> Result<String, PairError> {
-            let existing: Option<(String, Option<i64>)> = tx
+            let existing: Option<(String, Option<i64>, String, String, bool)> = tx
                 .query_row(
-                    "SELECT d.id, c.revoked_at
+                    "SELECT d.id, c.revoked_at, d.platform, d.machine_id,
+                            d.is_demo OR EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id=d.id)
                      FROM devices d
                      LEFT JOIN device_credentials c ON c.device_id = d.id
                      WHERE d.id <> '__chat__' AND (d.machine_id = ?1 OR d.id = ?2)
                      LIMIT 1",
                     params![machine_id, derived_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()
                 .map_err(DbError::Sqlite)?;
 
-            if let Some((dev_id, revoked_at)) = existing {
+            if let Some((dev_id, revoked_at, stored_platform, stored_machine, virtual_device)) = existing {
+                if virtual_device || stored_platform != platform ||
+                    (!stored_machine.is_empty() && stored_machine != machine_id) {
+                    return Err(PairError::InvalidInput("machine_id"));
+                }
                 if revoked_at.is_some() {
                     return Err(PairError::Revoked);
                 }
@@ -152,11 +157,26 @@ pub async fn redeem_pairing(
                          os_version = ?3,
                          group_name = CASE WHEN ?4 <> '' THEN ?4 ELSE group_name END,
                          machine_id = CASE WHEN machine_id = '' THEN ?5 ELSE machine_id END,
+                         conn_gen = conn_gen + 1, conn_state = 'offline',
                          last_seen_at = ?6
                      WHERE id = ?7",
                     params![name, arch, os_version, group_name, machine_id, now, dev_id],
                 )
                 .map_err(DbError::Sqlite)?;
+                crate::music::MusicRequestService::interrupt_in_tx(tx, Some(&dev_id), now)
+                    .map_err(DbError::Sqlite)?;
+                crate::fleet::retire_host_devices(tx, &dev_id, now).map_err(DbError::Sqlite)?;
+                crate::workbench::tasks::retire_device_tasks(tx, &dev_id, now).map_err(DbError::Sqlite)?;
+                tx.execute("UPDATE device_operations SET state='unknown',finished_at=?1,
+                    detail='设备已重新配对，旧操作未收到最终回执。',ticket_hash=NULL,ticket_expiry=NULL
+                    WHERE device_id=?2 AND state='queued'
+                      AND NOT (kind='agent.update' AND detail LIKE 'stage=staged:%')
+                      AND NOT (kind='agent.rollback' AND detail LIKE 'stage=rollback_requested:%')",
+                    params![now,dev_id]).map_err(DbError::Sqlite)?;
+                tx.execute(
+                    "UPDATE device_sessions SET disconnected_at=?1, reason='repaired'
+                     WHERE device_id=?2 AND disconnected_at IS NULL", params![now, dev_id],
+                ).map_err(DbError::Sqlite)?;
                 tx.execute(
                     "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
                      VALUES (NULL, ?1, 'device.rejoin', ?2, ?3)",

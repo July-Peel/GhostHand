@@ -4,6 +4,8 @@ import type { DevicePlaybackState, MusicCandidate, MusicDownloadJob } from '../s
 type DeviceMusicState = {
   keyword: string
   platform: string
+  page: number
+  total: number
   searchGeneration: number
   searching: boolean
   searchError: string | null
@@ -16,6 +18,8 @@ type DeviceMusicState = {
 const createEmpty = (): DeviceMusicState => ({
   keyword: '',
   platform: 'all',
+  page: 1,
+  total: 0,
   searchGeneration: 0,
   searching: false,
   searchError: null,
@@ -29,15 +33,17 @@ type PlayerStore = {
   byDevice: Record<string, DeviceMusicState>
   getDeviceState: (deviceId: string) => DeviceMusicState
   setQuery: (deviceId: string, keyword: string, platform?: string) => void
+  setPage: (deviceId: string, page: number) => void
   beginSearch: (deviceId: string) => number
   completeSearch: (
     deviceId: string,
     generation: number,
     candidates: MusicCandidate[],
     partialErrors: { platform: string; error: string }[],
+    total?: number,
   ) => boolean
   failSearch: (deviceId: string, generation: number, message: string) => void
-  setPlayback: (deviceId: string, playback: DevicePlaybackState) => void
+  setPlayback: (deviceId: string, playback: DevicePlaybackState | null) => void
   setDownloads: (deviceId: string, downloads: MusicDownloadJob[]) => void
   upsertDownload: (deviceId: string, job: MusicDownloadJob) => void
   clearAll: () => void
@@ -57,6 +63,27 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
           ...prev,
           keyword,
           platform: platform ?? prev.platform,
+          page: 1,
+          total: 0,
+          searchGeneration: prev.searchGeneration + 1,
+          searching: false,
+          searchError: null,
+          candidates: [],
+          partialErrors: [],
+        },
+      },
+    }
+  }),
+
+  setPage: (deviceId, page) => set(state => {
+    const current = state.byDevice[deviceId]
+    if (!current || !Number.isInteger(page) || page < 1 || page > 20 || page === current.page) return state
+    return {
+      byDevice: {
+        ...state.byDevice,
+        [deviceId]: {
+          ...current, page, searchGeneration: current.searchGeneration + 1,
+          candidates: [], partialErrors: [], searching: true, searchError: null,
         },
       },
     }
@@ -79,7 +106,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
     return nextGen
   },
 
-  completeSearch: (deviceId, generation, candidates, partialErrors) => {
+  completeSearch: (deviceId, generation, candidates, partialErrors, total) => {
     const current = get().byDevice[deviceId]
     // Drop out-of-order late responses (Stage 2 B05 #2 & B-T06).
     if (!current || current.searchGeneration !== generation) return false
@@ -91,6 +118,7 @@ export const usePlayerStore = create<PlayerStore>((set, get) => ({
           searching: false,
           searchError: null,
           candidates,
+          total: total ?? candidates.length,
           partialErrors,
         },
       },

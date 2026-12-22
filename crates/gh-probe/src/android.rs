@@ -6,7 +6,10 @@
 use std::fs;
 
 use crate::facts::{HostCollectError, HostCollector, HostFacts, RawHostReading};
-use crate::linux::{parse_proc_meminfo, parse_proc_stat_cpu, parse_proc_uptime};
+use crate::linux::{
+    local_disk_usage, parse_proc_meminfo, parse_proc_stat_cpu, parse_proc_uptime,
+    LinuxHostCollector,
+};
 use crate::net::build_counter_epoch;
 
 #[derive(Debug, Default)]
@@ -24,7 +27,8 @@ impl AndroidHostCollector {
 
 impl HostCollector for AndroidHostCollector {
     fn facts(&self) -> Result<HostFacts, HostCollectError> {
-        let epoch = build_counter_epoch(&Self::boot_id(), &["android-net".into()]);
+        let (ifaces, _, _) = LinuxHostCollector::collect_net_bytes();
+        let epoch = build_counter_epoch(&Self::boot_id(), &ifaces);
         let mem_total = fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|c| parse_proc_meminfo(&c))
@@ -39,12 +43,13 @@ impl HostCollector for AndroidHostCollector {
             arch: Some(std::env::consts::ARCH.to_owned()),
             cpu_cores,
             mem_total_bytes: mem_total,
-            disk_total_bytes: None,
+            disk_total_bytes: local_disk_usage().map(|(_, total)| total),
         })
     }
 
     fn sample(&self) -> Result<RawHostReading, HostCollectError> {
-        let counter_epoch = build_counter_epoch(&Self::boot_id(), &["android-net".into()]);
+        let (ifaces, rx_total_bytes, tx_total_bytes) = LinuxHostCollector::collect_net_bytes();
+        let counter_epoch = build_counter_epoch(&Self::boot_id(), &ifaces);
         let mut errors = Vec::new();
         let cpu = match fs::read_to_string("/proc/stat") {
             Ok(content) => parse_proc_stat_cpu(&content),
@@ -60,16 +65,17 @@ impl HostCollector for AndroidHostCollector {
             .ok()
             .and_then(|c| parse_proc_uptime(&c));
 
+        let disk = local_disk_usage();
         Ok(RawHostReading {
             counter_epoch,
             cpu_busy_ticks: cpu.map(|(b, _)| b),
             cpu_total_ticks: cpu.map(|(_, t)| t),
             mem_used_bytes: mem.map(|(u, _)| u),
             mem_total_bytes: mem.map(|(_, t)| t),
-            disk_used_bytes: None,
-            disk_total_bytes: None,
-            rx_total_bytes: None,
-            tx_total_bytes: None,
+            disk_used_bytes: disk.map(|(used, _)| used),
+            disk_total_bytes: disk.map(|(_, total)| total),
+            rx_total_bytes,
+            tx_total_bytes,
             uptime_s,
             last_error: if errors.is_empty() {
                 None

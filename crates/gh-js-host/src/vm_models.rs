@@ -115,8 +115,18 @@ pub struct VmHttpResponse {
     pub body_bytes: Vec<u8>,
 }
 
+pub(crate) struct PendingHttp {
+    pub id:u64,
+    pub url:String,
+    pub options:JsVal,
+    pub callback:JsVal,
+    pub captured:HashMap<String,JsVal>,
+    pub cancelled:bool,
+}
+
 /// 单次受限沙箱虚拟机执行上下文模型（具备硬步数预算、墙钟超时与外部原子中断标志）。
 pub struct JsVmContext {
+    pub(crate) pending_http:VecDeque<PendingHttp>,
     /// 词法作用域栈（索引 0 为全局作用域）。
     pub scopes: Vec<HashMap<String, JsVal>>,
     /// 已执行指令步数计数器。
@@ -130,9 +140,13 @@ pub struct JsVmContext {
     /// 受限捕获的 `console.log/warn/error` 日志行（最多 64 条）。
     pub console: Vec<String>,
     /// 脚本调用 `lx.send(EVENT_NAMES.inited, ...)` 上报的真实音源能力表。
+    pub update_alert: Option<gh_protocol::MusicUpdateAlert>,
+    pub alert_deadline: Option<Instant>,
+    pub max_timers: usize,
     pub inited_sources: BTreeMap<String, MusicPlatformCaps>,
     /// 脚本调用 `lx.on(EVENT_NAMES.request, handler)` 注册的动态请求处理器。
     pub request_handler: Option<JsFunction>,
+    pub(crate) handler_scope:HashMap<String,JsVal>,
     /// 当前调用递归深度（防止栈溢出）。
     pub call_depth: usize,
     /// 微任务队列（`queueMicrotask` 在当前同步任务结束后、下一个 timer 前优先排空，附带词法捕获）。

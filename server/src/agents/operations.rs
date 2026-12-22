@@ -115,10 +115,15 @@ pub async fn revoke_device(
     let changed = main
         .write(move |tx| {
             let n = tx.execute(
-                "UPDATE device_credentials SET revoked_at = ?1 WHERE device_id = ?2 AND revoked_at IS NULL",
+                "UPDATE device_credentials SET revoked_at = ?1, pending_hash = NULL WHERE device_id = ?2 AND revoked_at IS NULL",
                 params![now, dev],
             )?;
             if n > 0 {
+                crate::fleet::retire_host_devices(tx, &dev, now)?;
+                crate::workbench::tasks::retire_device_tasks(tx, &dev, now)?;
+                tx.execute("UPDATE device_sessions SET disconnected_at=?1, reason='revoked'
+                            WHERE device_id=?2 AND disconnected_at IS NULL", params![now, dev])?;
+                tx.execute("UPDATE device_ssh_credentials SET enabled=0 WHERE device_id=?1", [&dev])?;
                 crate::music::MusicRequestService::interrupt_in_tx(tx, Some(&dev), now)?;
                 // 在同一主库事务中同步关闭探针开关、提升 revision、离线设备并写审计日志（T3 修复）。
                 tx.execute(
@@ -174,6 +179,7 @@ pub async fn restore_device(
                      VALUES (?1, ?2, 'device.restore', ?3)",
                     params![user_id, dev, now],
                 )?;
+                crate::workbench::events::record_change_in_tx(tx, &dev)?;
             }
             Ok(n)
         })
@@ -209,6 +215,8 @@ pub async fn delete_device(
             if conn_state == "online" {
                 return Err(DeviceOpError::DeviceOnline);
             }
+            crate::workbench::tasks::cancel_device_confirmations(tx, &dev, now).map_err(DbError::Sqlite)?;
+            crate::fleet::retire_host_devices(tx, &dev, now).map_err(DbError::Sqlite)?;
             // Enqueue cross-DB metrics cleanup in the same transaction before deleting the device.
             enqueue_device_purge_in_tx(tx, &dev, now).map_err(DbError::Sqlite)?;
             crate::workbench::attachments::queue_device(tx,&dev).map_err(DbError::Sqlite)?;
@@ -338,20 +346,20 @@ pub async fn queue_operation(
 
     // 读取设备平台、架构、能力哈希与在线态以做前置校验与更新包准备。
     let dev_check = device_id.to_owned();
-    let dev_info: Option<(String, String, String, String)> = main
+    let dev_info: Option<(String, String, String, String, i64)> = main
         .read(move |conn| {
             conn.query_row(
-                "SELECT d.platform, d.arch, COALESCE(d.caps_hash, ''), d.conn_state
+                "SELECT d.platform, d.arch, COALESCE(d.caps_hash, ''), d.conn_state, d.conn_gen
                  FROM devices d
                  JOIN device_credentials c ON c.device_id = d.id
-                 WHERE d.id = ?1 AND c.revoked_at IS NULL",
+                 WHERE d.id = ?1 AND d.is_demo=0 AND c.revoked_at IS NULL",
                 params![dev_check],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
         })
         .await?;
-    let Some((platform_s, arch, caps_hash, conn_state)) = dev_info else {
+    let Some((platform_s, arch, caps_hash, conn_state, generation)) = dev_info else {
         return Err(DeviceOpError::NotFound);
     };
     let platform = match platform_s.as_str() {
@@ -437,6 +445,16 @@ pub async fn queue_operation(
 
     let res = main
         .write_result(move |tx| -> Result<String, DeviceOpError> {
+            // Package preparation can race credential revocation or a new connection.
+            let eligible = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                 WHERE d.id=?1 AND d.is_demo=0 AND c.revoked_at IS NULL AND d.conn_gen=?2
+                   AND d.platform=?3 AND d.arch=?4 AND COALESCE(d.caps_hash,'')=?5
+                   AND (?6=0 OR d.conn_state='online'))",
+                params![dev,generation,platform_s,arch,caps_hash,staged_release.is_some()],
+                |r| r.get::<_,bool>(0),
+            ).map_err(DbError::Sqlite)?;
+            if !eligible { return Err(DeviceOpError::Invalid("设备连接、授权或能力已变更，请刷新后重试")); }
             let busy: bool = tx
                 .query_row(
                     "SELECT EXISTS(
@@ -482,8 +500,9 @@ pub async fn queue_operation(
                 let (canonical_id, canonical_sig): (String, String) = tx
                     .query_row(
                         "SELECT id, signature FROM agent_releases
-                         WHERE platform = ?1 AND arch = ?2 AND component = ?3 AND version = ?4",
-                        params![rel.platform.as_str(), rel.arch, rel.component, rel.version],
+                         WHERE platform = ?1 AND arch = ?2 AND component = ?3 AND version = ?4
+                           AND sha256 = ?5 AND size = ?6",
+                        params![rel.platform.as_str(), rel.arch, rel.component, rel.version, rel.sha256, rel.size],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .map_err(DbError::Sqlite)?;
@@ -545,6 +564,10 @@ fn stage_signed_release(
     arch: &str,
     component: &str,
 ) -> Result<Release, DeviceOpError> {
+    if src_path.ancestors().any(std::path::Path::is_symlink)
+        || !fs::metadata(src_path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_CORE_UPDATE_SIZE as u64) {
+        return Err(DeviceOpError::Invalid("安装包路径、文件类型或大小无效"));
+    }
     let bytes = fs::read(src_path).map_err(|_| {
         DeviceOpError::Invalid("请先在配对页上传对应平台的安装包（ghosthand-core 或 GhostHand.apk）")
     })?;
@@ -571,6 +594,9 @@ fn stage_signed_release(
     let dest_dir = keys.core_updates_dir();
     fs::create_dir_all(&dest_dir).map_err(|_| DeviceOpError::Invalid("无法创建更新包暂存目录"))?;
     let dest = dest_dir.join(&digest);
+    if dest.ancestors().any(std::path::Path::is_symlink) {
+        return Err(DeviceOpError::Invalid("更新包缓存路径无效"));
+    }
     if !dest.is_file() {
         let tmp = dest_dir.join(format!(".{digest}.{}.tmp", new_id()));
         fs::write(&tmp, &bytes).map_err(|_| DeviceOpError::Invalid("写入更新包缓存失败"))?;
@@ -580,6 +606,10 @@ fn stage_signed_release(
                 return Err(DeviceOpError::Invalid("原子发布更新包缓存失败"));
             }
         }
+    }
+    if !fs::metadata(&dest).is_ok_and(|meta| meta.len()==bytes.len() as u64)
+        || !gh_protocol::file_sha256_hex(&dest).is_ok_and(|sha| sha==digest) {
+        return Err(DeviceOpError::Invalid("更新包缓存校验失败，已停止签发"));
     }
     let mut release = Release {
         id: new_id(),

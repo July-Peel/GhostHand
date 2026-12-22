@@ -13,6 +13,8 @@ pub struct RdpTicketRecord {
     pub operation_id: String,
     /// 绑定的目标设备 ID。
     pub device_id: String,
+    pub conn_gen:u64,
+    pub config_version:Option<i64>,
     /// RDP 操作类型（`RdpPreflight` / `RdpUnlock` / `RdpLock`）。
     pub kind: MessageType,
     /// 一次性票据的 SHA-256 哈希（空字符串表示该操作无需凭据换取）。
@@ -28,7 +30,7 @@ pub struct RdpTicketRecord {
 }
 
 /// 节点凭一次性票据成功换取的明文 RDP 凭据响应模型（仅在单次 HTTPS 响应中返回）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Serialize)]
 pub struct RedeemedRdpCredential {
     /// 目标登录用户名。
     pub username: String,

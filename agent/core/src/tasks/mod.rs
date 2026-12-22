@@ -12,6 +12,7 @@ pub mod work_guard_models;
 pub use control::*;
 pub use dispatch::*;
 pub use inventory::*;
+pub use session::start_runtime_clock;
 pub use tool_exec::*;
 pub use tool_exec_models::*;
 pub use tools::*;

@@ -115,7 +115,7 @@ internal sealed class RdpPreflightReport
 /// </summary>
 internal sealed class BrowserExtStatusReport
 {
-    /// <summary>目标浏览器类型（固定为 chrome）。</summary>
+    /// <summary>目标浏览器类型（chrome 或 edge）。</summary>
     [JsonPropertyName("browser")]
     public string Browser { get; set; } = "chrome";
 

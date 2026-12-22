@@ -181,7 +181,8 @@ impl JsVmContext {
         lx_obj.insert("request".into(), JsVal::NativeFn("lx.request".into()));
         lx_obj.insert("utils".into(), JsVal::Object(utils_obj));
         lx_obj.insert("version".into(), JsVal::Str("2.0.0".into()));
-        lx_obj.insert("env".into(), JsVal::Str("desktop".into()));
+        let environment = if cfg!(target_os="android") {"mobile"} else {"desktop"};
+        lx_obj.insert("env".into(), JsVal::Str(environment.into()));
 
         let mut global_this = BTreeMap::new();
         global_this.insert("lx".into(), JsVal::Object(lx_obj.clone()));
@@ -276,9 +277,14 @@ impl JsVmContext {
             interrupted,
             console: Vec::new(),
             inited_sources: BTreeMap::new(),
+            update_alert: None,
+            alert_deadline: None,
+            max_timers: limits.max_timers.min(64),
             request_handler: None,
+            handler_scope:HashMap::new(),
             call_depth: 0,
             microtasks: VecDeque::new(),
+            pending_http: VecDeque::new(),
             timers: Vec::new(),
             next_timer_id: 1,
             script_generation: 1,
@@ -288,6 +294,7 @@ impl JsVmContext {
     /// 清理所有未决定时器与微任务队列并推进脚本代号，确保超时或中断退出时零句柄泄漏。
     pub fn cleanup_event_loop(&mut self) {
         self.microtasks.clear();
+        self.pending_http.clear();
         self.timers.clear();
         self.script_generation = self.script_generation.wrapping_add(1);
     }
@@ -297,7 +304,7 @@ impl JsVmContext {
         &mut self,
         http_bridge: &mut Option<HostHttpBridge<'_>>,
     ) -> Result<(), JsHostError> {
-        self.drain_event_loop_until(None, http_bridge)
+        self.drain_event_loop_until(None, true, http_bridge)
     }
 
     /// 收集当前非全局局部作用域的变量快照，供异步定时器与微任务闭包回溯外层绑定（如 `Promise` 的 `resolve`/`reject`）。
@@ -318,6 +325,16 @@ impl JsVmContext {
         captured: HashMap<String, JsVal>,
         http_bridge: &mut Option<HostHttpBridge<'_>>,
     ) -> Result<JsVal, JsHostError> {
+        self.invoke_captured_args(cb,captured,Vec::new(),http_bridge)
+    }
+
+    fn invoke_captured_args(
+        &mut self,
+        cb:&JsVal,
+        captured:HashMap<String,JsVal>,
+        args:Vec<JsVal>,
+        http_bridge:&mut Option<HostHttpBridge<'_>>,
+    )->Result<JsVal,JsHostError>{
         let mut missing = HashMap::new();
         for (k, v) in captured {
             if !self.scopes.iter().any(|s| s.contains_key(&k)) {
@@ -328,7 +345,7 @@ impl JsVmContext {
         if pushed {
             self.scopes.push(missing);
         }
-        let res = self.invoke_value(cb, Vec::new(), http_bridge);
+        let res = self.invoke_value(cb, args, http_bridge);
         if pushed {
             self.scopes.pop();
         }
@@ -339,6 +356,7 @@ impl JsVmContext {
     fn drain_event_loop_until(
         &mut self,
         stop_slots: Option<(&str, &str)>,
+        initializing: bool,
         http_bridge: &mut Option<HostHttpBridge<'_>>,
     ) -> Result<(), JsHostError> {
         loop {
@@ -357,6 +375,48 @@ impl JsVmContext {
             }
 
             self.timers.retain(|t| !t.cancelled);
+            // Run callbacks after the calling JS turn. This also lets a synchronous
+            // cancel or queued microtask withdraw the request before any I/O.
+            if let Some(pending)=self.pending_http.pop_front() {
+                let response=if pending.cancelled {Err("request cancelled".to_owned())}
+                    else {vm_http_request(&pending.url,&pending.options,http_bridge)};
+                self.check_budget()?;
+                let args=match response {
+                    Ok(resp)=>{
+                        let message=reqwest::StatusCode::from_u16(resp.status_code).ok()
+                            .and_then(|code|code.canonical_reason()).unwrap_or_default();
+                        let mut obj=BTreeMap::new();
+                        obj.insert("statusCode".into(),JsVal::Number(resp.status_code as f64));
+                        obj.insert("statusMessage".into(),JsVal::Str(message.into()));
+                        obj.insert("bytes".into(),JsVal::Number(resp.body_bytes.len() as f64));
+                        obj.insert("raw".into(),JsVal::Bytes(resp.body_bytes));
+                        obj.insert("headers".into(),JsVal::Object(resp.headers.into_iter()
+                            .map(|(k,v)|(k.to_ascii_lowercase(),JsVal::Str(v))).collect()));
+                        let body=JsVal::from_json(&resp.body);
+                        obj.insert("body".into(),body.clone());
+                        vec![JsVal::Null,JsVal::Object(obj),body]
+                    },
+                    Err(error)=>vec![JsVal::from_json(&json!({"message":error})),JsVal::Null,JsVal::Null],
+                };
+                self.invoke_captured_args(&pending.callback,pending.captured,args,http_bridge)?;
+                if let Some((rk,jk))=stop_slots{
+                    if !matches!(self.get_var(rk),JsVal::Undefined) || !matches!(self.get_var(jk),JsVal::Undefined){
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            if initializing {
+                if !self.inited_sources.is_empty() && self.request_handler.is_some() {
+                    return Ok(());
+                }
+                if let Some(deadline) = self.alert_deadline {
+                    if !self.timers.iter().any(|t| t.interval_ms.is_none() && t.due_at <= deadline)
+                        || Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                }
+            }
             if self.timers.is_empty() {
                 return Ok(());
             }
@@ -484,17 +544,20 @@ impl JsVmContext {
                 "script did not register lx.on('request', handler)".into(),
             ));
         };
+        let info=if req.action=="musicSearch" {
+            req.music_info.clone()
+        }else{
+            json!({"type":req.quality,"musicInfo":req.music_info})
+        };
         let arg_obj = JsVal::from_json(&json!({
             "source": req.platform,
             "action": req.action,
-            "info": {
-                "type": req.quality,
-                "musicInfo": req.music_info,
-            }
+            "info":info
         }));
         let result = (|| {
-            let val = self.call_js_function(&handler, vec![arg_obj], &mut http_bridge)?;
-            self.drain_event_loop(&mut http_bridge)?;
+            let captured=self.handler_scope.clone();
+            let val=self.invoke_captured_args(&JsVal::Func(handler),captured,vec![arg_obj],&mut http_bridge)?;
+            self.drain_event_loop_until(None, false, &mut http_bridge)?;
             Ok(match val {
                 JsVal::Promise {
                     resolved: true,
@@ -1125,9 +1188,9 @@ impl JsVmContext {
                     }
                     if matches!(self.get_var(&r_key), JsVal::Undefined)
                         && matches!(self.get_var(&j_key), JsVal::Undefined)
-                        && (!self.microtasks.is_empty() || !self.timers.is_empty())
+                        && (!self.microtasks.is_empty() || !self.timers.is_empty() || !self.pending_http.is_empty())
                     {
-                        if let Err(err) = self.drain_event_loop_until(Some((&r_key, &j_key)), http_bridge) {
+                        if let Err(err) = self.drain_event_loop_until(Some((&r_key, &j_key)), false, http_bridge) {
                             self.scopes.pop();
                             return Err(err);
                         }
@@ -1135,16 +1198,12 @@ impl JsVmContext {
                     let res_v = self.get_var(&r_key);
                     let rej_v = self.get_var(&j_key);
                     self.scopes.pop();
-                    if !matches!(rej_v, JsVal::Undefined) {
-                        Ok(JsVal::Promise {
-                            resolved: false,
-                            value: Box::new(rej_v),
-                        })
-                    } else {
-                        Ok(JsVal::Promise {
-                            resolved: true,
-                            value: Box::new(res_v),
-                        })
+                    if let JsVal::Array(mut values)=rej_v {
+                        Ok(JsVal::Promise {resolved:false,value:Box::new(values.pop().unwrap_or(JsVal::Undefined))})
+                    }else if let JsVal::Array(mut values)=res_v {
+                        Ok(flatten_promise(values.pop().unwrap_or(JsVal::Undefined)))
+                    }else{
+                        Err(JsHostError::Runtime("promise did not settle".into()))
                     }
                 } else {
                     Ok(JsVal::Promise {
@@ -1882,14 +1941,18 @@ impl JsVmContext {
         args: Vec<JsVal>,
         http_bridge: &mut Option<HostHttpBridge<'_>>,
     ) -> Result<JsVal, JsHostError> {
-        if let Some(slot_key) = name.strip_prefix("promise.resolve_slot:") {
-            let v = args.into_iter().next().unwrap_or(JsVal::Undefined);
-            self.assign_var(slot_key, v);
+        if let Some(id)=name.strip_prefix("lx.request.cancel:").and_then(|s|s.parse::<u64>().ok()){
+            if let Some(req)=self.pending_http.iter_mut().find(|item|item.id==id){req.cancelled=true;}
             return Ok(JsVal::Undefined);
         }
-        if let Some(slot_key) = name.strip_prefix("promise.reject_slot:") {
-            let v = args.into_iter().next().unwrap_or(JsVal::Str("rejected".into()));
-            self.assign_var(slot_key, v);
+        if let Some(key)=name.strip_prefix("promise.resolve_slot:").or_else(||name.strip_prefix("promise.reject_slot:")){
+            let sibling=if key.starts_with("__p_res_"){key.replacen("__p_res_","__p_rej_",1)}
+                else{key.replacen("__p_rej_","__p_res_",1)};
+            // A settled promise ignores subsequent callbacks, even when resolved with undefined.
+            if matches!(self.get_var(key),JsVal::Undefined) && matches!(self.get_var(&sibling),JsVal::Undefined){
+                let value=args.into_iter().next().unwrap_or(JsVal::Undefined);
+                self.assign_var(key,JsVal::Array(vec![value]));
+            }
             return Ok(JsVal::Undefined);
         }
 
@@ -1898,6 +1961,7 @@ impl JsVmContext {
                 let event = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 if event == "request" {
                     if let Some(JsVal::Func(handler)) = args.get(1) {
+                        self.handler_scope=self.snapshot_local_scopes();
                         self.request_handler = Some(handler.clone());
                     }
                 }
@@ -1905,34 +1969,41 @@ impl JsVmContext {
             }
             "lx.send" => {
                 let event = args.first().map(JsVal::to_js_string).unwrap_or_default();
-                if event == "inited" {
+                if event == "updateAlert" {
+                    let info = args.get(1).map(JsVal::to_json).unwrap_or(Value::Null);
+                    let log = info["log"].as_str().unwrap_or_default().chars()
+                        .filter(|c| !c.is_control() || *c == '\n').take(4096).collect();
+                    let update_url = info["updateUrl"].as_str().filter(|s|s.len()<=2048)
+                        .and_then(|s|url::Url::parse(s).ok())
+                        .filter(|url|matches!(url.scheme(),"http"|"https") && url.has_host()
+                            && url.username().is_empty() && url.password().is_none())
+                        .map(|url|url.to_string()).unwrap_or_default();
+                    self.update_alert = Some(gh_protocol::MusicUpdateAlert{ log, update_url });
+                    self.alert_deadline.get_or_insert_with(||Instant::now()+Duration::from_millis(1500));
+                }
+                if event == "inited" && self.inited_sources.is_empty() {
                     if let Some(data) = args.get(1) {
                         let json_data = data.to_json();
                         if let Some(srcs) = json_data.get("sources").and_then(Value::as_object) {
+                            if srcs.len()>32 {return Err(JsHostError::Runtime("too many platforms".into()));}
                             for (plat, cfg) in srcs {
-                                if !matches!(plat.as_str(), "wy" | "tx" | "kg" | "kw" | "mg") {
-                                    continue;
+                                if plat.is_empty() || plat.len()>40 || plat.chars().any(char::is_whitespace) || !cfg.is_object(){
+                                    return Err(JsHostError::Runtime("invalid platform declaration".into()));
                                 }
-                                let actions = cfg
-                                    .get("actions")
-                                    .and_then(Value::as_array)
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(str::to_owned)
-                                            .collect()
-                                    })
-                                    .unwrap_or_else(|| vec!["musicUrl".into()]);
-                                let qualitys = cfg
-                                    .get("qualitys")
-                                    .and_then(Value::as_array)
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(Value::as_str)
-                                            .map(str::to_owned)
-                                            .collect()
-                                    })
-                                    .unwrap_or_else(|| vec!["128k".into(), "320k".into()]);
+                                let actions=cfg["actions"].as_array().map(Vec::as_slice).unwrap_or_default();
+                                let qualities=cfg["qualitys"].as_array().map(Vec::as_slice).unwrap_or_default();
+                                if actions.len()>16 || qualities.len()>20{
+                                    return Err(JsHostError::Runtime("too many platform capabilities".into()));
+                                }
+                                let actions: Vec<_>=actions.iter().filter_map(Value::as_str)
+                                    .filter(|a|matches!(*a,"musicUrl"|"musicSearch"|"lyric"|"pic"))
+                                    .map(str::to_owned).collect();
+                                if actions.is_empty(){continue;}
+                                let qualitys=qualities.iter().filter_map(Value::as_str).map(str::trim)
+                                    .filter(|q|matches!(q.to_ascii_lowercase().as_str(),
+                                        "standard"|"128k"|"192k"|"hq"|"320k"|"sq"|"flac"|"hires"|
+                                        "flac24bit"|"24bit"|"hr"|"atmos"|"atmos_plus"|"master"|"jymaster"))
+                                    .map(str::to_owned).collect();
                                 self.inited_sources.insert(
                                     plat.clone(),
                                     MusicPlatformCaps { actions, qualitys },
@@ -1947,67 +2018,18 @@ impl JsVmContext {
                 })
             }
             "lx.request" => {
-                let url = args.first().map(JsVal::to_js_string).unwrap_or_default();
-                let opts = args.get(1).cloned().unwrap_or(JsVal::Null);
-                let cb = args.get(2).cloned();
-                let method = get_property(&opts, "method").to_js_string();
-                let method = if method == "undefined" || method.is_empty() {
-                    "GET".to_owned()
-                } else {
-                    method.to_ascii_uppercase()
+                if self.pending_http.len()>=MAX_HTTP_CALLS {return Err(JsHostError::Runtime("too many pending requests".into()));}
+                let url=args.first().map(JsVal::to_js_string).unwrap_or_default();
+                let (options,callback)=match (args.get(1),args.get(2)){
+                    (opts,Some(cb @ (JsVal::Func(_)|JsVal::NativeFn(_))))=>(opts.cloned().unwrap_or(JsVal::Null),cb.clone()),
+                    (Some(cb @ (JsVal::Func(_)|JsVal::NativeFn(_))),_)=>(JsVal::Null,cb.clone()),
+                    _=>return Err(JsHostError::Runtime("request callback required".into())),
                 };
-                let mut headers = Vec::new();
-                if let JsVal::Object(hmap) = get_property(&opts, "headers") {
-                    for (k, v) in hmap {
-                        headers.push((k, v.to_js_string()));
-                    }
-                }
-                let body_bytes = match get_property(&opts, "body") {
-                    JsVal::Undefined | JsVal::Null => None,
-                    JsVal::Str(s) => Some(s.into_bytes()),
-                    JsVal::Bytes(b) => Some(b),
-                    other => Some(other.to_json().to_string().into_bytes()),
-                };
-
-                let response = if let Some(bridge) = http_bridge.as_deref_mut() {
-                    bridge(&url, &method, &headers, body_bytes.as_deref())
-                } else {
-                    Err("network bridge disabled during static init".into())
-                };
-
-                if let Some(callback) = cb {
-                    match response {
-                        Ok(resp) => {
-                            let mut resp_obj = BTreeMap::new();
-                            resp_obj.insert(
-                                "statusCode".into(),
-                                JsVal::Number(resp.status_code as f64),
-                            );
-                            let mut hdr_map = BTreeMap::new();
-                            for (k, v) in resp.headers {
-                                hdr_map.insert(k, JsVal::Str(v));
-                            }
-                            resp_obj.insert("headers".into(), JsVal::Object(hdr_map));
-                            let body_js = JsVal::from_json(&resp.body);
-                            resp_obj.insert("body".into(), body_js.clone());
-                            let _ = self.invoke_value(
-                                &callback,
-                                vec![JsVal::Null, JsVal::Object(resp_obj), body_js],
-                                http_bridge,
-                            )?;
-                        }
-                        Err(err) => {
-                            let mut err_obj = BTreeMap::new();
-                            err_obj.insert("message".into(), JsVal::Str(err));
-                            let _ = self.invoke_value(
-                                &callback,
-                                vec![JsVal::Object(err_obj), JsVal::Null, JsVal::Null],
-                                http_bridge,
-                            )?;
-                        }
-                    }
-                }
-                Ok(JsVal::NativeFn("lx.request.cancel".into()))
+                let id=self.next_timer_id;
+                self.next_timer_id=self.next_timer_id.wrapping_add(1);
+                let captured=self.snapshot_local_scopes();
+                self.pending_http.push_back(crate::vm_models::PendingHttp{id,url,options,callback,captured,cancelled:false});
+                Ok(JsVal::NativeFn(format!("lx.request.cancel:{id}")))
             }
             "console.log" | "console.warn" | "console.error" | "console.info" | "console.debug" |
             "console.group" | "console.table" | "console.dir" | "console.trace" | "console.assert" => {
@@ -2017,7 +2039,7 @@ impl JsVmContext {
                         .map(JsVal::to_js_string)
                         .collect::<Vec<_>>()
                         .join(" ");
-                    self.console.push(line);
+                    self.console.push(line.chars().take(1024).collect());
                 }
                 Ok(JsVal::Undefined)
             }
@@ -2075,12 +2097,18 @@ impl JsVmContext {
             }
             "buffer.concat" => {
                 let mut out = Vec::new();
-                if let Some(JsVal::Array(items)) = args.first() { for item in items { if let JsVal::Bytes(bytes) = item { out.extend_from_slice(bytes); } } }
-                if let Some(total) = args.get(1).map(|v| v.to_number().max(0.0) as usize) {
-                    out.truncate(total);
-                    out.resize(total, 0);
+                let total=args.get(1).map(|v|v.to_number().max(0.0) as usize);
+                if total.is_some_and(|n|n>2<<20){return Err(JsHostError::Runtime("Buffer.concat exceeds sandbox limit".into()));}
+                if let Some(JsVal::Array(items))=args.first(){
+                    for item in items{
+                        if let JsVal::Bytes(bytes)=item{
+                            let n=bytes.len().min(total.unwrap_or(usize::MAX).saturating_sub(out.len()));
+                            if out.len()+n>2<<20{return Err(JsHostError::Runtime("Buffer.concat exceeds sandbox limit".into()));}
+                            out.extend_from_slice(&bytes[..n]);
+                        }
+                    }
                 }
-                if out.len() > (2 << 20) { return Err(JsHostError::Runtime("Buffer.concat exceeds sandbox limit".into())); }
+                if let Some(size)=total {out.resize(size,0);}
                 Ok(JsVal::Bytes(out))
             }
             "buffer.isBuffer" => Ok(JsVal::Bool(matches!(args.first(), Some(JsVal::Bytes(_))))),
@@ -2225,7 +2253,7 @@ impl JsVmContext {
                 Ok(JsVal::Number(n))
             }
             "setTimeout" => {
-                if self.timers.len() >= 64 {
+                if self.timers.len() >= self.max_timers {
                     return Err(JsHostError::Runtime("too many active timers".into()));
                 }
                 let id = self.next_timer_id;
@@ -2255,7 +2283,7 @@ impl JsVmContext {
                 Ok(JsVal::Number(id as f64))
             }
             "setInterval" => {
-                if self.timers.len() >= 64 {
+                if self.timers.len() >= self.max_timers {
                     return Err(JsHostError::Runtime("too many active timers".into()));
                 }
                 let id = self.next_timer_id;
@@ -2306,29 +2334,7 @@ impl JsVmContext {
             "fetch" => {
                 let url = args.first().map(JsVal::to_js_string).unwrap_or_default();
                 let opts = args.get(1).cloned().unwrap_or(JsVal::Null);
-                let method = get_property(&opts, "method").to_js_string();
-                let method = if method == "undefined" || method.is_empty() {
-                    "GET".to_owned()
-                } else {
-                    method.to_ascii_uppercase()
-                };
-                let mut headers = Vec::new();
-                if let JsVal::Object(hmap) = get_property(&opts, "headers") {
-                    for (k, v) in hmap {
-                        headers.push((k, v.to_js_string()));
-                    }
-                }
-                let body_bytes = match get_property(&opts, "body") {
-                    JsVal::Undefined | JsVal::Null => None,
-                    JsVal::Str(s) => Some(s.into_bytes()),
-                    JsVal::Bytes(b) => Some(b),
-                    other => Some(other.to_json().to_string().into_bytes()),
-                };
-                let response = if let Some(bridge) = http_bridge.as_deref_mut() {
-                    bridge(&url, &method, &headers, body_bytes.as_deref())
-                } else {
-                    Err("network bridge disabled during static init".into())
-                };
+                let response=vm_http_request(&url,&opts,http_bridge);
                 match response {
                     Ok(resp) => {
                         let mut resp_obj = BTreeMap::new();
@@ -2343,10 +2349,7 @@ impl JsVmContext {
                             hdr_map.insert(k, JsVal::Str(v));
                         }
                         resp_obj.insert("headers".into(), JsVal::Object(hdr_map));
-                        let body_text = match &resp.body {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
+                        let body_text=String::from_utf8_lossy(&resp.body_bytes).into_owned();
                         resp_obj.insert("__body_text".into(), JsVal::Str(body_text));
                         resp_obj.insert("__body_bytes".into(), JsVal::Bytes(resp.body_bytes));
                         resp_obj.insert("__body_json".into(), JsVal::from_json(&resp.body));
@@ -2374,14 +2377,41 @@ pub async fn run_dynamic_lx_request(
     limits: &JsExecutionLimits,
     interrupted: Arc<AtomicBool>,
 ) -> Result<Value, JsHostError> {
+    let (_, value) = run_lx_worker(script, Some(req), policy, limits, interrupted).await?;
+    Ok(value)
+}
+
+pub async fn init_dynamic_lx_source(
+    script: &str, policy: &ScriptNetworkPolicy, limits: &JsExecutionLimits,
+) -> Result<crate::runtime::LxInitReport,JsHostError> {
+    let (report,_) = run_lx_worker(script,None,policy,limits,Default::default()).await?;
+    Ok(report)
+}
+
+async fn run_lx_worker(
+    script:&str, req:Option<&LxUrlRequest>, policy:&ScriptNetworkPolicy,
+    limits:&JsExecutionLimits, interrupted:Arc<AtomicBool>,
+) -> Result<(crate::runtime::LxInitReport,Value),JsHostError> {
+    if script.len() > limits.max_script_bytes {
+        return Err(JsHostError::ScriptTooLarge { actual: script.len(), limit: limits.max_script_bytes });
+    }
+    // Dropping the async caller must also interrupt a running blocking VM and its network bridge.
+    struct CancelVm(Option<Arc<AtomicBool>>);
+    impl Drop for CancelVm {
+        fn drop(&mut self) { if let Some(stop) = &self.0 { stop.store(true, Ordering::Release); } }
+    }
+    let mut cancel = CancelVm(Some(Arc::clone(&interrupted)));
+    let budget = Duration::from_millis(if req.is_some() {limits.call_timeout_ms} else {limits.init_timeout_ms}.max(1));
     let script_owned = script.to_owned();
-    let req_owned = req.clone();
+    let req_owned = req.cloned();
     let policy_owned = policy.clone();
     let limits_owned = limits.clone();
     let handle = tokio::runtime::Handle::current();
 
-    tokio::task::spawn_blocking(move || {
-        let mut vm = JsVmContext::new(&limits_owned, interrupted);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut vm = JsVmContext::new(&limits_owned, Arc::clone(&interrupted));
+        let started = Instant::now();
+        vm.deadline = started + budget.min(Duration::from_secs(15));
         let mut calls = 0usize;
         let mut bridge = |raw_url: &str,
                           method_str: &str,
@@ -2393,22 +2423,31 @@ pub async fn run_dynamic_lx_request(
                 return Err("script exceeded maximum HTTP requests".into());
             }
             let method = reqwest::Method::from_bytes(method_str.as_bytes())
-                .unwrap_or(reqwest::Method::GET);
+                .map_err(|_|"invalid method".to_owned())?;
             let url = raw_url.to_owned();
             let hdrs = headers.to_vec();
             let body_vec = body.map(|b| b.to_vec());
-            let pol = policy_owned.clone();
+            let mut pol = policy_owned.clone();
+            pol.max_response_bytes = pol.max_response_bytes.min(limits_owned.max_http_response_bytes);
+            pol.timeout_ms = pol.timeout_ms.min(limits_owned.http_request_timeout_ms);
+            let stop = Arc::clone(&interrupted);
             handle.block_on(async move {
-                let (status, resp_hdrs, resp_bytes) = pol
-                    .fetch_bytes(method, &url, &hdrs, body_vec)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let parsed_body = serde_json::from_slice::<Value>(&resp_bytes)
+                let request = pol.fetch_bytes(method, &url, &hdrs, body_vec);
+                tokio::pin!(request);
+                let (status, resp_hdrs, resp_bytes) = loop {
+                    if stop.load(Ordering::Acquire) { return Err("interrupted".into()); }
+                    if let Ok(result) = tokio::time::timeout(Duration::from_millis(50), &mut request).await {
+                        break result.map_err(|e| e.to_string())?;
+                    }
+                };
+                let parsed_body = serde_json::from_slice::<Value>(resp_bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&resp_bytes))
                     .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_bytes).into_owned()));
                 let mut hmap = BTreeMap::new();
                 for (k, v) in resp_hdrs.iter() {
                     if let Ok(val) = v.to_str() {
-                        hmap.insert(k.as_str().to_owned(), val.to_owned());
+                        hmap.entry(k.as_str().to_owned()).and_modify(|previous:&mut String|{
+                            previous.push_str(", ");previous.push_str(val);
+                        }).or_insert_with(||val.to_owned());
                     }
                 }
                 Ok(VmHttpResponse {
@@ -2421,10 +2460,20 @@ pub async fn run_dynamic_lx_request(
         };
 
         vm.eval_script(&script_owned, Some(&mut bridge))?;
-        vm.invoke_registered_request(&req_owned, Some(&mut bridge))
-    })
-    .await
-    .map_err(|e| JsHostError::Runtime(format!("js vm worker failed: {e}")))?
+        let init_ms = started.elapsed().as_millis() as i64;
+        let has_handler = vm.request_handler.is_some();
+        let value = match req_owned {
+            Some(req) => vm.invoke_registered_request(&req, Some(&mut bridge))?,
+            None => Value::Null,
+        };
+        Ok((crate::runtime::LxInitReport {
+            init_ms, metadata:crate::parse_lx_header_metadata(&script_owned),
+            sources:vm.inited_sources, update_alert:vm.update_alert, has_handler, console:vm.console,
+        },value))
+    });
+    let result = tokio::time::timeout(budget, worker).await.map_err(|_| JsHostError::Interrupted)?;
+    cancel.0.take();
+    result.map_err(|_| JsHostError::Runtime("js vm worker failed".into()))?
 }
 
 /// 将 `then`/`catch` 回调返回值归一为单层 Promise，遵循 thenable 展开语义。
@@ -2438,7 +2487,54 @@ fn flatten_promise(value: JsVal) -> JsVal {
     }
 }
 
-/// 读取对象的指定属性或数组/字符串长度与索引。
+/// Shared request validation for both callback and fetch APIs.
+fn vm_http_request(url:&str,options:&JsVal,bridge:&mut Option<HostHttpBridge<'_>>)->Result<VmHttpResponse,String>{
+    let method=match get_property(options,"method"){
+        JsVal::Str(s) if !s.is_empty()=>s.to_ascii_uppercase(),
+        _=>"GET".to_owned(),
+    };
+    if !matches!(method.as_str(),"GET"|"POST"|"PUT"|"DELETE"|"HEAD"|"PATCH"|"OPTIONS"){
+        return Err("unsupported HTTP method".into());
+    }
+    let mut headers=Vec::new();
+    if let JsVal::Object(fields)=get_property(options,"headers"){
+        for (key,value) in fields {
+            let lower=key.to_ascii_lowercase();
+            if matches!(value,JsVal::Undefined|JsVal::Null) || lower.starts_with("proxy-") ||
+                matches!(lower.as_str(),"host"|"accept-encoding"|"transfer-encoding"|"content-length"|"connection"){continue;}
+            headers.push((key,value.to_js_string()));
+        }
+    }
+    let mut content_type=None;
+    let body=if let JsVal::Object(form)=get_property(options,"form"){
+        let mut pairs=url::form_urlencoded::Serializer::new(String::new());
+        for (k,v) in form{pairs.append_pair(&k,&v.to_js_string());}
+        content_type=Some("application/x-www-form-urlencoded");
+        Some(pairs.finish().into_bytes())
+    }else{
+        match get_property(options,"body"){
+            JsVal::Undefined|JsVal::Null=>None,
+            JsVal::Str(s)=>Some(s.into_bytes()),
+            JsVal::Bytes(b)=>Some(b),
+            value=>{
+                content_type=Some("application/json");
+                let mut bytes=value.to_json().to_string().into_bytes();
+                bytes.push(b'\n');
+                Some(bytes)
+            },
+        }
+    };
+    if body.as_ref().is_some_and(|b|b.len()>2<<20){return Err("request body too large".into());}
+    if let Some(mime)=content_type{
+        if !headers.iter().any(|(key,_)|key.eq_ignore_ascii_case("content-type")){
+            headers.push(("Content-Type".into(),mime.into()));
+        }
+    }
+    let bridge=bridge.as_deref_mut().ok_or("network bridge disabled during static init")?;
+    bridge(url,&method,&headers,body.as_deref())
+}
+
+/// Read object properties and array or buffer indexes.
 fn get_property(val: &JsVal, prop: &str) -> JsVal {
     match val {
         JsVal::Object(map) => map.get(prop).cloned().unwrap_or(JsVal::Undefined),
@@ -2459,10 +2555,10 @@ fn get_property(val: &JsVal, prop: &str) -> JsVal {
             }
         }
         JsVal::Bytes(b) => {
-            if prop == "length" {
+            if matches!(prop,"length"|"byteLength"){
                 JsVal::Number(b.len() as f64)
-            } else {
-                JsVal::Undefined
+            }else{
+                prop.parse::<usize>().ok().and_then(|idx|b.get(idx)).map(|n|JsVal::Number(*n as f64)).unwrap_or(JsVal::Undefined)
             }
         }
         _ => JsVal::Undefined,

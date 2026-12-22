@@ -18,10 +18,32 @@ pub fn enqueue_outbox_in_tx<T: Serialize>(
             "2.0 probe and music job frames must never enter outbox".into(),
         ));
     }
+    // Keep room for one terminal control frame per outstanding assignment.
+    // Assignment insertion and enqueue share the same transaction, so the new
+    // task is counted explicitly here. Never evict an unacknowledged frame.
+    let release = matches!(
+        msg_type,
+        MessageType::TaskCancel | MessageType::McpTaskFinish
+    );
+    let assigning = msg_type == MessageType::TaskAssign;
+    let full: bool = tx.query_row(
+        "SELECT (SELECT count(*) FROM outbox WHERE device_id=?1)
+             + CASE WHEN ?2 THEN 0 ELSE (
+                 SELECT count(*) FROM tasks WHERE device_id=?1 AND assign_seq IS NOT NULL
+                   AND state IN ('queued','dispatched','running','paused','waiting_user')
+               ) END + ?3 >= 256",
+        params![device_id, release, assigning],
+        |r| r.get(0),
+    )?;
+    if full {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "E_BUSY:outbox".into(),
+        ));
+    }
     let mut frame = Envelope::new(msg_type, payload)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     let seq: i64 = tx.query_row(
-        "UPDATE devices SET controller_seq = controller_seq + 1 WHERE id = ?1 RETURNING controller_seq",
+        "UPDATE devices SET controller_seq = controller_seq + 1 WHERE id = ?1 AND controller_seq BETWEEN 0 AND 9223372036854775806 RETURNING controller_seq",
         params![device_id],
         |r| r.get(0),
     )?;
@@ -42,7 +64,7 @@ pub async fn load_outbox_batch(
     after_seq: u64,
 ) -> Result<Vec<(u64, Envelope)>, DbError> {
     let dev = device_id.to_owned();
-    let after = after_seq as i64;
+    let after = i64::try_from(after_seq).map_err(|_| rusqlite::Error::InvalidQuery)?;
     main.read(move |conn| {
         let mut stmt = conn.prepare(
             "SELECT seq, envelope_json FROM outbox
@@ -55,9 +77,16 @@ pub async fn load_outbox_batch(
         let mut out = Vec::new();
         for item in rows {
             let (seq, raw) = item?;
-            if let Ok(frame) = serde_json::from_str::<Envelope>(&raw) {
-                out.push((seq.max(0) as u64, frame));
+            let frame = serde_json::from_str::<Envelope>(&raw)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if seq <= 0
+                || seq as u64 != after_seq + out.len() as u64 + 1
+                || frame.seq != seq as u64
+                || frame.validate().is_err()
+            {
+                return Err(rusqlite::Error::InvalidQuery);
             }
+            out.push((frame.seq, frame));
         }
         Ok(out)
     })

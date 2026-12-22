@@ -22,6 +22,7 @@ export function LossChart({
   from,
   to,
   step = 'raw',
+  stepMs,
   activeIndex,
   onHoverIndex,
 }: {
@@ -29,6 +30,7 @@ export function LossChart({
   from?: number
   to?: number
   step?: 'raw' | '1m' | '1h'
+  stepMs?: number | null
   activeIndex: number | null
   onHoverIndex: (index: number | null) => void
 }) {
@@ -78,7 +80,7 @@ export function LossChart({
       const clamped = Math.max(0, Math.min(1, (ts - minTs) / spanMs))
       return PAD_LEFT + clamped * plotW
     }
-    const bucketMs = step === '1h' ? 3_600_000 : step === '1m' ? 60_000 : 15_000
+    const bucketMs = stepMs ?? (step === '1h' ? 3_600_000 : step === '1m' ? 60_000 : 15_000)
     const approxSlots = Math.max(1, Math.round(spanMs / bucketMs))
     const barW = Math.max(3, Math.min(16, (plotW / Math.max(approxSlots, points.length)) * 0.65))
 
@@ -105,7 +107,7 @@ export function LossChart({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [points, from, to, step, activeIndex])
+  }, [points, from, to, step, stepMs, activeIndex])
 
   function handlePointer(clientX: number, rect: DOMRect) {
     if (points.length === 0) return

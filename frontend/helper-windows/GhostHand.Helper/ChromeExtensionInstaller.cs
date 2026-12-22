@@ -10,7 +10,7 @@ namespace GhostHand.Helper;
 internal static class ChromeExtensionInstaller
 {
     private const string ExtensionName = "GhostHand Browser Bridge";
-    private const string ExtensionId = "mfbgehccogcjllkhnmhdkhfmbfbgjjnh";
+    public const string ExtensionId = "mfbgehccogcjllkhnmhdkhfmbfbgjjnh";
     private const string HostName = "com.ghosthand.nativemessage";
     private const uint WM_GETOBJECT = 0x003d, WM_SETTEXT = 0x000c, BM_CLICK = 0x00f5, WM_CLOSE = 0x0010;
     private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101;

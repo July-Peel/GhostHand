@@ -32,6 +32,10 @@ pub struct LxInitReport {
     pub init_ms: i64,
     pub metadata: LxScriptMetadata,
     pub sources: BTreeMap<String, MusicPlatformCaps>,
+    #[serde(default)]
+    pub update_alert: Option<gh_protocol::MusicUpdateAlert>,
+    #[serde(default)]
+    pub has_handler: bool,
     pub console: Vec<String>,
 }
 
@@ -85,6 +89,7 @@ impl SandboxJsHost {
         limits: &JsExecutionLimits,
     ) -> Result<LxInitReport, JsHostError> {
         let report = self.init_source(script, limits)?;
+        if report.sources.is_empty() || !report.has_handler { return Ok(report); }
         let sha256 = sha256_hex(script.as_bytes());
         let static_url_template = extract_static_url_hint(script);
         self.loaded.write().expect("js host lock").insert(
@@ -143,12 +148,12 @@ impl JsHostEngine for SandboxJsHost {
         if let Err(JsHostError::Interrupted) = vm_res {
             return Err(JsHostError::Interrupted);
         }
-        let sources = if !vm.inited_sources.is_empty() {
+        let sources = if !vm.inited_sources.is_empty() || vm.update_alert.is_some() {
             vm.inited_sources
         } else {
             extract_declared_sources(script)
         };
-        if sources.is_empty() {
+        if sources.is_empty() && vm.update_alert.is_none() {
             return Err(JsHostError::Runtime(
                 "script did not declare any supported platform sources".into(),
             ));
@@ -158,6 +163,8 @@ impl JsHostEngine for SandboxJsHost {
             init_ms,
             metadata,
             sources,
+            update_alert: vm.update_alert,
+            has_handler: vm.request_handler.is_some(),
             console: vm.console,
         })
     }

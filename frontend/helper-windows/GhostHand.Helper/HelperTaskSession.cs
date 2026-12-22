@@ -190,7 +190,13 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
         object result;
         var internalBrowserCall = method.StartsWith("browser.", StringComparison.Ordinal);
         var toolName = internalBrowserCall ? method : tool?.GetProperty("tool_name").GetString();
-        timeout.CancelAfter(TimeSpan.FromSeconds(toolName == "ui.wait_for" ? 34 : toolName is "terminal.open" or "app.launch" ? 25 : 20));
+        timeout.CancelAfter(TimeSpan.FromSeconds(toolName switch
+        {
+            "ui.wait_for" => 34,
+            "terminal.open" or "app.launch" => 25,
+            _ when toolName is not null && toolName.StartsWith("browser.", StringComparison.Ordinal) => 58,
+            _ => 20,
+        }));
         var screenshot = tool is null || toolName == "screen.observe";
         try
         {

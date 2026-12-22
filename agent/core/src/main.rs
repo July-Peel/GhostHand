@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    ghosthand_core::tasks::start_runtime_clock();
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = match parse_cli_args(&args) {
         Ok(c) => c,

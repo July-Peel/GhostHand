@@ -373,69 +373,46 @@ async fn post_agent_upload(
         return Err(ApiError::bad_request("截图格式或尺寸无效。"));
     }
 
-    // Retries use the same upload_id. Return the committed attachment when the
-    // bytes are identical, and reject a conflicting body before touching storage.
+    // A consumed ticket can only prove the identity of the original receipt.
+    // It can no longer authorize a write, including after the task has ended.
+    let lookup = {
+        let task = task_id.clone();
+        let upload = upload_id.clone();
+        let digest = ticket_digest.clone();
+        move |conn: &rusqlite::Connection| {
+            conn.query_row(
+                "SELECT a.id,a.size,a.sha256 FROM screenshot_tickets x
+                 JOIN tasks t ON t.id=x.task_id
+                 JOIN device_credentials c ON c.device_id=t.device_id
+                 LEFT JOIN attachments a ON a.task_id=x.task_id AND a.upload_id=x.upload_id
+                 WHERE x.task_id=?1 AND x.upload_id=?2 AND c.revoked_at IS NULL
+                   AND x.expires_at>?4 AND t.expires_at>?4 AND (
+                     (a.id IS NULL AND x.token_hash=?3 AND t.state IN ('running','paused')) OR
+                     (a.id IS NOT NULL AND x.token_hash='used:'||?3 AND t.state IN ('running','paused','succeeded'))
+                   )",
+                params![task, upload, digest, now_unix_ms()],
+                |r| {
+                    let id = r.get::<_,Option<String>>(0)?;
+                    match id {
+                        Some(id) => Ok(Some((id, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))),
+                        None => Ok(None),
+                    }
+                },
+            ).optional()
+        }
+    };
+    let invalid = || ApiError::unauthorized("截图上传票据无效或已过期。");
     let body_digest = sha256_hex(&body);
-    if !upload_id.is_empty() {
-        let existing = state
-            .stores
-            .main
-            .read({
-                let tid = task_id.clone();
-                let uid = upload_id.clone();
-                move |conn| {
-                    conn.query_row(
-                        "SELECT id,size,sha256 FROM attachments WHERE task_id=?1 AND upload_id=?2",
-                        params![tid, uid],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
-                    )
-                    .optional()
-                }
-            })
-            .await?;
-        if let Some((id, size, digest)) = existing {
-            if digest == body_digest && size == body.len() as i64 {
-                return Ok((StatusCode::OK, Json(json!({
-                    "attachment_id": id,
-                    "id": id,
-                    "size": size,
-                    "sha256": digest,
-                    "idempotent": true
-                }))));
-            }
+    let receipt = |(id, size, digest): (String, i64, String)| {
+        if digest != body_digest || size != body.len() as i64 {
             return Err(ApiError::new(StatusCode::CONFLICT, "upload_id 已绑定不同的截图内容。"));
         }
-    }
-
-    let now = now_unix_ms();
-    // 先校验票据有效且对应任务仍处于运行/暂停态且设备未被吊销，避免无效请求写盘。
-    let ticket_valid: bool = state
-        .stores
-        .main
-        .read({
-            let tid = task_id.clone();
-            let uid = upload_id.clone();
-            let th = ticket_digest.clone();
-            move |conn| {
-                conn.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM screenshot_tickets x
-                        JOIN tasks t ON t.id = x.task_id
-                        JOIN device_credentials c ON c.device_id = t.device_id
-                        WHERE x.task_id = ?1 AND x.upload_id = ?2
-                          AND x.token_hash = ?3 AND x.expires_at > ?4
-                          AND c.revoked_at IS NULL
-                          AND t.state IN ('running', 'paused')
-                     )",
-                    params![tid, uid, th, now],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)
-            }
-        })
-        .await?;
-    if !ticket_valid {
-        return Err(ApiError::unauthorized("截图上传票据无效或已使用。"));
+        Ok((StatusCode::OK, Json(json!({
+            "attachment_id": id, "id": id, "size": size, "sha256": digest, "idempotent": true
+        }))))
+    };
+    if let Some(existing) = state.stores.main.read(lookup.clone()).await?.ok_or_else(invalid)? {
+        return receipt(existing);
     }
 
     let config = crate::integrations::read_system_settings(&state.stores.main, &state.cipher)
@@ -450,17 +427,20 @@ async fn post_agent_upload(
         .main
         .write(move |tx| {
             let now_tx = now_unix_ms();
-            let deleted = tx.execute(
-                "DELETE FROM screenshot_tickets
+            let claimed = tx.execute(
+                "UPDATE screenshot_tickets SET token_hash='used:'||token_hash
                  WHERE task_id = ?1 AND upload_id = ?2 AND token_hash = ?3 AND expires_at > ?4
                    AND EXISTS(
                        SELECT 1 FROM tasks t
                        JOIN device_credentials c ON c.device_id = t.device_id
-                       WHERE t.id = ?1 AND c.revoked_at IS NULL AND t.state IN ('running', 'paused')
+                       WHERE t.id = ?1 AND c.revoked_at IS NULL AND t.expires_at>?4 AND t.state IN ('running', 'paused')
+                         AND ((t.source='quick' AND t.capability='screen.capture') OR
+                            (t.source='brain' AND EXISTS(SELECT 1 FROM brain_calls b
+                               WHERE b.task_id=t.id AND b.id=?2 AND b.tool IN (?5,?6) AND b.result_json IS NULL)))
                    )",
-                params![task_id, upload_id, ticket_digest, now_tx],
+                params![task_id, upload_id, ticket_digest, now_tx, gh_protocol::TOOL_OBSERVE,gh_protocol::TOOL_BROWSER_ACT],
             )?;
-            if deleted == 0 {
+            if claimed == 0 {
                 return Ok(false);
             }
             stored.insert(tx, &task_id, &upload_id)?;
@@ -478,7 +458,9 @@ async fn post_agent_upload(
         result => {
             attachments::rollback(&state, &[image]).await;
             result?;
-            Err(ApiError::unauthorized("截图上传票据无效或已使用。"))
+            // Another valid request may have committed while this body was staged.
+            let existing = state.stores.main.read(lookup).await?.flatten().ok_or_else(invalid)?;
+            receipt(existing)
         }
     }
 }
@@ -847,24 +829,29 @@ async fn get_device_terminal_ws(
         }))
 }
 
-/// Read-only status request to a Windows peer advertising desktop operations.
+async fn check_windows_peer(state:&AppState,device:&str,generation:u64,require_unlocked:bool)->Result<(),ApiError>{
+    let id=device.to_owned();
+    let allowed=state.stores.main.read(move|db|db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+        WHERE d.id=?1 AND d.platform='windows' AND d.is_demo=0 AND c.revoked_at IS NULL
+        AND d.conn_gen=?2 AND d.conn_state IN ('online','unstable') AND d.helper_state='ready'
+        AND (NOT ?3 OR d.desktop_state='unlocked'))",params![id,generation,require_unlocked],|r|r.get::<_,bool>(0)
+    )).await?;
+    if !allowed || !state.hub.get_peer(device).is_some_and(|p|p.conn_gen==generation && p.browser_supported) {
+        return Err(ApiError::conflict("设备连接已变更、Helper 未就绪或桌面状态不符合要求。"));
+    }
+    Ok(())
+}
+
 async fn browser_status(
     state: &AppState,
     device: &str,
+    browser:&str,
+    generation:u64,
 ) -> Result<gh_protocol::BrowserExtensionStatus, ApiError> {
-    let id = device.to_owned();
-    let allowed=state.stores.main.read(move|db|db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
-        WHERE d.id=?1 AND d.platform='windows' AND d.is_demo=0 AND c.revoked_at IS NULL)",[id],|r|r.get::<_,bool>(0)
-    )).await?;
-    if !allowed {
-        return Err(ApiError::not_found("Windows 设备不存在。"));
-    }
     let offline = || ApiError::conflict("设备已离线或连接已变更。");
-    let peer = state.hub.get_peer(device).ok_or_else(offline)?;
-    if !peer.browser_supported {
-        return Err(ApiError::conflict("该节点不支持查询 Chrome 扩展状态。"));
-    }
+    check_windows_peer(state,device,generation,false).await?;
+    let peer = state.hub.get_peer(device).filter(|p|p.conn_gen==generation).ok_or_else(offline)?;
     let req = gh_protocol::DesktopRequest {
         operation_id: new_id(),
         ticket: String::new(),
@@ -872,15 +859,9 @@ async fn browser_status(
         session_id: 0,
         expires_at: now_unix_ms() + 10000,
     };
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let mut queries = peer.browser_queries.lock().await;
-        queries.retain(|_, tx| !tx.is_closed());
-        if queries.len() >= 4 {
-            return Err(ApiError::conflict("正在查询扩展状态，请稍后刷新。"));
-        }
-        queries.insert(req.operation_id.clone(), tx);
-    }
+    let (_slot,rx)=peer.desktop_queries.register(generation,&req.operation_id,MessageType::BrowserExtStatus)
+        .ok_or_else(||ApiError::conflict("正在查询扩展状态，请稍后刷新。"))?;
+    let req=gh_protocol::BrowserStatusRequest{request:req,browser:if browser=="chrome" {String::new()}else{browser.into()}};
     let reply = tokio::time::timeout(Duration::from_secs(10), async {
         peer.send_zero_seq(MessageType::BrowserExtStatus, &req)
             .await
@@ -888,22 +869,16 @@ async fn browser_status(
         rx.await.map_err(|_| offline())
     })
     .await;
-    peer.browser_queries.lock().await.remove(&req.operation_id);
     let result =
         reply.map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "读取扩展状态超时。"))??;
-    if !state
-        .hub
-        .get_peer(device)
-        .is_some_and(|p| p.conn_gen == peer.conn_gen)
-    {
-        return Err(offline());
-    }
+    check_windows_peer(state,device,generation,false).await?;
+    if now_unix_ms()>=req.request.expires_at || result.code.is_some(){return Err(offline());}
     result
         .detail
         .filter(|raw| result.ok && raw.get().len() <= 8192)
         .and_then(|raw| serde_json::from_str::<gh_protocol::BrowserExtensionStatus>(raw.get()).ok())
-        .filter(|s| s.browser == "chrome" && s.error.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "节点无法读取 Chrome 扩展状态。"))
+        .filter(|s| s.valid_for(browser))
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_GATEWAY, "节点无法读取目标浏览器扩展状态。"))
 }
 
 async fn get_browser_extension(
@@ -912,13 +887,13 @@ async fn get_browser_extension(
     AxumPath(device): AxumPath<String>,
     Query(query): Query<std::collections::BTreeMap<String, String>>,
 ) -> Result<Json<gh_protocol::BrowserExtensionStatus>, ApiError> {
-    if query
-        .get("browser")
-        .is_some_and(|s| !s.is_empty() && s != "chrome")
-    {
-        return Err(ApiError::bad_request("仅支持 Chrome。"));
-    }
-    Ok(Json(browser_status(&state, &device).await?))
+    let browser=match query.get("browser").map(String::as_str){
+        None|Some(""|"chrome")=>"chrome",
+        Some("edge"|"msedge")=>"edge",
+        _=>return Err(ApiError::bad_request("仅支持 Chrome 和 Edge。")),
+    };
+    let generation=state.hub.get_peer(&device).ok_or_else(||ApiError::conflict("设备已离线。"))?.conn_gen;
+    Ok(Json(browser_status(&state,&device,browser,generation).await?))
 }
 
 async fn post_browser_extension(
@@ -933,7 +908,8 @@ async fn post_browser_extension(
             "请选择 Chrome 插件的安装或卸载操作。",
         ));
     }
-    let status = browser_status(&state, &device).await?;
+    let generation=state.hub.get_peer(&device).ok_or_else(||ApiError::conflict("设备已离线。"))?.conn_gen;
+    let status = browser_status(&state, &device,"chrome",generation).await?;
     let skipped_message = match action {
         "install" if status.connected || status.installed => {
             Some("该设备已安装 GhostHand Chrome 插件，无需重复安装。")
@@ -955,44 +931,30 @@ async fn post_browser_extension(
         return Ok(Json(reply));
     }
 
-    // 校验目标设备原生 Helper 就绪且桌面处于已解锁状态，拒绝锁屏/无会话下盲目操作。
-    let dev_check = device.clone();
-    let dev_states: Option<(String, String)> = state
-        .stores
-        .main
-        .read(move |conn| {
-            conn.query_row(
-                "SELECT helper_state, desktop_state FROM devices WHERE id = ?1",
-                params![dev_check],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-        })
-        .await?;
-    match dev_states {
-        Some((helper, desktop)) if helper == "ready" && desktop != "locked" && desktop != "no_session" => {}
-        _ => {
-            return Err(ApiError::conflict(
-                "目标设备桌面未解锁或 Helper 未就绪，无法自动安装或卸载 Chrome 扩展。",
-            ));
-        }
-    }
-
+    check_windows_peer(&state,&device,generation,true).await?;
     let res = crate::integrations::mcp::dispatch_device_mcp_tool(
         &state,
         &device,
         gh_protocol::TOOL_BROWSER_EXT_MANAGE,
         json!({ "action": action, "browser": "chrome" }),
         true,
-        30,
+        // Go `CallBrowserExtension` quiet TTL：toolTimeout+10。
+        gh_protocol::tool_timeout_secs(gh_protocol::TOOL_BROWSER_EXT_MANAGE, b"{}") + 10,
     )
-    .await
-    .map_err(|msg| ApiError::new(StatusCode::BAD_GATEWAY, msg))?;
-
+    .await;
+    let verified=match res {
+        Err(_)=>Err(ApiError::new(StatusCode::BAD_GATEWAY,"浏览器扩展管理请求失败。")),
+        Ok(_)=>browser_status(&state,&device,"chrome",generation).await.and_then(|status|{
+            let done=if action=="install"{status.connected||status.installed}
+                else{!(status.connected||status.installed||status.registered||status.bundle_present)};
+            if done {Ok(status)} else {Err(ApiError::conflict("扩展状态尚未达到预期，无法确认操作成功。"))}
+        }),
+    };
+    let success=verified.is_ok();
     let now = now_unix_ms();
     let dev_audit = device.clone();
     let act_audit = action.to_owned();
-    let _ = state
+    state
         .stores
         .main
         .write(move |tx| {
@@ -1002,29 +964,22 @@ async fn post_browser_extension(
                 params![
                     session.user_id,
                     dev_audit,
-                    json!({ "browser": "chrome", "action": act_audit }).to_string(),
+                    json!({ "browser": "chrome", "action": act_audit,"verified":success }).to_string(),
                     now
                 ],
             )?;
             crate::workbench::events::record_change_in_tx(tx, &dev_audit)?;
             Ok(())
         })
-        .await;
+        .await?;
     state.events.device_changed(device.clone());
-
-    let detail: Value = res
-        .data
-        .as_deref()
-        .and_then(|r| serde_json::from_str(r.get()).ok())
-        .unwrap_or_else(|| json!({ "ok": true }));
-    let latest = browser_status(&state, &device).await.unwrap_or(status);
-    let mut reply = json!(latest);
-    reply["skipped"] = json!(false);
-    reply["detail"] = detail;
+    let mut reply=json!(verified?);
+    reply["skipped"]=json!(false);
+    reply["detail"]=json!({"verified":true});
     reply["message"] = json!(if action == "install" {
-        "Chrome 扩展安装指令已执行。"
+        "已确认 Chrome 扩展安装状态。"
     } else {
-        "Chrome 扩展卸载指令已执行。"
+        "已确认 Chrome 扩展卸载状态。"
     });
     Ok(Json(reply))
 }
@@ -1122,7 +1077,7 @@ async fn post_device_rdp_config(
                     auto_unlock = excluded.auto_unlock,
                     auto_relock = excluded.auto_relock,
                     keep_system_awake = excluded.keep_system_awake,
-                    updated_at = excluded.updated_at",
+                    updated_at = MAX(device_rdp_credentials.updated_at+1,excluded.updated_at)",
                 params![
                     dev_db,
                     username,
@@ -1205,7 +1160,7 @@ async fn post_agent_rdp_credential(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(operation): AxumPath<String>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     if headers.contains_key(header::ORIGIN)
         || !is_install_origin_allowed(&headers, state.config.secure_origin)
     {
@@ -1225,7 +1180,7 @@ async fn post_agent_rdp_credential(
     };
     let cred =
         crate::agents::redeem_rdp_credential(&state, &operation, device_id, ticket_raw).await?;
-    Ok(Json(serde_json::to_value(cred).unwrap_or_default()))
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(cred)).into_response())
 }
 
 /// 分发 FreeRDP 可选组件二进制（强制校验设备身份，且仅从 `windows-install` 隔离目录读取）。
@@ -1478,14 +1433,15 @@ async fn post_device_ssh_config(
 ) -> Result<StatusCode, ApiError> {
     let host = input.host.trim().to_owned();
     let username = input.username.trim().to_owned();
-    if host.is_empty() || username.is_empty() || input.port == 0 {
-        return Err(ApiError::bad_request("SSH 主机、端口与用户名不能为空。"));
+    if !crate::fleet::ssh::valid_ssh_destination(&host, &username) || input.port == 0 {
+        return Err(ApiError::bad_request("SSH 主机、端口或用户名格式无效。"));
     }
     if input.auth_kind != "password" && input.auth_kind != "private_key" {
         return Err(ApiError::bad_request(
             "SSH 认证方式必须为 password 或 private_key。",
         ));
     }
+    let _operation=state.ssh_sessions.lock_device(&device).await;
     let sealed_opt = if input.secret.is_empty() {
         None
     } else {
@@ -1510,6 +1466,7 @@ async fn post_device_ssh_config(
                         "SELECT EXISTS(
                             SELECT 1 FROM devices d
                             WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                              AND EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL)
                               AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
                         )",
                         params![host_agent],
@@ -1521,10 +1478,17 @@ async fn post_device_ssh_config(
                     return Err(ApiError::bad_request("指定的托管宿主节点不存在或不可用。"));
                 }
             }
+            if sealed_opt.is_none() && !tx.query_row("SELECT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=?1
+                AND host=?2 AND port=?3 AND username=?4 AND auth_kind=?5 AND COALESCE(host_agent_id,'')=?6)",
+                params![dev_db,host,input.port,username,input.auth_kind,host_agent],|r|r.get::<_,bool>(0))
+                .map_err(crate::db::DbError::Sqlite)?{
+                return Err(ApiError::bad_request("SSH 目标、宿主或认证方式已变更，请重新提供凭据。"));
+            }
             let n = tx
                 .execute(
                     "UPDATE device_ssh_credentials
-                     SET host_key_fp = CASE WHEN host <> ?1 OR port <> ?2 THEN '' ELSE host_key_fp END,
+                     SET host_key_fp = CASE WHEN host <> ?1 OR port <> ?2 OR username <> ?3 THEN '' ELSE host_key_fp END,
+                         enabled = 0, last_error = '',
                          host = ?1, port = ?2, username = ?3, auth_kind = ?4,
                          secret_ciphertext = COALESCE(?5, secret_ciphertext),
                          host_agent_id = ?6, updated_at = ?7
@@ -1546,6 +1510,8 @@ async fn post_device_ssh_config(
                 )
                 .map_err(crate::db::DbError::Sqlite)?;
             if n > 0 {
+                tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&dev_db])
+                    .map_err(crate::db::DbError::Sqlite)?;
                 tx.execute(
                     "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
                      VALUES (?1, ?2, 'ssh.config', ?3, ?4)",
@@ -1566,6 +1532,7 @@ async fn post_device_ssh_config(
     if changed == 0 {
         return Err(ApiError::not_found("SSH 设备不存在。"));
     }
+    state.ssh_sessions.remove(&device);
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1616,6 +1583,9 @@ async fn post_update_music_source(
             .map_err(super::router::map_music_source_err)?;
         input.script = Some(crate::music::verify::import(&source.import_url).await?);
     }
+    if let Some(script) = &mut input.script {
+        if script.starts_with('\u{feff}') { script.drain(..3); }
+    }
     let verify = input.script.is_some() && input.auto_verify.unwrap_or(true);
     if input
         .priority
@@ -1641,14 +1611,14 @@ async fn post_update_music_source(
         .map(gh_js_host::parse_lx_header_metadata);
     let verify_device = input.verify_device_id;
     let item_id = id.clone();
-    let source_id = id.clone();
     let new_sha = input.script.as_deref().map(|s| sha256_hex(s.as_bytes()));
     let new_size = input.script.as_deref().map(|s| s.len() as i64);
-    let n = state
+    let (n,devices) = state
         .stores
         .main
         .write(move |tx| {
-            tx.execute(
+            let devices = crate::music::sources::pin_bound_snapshots(tx,&id,false)?;
+            let n = tx.execute(
                 "UPDATE music_sources
                  SET name = COALESCE(?1, name),
                      priority = COALESCE(?2, priority),
@@ -1677,17 +1647,13 @@ async fn post_update_music_source(
                     metadata.as_ref().map(|m|&m.version),metadata.as_ref().map(|m|&m.author),
                     metadata.as_ref().map(|m|&m.homepage),metadata.as_ref().map(|m|&m.description),
                 ],
-            )
+            )?;
+            Ok((n,devices))
         })
         .await?;
     if n == 0 {
         return Err(ApiError::not_found("音源不存在。"));
     }
-    let devices = state
-        .stores
-        .main
-        .read(move |conn| bound_devices(conn, &source_id))
-        .await?;
     if verify {
         crate::music::verify::start(
             &state,
@@ -1699,19 +1665,10 @@ async fn post_update_music_source(
         )
         .await?;
     }
-    for dev in &devices {
-        push_music_bundle_to_device(&state, dev).await?;
-    }
     let source = crate::music::get_music_source(&state.stores.main, &item_id)
         .await
         .map_err(super::router::map_music_source_err)?;
     Ok(Json(json!({"source":source,"affected_devices":devices})))
-}
-
-fn bound_devices(conn: &rusqlite::Connection, source: &str) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT device_id FROM device_music_sources WHERE source_id=?1")?;
-    let rows = stmt.query_map([source], |r| r.get(0))?;
-    rows.collect()
 }
 
 async fn post_verify_music_source(
@@ -1733,228 +1690,229 @@ async fn post_delete_music_source(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
-    let (n, devices) = state
-        .stores
-        .main
-        .write(move |tx| {
-            let devices = bound_devices(tx, &id)?;
-            let n = tx.execute("DELETE FROM music_sources WHERE id=?1", [id])?;
-            Ok((n, devices))
-        })
-        .await?;
-    if n == 0 {
-        return Err(ApiError::not_found("音源不存在。"));
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    #[derive(serde::Deserialize, Default)]
+    struct DeleteOptions {
+        #[serde(default)]
+        sync_affected_devices: bool,
     }
-    for dev in devices {
-        push_music_bundle_to_device(&state, &dev).await?;
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let options: DeleteOptions = if body.is_empty() { Default::default() } else {
+        serde_json::from_slice(&body).map_err(|_|ApiError::bad_request("删除选项无效。"))?
+    };
+    let sync = options.sync_affected_devices;
+    let (n, devices) = state.stores.main.write(move |tx| {
+        let devices = crate::music::sources::pin_bound_snapshots(tx,&id,sync)?;
+        let n = tx.execute("DELETE FROM music_sources WHERE id=?1", [id])?;
+        Ok((n,devices))
+    }).await?;
+    if n==0 { return Err(ApiError::not_found("音源不存在。")); }
+    if sync { deliver_music_bundles(&state,&devices).await; }
+    Ok(Json(json!({"affected_devices":devices})))
 }
 
-/// 将指定音源集合绑定并推送至多台设备（支持 replace / merge / clear / remove 及空集合清空，M3 修复）。
+async fn deliver_music_bundles(state:&AppState, devices:&[String]) -> usize {
+    use futures_util::StreamExt;
+    stream::iter(devices.to_vec()).map(|device| async move {
+        let pushed = match push_music_bundle_to_device(state,&device).await {
+            Ok(pushed) => pushed,
+            Err(err) => {
+                tracing::warn!(device, error=?err, "music push deferred until reconnect");
+                false
+            }
+        };
+        state.events.emit(crate::http::sse::CoreSseEvent::MusicDeviceSync {device_id:device});
+        usize::from(pushed)
+    }).buffer_unordered(8).fold(0usize, |sum,n| async move { sum+n }).await
+}
+
 async fn post_push_music_sources(
     AuthSession(session): AuthSession,
     State(state): State<AppState>,
     Json(input): Json<PushMusicSourcesRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    if !matches!(
-        input.mode.as_str(),
-        "" | "clear" | "replace" | "merge" | "remove"
-    ) {
-        return Err(ApiError::bad_request("无效的音源推送方式。"));
-    }
-    let target_devices: Vec<String> = if input.all_devices {
-        state
-            .stores
-            .main
-            .read(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id FROM devices WHERE id <> '__chat__' AND platform IN ('windows', 'android')",
-                )?;
-                let ids = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .filter_map(Result::ok)
-                    .collect();
-                Ok(ids)
-            })
-            .await?
-    } else {
-        input.device_ids.clone()
-    };
-    if target_devices.is_empty() {
-        return Err(ApiError::bad_request("请至少选择一台目标设备。"));
-    }
-    let now = now_unix_ms();
-    let uid = session.user_id;
-    let devices = target_devices.clone();
-    let sources = input.source_ids.clone();
-    let mode = if input.mode.is_empty() {
-        "replace".to_owned()
-    } else {
-        input.mode.clone()
-    };
-    state
-        .stores
-        .main
-        .write(move |tx| {
-            for dev in &devices {
-                match mode.as_str() {
-                    "clear" => {
-                        tx.execute("DELETE FROM device_music_sources WHERE device_id = ?1", params![dev])?;
+    let (results,pushed) = apply_music_push(&state,input,session.user_id).await?;
+    Ok(Json(json!({"push_id":format!("mp_{}",new_id()),"results":results,
+        "pushed_devices":pushed,"total_devices":results.len()})))
+}
+
+async fn apply_music_push(
+    state:&AppState, mut input:PushMusicSourcesRequest, uid:i64,
+) -> Result<(Vec<MusicDeviceSyncSummary>,usize),ApiError> {
+    use crate::music::sources::{desired_bundle,set_desired};
+    use gh_protocol::{MusicSourceItem,MAX_MUSIC_SOURCES};
+    if !matches!(input.mode.as_str(),""|"replace"|"merge"|"remove"|"clear")
+        || input.source_ids.len()>MAX_MUSIC_SOURCES
+        || (!input.all_devices && input.device_ids.is_empty())
+        || (input.mode=="remove" && input.source_ids.is_empty())
+        || input.source_ids.iter().any(|id| id.trim().is_empty())
+    { return Err(ApiError::bad_request("音源推送方式、目标或数量无效。")); }
+    if input.mode=="clear" { input.source_ids.clear(); }
+    input.source_ids.sort();
+    input.source_ids.dedup();
+    let hub = state.hub.clone();
+    let (changed,skipped) = state.stores.main.write_result(move |tx| -> Result<_,ApiError> {
+        let db = |e:rusqlite::Error| ApiError::from(crate::db::DbError::from(e));
+        let mut targets = if input.all_devices {
+            let mut query = tx.prepare("SELECT d.id FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                WHERE d.is_demo=0 AND c.revoked_at IS NULL AND d.platform IN ('windows','android')
+                AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id)").map_err(db)?;
+            let rows = query.query_map([], |r| r.get::<_,String>(0)).map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+        } else {input.device_ids};
+        targets.sort();
+        targets.dedup();
+        let mut added = Vec::new();
+        if input.mode!="remove" {
+            for id in &input.source_ids {
+                let item = tx.query_row("SELECT id,name,version,priority,script_sha256,script_content
+                    FROM music_sources WHERE id=?1 AND enabled=1 AND (?2 OR verify_status IN ('verified','partial'))",
+                    params![id,input.force],|r|Ok(MusicSourceItem{
+                        id:r.get(0)?,name:r.get(1)?,version:r.get(2)?,priority:r.get(3)?,
+                        sha256:r.get(4)?,script:r.get(5)?,fetch_url:String::new(),
+                        verified_platforms:vec![],failed_platforms:vec![],
+                    })).optional().map_err(db)?.ok_or_else(||ApiError::bad_request("音源不存在、已停用或未通过验证。"))?;
+                if item.script.trim().is_empty() || item.script.len()>MAX_MUSIC_SCRIPT
+                    || sha256_hex(item.script.as_bytes())!=item.sha256 {
+                    return Err(ApiError::conflict("音源脚本与保存的摘要不一致。"));
+                }
+                added.push(item);
+            }
+        }
+        let mut changed = Vec::new();
+        let mut skipped = Vec::new();
+        for device in targets {
+            if !crate::music::sync::eligible(tx,&device,None).map_err(db)? {
+                return Err(ApiError::bad_request("设备不存在或不支持音源同步。"));
+            }
+            if input.sync_offline==Some(false) && !hub.get_peer(&device).is_some_and(|p|p.music_engine_ready) {
+                skipped.push(device);
+                continue;
+            }
+            let mut items = added.clone();
+            if input.mode=="merge" || input.mode=="remove" {
+                let (_,mut old) = desired_bundle(tx,&device).map_err(db)?;
+                if input.mode=="remove" {
+                    let before = old.len();
+                    old.retain(|i| !input.source_ids.contains(&i.id));
+                    let mut removed = old.len()!=before;
+                    for id in &input.source_ids {
+                        removed |= tx.execute("DELETE FROM device_music_sources WHERE device_id=?1 AND source_id=?2",
+                            params![device,id]).map_err(db)? > 0;
                     }
-                    "remove" => {
-                        for sid in &sources {
-                            tx.execute(
-                                "DELETE FROM device_music_sources WHERE device_id = ?1 AND source_id = ?2",
-                                params![dev, sid],
-                            )?;
-                        }
+                    if !removed {
+                        let loaded:Option<String> = tx.query_row("SELECT loaded_sources_json FROM device_music_sync_state
+                            WHERE device_id=?1 AND sync_state<>'pushing'",[&device],|r|r.get(0)).optional().map_err(db)?;
+                        let rows = loaded.and_then(|s|serde_json::from_str::<Vec<Value>>(&s).ok()).unwrap_or_default();
+                        if !rows.iter().any(|r| r["id"].as_str().is_some_and(|id|input.source_ids.iter().any(|s|s==id))) {continue;}
                     }
-                    "merge" => {
-                        for (idx, sid) in sources.iter().enumerate() {
-                            tx.execute(
-                                "INSERT INTO device_music_sources(device_id, source_id, priority, enabled, assigned_by, assigned_at)
-                                 VALUES (?1, ?2, ?3, 1, ?4, ?5)
-                                 ON CONFLICT(device_id, source_id) DO UPDATE SET
-                                    priority = excluded.priority,
-                                    enabled = 1,
-                                    assigned_by = excluded.assigned_by,
-                                    assigned_at = excluded.assigned_at",
-                                params![dev, sid, ((idx + 1) * 10) as i64, uid, now],
-                            )?;
-                        }
-                    }
-                    _ => {
-                        tx.execute("DELETE FROM device_music_sources WHERE device_id = ?1", params![dev])?;
-                        for (idx, sid) in sources.iter().enumerate() {
-                            tx.execute(
-                                "INSERT INTO device_music_sources(device_id, source_id, priority, enabled, assigned_by, assigned_at)
-                                 VALUES (?1, ?2, ?3, 1, ?4, ?5)",
-                                params![dev, sid, ((idx + 1) * 10) as i64, uid, now],
-                            )?;
+                    items = old;
+                } else {
+                    for item in old {
+                        if !input.source_ids.contains(&item.id) && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM music_sources WHERE id=?1)",[&item.id],|r| r.get::<_,bool>(0)).map_err(db)? {
+                            items.push(item);
                         }
                     }
                 }
             }
-            Ok(())
-        })
-        .await?;
-
-    let mut pushed = 0usize;
-    for dev in &target_devices {
-        if push_music_bundle_to_device(&state, dev).await? {
-            pushed += 1;
+            if items.len()>MAX_MUSIC_SOURCES {return Err(ApiError::bad_request("单台设备最多可推送 16 个音源。"));}
+            if input.mode!="remove" {
+                tx.execute("DELETE FROM device_music_sources WHERE device_id=?1",[&device]).map_err(db)?;
+                for item in &items {
+                    tx.execute("INSERT INTO device_music_sources(device_id,source_id,priority,enabled,assigned_by,assigned_at)
+                        VALUES(?1,?2,?3,1,?4,?5)",params![device,item.id,item.priority,uid,now_unix_ms()]).map_err(db)?;
+                }
+            }
+            set_desired(tx,&device,&mut items).map_err(db)?;
+            changed.push(device);
         }
+        Ok((changed,skipped))
+    }).await??;
+    let pushed = deliver_music_bundles(state,&changed).await;
+    let mut results = music_device_summaries(state,None,Some([changed,skipped.clone()].concat())).await?;
+    for result in &mut results {
+        if skipped.contains(&result.device_id) { result.sync_state="skipped_offline".into(); }
     }
-    Ok(Json(
-        json!({ "pushed_devices": pushed, "total_devices": target_devices.len() }),
-    ))
+    Ok((results,pushed))
 }
 
-/// 列出全部设备的音源绑定与同步状态（`GET /api/music/devices`）。
 async fn get_music_devices(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut list: Vec<MusicDeviceSyncSummary> = state
-        .stores
-        .main
-        .read(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT d.id, d.name, d.platform, d.conn_state,
-                        COALESCE(s.sync_state, 'idle'),
-                        COALESCE(s.desired_bundle_hash, ''),
-                        COALESCE(s.applied_bundle_hash, ''),
-                        COALESCE(s.last_sync_detail, ''),
-                        COALESCE(s.loaded_sources_json, '[]')
-                 FROM devices d
-                 LEFT JOIN device_music_sync_state s ON s.device_id = d.id
-                 WHERE d.id <> '__chat__' AND d.platform IN ('windows', 'android')
-                 ORDER BY d.name ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (id, name, platform, conn_state, sync_state, desired, applied, detail, loaded_raw) = row?;
-                let mut b_stmt = conn.prepare(
-                    "SELECT source_id FROM device_music_sources WHERE device_id = ?1 ORDER BY priority ASC",
-                )?;
-                let sids = b_stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))?
-                    .filter_map(Result::ok)
-                    .collect();
-                let loaded_sources = serde_json::from_str::<Value>(&loaded_raw).unwrap_or_else(|_| json!([]));
-                out.push(MusicDeviceSyncSummary {
-                    verify_ready:false,
-                    device_id: id,
-                    device_name: name.clone(),
-                    name,
-                    platform,
-                    conn_state,
-                    sync_state,
-                    desired_bundle_hash: desired,
-                    applied_bundle_hash: applied,
-                    detail: detail.clone(),
-                    last_sync_detail: detail,
-                    loaded_sources,
-                    source_ids: sids,
-                });
-            }
-            Ok(out)
-        })
-        .await?;
-    for item in &mut list {
-        item.verify_ready = state
-            .hub
-            .get_peer(&item.device_id)
-            .is_some_and(|p| p.verify_max > 0);
-    }
-    Ok(Json(serde_json::to_value(list).unwrap_or_default()))
+    Ok(Json(json!(music_device_summaries(&state,query.get("platform").cloned(),None).await?)))
 }
 
-/// 重新向指定设备下发期望音源包。
+async fn music_device_summaries(
+    state:&AppState, platform:Option<String>, selected:Option<Vec<String>>,
+) -> Result<Vec<MusicDeviceSyncSummary>,ApiError> {
+    let mut list = state.stores.main.read(move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT d.id,d.name,d.platform,d.conn_state,COALESCE(s.sync_state,'idle'),
+                COALESCE(s.desired_bundle_hash,''),COALESCE(s.applied_bundle_hash,''),
+                COALESCE(s.last_sync_detail,''),COALESCE(s.loaded_sources_json,'[]'),
+                COALESCE(s.last_operation_id,''),s.applied_at,COALESCE(s.desired_sources_json,'[]')
+             FROM devices d JOIN device_credentials c ON c.device_id=d.id
+             LEFT JOIN device_music_sync_state s ON s.device_id=d.id
+             WHERE d.is_demo=0 AND c.revoked_at IS NULL AND d.platform IN ('windows','android')
+                AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id)
+                AND (?1='' OR d.platform=?1) ORDER BY d.name,d.id")?;
+        let mut rows = stmt.query([platform.unwrap_or_default()])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let device_id:String = r.get(0)?;
+            if selected.as_ref().is_some_and(|ids|!ids.contains(&device_id)) {continue;}
+            let name:String = r.get(1)?;
+            let detail:String = r.get(7)?;
+            let loaded_sources = serde_json::from_str::<Vec<Value>>(&r.get::<_,String>(8)?).unwrap_or_default();
+            let desired = serde_json::from_str::<Vec<gh_protocol::MusicSourceItem>>(&r.get::<_,String>(11)?)
+                .map_err(|_|rusqlite::Error::InvalidQuery)?;
+            out.push(MusicDeviceSyncSummary{
+                verify_ready:false,device_id,device_name:name.clone(),name,platform:r.get(2)?,conn_state:r.get(3)?,
+                sync_state:r.get(4)?,desired_bundle_hash:r.get(5)?,applied_bundle_hash:r.get(6)?,
+                detail:detail.clone(),last_sync_detail:detail,operation_id:r.get(9)?,applied_at:r.get(10)?,
+                loaded_sources:Value::Array(loaded_sources),source_ids:desired.iter().map(|s|s.id.clone()).collect(),
+                desired_sources:desired.iter().map(|s|json!({"id":s.id,"name":s.name,"version":s.version,
+                    "priority":s.priority,"sha256":s.sha256})).collect(),
+            });
+        }
+        Ok(out)
+    }).await?;
+    for item in &mut list {
+        item.verify_ready=state.hub.get_peer(&item.device_id).is_some_and(|p|p.verify_max>0);
+    }
+    Ok(list)
+}
+
 async fn post_device_music_resync(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
-) -> Result<StatusCode, ApiError> {
-    push_music_bundle_to_device(&state, &device).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<(StatusCode,Json<Value>),ApiError> {
+    let dev = device.clone();
+    let exists = state.stores.main.write(move |tx| {
+        if !crate::music::sync::eligible(tx,&dev,None)? {return Ok(false);}
+        let (_,mut items) = crate::music::sources::desired_bundle(tx,&dev)?;
+        crate::music::sources::set_desired(tx,&dev,&mut items)?;
+        Ok(true)
+    }).await?;
+    if !exists {return Err(ApiError::not_found("未找到可同步的设备。"));}
+    deliver_music_bundles(&state,std::slice::from_ref(&device)).await;
+    Ok((StatusCode::ACCEPTED,Json(json!({"device_id":device}))))
 }
 
-/// 解绑单台设备上的指定音源并立即触发下发同步（最后一条解绑将下发空包清除）。
 async fn post_unbind_device_music_source(
-    AuthSession(_): AuthSession,
+    AuthSession(session): AuthSession,
     State(state): State<AppState>,
-    AxumPath((device, id)): AxumPath<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let dev = device.clone();
-    state
-        .stores
-        .main
-        .write(move |tx| {
-            tx.execute(
-                "DELETE FROM device_music_sources WHERE device_id = ?1 AND source_id = ?2",
-                params![dev, id],
-            )?;
-            Ok(())
-        })
-        .await?;
-    push_music_bundle_to_device(&state, &device).await?;
-    Ok(StatusCode::NO_CONTENT)
+    AxumPath((device,id)): AxumPath<(String,String)>,
+) -> Result<Json<Value>, ApiError> {
+    let (mut results,_) = apply_music_push(&state,PushMusicSourcesRequest{
+        device_ids:vec![device],source_ids:vec![id],mode:"remove".into(),
+        all_devices:false,force:false,sync_offline:Some(true),
+    },session.user_id).await?;
+    results.pop().map(|row|Json(json!(row))).ok_or_else(||ApiError::not_found("设备未绑定指定音源。"))
 }
 
 /// 供节点在音源包超限时按签名票据拉取单个音源脚本（`GET /api/agent/music/sources/:id`，对齐 Go `fetchMusicScript` + `AudioScript`）。
@@ -2001,20 +1959,14 @@ async fn get_agent_music_source_script(
         .stores
         .main
         .read(move |conn| {
-            conn.query_row(
-                "SELECT s.script_content
-                 FROM device_music_sources d
-                 JOIN music_sources s ON s.id = d.source_id
-                 JOIN device_music_sync_state st ON st.device_id = d.device_id
-                 WHERE d.device_id = ?1 AND d.source_id = ?2
-                   AND d.enabled = 1 AND s.enabled = 1
-                   AND s.script_sha256 = ?3
-                   AND st.last_operation_id = ?4 AND st.sync_state='pushing'
-                   AND EXISTS (SELECT 1 FROM devices WHERE id=?1 AND conn_gen=?5)",
-                params![dev, sid, expected_sha, expected_op, peer.conn_gen],
-                |r| r.get(0),
-            )
-            .optional()
+            let tx = conn.unchecked_transaction()?;
+            if !crate::music::sync::eligible(&tx,&dev,Some(peer.conn_gen))? { return Ok(None); }
+            let current:bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device_music_sync_state
+                WHERE device_id=?1 AND last_operation_id=?2 AND sync_state='pushing')",
+                params![dev,expected_op],|r|r.get(0))?;
+            if !current {return Ok(None);}
+            let (_,items)=crate::music::sources::desired_bundle(&tx,&dev)?;
+            Ok(items.into_iter().find(|item|item.id==sid && item.sha256==expected_sha).map(|item|item.script))
         })
         .await?;
     let Some(script) = script_opt else {
@@ -2026,9 +1978,16 @@ async fn get_agent_music_source_script(
 async fn post_tts_preview(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
-    Json(mut input): Json<TtsSynthesizeRequest>,
+    Json(request): Json<Value>,
 ) -> Result<Response, ApiError> {
-    let cfg = load_effective_tts_config(&state.stores.main, &input.device_id).await?;
+    let mut input: TtsSynthesizeRequest = serde_json::from_value(request.clone())
+        .map_err(|_|ApiError::bad_request("试听参数无效。"))?;
+    if input.text.chars().count()>300 {return Err(ApiError::bad_request("试听文本最多 300 字。"));}
+    let mut cfg = crate::music::tts::preview_config(&state.stores.main, &input.device_id,&request)
+        .await.map_err(ApiError::bad_request)?;
+    if cfg.provider=="server_proxy" && cfg.edge_endpoint.starts_with("wss://") {
+        cfg.provider="edge_tts".into();
+    }
     if input.text.trim().is_empty() {
         input.text = "君不见，黄河之水天上来。".into();
     }
@@ -2042,10 +2001,20 @@ async fn post_agent_tts_synthesize(
     Json(input): Json<TtsSynthesizeRequest>,
 ) -> Result<Json<Value>, ApiError> {
     use base64::Engine;
-    let cfg = load_effective_tts_config(&state.stores.main, &agent.device_id).await?;
+    let peer = state.hub.get_peer(&agent.device_id).filter(|p|p.tts_ready)
+        .ok_or_else(||ApiError::forbidden("语音中转需要在线设备。"))?;
+    if !state.hub.validate_peer_generation(&agent.device_id,peer.conn_gen).await {
+        return Err(ApiError::forbidden("语音中转连接已失效。"));
+    }
+    if !matches!(input.style.as_str(),"default"|"poetry"|"document"|"news")
+        || input.text.chars().count()>300 || input.text.trim().is_empty() {
+        return Err(ApiError::bad_request("单段朗读文本须为 1–300 字且样式有效。"));
+    }
+    let mut cfg = load_effective_tts_config(&state.stores.main, &agent.device_id).await?;
     if cfg.provider != "server_proxy" || !cfg.edge_endpoint.starts_with("wss://") {
         return Err(ApiError::forbidden("该设备未启用控制器语音中转。"));
     }
+    cfg.provider="edge_tts".into();
     let chunk = crate::music::speech::synthesize(cfg, input).await?;
     Ok(Json(json!({
         "audio": base64::engine::general_purpose::STANDARD.encode(chunk.audio),

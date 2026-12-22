@@ -96,14 +96,16 @@ internal static class HelperOpsHandlers
     ];
 
     /// <summary>
-    /// 只读查询本地 Chrome 扩展的安装、注册表项与离线扩展包状态，绝不修改浏览器状态。
+    /// 只读查询本地 Chrome 或 Edge 扩展的安装、注册表项与离线扩展包状态，绝不修改浏览器状态。
     /// </summary>
     public static BrowserExtStatusReport HandleBrowserExtStatus(JsonElement data)
     {
         var browser = data.TryGetProperty("browser", out var bProp) && bProp.ValueKind == JsonValueKind.String
             ? (bProp.GetString() ?? "chrome").Trim().ToLowerInvariant()
             : "chrome";
-        if (!string.IsNullOrEmpty(browser) && browser != "chrome")
+        if (string.IsNullOrEmpty(browser)) browser = "chrome";
+        if (browser is "msedge") browser = "edge";
+        if (browser is not ("chrome" or "edge"))
         {
             return new BrowserExtStatusReport
             {
@@ -112,16 +114,18 @@ internal static class HelperOpsHandlers
             };
         }
 
-        var report = new BrowserExtStatusReport { Browser = "chrome" };
+        var isEdge = browser == "edge";
+        var report = new BrowserExtStatusReport { Browser = browser };
         try
         {
-            report.Connected = ChromeBridgeClient.IsAvailable();
+            report.Connected = ChromeBridgeClient.IsAvailableFor(browser);
             // 1. 检查受控目录中的本地扩展包及 manifest.json（不做全盘扫描）。
             var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             var candidateDirs = new[]
             {
-                Path.Combine(programData, "GhostHand", "browser-ext", "chrome"),
-                Path.Combine(AppContext.BaseDirectory, "browser-ext", "chrome")
+                Path.Combine(programData, "GhostHand", "browser-ext", browser),
+                Path.Combine(AppContext.BaseDirectory, "browser-ext", browser),
+                Path.Combine(programData, "GhostHand", isEdge ? "edge-extension" : "chrome-extension"),
             };
             foreach (var dir in candidateDirs)
             {
@@ -138,15 +142,19 @@ internal static class HelperOpsHandlers
                 }
             }
 
-            // 2. 检查 NativeMessagingHosts 注册表登记状态。
-            using (var hkcu = Registry.CurrentUser.OpenSubKey(@"Software\Google\Chrome\NativeMessagingHosts\com.ghosthand.nativemessage"))
-            using (var hklm = Registry.LocalMachine.OpenSubKey(@"Software\Google\Chrome\NativeMessagingHosts\com.ghosthand.nativemessage"))
+            // 2. 检查 NativeMessagingHosts 注册表登记状态（Chrome 与 Edge 分属不同注册表路径）。
+            var hostKey = isEdge
+                ? @"Software\Microsoft\Edge\NativeMessagingHosts\com.ghosthand.nativemessage"
+                : @"Software\Google\Chrome\NativeMessagingHosts\com.ghosthand.nativemessage";
+            using (var hkcu = Registry.CurrentUser.OpenSubKey(hostKey))
+            using (var hklm = Registry.LocalMachine.OpenSubKey(hostKey))
             {
                 report.Registered = hkcu is not null || hklm is not null;
             }
 
-            // 3. 检查受控 Chrome 扩展策略注册表项或当前用户默认配置目录。
-            using (var extKey = Registry.CurrentUser.OpenSubKey(@"Software\Google\Chrome\Extensions"))
+            // 3. 检查受控浏览器扩展策略注册表项。
+            var extensionsKey = isEdge ? @"Software\Microsoft\Edge\Extensions" : @"Software\Google\Chrome\Extensions";
+            using (var extKey = Registry.CurrentUser.OpenSubKey(extensionsKey))
             {
                 if (extKey is not null)
                 {
@@ -167,6 +175,15 @@ internal static class HelperOpsHandlers
                     }
                 }
             }
+            // 4. 检查用户配置目录中的扩展安装记录（对齐 Go `browserInstalled`：Preferences / Secure Preferences）。
+            if (!report.Installed)
+            {
+                var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                var userData = isEdge
+                    ? Path.Combine(local, "Microsoft", "Edge", "User Data")
+                    : Path.Combine(local, "Google", "Chrome", "User Data");
+                report.Installed = BrowserProfileHasExtension(userData);
+            }
 
             report.AlreadyInstalled = report.Installed || report.Connected;
             report.AlreadyUninstalled = !(report.Installed || report.Registered || report.BundlePresent || report.Connected);
@@ -176,6 +193,53 @@ internal static class HelperOpsHandlers
             report.Error = $"ext_status_error: {ex.Message}";
         }
         return report;
+    }
+
+    /// <summary>扫描浏览器用户配置目录，判断 GhostHand 扩展是否已安装（只读，容忍单个文件被占用）。</summary>
+    private static bool BrowserProfileHasExtension(string userData)
+    {
+        try
+        {
+            if (!Directory.Exists(userData)) return false;
+            foreach (var profile in Directory.EnumerateDirectories(userData))
+            {
+                var name = Path.GetFileName(profile);
+                if (name != "Default" && !name.StartsWith("Profile ", StringComparison.Ordinal)) continue;
+                foreach (var file in new[] { "Preferences", "Secure Preferences" })
+                {
+                    var path = Path.Combine(profile, file);
+                    if (!File.Exists(path)) continue;
+                    try
+                    {
+                        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                        using var doc = JsonDocument.Parse(stream);
+                        if (doc.RootElement.TryGetProperty("extensions", out var extensions) &&
+                            extensions.TryGetProperty("settings", out var settings) &&
+                            settings.TryGetProperty(ChromeExtensionInstaller.ExtensionId, out var setting) &&
+                            setting.ValueKind == JsonValueKind.Object &&
+                            ((setting.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String &&
+                              !string.IsNullOrEmpty(p.GetString())) ||
+                             (setting.TryGetProperty("manifest", out var m) && m.ValueKind == JsonValueKind.Object)))
+                        {
+                            return true;
+                        }
+                    }
+                    catch (IOException)
+                    {
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                    }
+                    catch (JsonException)
+                    {
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return false;
     }
 
     /// <summary>

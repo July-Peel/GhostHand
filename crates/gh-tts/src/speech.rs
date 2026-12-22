@@ -53,6 +53,7 @@ pub async fn synthesize(
     if text.is_empty() || text.chars().count() > 300 {
         return Err(SpeechError::Invalid("单段朗读文本须为 1–300 字。".into()));
     }
+    let original = text.to_owned();
     let text = match input.style.as_str() {
         "document" => text
             .lines()
@@ -77,9 +78,21 @@ pub async fn synthesize(
     let _permit = SYNTHESIS.try_acquire().map_err(|_| SpeechError::Busy)?;
     let (audio, mut subtitles) = tokio::time::timeout(Duration::from_secs(30), async {
         if cfg.edge_endpoint.starts_with("wss://") {
-            edge(&cfg, &text).await
+            let mut denied = false;
+            let response = edge(&cfg, &text, &mut denied).await;
+            if !denied
+                && matches!(input.style.as_str(), "document" | "poetry")
+                && text.contains('\n')
+                && (response.is_err() || response.as_ref().is_ok_and(|(audio, _)| audio.is_empty()))
+            {
+                edge(&cfg, &text.replace('\n', " "), &mut denied).await
+            } else {
+                response
+            }
         } else {
-            proxy(&cfg, &text).await.map(|audio| (audio, Vec::new()))
+            proxy(&cfg, &original)
+                .await
+                .map(|audio| (audio, Vec::new()))
         }
     })
     .await
@@ -87,16 +100,13 @@ pub async fn synthesize(
     if audio.is_empty() {
         return Err(upstream_error());
     }
-    // Same 48 kbps estimate as the legacy controller when duration is unavailable.
-    let duration_ms = subtitles
-        .last()
-        .map(|cue| cue.end_ms)
-        .unwrap_or(audio.len() as i64 / 6);
+    // 48 kbps MP3 includes trailing silence after the last subtitle.
+    let duration_ms = audio.len() as i64 / 6;
     if subtitles.is_empty() {
         subtitles.push(AudioSubtitle {
             start_ms: 0,
             end_ms: duration_ms,
-            text,
+            text: original,
         });
     }
     Ok(Speech {
@@ -156,6 +166,7 @@ async fn proxy(cfg: &TtsConfigSyncPayload, text: &str) -> Result<Vec<u8>, Speech
 async fn edge(
     cfg: &TtsConfigSyncPayload,
     text: &str,
+    denied: &mut bool,
 ) -> Result<(Vec<u8>, Vec<AudioSubtitle>), SpeechError> {
     let id = || {
         let mut bytes = rand::random::<[u8; 16]>();
@@ -163,7 +174,7 @@ async fn edge(
         bytes[8] = (bytes[8] & 63) | 128;
         hex::encode(bytes)
     };
-    let mut now = SystemTime::now();
+    let mut now = endpoint_time(cfg, None);
     let mut corrected = false;
     let mut socket = loop {
         let mut url = signed_url(cfg, now, false)?;
@@ -188,9 +199,16 @@ async fn edge(
         {
             Ok((socket, _)) => break socket,
             Err(tokio_tungstenite::tungstenite::Error::Http(res))
-                if !corrected && res.status() == StatusCode::FORBIDDEN =>
+                if res.status() == StatusCode::FORBIDDEN =>
             {
-                now = server_time(res.headers()).ok_or_else(upstream_error)?;
+                *denied = true;
+                if corrected {
+                    return Err(upstream_error());
+                }
+                now = endpoint_time(
+                    cfg,
+                    Some(server_time(res.headers()).ok_or_else(upstream_error)?),
+                );
                 corrected = true;
             }
             Err(_) => return Err(upstream_error()),
@@ -225,7 +243,9 @@ async fn edge(
         match msg.map_err(|_| upstream_error())? {
             Message::Binary(bytes) if bytes.len() >= 2 => {
                 let end = 2 + u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
-                let header = bytes.get(2..end).ok_or_else(upstream_error)?;
+                let Some(header) = bytes.get(2..end) else {
+                    continue;
+                };
                 if String::from_utf8_lossy(header)
                     .lines()
                     .any(|h| h.eq_ignore_ascii_case("Path:audio"))
@@ -262,7 +282,9 @@ async fn edge(
                 if !header.contains("Path:audio.metadata") {
                     continue;
                 }
-                let obj: Value = serde_json::from_str(body).map_err(|_| upstream_error())?;
+                let Ok(obj) = serde_json::from_str::<Value>(body) else {
+                    continue;
+                };
                 for item in obj["Metadata"].as_array().into_iter().flatten() {
                     if item["Type"] != "SentenceBoundary" && item["Type"] != "WordBoundary" {
                         continue;
@@ -296,6 +318,40 @@ async fn edge(
         }
     }
     Err(upstream_error())
+}
+
+// A Date correction is local to one endpoint. Advance it with a monotonic
+// clock so successive chunks need not each fail a handshake before retrying.
+fn endpoint_time(cfg: &TtsConfigSyncPayload, correction: Option<SystemTime>) -> SystemTime {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::Instant,
+    };
+    static CLOCKS: OnceLock<Mutex<HashMap<String, (Instant, SystemTime)>>> = OnceLock::new();
+    let key = gh_protocol::sha256_hex(cfg.edge_endpoint.as_bytes());
+    let mut clocks = CLOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .expect("speech service clocks");
+    clocks.retain(|_, (start, _)| start.elapsed() < Duration::from_secs(3600));
+    if let Some(server) = correction {
+        if clocks.len() >= 32 && !clocks.contains_key(&key) {
+            if let Some(oldest) = clocks
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone())
+            {
+                clocks.remove(&oldest);
+            }
+        }
+        clocks.insert(key, (Instant::now(), server));
+        return server;
+    }
+    clocks
+        .get(&key)
+        .and_then(|(start, server)| server.checked_add(start.elapsed()))
+        .unwrap_or_else(SystemTime::now)
 }
 
 fn server_time(h: &reqwest::header::HeaderMap) -> Option<SystemTime> {
@@ -352,7 +408,7 @@ pub async fn online_voices(
     locale: &str,
 ) -> Result<Vec<crate::TtsVoiceInfo>, SpeechError> {
     let presets = crate::builtin_voices(locale);
-    if !cfg.edge_endpoint.starts_with("wss://") {
+    if cfg.provider != "edge_tts" || !cfg.edge_endpoint.starts_with("wss://") {
         return Ok(presets);
     }
     crate::validate_config(cfg).map_err(SpeechError::Invalid)?;
@@ -361,7 +417,7 @@ pub async fn online_voices(
         client = client.proxy(reqwest::Proxy::all(&cfg.proxy_url).map_err(|_| upstream_error())?)
     }
     let client = client.build().map_err(|_| upstream_error())?;
-    let mut now = SystemTime::now();
+    let mut now = endpoint_time(cfg, None);
     let mut corrected = false;
     let mut response = loop {
         let response = client
@@ -370,7 +426,10 @@ pub async fn online_voices(
             .await
             .map_err(|_| upstream_error())?;
         if response.status() == StatusCode::FORBIDDEN && !corrected {
-            now = server_time(response.headers()).ok_or_else(upstream_error)?;
+            now = endpoint_time(
+                cfg,
+                Some(server_time(response.headers()).ok_or_else(upstream_error)?),
+            );
             corrected = true;
             continue;
         }

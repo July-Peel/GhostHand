@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tokio::sync::{oneshot, Mutex};
+use std::sync::Mutex;
+use tokio::sync::oneshot;
 
 pub struct PendingIpcRequests {
     next_id: AtomicU64,
@@ -25,26 +26,75 @@ impl PendingIpcRequests {
         }
     }
 
-    pub async fn register(&self, conn_instance: u64) -> (u64, oneshot::Receiver<serde_json::Value>) {
+    pub async fn register(
+        &self,
+        conn_instance: u64,
+    ) -> (u64, oneshot::Receiver<serde_json::Value>) {
+        self.register_now(conn_instance)
+    }
+
+    pub(crate) fn register_now(
+        &self,
+        conn_instance: u64,
+    ) -> (u64, oneshot::Receiver<serde_json::Value>) {
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert((conn_instance, req_id), tx);
+        self.pending
+            .lock()
+            .expect("pending IPC lock")
+            .insert((conn_instance, req_id), tx);
         (req_id, rx)
     }
 
-    pub async fn complete(&self, conn_instance: u64, req_id: u64, value: serde_json::Value) -> bool {
-        if let Some(tx) = self.pending.lock().await.remove(&(conn_instance, req_id)) {
-            let _ = tx.send(value);
-            return true;
+    pub async fn complete(
+        &self,
+        conn_instance: u64,
+        req_id: u64,
+        value: serde_json::Value,
+    ) -> bool {
+        self.resolve(conn_instance, req_id, value)
+    }
+
+    pub(crate) fn resolve(&self, instance: u64, id: u64, value: serde_json::Value) -> bool {
+        let sender = self
+            .pending
+            .lock()
+            .expect("pending IPC lock")
+            .remove(&(instance, id));
+        sender.is_some_and(|tx| tx.send(value).is_ok())
+    }
+
+    pub(crate) fn guard(&self, instance: u64, id: u64) -> RequestGuard<'_> {
+        RequestGuard {
+            requests: self,
+            key: (instance, id),
         }
-        false
+    }
+
+    pub(crate) fn clear_instance(&self, instance: u64) {
+        self.pending
+            .lock()
+            .expect("pending IPC lock")
+            .retain(|(owner, _), _| *owner != instance);
     }
 
     /// Cancel all waiters belonging to a closed Helper/APK connection instance.
     pub async fn drop_instance(&self, conn_instance: u64) {
-        self.pending
+        self.clear_instance(conn_instance);
+    }
+}
+
+pub(crate) struct RequestGuard<'a> {
+    requests: &'a PendingIpcRequests,
+    key: (u64, u64),
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        self.requests
+            .pending
             .lock()
-            .await
-            .retain(|(inst, _), _| *inst != conn_instance);
+            .expect("pending IPC lock")
+            .remove(&self.key);
     }
 }

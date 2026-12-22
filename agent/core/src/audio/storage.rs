@@ -61,6 +61,7 @@ pub struct AudioJobRecord {
 #[derive(Clone)]
 pub struct AudioJobStore {
     conn: Arc<Mutex<Connection>>,
+    changes: tokio::sync::watch::Sender<()>,
     target_locks: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -71,6 +72,11 @@ impl AudioJobStore {
             fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(db_path)?;
+        // Do not change the journal mode of a database written by a newer Core.
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if !(0..=AUDIO_JOBS_TARGET_VERSION).contains(&version) {
+            return Err(AudioStorageError::UnsupportedSchemaVersion(version));
+        }
         let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
 
@@ -89,6 +95,7 @@ impl AudioJobStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            changes: tokio::sync::watch::channel(()).0,
             target_locks: Arc::new(Mutex::new(HashSet::new())),
         })
     }
@@ -202,16 +209,88 @@ impl AudioJobStore {
         )? == 1)
     }
 
+    // A source retry owns the original attempt. Never revive a paused job or a completed publish.
+    pub(super) fn retry_resolution(&self,id:&str,attempt:&str) -> Result<bool,AudioStorageError>{
+        let db=self.conn.lock().expect("audio jobs db lock");
+        Ok(db.execute("UPDATE audio_jobs SET state='resolving',updated_at=?1
+            WHERE job_id=?2 AND attempt_id=?3 AND state='transferring'",
+            params![now_unix_ms(),id,attempt])? == 1)
+    }
+
     pub fn ready_to_transfer(
         &self,
         id: &str,
         attempt: &str,
         path: &Path,
     ) -> Result<bool, AudioStorageError> {
+        self.bind_transfer(id, attempt, path, None)
+    }
+
+    pub(super) fn bind_transfer(
+        &self,
+        id: &str,
+        attempt: &str,
+        path: &Path,
+        identity: Option<&str>,
+    ) -> Result<bool, AudioStorageError> {
         let db = self.conn.lock().expect("audio jobs db lock");
-        Ok(db.execute("UPDATE audio_jobs SET final_path=?1,updated_at=?2,offset_bytes=0,total_bytes=NULL,resource_tag=NULL
-            WHERE job_id=?3 AND attempt_id=?4 AND state='resolving'",
-            params![path.to_string_lossy(),now_unix_ms(),id,attempt])?==1)
+        // SQLite evaluates every SET expression against the old row.
+        Ok(db.execute(
+            "UPDATE audio_jobs SET final_path=?1, updated_at=?2, source_hash=?5, file_sha256=NULL,
+                offset_bytes=CASE WHEN final_path=?1 AND source_hash=?5 THEN offset_bytes ELSE 0 END,
+                total_bytes=CASE WHEN final_path=?1 AND source_hash=?5 THEN total_bytes END,
+                resource_tag=CASE WHEN final_path=?1 AND source_hash=?5 THEN resource_tag END,
+                part_path=CASE WHEN final_path=?1 THEN part_path END
+             WHERE job_id=?3 AND attempt_id=?4 AND state='resolving'",
+            params![path.to_string_lossy(), now_unix_ms(), id, attempt, identity],
+        )? == 1)
+    }
+
+    /// Persist the verified container and checksum together before publishing the file.
+    pub(super) fn commit_transfer(
+        &self,
+        id: &str,
+        attempt: &str,
+        path: &Path,
+        bytes: u64,
+        etag: Option<&str>,
+        sha256: &str,
+    ) -> Result<(), AudioStorageError> {
+        let db = self.conn.lock().expect("audio jobs db lock");
+        if db.execute(
+            "UPDATE audio_jobs SET state='committing',final_path=?1,offset_bytes=?2,
+                total_bytes=?2,resource_tag=?3,file_sha256=?4,updated_at=?5
+                WHERE job_id=?6 AND attempt_id=?7 AND state IN ('transferring','verifying')",
+            params![
+                path.to_string_lossy(),
+                bytes as i64,
+                etag,
+                sha256,
+                now_unix_ms(),
+                id,
+                attempt
+            ],
+        )? != 1
+        {
+            return Err(AudioStorageError::StaleAttempt);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn interrupted(&self, id: &str, attempt: &str) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            let active = self.get_job(id).ok().flatten().is_some_and(|job| {
+                job.attempt_id.as_deref() == Some(attempt)
+                    && matches!(
+                        job.state.as_str(),
+                        "resolving" | "transferring" | "verifying"
+                    )
+            });
+            if !active || changes.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     pub fn fail_resolution(
@@ -222,7 +301,7 @@ impl AudioJobStore {
     ) -> Result<(), AudioStorageError> {
         let db = self.conn.lock().expect("audio jobs db lock");
         db.execute("UPDATE audio_jobs SET state='failed',error_code=?1,updated_at=?2 WHERE job_id=?3 AND attempt_id=?4
-            AND state IN ('resolving','transferring','verifying','committing')",params![code,now_unix_ms(),id,attempt])?;
+            AND state IN ('resolving','transferring','verifying')",params![code,now_unix_ms(),id,attempt])?;
         Ok(())
     }
 
@@ -265,12 +344,14 @@ impl AudioJobStore {
             "UPDATE audio_jobs
              SET state = ?1,
                  offset_bytes = ?2,
-                 total_bytes = COALESCE(?3, total_bytes),
-                 resource_tag = COALESCE(?4, resource_tag),
+                 total_bytes = ?3,
+                 resource_tag = ?4,
                  file_sha256 = COALESCE(?5, file_sha256),
                  error_code = ?6,
                  updated_at = ?7
-             WHERE job_id = ?8 AND attempt_id = ?9",
+             WHERE job_id = ?8 AND attempt_id = ?9
+                AND state IN ('transferring','verifying','committing')
+                AND (state != 'committing' OR ?1 IN ('completed','failed'))",
             params![
                 state,
                 offset_bytes as i64,
@@ -304,17 +385,9 @@ impl AudioJobStore {
              WHERE job_id = ?3 AND state NOT IN ('completed', 'cancelled','committing')",
             params![target_state, now, job_id],
         )?;
-        conn.query_row(
-            "SELECT job_id, request_id, request_hash, scope_id, track_id,
-                    recording_json, options_json, source_hash, quality, state,
-                    attempt_id, offset_bytes, total_bytes, resource_tag,
-                    part_path, final_path, file_sha256, error_code, created_at, updated_at
-             FROM audio_jobs WHERE job_id = ?1",
-            params![job_id],
-            map_job_row,
-        )
-        .optional()
-        .map_err(AudioStorageError::Sqlite)
+        self.changes.send_replace(());
+        drop(conn);
+        self.get_job(job_id)
     }
 
     /// Reconcile interrupted jobs on process restart (Stage 4 M06/M07):
@@ -331,7 +404,6 @@ impl AudioJobStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let mut recovered = 0usize;
-        let conn = self.conn.lock().expect("audio jobs db lock");
         let now = now_unix_ms();
         for job in jobs {
             if matches!(
@@ -341,22 +413,35 @@ impl AudioJobStore {
                 let already_committed = job.state == "committing"
                     && job.file_sha256.as_ref().is_some_and(|expected| {
                         let p = PathBuf::from(&job.final_path);
-                        p.is_file()
-                            && fs::read(&p)
-                                .ok()
-                                .map(|b| gh_protocol::sha256_hex(&b) == *expected)
-                                .unwrap_or(false)
+                        if p.ancestors().any(Path::is_symlink) || !p.is_file() {
+                            return false;
+                        }
+                        use sha2::{Digest, Sha256};
+                        let Ok(mut file) = fs::File::open(&p) else {
+                            return false;
+                        };
+                        let mut hash = Sha256::new();
+                        std::io::copy(&mut file, &mut hash).ok() == Some(job.offset_bytes)
+                            && hex::encode(hash.finalize()) == *expected
                     });
                 let next_state = if already_committed {
                     "completed"
                 } else {
                     "paused"
                 };
-                conn.execute(
-                    "UPDATE audio_jobs SET state = ?1, attempt_id = NULL, updated_at = ?2 WHERE job_id = ?3",
-                    params![next_state, now, job.job_id],
+                let conn = self.conn.lock().expect("audio jobs db lock");
+                recovered += conn.execute(
+                    "UPDATE audio_jobs SET state=?1, attempt_id=NULL, updated_at=?2
+                     WHERE job_id=?3 AND state=?4 AND attempt_id IS ?5 AND updated_at=?6",
+                    params![
+                        next_state,
+                        now,
+                        job.job_id,
+                        job.state,
+                        job.attempt_id,
+                        job.updated_at
+                    ],
                 )?;
-                recovered += 1;
             }
         }
         Ok(recovered)

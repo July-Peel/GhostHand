@@ -37,6 +37,24 @@ impl PairRateLimiter {
         }
     }
 
+    /// Count in-flight requests against both limits before starting asynchronous verification.
+    pub(crate) fn reserve<'a>(&'a self, source: &'a str) -> Option<PairReservation<'a>> {
+        let mut window = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        reset_if_expired(&mut window, Instant::now());
+        if window.total_failures >= PAIR_MAX_GLOBAL
+            || window.per_source.get(source).copied().unwrap_or(0) >= PAIR_MAX_PER_SOURCE
+        {
+            return None;
+        }
+        window.total_failures += 1;
+        *window.per_source.entry(source.to_owned()).or_default() += 1;
+        Some(PairReservation {
+            limiter: self,
+            source,
+            start: window.started_at,
+        })
+    }
+
     /// 检查指定来源当前是否被配对限流策略拦截。
     pub fn is_blocked(&self, source: &str) -> bool {
         self.is_blocked_at(source, Instant::now())
@@ -66,6 +84,29 @@ impl PairRateLimiter {
             *count = count.saturating_add(1);
         } else if guard.per_source.len() < PAIR_MAX_TRACKED_SOURCES {
             guard.per_source.insert(source.to_owned(), 1);
+        }
+    }
+}
+
+/// Invalid keys and cancelled requests consume their reservation for this window.
+pub(crate) struct PairReservation<'a> {
+    limiter: &'a PairRateLimiter,
+    source: &'a str,
+    start: Instant,
+}
+
+impl PairReservation<'_> {
+    pub(crate) fn refund(self) {
+        let mut window = self.limiter.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if window.started_at != self.start {
+            return;
+        }
+        window.total_failures = window.total_failures.saturating_sub(1);
+        if let Some(count) = window.per_source.get_mut(self.source) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                window.per_source.remove(self.source);
+            }
         }
     }
 }

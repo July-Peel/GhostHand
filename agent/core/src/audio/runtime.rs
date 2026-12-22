@@ -47,6 +47,7 @@ struct CachedCatalogPage {
 }
 
 pub struct CoreAudioRuntime {
+    pub(crate) work: Arc<crate::tasks::ActiveWorkCounter>,
     pub platform: Platform,
     pub registry: Arc<MusicSourceRegistry>,
     pub config_store: AudioConfigStore,
@@ -56,12 +57,18 @@ pub struct CoreAudioRuntime {
     pub downloads: Option<DownloadManager>,
     #[cfg(windows)]
     pub(super) native: std::sync::Mutex<Option<super::native::ActivePlayer>>,
-    #[cfg(windows)]
     pub(super) play_generation: AtomicU64,
+    pub(super) save_progress:
+        std::sync::Mutex<Option<(String, super::helper_backend::SaveProgress)>>,
     #[cfg(windows)]
     pub(super) speech: std::sync::Mutex<Option<super::narration::SpeechQueue>>,
-    #[cfg(windows)]
     pub(super) speech_generation: AtomicU64,
+    pub(super) speech_outcome: std::sync::Mutex<Option<Value>>,
+    /// Helper/APK 路径的活跃音乐会话（跨平台，D025）。
+    pub(super) helper_music: std::sync::Mutex<Option<super::helper_backend::HelperMusicSession>>,
+    /// Helper/APK 路径的活跃分段朗读会话（跨平台，D029）。
+    pub(super) helper_speech:
+        std::sync::Mutex<Option<std::sync::Arc<super::helper_backend::HelperSpeechSession>>>,
     pub(super) sync_lock: tokio::sync::Mutex<()>,
     search_generation: AtomicU64,
     scoped_search: RwLock<HashMap<String, u64>>,
@@ -79,10 +86,13 @@ impl CoreAudioRuntime {
             && matches!(platform, Platform::Windows | Platform::Android)
         {
             match AudioJobStore::open(&config_store.jobs_db_path()) {
-                Ok(store) => {
-                    let _ = store.recover_on_startup();
-                    Some(DownloadManager::new(store))
-                }
+                Ok(store) => match store.recover_on_startup() {
+                    Ok(_) => Some(DownloadManager::new(store)),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "audio job recovery failed, downloads disabled");
+                        None
+                    }
+                },
                 Err(err) => {
                     tracing::warn!(error = %err, "disabling persistent audio downloads due to audio-jobs.db error");
                     None
@@ -93,6 +103,7 @@ impl CoreAudioRuntime {
         };
 
         Self {
+            work: crate::tasks::ActiveWorkCounter::new(),
             platform: platform.clone(),
             registry,
             config_store,
@@ -102,12 +113,14 @@ impl CoreAudioRuntime {
             downloads,
             #[cfg(windows)]
             native: Default::default(),
-            #[cfg(windows)]
             play_generation: Default::default(),
+            save_progress: Default::default(),
             #[cfg(windows)]
             speech: Default::default(),
-            #[cfg(windows)]
             speech_generation: Default::default(),
+            speech_outcome: Default::default(),
+            helper_music: Default::default(),
+            helper_speech: Default::default(),
             sync_lock: Default::default(),
             search_generation: AtomicU64::new(1),
             scoped_search: Default::default(),
@@ -134,17 +147,22 @@ impl CoreAudioRuntime {
             payload,
             &JsExecutionLimits::default(),
         );
-        if payload.sources.is_empty() {
-            // Empty bundle clears caches & health state completely (Stage 4 M01).
-            self.health.clear();
-            self.track_cache.write().expect("track cache lock").clear();
-            self.track_order.write().expect("track order lock").clear();
-            self.catalog_cache
-                .write()
-                .expect("catalog cache lock")
-                .clear();
+        if matches!(res.state.as_str(), "synced" | "partial") {
+            self.reset_source_caches();
         }
         res
+    }
+
+    pub(super) fn reset_source_caches(&self) {
+        self.next_search_generation();
+        self.scoped_search.write().expect("query lock").clear();
+        self.health.clear();
+        self.track_cache.write().expect("track cache lock").clear();
+        self.track_order.write().expect("track order lock").clear();
+        self.catalog_cache
+            .write()
+            .expect("catalog cache lock")
+            .clear();
     }
 
     pub fn verify_source(&self, payload: &MusicSourceVerifyPayload) -> MusicSourceVerifyReply {
@@ -198,6 +216,22 @@ impl CoreAudioRuntime {
             raw_candidates,
             Value::Null,
         )
+    }
+
+    pub(crate) fn prune_idle(&self) {
+        let now = now_unix_ms();
+        let generation = self.registry.snapshot().generation;
+        {
+            let mut tracks = self.track_cache.write().expect("track cache lock");
+            let mut order = self.track_order.write().expect("track order lock");
+            tracks.retain(|_, t| t.expires_at_ms > now && t.registry_generation == generation);
+            order.retain(|key| tracks.contains_key(key));
+            tracks.shrink_to_fit();
+            order.shrink_to_fit();
+        }
+        let mut pages = self.catalog_cache.write().expect("catalog cache lock");
+        pages.retain(|_, page| page.expires_at_ms > now);
+        pages.shrink_to_fit();
     }
 
     pub(super) fn begin_search(&self, scope: &str) -> u64 {
@@ -336,47 +370,240 @@ impl CoreAudioRuntime {
             .map(|p| (p.tracks.clone(), p.identities.clone()))
     }
 
+    /// 按 track_id 反查其所属搜索作用域（供解码失败原地重试重新解析曲目身份）。
+    pub(super) fn track_scope(&self, track_id: &str) -> Option<String> {
+        let now = now_unix_ms();
+        self.track_cache
+            .read()
+            .expect("track cache lock")
+            .values()
+            .find(|entry| entry.candidate.track_id == track_id && entry.expires_at_ms > now)
+            .map(|entry| entry.scope_id.clone())
+    }
+
     /// 处理 2.0 Web `music.request` 帧并返回真实结果；严禁对未接通动作误报成功（M1 修复）。
-    pub async fn handle_web_music_request(&self, payload: &Value) -> Value {
-        self.handle_with_progress(payload, None).await
+    /// Web 入口无 MCP 任务上下文：Windows 交互会话走本地 WinRT，服务模式与 Android 走 Helper `audio.*`。
+    pub async fn handle_web_music_request(
+        self: &Arc<Self>,
+        payload: &Value,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local_playback: bool,
+    ) -> Value {
+        self.handle_inner(payload, None, native, local_playback)
+            .await
     }
 
     pub(crate) async fn handle_with_progress(
-        &self,
+        self: &Arc<Self>,
         payload: &Value,
         progress: Option<&tokio::sync::watch::Sender<Value>>,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local_playback: bool,
+    ) -> Value {
+        self.handle_inner(payload, progress, native, local_playback)
+            .await
+    }
+
+    /// MCP 任务入口（与 Web/聊天入口共用同一音频状态机，D025）。
+    pub(crate) async fn handle_with_scoped_progress(
+        self: &Arc<Self>,
+        payload: &Value,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local_playback: bool,
+    ) -> Value {
+        self.handle_inner(payload, None, native, local_playback)
+            .await
+    }
+
+    pub(crate) async fn execute_speech(
+        self: &Arc<Self>,
+        cfg: &crate::config::CoreConfig,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local: bool,
+        action: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        if !matches!(action, "tts.speak" | "tts.control")
+            || gh_music::validate_audio_args(action, args.to_string().as_bytes()).is_err()
+        {
+            return Err("E_TOOL_ARGUMENTS".into());
+        }
+        if local {
+            #[cfg(windows)]
+            return if action == "tts.speak" {
+                self.speak(cfg, native, args).await
+            } else {
+                self.speech_control(args).await
+            }
+            .map_err(str::to_owned);
+            #[cfg(not(windows))]
+            return Err("E_CAP_UNSUPPORTED".into());
+        }
+        if action == "tts.speak" {
+            self.helper_speak(cfg, native, args).await
+        } else {
+            self.helper_speech_control(native, args).await
+        }
+    }
+
+    pub(crate) async fn speech_request(
+        self: &Arc<Self>,
+        cfg: &crate::config::CoreConfig,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local: bool,
+        request: &Value,
+    ) -> Value {
+        let id = &request["request_id"];
+        let action = request["action"].as_str().unwrap_or_default();
+        let remaining = request["deadline_ms"]
+            .as_i64()
+            .unwrap_or_default()
+            .saturating_sub(now_unix_ms())
+            .clamp(0, 120_000);
+        if remaining == 0 {
+            return json!({"request_id":id,"ok":false,"error_code":"E_TIMEOUT"});
+        }
+        let call = self.execute_speech(cfg, native, local, action, &request["args"]);
+        match tokio::time::timeout(std::time::Duration::from_millis(remaining as u64), call).await {
+            Ok(Ok(data)) => json!({"request_id":id,"ok":true,"result":data}),
+            Ok(Err(message)) => {
+                let code = message.split(':').next().unwrap_or_default().trim();
+                let code = if code.starts_with("E_")
+                    && code.len() <= 64
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    code
+                } else {
+                    "E_TTS_SYNTH_FAILED"
+                };
+                json!({"request_id":id,"ok":false,"error_code":code})
+            }
+            Err(_) => json!({"request_id":id,"ok":false,"error_code":"E_TIMEOUT"}),
+        }
+    }
+
+    async fn handle_inner(
+        self: &Arc<Self>,
+        payload: &Value,
+        progress: Option<&tokio::sync::watch::Sender<Value>>,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local_playback: bool,
     ) -> Value {
         let request_id = payload["request_id"].as_str().unwrap_or_default();
         let action = payload["action"].as_str().unwrap_or_default();
-        let job_id = payload["job_id"]
-            .as_str()
-            .or_else(|| payload["args"]["job_id"].as_str());
-        let scope = payload["scope_id"].as_str().unwrap_or("web");
-        if request_id.is_empty()
-            || payload["deadline_ms"]
-                .as_i64()
-                .is_some_and(|d| d <= now_unix_ms())
-        {
+        let remaining = payload["deadline_ms"]
+            .as_i64()
+            .map(|end| end.saturating_sub(now_unix_ms()));
+        let limit=gh_protocol::music_action_timeout_ms(action);
+        let duration = remaining.unwrap_or(limit).min(limit);
+        if request_id.is_empty() || duration <= 0 {
             return json!({"request_id":request_id,"ok":false,"error_code":"E_MUSIC_TIMEOUT"});
         }
+        let mut reply = tokio::time::timeout(
+            std::time::Duration::from_millis(duration as u64),
+            self.execute_audio(payload, progress, native, local_playback),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            json!({"request_id":request_id,"job_id":payload["job_id"],
+                                             "ok":false,"error_code":"E_MUSIC_TIMEOUT"})
+        });
+        if matches!(action, "music.play" | "music.control")
+            && reply["ok"] == true
+            && reply["result"].is_object()
+        {
+            let archive = self.save_progress.lock().expect("music archive lock");
+            if let Some((id, progress)) = archive.as_ref() {
+                let active = self.player.snapshot();
+                if reply["session_id"].as_str().is_some_and(|s| s == id)
+                    || (action == "music.control"
+                        && active.as_ref().is_some_and(|p| p.session_id == *id))
+                {
+                    // A planned filename is not a successful save. Poll the producer's publication receipt.
+                    let closed = progress.has_changed().is_err();
+                    let published = progress.borrow().clone();
+                    if let Some(path) = published {
+                        reply["result"]["saved_path"] = json!(path);
+                        reply["result"]["save_state"] = json!("completed");
+                    } else {
+                        reply["result"]["save_state"] =
+                            json!(if closed { "failed" } else { "pending" });
+                    }
+                }
+            }
+        }
+        reply
+    }
+
+    async fn execute_audio(
+        self: &Arc<Self>,
+        payload: &Value,
+        progress: Option<&tokio::sync::watch::Sender<Value>>,
+        native: &Arc<crate::ipc::NativeHelperBridge>,
+        local_playback: bool,
+    ) -> Value {
+        let request_id = payload["request_id"].as_str().unwrap_or_default();
+        let action = payload["action"].as_str().unwrap_or_default();
+        // MCP calls carry a stable call ID but do not allocate a Web download job.
+        let generated_job = (action == "music.download")
+            .then(|| format!("mjob_{}", gh_protocol::sha256_hex(request_id.as_bytes())));
+        let job_id = payload["job_id"]
+            .as_str()
+            .or_else(|| payload["args"]["job_id"].as_str())
+            .filter(|id| !id.is_empty())
+            .or(generated_job.as_deref());
+        let scope = payload["scope_id"].as_str().unwrap_or("web");
         match action {
             "music.search" | "music.download" | "download.resume" | "download.cancel"
             | "download.pause" | "download.status" => {
                 let result = if action == "music.search" {
                     self.search(scope, &payload["args"]).await
                 } else {
+                    let mut args = payload["args"].clone();
+                    if action == "music.download"
+                        && !local_playback
+                        && self.platform == Platform::Windows
+                        && args["save_dir"].as_str().unwrap_or_default().is_empty()
+                    {
+                        if let Ok(folder) =
+                            super::helper_backend::audio_rpc(native, "audio.folder", json!({}), 3)
+                                .await
+                        {
+                            if folder.is_string() {
+                                args["save_dir"] = folder;
+                            }
+                        }
+                    }
                     self.handle_download(
                         scope,
                         request_id,
                         job_id.unwrap_or_default(),
                         action,
-                        &payload["args"],
+                        &args,
                         progress,
                     )
                     .await
                 };
                 match result {
                     Ok(result) => {
+                        if matches!(action,"music.download"|"download.resume") && result["state"]=="failed" {
+                            let code=result["error_code"].as_str().unwrap_or("E_MUSIC_DOWNLOAD_FAILED");
+                            return json!({"request_id":request_id,"job_id":job_id,"ok":false,"error_code":code,"result":result});
+                        }
+                        if self.platform == Platform::Android
+                            && result["state"] == "completed"
+                            && matches!(action, "music.download" | "download.resume")
+                        {
+                            let _ = native
+                                .call_method(
+                                    "audio.scan",
+                                    json!({"path":result["final_path"]}),
+                                    std::time::Duration::from_secs(2),
+                                )
+                                .await;
+                        }
                         json!({"request_id":request_id,"job_id":job_id,"ok":true,"result":result})
                     }
                     Err(code) => {
@@ -396,31 +623,59 @@ impl CoreAudioRuntime {
                     .pointer("/args/volume_pct")
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32);
-                #[cfg(windows)]
-                let reply = self.native_control(sub, pos, vol);
-                #[cfg(not(windows))]
-                let reply = self.player.control_action(sub, pos, vol);
-                match reply {
-                    Ok(snap) => json!({
-                        "request_id": request_id,
-                        "ok": true,
-                        "session_id": snap.as_ref().map(|s| s.session_id.clone()),
-                        "result": {
-                            "status": snap.as_ref().map(|s| s.state.as_str()).unwrap_or("stopped"),
-                            "engine": self.player.engine_name(),
-                            "playback": snap
+                if local_playback {
+                    #[cfg(windows)]
+                    let reply = self.native_control(
+                        sub,
+                        pos,
+                        vol,
+                        payload["args"]["marquee_mode"].as_str(),
+                    );
+                    #[cfg(not(windows))]
+                    let reply: Result<
+                        Option<crate::audio::player::PlaybackSession>,
+                        &'static str,
+                    > = Err("E_PLAYER_UNAVAILABLE");
+                    match reply {
+                        Ok(snap) => json!({
+                            "request_id": request_id,
+                            "ok": true,
+                            "session_id": snap.as_ref().map(|s| s.session_id.clone()),
+                            "result": {
+                                "status": snap.as_ref().map(|s| s.state.as_str()).unwrap_or("stopped"),
+                                "engine": self.player.engine_name(),
+                                "playback": snap
+                            }
+                        }),
+                        Err(reason) => json!({
+                            "request_id": request_id,
+                            "ok": false,
+                            "error_code": "E_PLAYER_UNAVAILABLE",
+                            "detail": reason
+                        }),
+                    }
+                } else {
+                    match self.helper_music_control(native, &payload["args"]).await {
+                        Ok(data) => {
+                            json!({"request_id":request_id,"ok":true,"session_id":data["session_id"],"result":data})
                         }
-                    }),
-                    Err(reason) => json!({
-                        "request_id": request_id,
-                        "ok": false,
-                        "error_code": "E_PLAYER_UNAVAILABLE",
-                        "detail": reason
-                    }),
+                        Err(err) => {
+                            let code = err
+                                .split(':')
+                                .next()
+                                .unwrap_or("E_PLAYER_UNAVAILABLE")
+                                .trim()
+                                .to_owned();
+                            json!({"request_id":request_id,"ok":false,"error_code":code,"detail":err})
+                        }
+                    }
                 }
             }
             "music.play" => {
-                if self.registry.snapshot().sources.is_empty() {
+                let has_local_path = payload["args"]["path"]
+                    .as_str()
+                    .is_some_and(|p| !p.is_empty());
+                if !has_local_path && self.registry.snapshot().sources.is_empty() {
                     return json!({
                         "request_id": request_id,
                         "ok": false,
@@ -428,20 +683,33 @@ impl CoreAudioRuntime {
                         "detail": "节点尚未加载可用音源"
                     });
                 }
-                #[cfg(windows)]
-                let play = tokio::time::timeout(
-                    std::time::Duration::from_secs(28),
-                    self.play(scope, &payload["args"]),
-                )
-                .await
-                .unwrap_or(Err("E_MUSIC_TIMEOUT"));
-                #[cfg(not(windows))]
-                let play: Result<Value, &str> = Err("E_PLAYER_UNAVAILABLE");
-                match play {
-                    Ok(result) => {
-                        json!({"request_id":request_id,"ok":true,"session_id":result["session_id"],"result":result})
+                if local_playback {
+                    #[cfg(windows)]
+                    let play=self.play(scope,&payload["args"]).await.map_err(str::to_owned);
+                    #[cfg(not(windows))]
+                    let play: Result<Value, String> = Err("E_PLAYER_UNAVAILABLE".into());
+                    match play {
+                        Ok(result) => {
+                            json!({"request_id":request_id,"ok":true,"session_id":result["session_id"],"result":result})
+                        }
+                        Err(code) => json!({"request_id":request_id,"ok":false,"error_code":code}),
                     }
-                    Err(code) => json!({"request_id":request_id,"ok":false,"error_code":code}),
+                } else {
+                    let play=self.helper_play(native,scope,&payload["args"]).await;
+                    match play {
+                        Ok(result) => {
+                            json!({"request_id":request_id,"ok":true,"session_id":result["session_id"],"result":result})
+                        }
+                        Err(err) => {
+                            let code = err
+                                .split(':')
+                                .next()
+                                .unwrap_or("E_PLAYER_UNAVAILABLE")
+                                .trim()
+                                .to_owned();
+                            json!({"request_id":request_id,"ok":false,"error_code":code,"detail":err})
+                        }
+                    }
                 }
             }
             _ => json!({

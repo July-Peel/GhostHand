@@ -9,6 +9,7 @@ description = "GhostHand 2.0 wire, MCP, IPC, update, music, TTS, and probe proto
 base64.workspace = true
 hex.workspace = true
 rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

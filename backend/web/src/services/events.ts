@@ -26,7 +26,11 @@ export function useCoreEvents(enabled: boolean) {
       timer = setTimeout(() => {
         timer = undefined
         void client.invalidateQueries({ queryKey: devicesKey })
+        void client.invalidateQueries({ queryKey: ['audio-devices'] })
         if (refreshAll) {
+          refreshAudio()
+          void client.invalidateQueries({ queryKey: ['probe-target-history'] })
+          void client.invalidateQueries({ queryKey: ['probe-host-history'] })
           void client.invalidateQueries({ queryKey: ['messages'] })
           void client.invalidateQueries({ queryKey: ['connection'] })
           void client.invalidateQueries({ queryKey: ['rdp'] })
@@ -46,7 +50,32 @@ export function useCoreEvents(enabled: boolean) {
       }, 60)
     }
 
+    // Live audio notifications have no replay cursor.
+    function refreshAudio() {
+      window.dispatchEvent(new Event('ghosthand:audio-refresh'))
+      for (const key of ['audio-sources', 'tts-config', 'music-downloads']) {
+        void client.invalidateQueries({ queryKey: [key] })
+      }
+    }
+    let reconnecting = false
+    stream.onopen = () => {
+      if (!reconnecting) return
+      reconnecting = false
+      void client.invalidateQueries({ queryKey: ['audio-devices'] })
+      refreshAudio()
+    }
+    stream.addEventListener('music.source.verified', () => {
+      void client.invalidateQueries({ queryKey: ['audio-sources'] })
+    })
+    stream.addEventListener('music.device.sync', () => {
+      void client.invalidateQueries({ queryKey: ['audio-devices'] })
+      void client.invalidateQueries({ queryKey: ['audio-sources'] })
+    })
+    stream.addEventListener('tts.device.sync', () => {
+      void client.invalidateQueries({ queryKey: ['tts-config'] })
+    })
     stream.onerror = () => {
+      reconnecting = true
       void client.invalidateQueries({ queryKey: sessionKey })
     }
     stream.addEventListener('refresh', () => {
@@ -71,11 +100,12 @@ export function useCoreEvents(enabled: boolean) {
       try {
         const payload = JSON.parse(event.data) as {
           request_id?: string
+          action?: string
           device_id?: string
           state?: string
           version?: number
         }
-        if (payload.device_id) {
+        if (payload.device_id && (!payload.action || payload.action === 'music.download' || payload.action.startsWith('download.'))) {
           void client.invalidateQueries({ queryKey: musicDownloadsKey(payload.device_id) })
         }
         // 派发浏览器内事件以立即唤醒正在等待该请求终态的音乐服务调用（M2 修复）。
@@ -104,6 +134,7 @@ export function useProbeLiveStream(options: {
   deviceId?: string
   devices: Device[]
 }) {
+  const client = useQueryClient()
   const { active, deviceId, devices } = options
   const hasServerProbe = devices.some(d => d.probe !== undefined)
   const devMock = isDevMockEnabled()
@@ -145,6 +176,7 @@ export function useProbeLiveStream(options: {
       useProbeStore.getState().setStreamStatus('live')
     }
     stream.onerror = () => {
+      void client.invalidateQueries({ queryKey: sessionKey })
       useProbeStore.getState().setStreamStatus('reconnecting')
     }
     stream.addEventListener('snapshot', event => {
@@ -153,6 +185,11 @@ export function useProbeLiveStream(options: {
         const data = JSON.parse(event.data) as { devices?: Record<string, DeviceProbeSummary> }
         if (data.devices) {
           useProbeStore.getState().applySnapshot(data.devices, deviceId)
+          if (deviceId) {
+            for (const key of ['probe-config', 'probe-target-history', 'probe-host-history']) {
+              void client.invalidateQueries({ queryKey: [key, deviceId] })
+            }
+          }
         }
         useProbeStore.getState().setStreamStatus('live')
       } catch {
@@ -167,6 +204,8 @@ export function useProbeLiveStream(options: {
           tcp?: ProbeLiveDelta
           host?: ProbeHostDelta
         } & Partial<ProbeLiveDelta>
+        const id = payload.host?.device_id ?? payload.tcp?.device_id ?? payload.device_id
+        if (!id || (deviceId && id !== deviceId)) return
         if (payload.kind === 'host' && payload.host) {
           useProbeStore.getState().applyHostDelta(payload.host)
         } else if (payload.tcp) {
@@ -193,5 +232,5 @@ export function useProbeLiveStream(options: {
       stream.close()
       useProbeStore.getState().setStreamStatus('idle')
     }
-  }, [active, deviceId, devMock, hasServerProbe, scopedEligible])
+  }, [client, active, deviceId, devMock, hasServerProbe, scopedEligible])
 }

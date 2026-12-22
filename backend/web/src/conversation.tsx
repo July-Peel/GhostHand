@@ -441,7 +441,7 @@ export function Conversation({ device, devices, commands, session, opened, back,
               <span>音乐</span>
             </button>
           )}
-          {isAgentAICapable && (
+          {isAgentAICapable && device.platform !== 'android' && !device.revoked && (
             <button
               type="button"
               className={'policy-toggle' + (device.auto_approve ? ' is-auto' : '')}
@@ -893,6 +893,7 @@ function ConfirmationMessage({ card, device, session }: { card: ConfirmCard; dev
     },
   })
   const busy = decision.isPending || approveAll.isPending
+  const crossDevice = Boolean(card.target_device_id && card.target_device_id !== device.id)
   const status = { pending: '待确认', approved: '已确认', denied: '已拒绝', cancelled: '已关闭' }[card.decision]
   const title = card.device_name ? `[${card.device_name}] 请审核这一次操作` : '操作确认'
   return (
@@ -902,6 +903,7 @@ function ConfirmationMessage({ card, device, session }: { card: ConfirmCard; dev
         <div><h2>{title}</h2></div>
         <span className={'task-state ' + (card.decision === 'pending' ? 'waiting_user' : '')} role="status">{status}</span>
       </header>
+      {crossDevice && <p>目标设备编号 <code>{card.target_device_id}</code></p>}
       <p>{card.summary}</p>
       {card.attachment_id && (
         <a className="confirmation-image" href={api.attachment(card.attachment_id, 'content')} target="_blank" rel="noreferrer">
@@ -911,7 +913,7 @@ function ConfirmationMessage({ card, device, session }: { card: ConfirmCard; dev
       {card.decision === 'pending' && (
         <footer>
           <button type="button" className="secondary-button" disabled={busy} onClick={() => decision.mutate(false)}>拒绝</button>
-          {!card.device_name && device.id !== FREE_CHAT_ID &&
+          {!crossDevice && !card.device_name && device.id !== FREE_CHAT_ID && device.platform !== 'android' && !device.revoked &&
             <button type="button" className="secondary-button" disabled={busy} onClick={() => approveAll.mutate()}>确认并开启本机免确认</button>}
           <button type="button" className="primary-button" disabled={busy} onClick={() => decision.mutate(true)}>确认执行</button>
         </footer>

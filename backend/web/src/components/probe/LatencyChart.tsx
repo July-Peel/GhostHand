@@ -6,17 +6,6 @@ const PAD_RIGHT = 16
 const PAD_TOP = 14
 const PAD_BOTTOM = 24
 
-/** 根据采样粒度计算判定“时间断档”的最大允许间隔毫秒数（超过该阈值即断开折线，不跨离线区间连线）。 */
-function resolveMaxGapMs(points: TcpHistoryPoint[], step: 'raw' | '1m' | '1h'): number {
-  if (step === '1h') return Math.round(2.5 * 3_600_000)
-  if (step === '1m') return Math.round(2.5 * 60_000)
-  const declared = points
-    .map(p => p.effective_interval_ms)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
-  const baseMs = declared.length > 0 ? Math.max(...declared) : 15_000
-  return Math.max(45_000, Math.round(baseMs * 2.5))
-}
-
 /** 计算当前时间轴的起止毫秒区间，用于按真实时间戳映射横坐标。 */
 function resolveTimeRange(points: TcpHistoryPoint[], from?: number, to?: number): [number, number] {
   const start = typeof from === 'number' && Number.isFinite(from)
@@ -33,6 +22,7 @@ export function LatencyChart({
   from,
   to,
   step = 'raw',
+  stepMs,
   activeIndex,
   onHoverIndex,
 }: {
@@ -40,6 +30,7 @@ export function LatencyChart({
   from?: number
   to?: number
   step?: 'raw' | '1m' | '1h'
+  stepMs?: number | null
   activeIndex: number | null
   onHoverIndex: (index: number | null) => void
 }) {
@@ -92,7 +83,7 @@ export function LatencyChart({
     if (points.length === 0) return
     const [minTs, maxTs] = resolveTimeRange(points, from, to)
     const spanMs = Math.max(1, maxTs - minTs)
-    const maxGapMs = resolveMaxGapMs(points, step)
+    const bucketMs = stepMs ?? (step === '1h' ? 3_600_000 : step === '1m' ? 60_000 : null)
     const xAtTs = (ts: number) => {
       const clamped = Math.max(0, Math.min(1, (ts - minTs) / spanMs))
       return PAD_LEFT + clamped * plotW
@@ -104,14 +95,15 @@ export function LatencyChart({
     ctx.lineWidth = 2
     ctx.beginPath()
     let drawing = false
-    let prevOkTs: number | null = null
+    let previous: TcpHistoryPoint | null = null
     points.forEach(p => {
       if (p.avg_latency_us === null) {
         drawing = false
-        prevOkTs = null
+        previous = null
         return
       }
-      if (prevOkTs !== null && p.ts - prevOkTs > maxGapMs) {
+      const maxGapMs = bucketMs ?? Math.max(previous?.effective_interval_ms ?? 0, p.effective_interval_ms ?? 0, 1000) * 2.5
+      if (previous && p.ts - previous.ts > maxGapMs) {
         drawing = false
       }
       const x = xAtTs(p.ts)
@@ -122,7 +114,7 @@ export function LatencyChart({
       } else {
         ctx.lineTo(x, y)
       }
-      prevOkTs = p.ts
+      previous = p
     })
     ctx.stroke()
 
@@ -161,7 +153,7 @@ export function LatencyChart({
       ctx.stroke()
       ctx.setLineDash([])
     }
-  }, [points, from, to, step, activeIndex])
+  }, [points, from, to, step, stepMs, activeIndex])
 
   function handlePointer(clientX: number, rect: DOMRect) {
     if (points.length === 0) return

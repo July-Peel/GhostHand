@@ -738,9 +738,11 @@ name = "gh-probe"
 version = "2.0.0-alpha.1"
 dependencies = [
  "gh-protocol",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -750,6 +752,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "rand 0.8.8",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -796,6 +799,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
+ "encoding_rs",
  "flate2",
  "futures-util",
  "gh-js-host",
@@ -807,6 +811,7 @@ dependencies = [
  "hmac",
  "libc",
  "rand 0.8.8",
+ "regex",
  "reqwest",
  "rusqlite",
  "rustls",
@@ -1667,6 +1672,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

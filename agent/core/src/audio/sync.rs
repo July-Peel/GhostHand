@@ -44,9 +44,27 @@ impl AudioConfigStore {
         registry: &MusicSourceRegistry,
         limits: &JsExecutionLimits,
     ) -> Option<MusicSourceSyncResultPayload> {
-        let raw = fs::read(self.sources_json_path()).ok()?;
-        let payload: MusicSourceSyncPayload = serde_json::from_slice(&raw).ok()?;
-        Some(registry.apply_sync_bundle(&payload, limits))
+        #[derive(serde::Deserialize)]
+        struct SavedBundle {
+            #[serde(flatten)]
+            payload: MusicSourceSyncPayload,
+            #[serde(default)]
+            loaded_sources: Option<Vec<gh_protocol::LoadedMusicSourceStatus>>,
+        }
+        let path = self.sources_json_path();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 112 << 20 {
+            return None;
+        }
+        let raw = fs::read(path).ok()?;
+        let saved: SavedBundle = serde_json::from_slice(&raw).ok()?;
+        // Never re-run network initialization without a network bridge on cold start.
+        // Old Go bundles have no cached declarations and use the offline loader.
+        Some(registry.apply_verified_bundle(
+            &saved.payload,
+            limits,
+            saved.loaded_sources.as_deref(),
+        ))
     }
 
     pub fn handle_source_sync(
@@ -55,14 +73,32 @@ impl AudioConfigStore {
         payload: &MusicSourceSyncPayload,
         limits: &JsExecutionLimits,
     ) -> MusicSourceSyncResultPayload {
-        let mut result = registry.apply_sync_bundle(payload, limits);
-        if result.state == "synced" || result.state == "partial" {
-            if let Err(err) = self.persist_json(&self.sources_json_path(), payload) {
-                tracing::warn!(error = %err, "failed to persist music_sources.json");
-                result.detail = format!("{}; persist warning: {err}", result.detail);
-            }
+        self.commit_sources(registry, payload, limits, None)
+    }
+
+    pub(super) fn commit_sources(
+        &self,
+        registry: &MusicSourceRegistry,
+        payload: &MusicSourceSyncPayload,
+        limits: &JsExecutionLimits,
+        reports: Option<&[gh_protocol::LoadedMusicSourceStatus]>,
+    ) -> MusicSourceSyncResultPayload {
+        #[derive(serde::Serialize)]
+        struct SavedBundle<'a> {
+            #[serde(flatten)]
+            payload: &'a MusicSourceSyncPayload,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            loaded_sources: Option<&'a [gh_protocol::LoadedMusicSourceStatus]>,
         }
-        result
+        registry.apply_with_commit(payload, limits, reports, || {
+            self.persist_json(
+                &self.sources_json_path(),
+                &SavedBundle {
+                    payload,
+                    loaded_sources: reports,
+                },
+            )
+        })
     }
 
     pub(super) fn persist_json<T: serde::Serialize>(

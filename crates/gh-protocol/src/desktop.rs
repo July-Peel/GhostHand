@@ -76,3 +76,20 @@ pub struct BrowserExtensionStatus {
     #[serde(rename = "error", default, skip_serializing_if = "String::is_empty")]
     pub error: String,
 }
+
+/// Legacy senders omit the selector and query Chrome.
+#[derive(Serialize,Deserialize)]
+pub struct BrowserStatusRequest {
+    #[serde(flatten)]
+    pub request: DesktopRequest,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub browser:String,
+}
+
+impl BrowserExtensionStatus {
+    pub fn valid_for(&self,browser:&str)->bool{
+        matches!(browser,"chrome"|"edge") && self.browser==browser && self.error.is_empty()
+            && self.version.len()<=64 && self.version.bytes().all(|b|b.is_ascii_digit()||b==b'.')
+            && (self.extension_id.is_empty() || (self.extension_id.len()==32 && self.extension_id.bytes().all(|b|matches!(b,b'a'..=b'p'))))
+    }
+}

@@ -436,7 +436,7 @@ internal sealed class MusicPlayer : IDisposable
         if (c.Player == null) return new { state = "idle" };
         var position = Position(c);
         var cue = CurrentCue(c, position);
-        return new { state = c.Name == "tts" && c.State == "playing" ? "speaking" : c.State, title = c.Title, artist = c.Artist,
+        return new { session_id = c.Session, revision = c.Revision, state = c.Name == "tts" && c.State == "playing" ? "speaking" : c.State, title = c.Title, artist = c.Artist,
             voice = c.Voice, chunk_index = c.Index, total_chunks = c.Count, position_ms = position, duration_ms = c.Duration,
             volume_pct = c.Volume, marquee_mode = c.Mode, current_lyric = cue, current_sentence = cue };
     }

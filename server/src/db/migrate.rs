@@ -100,7 +100,9 @@ pub fn list_user_tables(conn: &Connection) -> Result<BTreeSet<String>, MigrateEr
 
 fn check_foreign_keys(conn: &Connection) -> Result<(), MigrateError> {
     let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
-    let count = stmt.query_map([], |_| Ok(()))?.count();
+    let mut count = 0;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() { count += 1; }
     if count > 0 {
         return Err(MigrateError::ForeignKeyViolations(count));
     }
@@ -190,8 +192,18 @@ fn verify_expected_tables(conn: &Connection, expected: &[&str]) -> Result<(), Mi
 
 /// Migrate `ghosthand.db` from v0 (fresh) or v15 (legacy Go) to v16, or verify existing v16.
 pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
-    enable_wal(conn)?;
     configure_connection(conn)?;
+    let initial: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match initial {
+        0 => {
+            let tables = list_user_tables(conn)?;
+            if !tables.is_empty() { return Err(MigrateError::DirtyVersionZero(tables.into_iter().collect())); }
+        }
+        1..=14 => return Err(MigrateError::LegacyVersionNeedsV15First(initial)),
+        MAIN_LEGACY_VERSION | MAIN_TARGET_VERSION => verify_main_schema(conn, initial)?,
+        _ => return Err(MigrateError::UnsupportedMainVersion(initial)),
+    }
+    enable_wal(conn)?;
 
     let tx = conn.transaction()?;
     let version: i32 = tx.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -237,8 +249,17 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
 
 /// Migrate `metrics.db` from v0 to v1, or verify existing v1 (4 tables).
 pub fn migrate_metrics_db(conn: &mut Connection) -> Result<i32, MigrateError> {
-    enable_wal(conn)?;
     configure_connection(conn)?;
+    let initial: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match initial {
+        0 => {
+            let tables = list_user_tables(conn)?;
+            if !tables.is_empty() { return Err(MigrateError::DirtyVersionZero(tables.into_iter().collect())); }
+        }
+        METRICS_TARGET_VERSION => verify_metrics_schema(conn)?,
+        _ => return Err(MigrateError::UnsupportedMetricsVersion(initial)),
+    }
+    enable_wal(conn)?;
 
     let tx = conn.transaction()?;
     let version: i32 = tx.query_row("PRAGMA user_version;", [], |r| r.get(0))?;

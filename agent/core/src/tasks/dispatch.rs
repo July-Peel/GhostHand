@@ -1,9 +1,10 @@
-//! MCP tool call dispatcher enforcing platform whitelists and strict audio argument validation.
+//! MCP tool call dispatcher enforcing platform whitelists and Go-equivalent argument validation.
 
 use gh_music::validate_audio_args;
 use gh_protocol::{
-    MCPCall, MCPResult, Platform, TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD, TOOL_MUSIC_PLAY,
-    TOOL_MUSIC_SEARCH, TOOL_STATUS, TOOL_TTS_CONTROL, TOOL_TTS_SPEAK, TOOL_TTS_VOICES,
+    validate_base_tool, MCPCall, MCPResult, Platform, TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD,
+    TOOL_MUSIC_PLAY, TOOL_MUSIC_SEARCH, TOOL_STATUS, TOOL_TTS_CONTROL, TOOL_TTS_SPEAK,
+    TOOL_TTS_VOICES,
 };
 
 use crate::tasks::tools::is_tool_allowed;
@@ -35,16 +36,22 @@ pub fn validate_mcp_call(platform: &Platform, call: &MCPCall) -> Result<(), MCPR
             ),
         });
     }
-    if is_audio_tool(&call.tool_name) {
-        if let Err(err) = validate_audio_args(&call.tool_name, call.arguments.get().as_bytes()) {
-            return Err(MCPResult {
-                call_id: call.call_id.clone(),
-                task_id: call.task_id.clone(),
-                data: None,
-                attachment_id: String::new(),
-                error: format!("E_TOOL_ARGUMENTS: {err}"),
-            });
-        }
+    let validation = if is_audio_tool(&call.tool_name) {
+        validate_audio_args(&call.tool_name, call.arguments.get().as_bytes())
+            .map(|_| ())
+            .map_err(|err| format!("E_TOOL_ARGUMENTS: {err}"))
+    } else {
+        validate_base_tool(&call.tool_name, call.arguments.get().as_bytes())
+            .map_err(|err| format!("E_TOOL_ARGUMENTS: {err}"))
+    };
+    if let Err(err) = validation {
+        return Err(MCPResult {
+            call_id: call.call_id.clone(),
+            task_id: call.task_id.clone(),
+            data: None,
+            attachment_id: String::new(),
+            error: err,
+        });
     }
     Ok(())
 }

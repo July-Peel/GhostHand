@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use base64::Engine;
 use gh_protocol::{new_token, sha256_hex, Enrollment, EnrollmentResult, AGENT_SOCKET_PATH};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -24,8 +25,14 @@ pub enum ConnectError {
 }
 
 /// 校验 TLS 叶子证书 DER 字节的 SHA-256 指纹是否与配置的 `pin` 恒定时间一致（A2 修复）。
-pub fn verify_leaf_certificate_pin(expected_pin_hex: &str, leaf_der: &[u8]) -> Result<(), ConnectError> {
-    let expected = expected_pin_hex.trim().replace(':', "").to_ascii_lowercase();
+pub fn verify_leaf_certificate_pin(
+    expected_pin_hex: &str,
+    leaf_der: &[u8],
+) -> Result<(), ConnectError> {
+    let expected = expected_pin_hex
+        .trim()
+        .replace(':', "")
+        .to_ascii_lowercase();
     if expected.is_empty() {
         return Ok(());
     }
@@ -77,9 +84,15 @@ pub async fn ensure_paired(cfg: &mut CoreConfig) -> Result<(), ConnectError> {
         return Err(ConnectError::PairStatus(resp.status().as_u16()));
     }
     let res: EnrollmentResult = resp.json().await?;
-    if res.device_id.len() != 26 || res.update_key.trim().is_empty() {
+    let valid_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&res.update_key)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|key| ed25519_dalek::VerifyingKey::from_bytes(&key).ok())
+        .is_some_and(|key| !key.is_weak());
+    if !gh_protocol::is_valid_ulid(&res.device_id) || !valid_key {
         return Err(ConnectError::Ws(
-            "invalid enrollment response (missing device_id or update_key)".into(),
+            "invalid enrollment response (device_id or update_key)".into(),
         ));
     }
     cfg.device_id = res.device_id;

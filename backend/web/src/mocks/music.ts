@@ -87,6 +87,7 @@ export async function mockMusicSearch(
   keyword: string,
   platform: string,
   signal?: AbortSignal,
+  page = 1,
 ): Promise<MusicRequestResponse> {
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(resolve, 180)
@@ -106,7 +107,8 @@ export async function mockMusicSearch(
     request_id: `req_search_${Date.now()}`,
     state: 'succeeded',
     result: {
-      candidates: filtered,
+      candidates: filtered.slice((page - 1) * 20, page * 20),
+      total: filtered.length, page, limit: 20,
       partial_errors: [],
     },
   }
@@ -142,7 +144,7 @@ export async function mockMusicPlay(
 
 export async function mockMusicControl(
   deviceId: string,
-  action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek',
+  action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'status',
   extra?: { volume_pct?: number; position_ms?: number },
 ): Promise<MusicRequestResponse> {
   const current = playbackByDevice.get(deviceId)

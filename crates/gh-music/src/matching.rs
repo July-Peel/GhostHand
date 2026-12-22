@@ -87,7 +87,7 @@ pub fn durations_compatible_strict(a_ms: u64, b_ms: u64) -> bool {
     if max_val >= 120_000 && min_val <= 60_000 {
         return false;
     }
-    let threshold = 3_000u64.max((max_val * 3) / 100);
+    let threshold = 3_000u64.max(max_val.saturating_mul(3) / 100);
     diff <= threshold
 }
 

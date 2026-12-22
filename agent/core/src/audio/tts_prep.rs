@@ -1,7 +1,7 @@
 //! Go 1.0 全参数兼容的 TTS 输入解析、Markdown 朗读清理与音频原子保存实现（对齐 Doc 08 第 9 节）。
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,82 +14,101 @@ use crate::ipc::NativeHelperBridge;
 
 /// Go 1.0 `proto/audio_mcp.go` 规定的单次朗读最大字符数（50,000 字）。
 pub const MAX_TTS_TEXT_CHARS: usize = 50_000;
-/// `file_path` 读取的最大原始文件字节数（512 KiB）。
-const MAX_TTS_FILE_BYTES: usize = 512 << 10;
+/// `file_path` 读取的最大原始文件字节数（2 MiB）。
+const MAX_TTS_FILE_BYTES: usize = 2 << 20;
 
 /// 清理 Markdown 语法噪声（代码块、链接 URL、标题 `#`、引用符与强调符号），生成自然可朗读文本。
 pub fn clean_markdown_for_speech(raw: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^ {0,3}(?:#{1,6}[ \t]+|>[ \t]*|[-*+][ \t]+|[0-9]+\.[ \t]+)").unwrap()
+    });
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"!?\[([^\]]*)\]\([^)]+\)").unwrap());
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"https?://[^\s）。，；！？<>]+").unwrap());
     let mut out = String::with_capacity(raw.len());
-    let mut in_code_fence = false;
+    let mut fence = None;
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            if in_code_fence {
-                out.push_str("代码块已省略。\n");
-            }
-            continue;
-        }
-        if in_code_fence {
-            continue;
-        }
-        if trimmed.is_empty()
-            || trimmed.chars().all(|c| matches!(c, '-' | '*' | '_' | '=' | ' '))
-                && trimmed.len() >= 3
-        {
-            continue;
-        }
-        let mut s = trimmed
-            .trim_start_matches('#')
-            .trim_start_matches('>')
-            .trim()
-            .to_owned();
-        if let Some(rest) = s
-            .strip_prefix("- ")
-            .or_else(|| s.strip_prefix("* "))
-            .or_else(|| s.strip_prefix("+ "))
-        {
-            s = rest.to_owned();
-        }
-        s = strip_markdown_links(&s);
-        s = s
-            .replace("**", "")
-            .replace("__", "")
-            .replace("~~", "")
-            .replace('`', "");
-        let clean_line = s.trim();
-        if !clean_line.is_empty() {
-            out.push_str(clean_line);
-            out.push('\n');
-        }
-    }
-    out.trim().to_owned()
-}
-
-/// 将 Markdown 图片/超链接 `![alt](url)` 与 `[label](url)` 折叠为可朗读文本。
-fn strip_markdown_links(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let is_img = chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[';
-        if is_img || chars[i] == '[' {
-            let start_label = if is_img { i + 2 } else { i + 1 };
-            if let Some(close_br) = (start_label..chars.len()).find(|&k| chars[k] == ']') {
-                if close_br + 1 < chars.len() && chars[close_br + 1] == '(' {
-                    if let Some(close_pa) = (close_br + 2..chars.len()).find(|&k| chars[k] == ')') {
-                        let label: String = chars[start_label..close_br].iter().collect();
-                        out.push_str(label.trim());
-                        i = close_pa + 1;
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3 {
+            if let Some(marker @ ('~' | '\x60')) = trimmed.chars().next() {
+                let width = trimmed.len() - trimmed.trim_start_matches(marker).len();
+                match fence {
+                    None if width >= 3 => {
+                        fence = Some((marker, width));
+                        out.push('\n');
                         continue;
                     }
+                    Some((m, n))
+                        if m == marker && width >= n && trimmed[width..].trim().is_empty() =>
+                    {
+                        fence = None;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        if fence.is_none() {
+            out.push_str(line);
+            out.push('\n');
+        }
     }
-    out
+    let text = HEADING.replace_all(&out, "");
+    let text = LINK.replace_all(&text, "$1");
+    URL.replace_all(&text, "链接")
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('\x60', "")
+        .trim()
+        .to_owned()
+}
+
+fn speech_path(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw.trim());
+    if !path.is_absolute()
+        || raw.contains('\0')
+        || raw.trim().starts_with("//")
+        || raw.trim().starts_with('\\')
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().any(
+                |c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')),
+            )
+        {
+            return None;
+        }
+    }
+    #[cfg(target_os = "android")]
+    let path = if let Ok(relative) = path.strip_prefix("/sdcard") {
+        fs::canonicalize("/sdcard").ok()?.join(relative)
+    } else {
+        path
+    };
+    (!path.ancestors().any(Path::is_symlink)).then_some(path)
+}
+
+fn valid_mp3_target(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.ancestors().any(Path::is_symlink)
+        && path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("mp3"))
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 /// 解析并校验 `tts.speak` 的全部 Go 1.0 参数：处理 `text`/`file_path`/`from_clipboard` 互斥与 50000 字语义分块。
@@ -116,12 +135,11 @@ pub async fn prepare_tts_speak_input(
         return Err("E_TOOL_ARGUMENTS");
     }
 
-    let (source_kind, raw_text, default_title, default_clean_md) = if has_text {
+    let (source_kind, raw_text, default_title) = if has_text {
         (
             "text".to_owned(),
             args["text"].as_str().unwrap_or_default().to_owned(),
             String::new(),
-            false,
         )
     } else if has_file {
         let raw_path = args["file_path"]
@@ -129,59 +147,75 @@ pub async fn prepare_tts_speak_input(
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.contains('\0'))
             .ok_or("E_TOOL_ARGUMENTS")?;
-        let path = Path::new(raw_path);
-        if path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
+        let path = speech_path(raw_path).ok_or("E_TTS_FILE_UNREADABLE")?;
+        let extension = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let unreadable = "E_TTS_FILE_UNREADABLE";
+        if !path.is_absolute()
+            || path.ancestors().any(Path::is_symlink)
+            || !matches!(
+                extension.as_str(),
+                "txt" | "md" | "markdown" | "log" | "csv"
+            )
+            || !path.is_file()
         {
-            return Err("E_TOOL_ARGUMENTS");
+            return Err(unreadable);
         }
-        let meta = fs::metadata(path).map_err(|_| "E_FS_IO")?;
-        if !meta.is_file() || meta.len() as usize > MAX_TTS_FILE_BYTES {
-            return Err("E_TOOL_ARGUMENTS");
+        let mut bytes = Vec::new();
+        fs::File::open(&path)
+            .and_then(|file| {
+                file.take((MAX_TTS_FILE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|_| unreadable)?;
+        if bytes.len() > MAX_TTS_FILE_BYTES || bytes.contains(&0) {
+            return Err(unreadable);
         }
-        let content = fs::read_to_string(path).map_err(|_| "E_FS_IO")?;
+        let content = match std::str::from_utf8(&bytes) {
+            Ok(text) => text.trim_start_matches('\u{feff}').to_owned(),
+            Err(_) => encoding_rs::GBK
+                .decode_without_bom_handling_and_without_replacement(&bytes)
+                .ok_or(unreadable)?
+                .into_owned(),
+        };
         let fname = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default()
             .to_owned();
-        ("file".to_owned(), content, fname, true)
+        ("file".to_owned(), content, fname)
     } else {
         if native.snapshot().helper_state != "ready" {
             return Err("E_HELPER_UNAVAILABLE");
         }
+        // 对齐 Go `speechText`：经 Helper `audio.clipboard` 读取桌面会话剪贴板文本。
         let reply = native
-            .call_method(
-                "mcp.call",
-                json!({
-                    "call_id": gh_protocol::new_id(),
-                    "task_id": "tts_clipboard",
-                    "tool_name": gh_protocol::TOOL_CLIPBOARD,
-                    "arguments": { "action": "get" },
-                    "approved": true,
-                }),
-                Duration::from_secs(10),
-            )
+            .call_method("audio.clipboard", json!({}), Duration::from_secs(10))
             .await
-            .map_err(|_| "E_HELPER_UNAVAILABLE")?;
-        let clip_text = reply
-            .get("data")
-            .and_then(|d| d.get("text"))
-            .or_else(|| reply.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+            .map_err(|_| "E_TTS_FILE_UNREADABLE")?;
+        // Helper `audio.*` 回复是 `{data: ...}` 封装（对齐 Go `audioRPCOn` 取 `reply.Data`）。
+        let reply = reply.get("data").cloned().unwrap_or(reply);
+        let clip_text = match &reply {
+            Value::String(text) => text.clone(),
+            other => other
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
         if clip_text.trim().is_empty() {
             return Err("E_TOOL_ARGUMENTS");
         }
-        ("clipboard".to_owned(), clip_text, "剪贴板朗读".into(), false)
+        ("clipboard".to_owned(), clip_text, "剪贴板".into())
     };
 
     let clean_md = args
         .get("clean_markdown")
         .and_then(Value::as_bool)
-        .unwrap_or(default_clean_md);
+        .unwrap_or(true);
     let cleaned_text = if clean_md {
         clean_markdown_for_speech(&raw_text)
     } else {
@@ -211,7 +245,13 @@ pub async fn prepare_tts_speak_input(
     let marquee_mode = args
         .get("marquee_mode")
         .and_then(Value::as_str)
-        .unwrap_or("flash_then_banner");
+        .unwrap_or_else(|| {
+            if settings.marquee_mode.is_empty() {
+                "flash_then_banner"
+            } else {
+                &settings.marquee_mode
+            }
+        });
     if !matches!(
         marquee_mode,
         "flash_then_banner" | "full" | "banner_only" | "silent"
@@ -225,10 +265,8 @@ pub async fn prepare_tts_speak_input(
             if trimmed.contains('\0') {
                 return Err("E_TOOL_ARGUMENTS");
             }
-            let p = PathBuf::from(trimmed);
-            if p.symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-            {
+            let p = speech_path(trimmed).ok_or("E_TOOL_ARGUMENTS")?;
+            if !valid_mp3_target(&p) {
                 return Err("E_TOOL_ARGUMENTS");
             }
             Some(p)
@@ -241,10 +279,16 @@ pub async fn prepare_tts_speak_input(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(200).collect::<String>())
-        .unwrap_or(default_title);
+        .map(|s| s.chars().take(120).collect::<String>())
+        .unwrap_or_else(|| {
+            if default_title.is_empty() {
+                "语音朗读".to_owned()
+            } else {
+                default_title
+            }
+        });
 
-    let chunks = gh_tts::split_tts_chunks(&cleaned_text, 240);
+    let chunks = gh_tts::split_tts_chunks(&cleaned_text, 300);
     if chunks.is_empty() {
         return Err("E_TOOL_ARGUMENTS");
     }
@@ -272,7 +316,8 @@ pub async fn prepare_tts_speak_input(
         style_preset: args
             .get("style_preset")
             .and_then(Value::as_str)
-            .unwrap_or_default()
+            .filter(|s|!s.is_empty())
+            .unwrap_or("default")
             .to_owned(),
         music_policy: policy.to_owned(),
         volume_pct: volume as i32,
@@ -283,32 +328,84 @@ pub async fn prepare_tts_speak_input(
 
 /// 将合成后的多段 MP3 音频原子保存到 `save_audio_path`（通过同目录临时文件落盘并替换）。
 pub fn atomic_save_audio_file(path: &Path, chunks: &[Vec<u8>]) -> Result<u64, &'static str> {
+    save_audio_chunks(path, chunks, |temp, target| {
+        fs::rename(temp, target).map_err(|_| "E_FS_IO")
+    })
+}
+
+pub(super) fn save_audio_chunks<T: AsRef<[u8]>>(
+    path: &Path,
+    chunks: &[T],
+    publish: impl FnOnce(&Path, &Path) -> Result<(), &'static str>,
+) -> Result<u64, &'static str> {
+    if !valid_mp3_target(path) || chunks.is_empty() || chunks.iter().any(|c| c.as_ref().is_empty())
+    {
+        return Err("E_TOOL_ARGUMENTS");
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|_| "E_FS_IO")?;
     }
     let tmp = path.with_extension(format!("mp3.{}.tmp", gh_protocol::new_id()));
     let mut total: u64 = 0;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp).map_err(|_| "E_FS_IO")?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
         for chunk in chunks {
-            f.write_all(chunk)?;
-            total += chunk.len() as u64;
+            let bytes = chunk.as_ref();
+            total += bytes.len() as u64;
+            if total > 128 << 20 {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+            }
+            f.write_all(bytes)?;
         }
         f.sync_all()?;
         Ok(())
     })();
-    if write_res.is_err() {
+    drop(f);
+    if write_res.is_err() || !valid_mp3_target(path) {
         let _ = fs::remove_file(&tmp);
         return Err("E_FS_IO");
     }
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err("E_FS_IO");
-        }
+    if let Err(code) = publish(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(code);
     }
     Ok(total)
+}
+
+impl super::CoreAudioRuntime {
+    /// Write without holding the player lock. A stop or replacement invalidates the
+    /// session before the final rename, even when disk I/O is already in progress.
+    pub(super) async fn publish_speech<T: AsRef<[u8]> + Send + 'static>(
+        self: &Arc<Self>,
+        id: &str,
+        path: PathBuf,
+        chunks: Vec<T>,
+    ) -> Result<(), &'static str> {
+        let audio = Arc::clone(self);
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            save_audio_chunks(&path, &chunks, |temp, target| {
+                let outcome = audio.speech_outcome.lock().expect("speech outcome");
+                if !outcome
+                    .as_ref()
+                    .is_some_and(|v| v["session_id"].as_str() == Some(id.as_str()))
+                {
+                    return Err("E_CANCELLED");
+                }
+                fs::rename(temp, target).map_err(|_| "E_FS_IO")
+            })
+            .map(|_| ())
+        })
+        .await
+        .map_err(|_| "E_FS_IO")?
+    }
 }
 
 #[cfg(test)]
@@ -325,7 +422,7 @@ mod tests {
         assert!(cleaned.contains("标题"));
         assert!(cleaned.contains("文档"));
         assert!(!cleaned.contains("https://example.com"));
-        assert!(cleaned.contains("代码块已省略"));
+        assert!(!cleaned.contains("fn main"));
 
         let bridge = Arc::new(NativeHelperBridge::new(&Platform::Windows));
         let cfg = gh_tts::default_tts_config();

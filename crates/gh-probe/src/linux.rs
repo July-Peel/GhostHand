@@ -15,8 +15,10 @@ pub fn parse_proc_stat_cpu(content: &str) -> Option<(u64, u64)> {
     let nums: Vec<u64> = line
         .split_whitespace()
         .skip(1)
-        .filter_map(|s| s.parse::<u64>().ok())
-        .collect();
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<Result<_, _>>()
+        .ok()?;
     if nums.len() < 4 {
         return None;
     }
@@ -47,14 +49,23 @@ pub fn parse_proc_meminfo(content: &str) -> Option<(u64, u64)> {
     let mut avail_kb: Option<u64> = None;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
-            total_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok());
+            avail_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
         }
     }
-    let total = total_kb?.saturating_mul(1024);
-    let avail = avail_kb?.saturating_mul(1024).min(total);
-    Some((total.saturating_sub(avail), total))
+    let total = total_kb?.checked_mul(1024)?;
+    let avail = avail_kb?.checked_mul(1024)?;
+    if total == 0 {
+        return None;
+    }
+    Some((total.checked_sub(avail)?, total))
 }
 
 /// Parse `/proc/uptime` leading float seconds into integer seconds.
@@ -66,6 +77,34 @@ pub fn parse_proc_uptime(content: &str) -> Option<u64> {
     } else {
         None
     }
+}
+
+/// Linux reports the root filesystem. On Android the writable data partition
+/// is the relevant capacity for user files and the application cache.
+pub(crate) fn local_disk_usage() -> Option<(u64, u64)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let path = if cfg!(target_os = "android") {
+            c"/data"
+        } else {
+            c"/"
+        };
+        let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::statvfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // statvfs initializes all fields on success.
+        let info = unsafe { info.assume_init() };
+        let block = info.f_frsize as u64;
+        let size = (info.f_blocks as u64).checked_mul(block)?;
+        let free = (info.f_bfree as u64).checked_mul(block)?;
+        if size == 0 {
+            return None;
+        }
+        Some((size.checked_sub(free)?, size))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    None
 }
 
 #[derive(Debug, Default)]
@@ -80,7 +119,7 @@ impl LinuxHostCollector {
             .unwrap_or_else(|| "linux-boot".to_owned())
     }
 
-    fn collect_net_bytes() -> (Vec<String>, Option<u64>, Option<u64>) {
+    pub(crate) fn collect_net_bytes() -> (Vec<String>, Option<u64>, Option<u64>) {
         let net_root = Path::new("/sys/class/net");
         let Ok(entries) = fs::read_dir(net_root) else {
             return (Vec::new(), None, None);
@@ -136,7 +175,7 @@ impl HostCollector for LinuxHostCollector {
             arch: Some(std::env::consts::ARCH.to_owned()),
             cpu_cores,
             mem_total_bytes: mem_total,
-            disk_total_bytes: None,
+            disk_total_bytes: local_disk_usage().map(|(_, total)| total),
         })
     }
 
@@ -153,14 +192,15 @@ impl HostCollector for LinuxHostCollector {
             .ok()
             .and_then(|c| parse_proc_uptime(&c));
 
+        let disk = local_disk_usage();
         Ok(RawHostReading {
             counter_epoch,
             cpu_busy_ticks: cpu.map(|(b, _)| b),
             cpu_total_ticks: cpu.map(|(_, t)| t),
             mem_used_bytes: mem.map(|(u, _)| u),
             mem_total_bytes: mem.map(|(_, t)| t),
-            disk_used_bytes: None,
-            disk_total_bytes: None,
+            disk_used_bytes: disk.map(|(used, _)| used),
+            disk_total_bytes: disk.map(|(_, total)| total),
             rx_total_bytes,
             tx_total_bytes,
             uptime_s,

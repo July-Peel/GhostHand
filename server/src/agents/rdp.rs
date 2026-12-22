@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gh_protocol::{
-    new_id, new_token, now_unix_ms, token_hash, DesktopRequest, DesktopResult, MessageType,
+    new_id, new_token, now_unix_ms, token_hash, DesktopRequest, MessageType,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -12,6 +12,13 @@ use subtle::ConstantTimeEq;
 use crate::agents::rdp_models::{RdpOperationManager, RdpTicketRecord, RedeemedRdpCredential};
 use crate::http::errors::ApiError;
 use crate::http::session::AppState;
+
+struct OperationGuard<'a>(&'a RdpOperationManager,&'a str);
+impl Drop for OperationGuard<'_>{
+    fn drop(&mut self){
+        self.0.finish_operation(self.1,"cancelled","操作等待已取消。".to_owned());
+    }
+}
 
 impl RdpOperationManager {
     /// 创建新的 RDP 票据与操作状态管理器实例。
@@ -24,6 +31,7 @@ impl RdpOperationManager {
         &self,
         device_id: &str,
         kind: MessageType,
+        conn_gen:u64,config_version:Option<i64>,
     ) -> (String, String, i64) {
         let now = now_unix_ms();
         let ttl_ms = match kind {
@@ -49,7 +57,7 @@ impl RdpOperationManager {
             RdpTicketRecord {
                 operation_id: op_id.clone(),
                 device_id: device_id.to_owned(),
-                kind,
+                kind,conn_gen,config_version,
                 ticket_hash,
                 expires_at,
                 redeemed: false,
@@ -77,7 +85,7 @@ impl RdpOperationManager {
             || rec.kind != MessageType::RdpUnlock
             || rec.ticket_hash.is_empty()
             || rec.redeemed
-            || now > rec.expires_at
+            || rec.state!="accepted" || now >= rec.expires_at
         {
             return Err("E_RDP_TICKET_EXPIRED");
         }
@@ -90,6 +98,7 @@ impl RdpOperationManager {
         {
             return Err("E_RDP_TICKET_EXPIRED");
         }
+        rec.ticket_hash.clear();
         rec.redeemed = true;
         rec.state = "running".into();
         Ok(())
@@ -99,6 +108,8 @@ impl RdpOperationManager {
     pub fn finish_operation(&self, operation_id: &str, state: &str, detail: String) {
         let mut map = self.records.write().expect("rdp records lock");
         if let Some(rec) = map.get_mut(operation_id) {
+            if !matches!(rec.state.as_str(),"accepted"|"running") || !matches!(state,"failed"|"succeeded"|"unknown"|"cancelled"|"expired"){return;}
+            rec.ticket_hash.clear();
             rec.state = state.to_owned();
             rec.detail = detail;
         }
@@ -129,6 +140,9 @@ pub async fn redeem_rdp_credential(
         .consume_ticket(operation_id, device_id, raw_ticket)
         .map_err(ApiError::gone)?;
 
+    let rec=state.rdp_ops.get(operation_id).ok_or_else(||ApiError::gone("E_RDP_TICKET_EXPIRED"))?;
+    let generation=rec.conn_gen;
+    let version=rec.config_version;
     let dev = device_id.to_owned();
     let row: Option<(String, String, Vec<u8>, i64, i64)> = state
         .stores
@@ -136,8 +150,11 @@ pub async fn redeem_rdp_credential(
         .read(move |conn| {
             conn.query_row(
                 "SELECT username, domain, password_sealed, rdp_port, suspended
-                 FROM device_rdp_credentials WHERE device_id = ?1",
-                params![dev],
+                 FROM device_rdp_credentials r JOIN devices d ON d.id=r.device_id
+                 JOIN device_credentials c ON c.device_id=d.id
+                 WHERE d.id=?1 AND d.conn_gen=?2 AND r.updated_at=?3 AND c.revoked_at IS NULL
+                 AND d.is_demo=0 AND d.platform='windows' AND d.conn_state IN ('online','unstable')",
+                params![dev,generation,version],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
@@ -151,6 +168,10 @@ pub async fn redeem_rdp_credential(
         return Err(ApiError::forbidden("该设备 RDP 自动解锁已因连续认证失败锁定。"));
     }
 
+    if !(1..=65535).contains(&rdp_port) || !state.hub.get_peer(device_id).is_some_and(|p|p.conn_gen==generation)
+        || !state.rdp_ops.get(operation_id).is_some_and(|op|op.state=="running" && now_unix_ms()<op.expires_at){
+        return Err(ApiError::gone("E_RDP_TICKET_EXPIRED"));
+    }
     let aad = format!("device-rdp-v1:{device_id}");
     let plain = state
         .cipher
@@ -177,37 +198,37 @@ pub async fn dispatch_rdp_operation(
         return Err(ApiError::unprocessable("目标设备离线，无法执行 RDP 操作。"));
     };
 
+    if !matches!(kind, MessageType::RdpUnlock|MessageType::RdpLock|MessageType::RdpPreflight){
+        return Err(ApiError::bad_request("无效的 RDP 操作。"));
+    }
+    let generation=peer.conn_gen;
     let dev_check = device_id.to_owned();
-    let cfg_row: Option<(i64, i64)> = state
+    let cfg_row: Option<(i64, i64,Option<i64>)> = state
         .stores
         .main
         .read(move |conn| {
             conn.query_row(
-                "SELECT rdp_port, suspended FROM device_rdp_credentials WHERE device_id = ?1",
-                params![dev_check],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT COALESCE(r.rdp_port,3389),COALESCE(r.suspended,0),r.updated_at FROM devices d
+                 JOIN device_credentials c ON c.device_id=d.id LEFT JOIN device_rdp_credentials r ON r.device_id=d.id
+                 WHERE d.id=?1 AND d.conn_gen=?2 AND c.revoked_at IS NULL AND d.platform='windows'
+                 AND d.is_demo=0 AND d.conn_state IN ('online','unstable')",
+                params![dev_check,generation],
+                |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?)),
             )
             .optional()
         })
         .await?;
 
-    let rdp_port = match cfg_row {
-        Some((_, suspended)) if suspended != 0 && kind == MessageType::RdpUnlock => {
-            return Err(ApiError::conflict(
-                "该设备因连续认证失败已暂停 RDP 解锁，请更新凭据后再试。",
-            ));
-        }
-        Some((port, _)) => port as i32,
-        None if kind == MessageType::RdpUnlock => {
-            return Err(ApiError::unprocessable("请先配置该设备的 RDP 登录凭据。"));
-        }
-        None => 3389,
-    };
-
-    let (op_id, raw_ticket, expires_at) = state.rdp_ops.issue_operation(device_id, kind.clone());
-    let (tx, rx) = tokio::sync::oneshot::channel::<DesktopResult>();
-    peer.rdp_pending.lock().await.insert(op_id.clone(), tx);
-
+    let Some((port,suspended,version))=cfg_row else{return Err(ApiError::conflict("目标设备或连接已失效。"));};
+    if !(1..=65535).contains(&port){return Err(ApiError::bad_request("无效的 RDP 端口。"));}
+    if kind==MessageType::RdpUnlock && (suspended!=0 || version.is_none()){
+        return Err(ApiError::conflict("RDP 凭据未配置或已暂停使用。"));
+    }
+    let (op_id, raw_ticket, expires_at) = state.rdp_ops.issue_operation(device_id, kind.clone(),generation,version);
+    let _guard=OperationGuard(&state.rdp_ops,&op_id);
+    let (_slot,rx)=peer.desktop_queries.register(generation,&op_id,kind.clone())
+        .ok_or_else(||ApiError::conflict("该设备已有进行中的 RDP 操作。"))?;
+    let rdp_port=port as i32;
     let req = DesktopRequest {
         operation_id: op_id.clone(),
         ticket: raw_ticket,
@@ -215,52 +236,40 @@ pub async fn dispatch_rdp_operation(
         session_id: 0,
         expires_at,
     };
-    if peer.send_zero_seq(kind.clone(), &req).await.is_err() {
-        peer.rdp_pending.lock().await.remove(&op_id);
-        state
-            .rdp_ops
-            .finish_operation(&op_id, "failed", "指令发送失败".into());
-        return Err(ApiError::service_unavailable("RDP 指令下发失败。"));
-    }
-
     let timeout_secs = match kind {
         MessageType::RdpUnlock => 80,
         MessageType::RdpPreflight => 30,
         _ => 15,
     };
-    let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await;
-    peer.rdp_pending.lock().await.remove(&op_id);
-
+    let waited = tokio::time::timeout(Duration::from_secs(timeout_secs),async {
+        peer.send_zero_seq(kind.clone(),&req).await.map_err(|_|"failed")?;
+        rx.await.map_err(|_|"unknown")
+    }).await;
     let (final_state, ok, detail_val, auth_failed) = match waited {
-        Ok(Ok(res)) => {
+        Ok(Ok(res)) if state.hub.get_peer(device_id).is_some_and(|p|p.conn_gen==generation)
+            && res.detail.as_ref().is_some_and(|v|v.get().len()<=16384) => {
             let detail_val = res
                 .detail
                 .as_deref()
                 .and_then(|r| serde_json::from_str::<Value>(r.get()).ok())
                 .unwrap_or_else(|| json!({}));
-            let err_text = detail_val
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let auth_failed = !res.ok
-                && (err_text.contains("auth")
-                    || err_text.contains("logon")
-                    || err_text.contains("password")
-                    || err_text.contains("credential"));
-            (
-                if res.ok { "succeeded" } else { "failed" },
-                res.ok,
-                detail_val,
-                auth_failed,
-            )
+            let ok=res.ok && res.code.is_none() && detail_val["ok"]==true
+                && detail_val["error"].as_str().unwrap_or_default().is_empty()
+                && (kind!=MessageType::RdpUnlock || state.rdp_ops.get(&op_id).is_some_and(|op|op.redeemed));
+            let auth_failed=!ok && (matches!(res.code,Some(gh_protocol::ErrorCode::RdpAuthFailed|gh_protocol::ErrorCode::RdpAccountLocked))
+                || matches!(detail_val["code"].as_str(),Some("E_RDP_AUTH_FAILED"|"E_RDP_ACCOUNT_LOCKED")));
+            // Never persist raw helper diagnostics, SIDs, credentials or command lines.
+            let mut public=json!({"ok":ok,"code":res.code});
+            for key in ["preflight_ok","rdp_enabled","supported","service_mode","service_capable",
+                "interactive_capable","service_running","firewall_ok","nla_required","blank_password_restricted",
+                "single_session_per_user","port_reachable","client_available","certificate_available"]{
+                if let Some(value)=detail_val[key].as_bool(){public[key]=json!(value);}
+            }
+            if !ok {public["error"]=json!(if auth_failed {"RDP 身份验证失败"} else {"RDP 操作未成功"});}
+            (if ok {"succeeded"} else {"failed"},ok,public,auth_failed)
         }
-        Ok(Err(_)) => (
-            "unknown",
-            false,
-            json!({ "error": "设备在 RDP 操作期间断开连接" }),
-            false,
-        ),
+        Ok(Err("failed"))=>("failed",false,json!({"error":"指令发送失败"}),false),
+        Ok(_)=>("unknown",false,json!({"error":"连接已变更或操作回执无效"}),false),
         Err(_) => (
             "expired",
             false,
@@ -268,11 +277,6 @@ pub async fn dispatch_rdp_operation(
             false,
         ),
     };
-
-    let detail_str = detail_val.to_string();
-    state
-        .rdp_ops
-        .finish_operation(&op_id, final_state, detail_str.clone());
 
     // 更新数据库 `last_result`、连续认证失败锁定计数（>=2 自动挂起）及审计日志。
     let dev_db = device_id.to_owned();
@@ -284,38 +288,21 @@ pub async fn dispatch_rdp_operation(
     };
     let now = now_unix_ms();
     let is_unlock = kind == MessageType::RdpUnlock;
-    let _ = state
-        .stores
-        .main
-        .write(move |tx| {
-            if is_unlock {
-                if ok {
-                    tx.execute(
-                        "UPDATE device_rdp_credentials
-                         SET auth_fail_count = 0, suspended = 0, last_result = ?1, updated_at = ?2
-                         WHERE device_id = ?3",
-                        params![final_state, now, dev_db],
-                    )?;
-                } else if auth_failed {
-                    tx.execute(
-                        "UPDATE device_rdp_credentials
-                         SET auth_fail_count = auth_fail_count + 1,
-                             suspended = CASE WHEN auth_fail_count + 1 >= 2 THEN 1 ELSE suspended END,
-                             last_result = ?1, updated_at = ?2
-                         WHERE device_id = ?3",
-                        params![detail_str, now, dev_db],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE device_rdp_credentials SET last_result = ?1, updated_at = ?2 WHERE device_id = ?3",
-                        params![detail_str, now, dev_db],
-                    )?;
-                }
-            } else {
-                tx.execute(
-                    "UPDATE device_rdp_credentials SET last_result = ?1, updated_at = ?2 WHERE device_id = ?3",
-                    params![final_state, now, dev_db],
-                )?;
+    let current = state.stores.main.write(move |tx| {
+            let current=tx.query_row("SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                LEFT JOIN device_rdp_credentials r ON r.device_id=d.id
+                WHERE d.id=?1 AND d.conn_gen=?2 AND d.is_demo=0 AND c.revoked_at IS NULL AND r.updated_at IS ?3)",
+                params![dev_db,generation,version],|r|r.get::<_,bool>(0))?;
+            if current && is_unlock {
+                tx.execute("UPDATE device_rdp_credentials SET last_result=?1,
+                    auth_fail_count=CASE WHEN ?2 THEN 0 WHEN ?3 THEN auth_fail_count+1 ELSE auth_fail_count END,
+                    suspended=CASE WHEN ?3 AND auth_fail_count+1>=2 THEN 1 ELSE suspended END,
+                    updated_at=MAX(updated_at+1,?4)
+                    WHERE device_id=?5 AND updated_at=?6",
+                    params![final_state,ok,auth_failed,now,dev_db,version])?;
+            } else if current {
+                tx.execute("UPDATE device_rdp_credentials SET last_result=?1 WHERE device_id=?2 AND updated_at=?3",
+                    params![final_state,dev_db,version])?;
             }
             tx.execute(
                 "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
@@ -324,15 +311,19 @@ pub async fn dispatch_rdp_operation(
                     user_id,
                     dev_db,
                     action_name,
-                    json!({ "operation_id": op_audit, "state": final_state, "ok": ok }).to_string(),
+                    json!({ "operation_id": op_audit, "state": if current {final_state}else{"unknown"}, "ok": current && ok }).to_string(),
                     now
                 ],
             )?;
             crate::workbench::events::record_change_in_tx(tx, &dev_db)?;
-            Ok(())
+            Ok(current)
         })
-        .await;
-
+        .await?;
+    if !current {
+        state.rdp_ops.finish_operation(&op_id,"unknown","连接或凭据已变更".into());
+        return Err(ApiError::conflict("连接或凭据已变更，旧操作结果已丢弃。"));
+    }
+    state.rdp_ops.finish_operation(&op_id,final_state,detail_val.to_string());
     state.events.device_changed(device_id.to_owned());
 
     Ok(json!({
@@ -351,7 +342,7 @@ mod tests {
     #[test]
     fn rdp_one_time_ticket_enforces_single_use_and_device_binding() {
         let mgr = RdpOperationManager::new();
-        let (op_id, raw_ticket, _exp) = mgr.issue_operation("DEV_A_00000000000000000001", MessageType::RdpUnlock);
+        let (op_id, raw_ticket, _exp) = mgr.issue_operation("DEV_A_00000000000000000001", MessageType::RdpUnlock,1,Some(1));
         assert!(!raw_ticket.is_empty());
 
         // 错误设备或错误票据必须被拒。

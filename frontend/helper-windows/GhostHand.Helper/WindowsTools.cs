@@ -228,7 +228,7 @@ internal sealed class WindowsTools
     {
         if (!approved) throw new CaptureException("E_APPROVAL_REQUIRED");
         var command = String(args, "command").Trim();
-        if (command.Length == 0 || command.Length > 64 * 1024) throw new CaptureException("E_TOOL_ARGUMENTS");
+        if (command.Length == 0 || command.Length > 32000) throw new CaptureException("E_TOOL_ARGUMENTS");
         var requested = String(args, "run_as").Trim().ToLowerInvariant();
         if (requested.Length == 0) requested = "current";
         if (requested is not ("current" or "admin" or "system")) throw new CaptureException("E_TOOL_ARGUMENTS");
@@ -239,8 +239,8 @@ internal sealed class WindowsTools
         var shellArgs = shell is "powershell" or "pwsh"
             ? $"-NoProfile -NonInteractive -Command {Quote(command)}"
             : $"/D /S /C {Quote(command)}";
-        var timeout = Number(args, "timeout_sec", 30);
-        timeout = Math.Clamp(timeout, 1, 300);
+        var timeout = Number(args, "timeout_sec", 60);
+        timeout = Math.Clamp(timeout, 1, 600);
         var dir = Environment.ExpandEnvironmentVariables(String(args, "cwd").Trim());
         if (dir.Length > 0 && !Directory.Exists(dir)) throw new CaptureException("E_TOOL_ARGUMENTS");
         var outputDir = Path.Combine(Path.GetTempPath(), "GhostHand", "shell");
@@ -248,6 +248,8 @@ internal sealed class WindowsTools
         var id = Guid.NewGuid().ToString("N");
         var stdoutPath = Path.Combine(outputDir, id + ".out");
         var stderrPath = Path.Combine(outputDir, id + ".err");
+        var started = Environment.TickCount64;
+        var runAs = requested == "admin" ? "admin" : ActualIdentity();
         try
         {
             var psi = new ProcessStartInfo(executable, shellArgs)
@@ -262,12 +264,15 @@ internal sealed class WindowsTools
             if (!process.WaitForExit(timeout * 1000))
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
-                return new { requested_run_as = requested, actual_run_as = requested == "admin" ? "admin" : ActualIdentity(), exit_code = -1,
-                    stdout = ReadLimited(stdoutPath), stderr = "command timed out; process tree terminated", timed_out = true, truncated = false };
+                var elapsed = Environment.TickCount64 - started;
+                var err = ReadLimited(stderrPath);
+                if (err.Length == 0) err = "命令执行超时已被终止";
+                return new { exit_code = -1, stdout = ReadLimited(stdoutPath), stderr = err, duration_ms = elapsed,
+                    truncated = false, timed_out = true, shell, run_as = runAs };
             }
             token.ThrowIfCancellationRequested();
-            return new { requested_run_as = requested, actual_run_as = requested == "admin" ? "admin" : ActualIdentity(), exit_code = process.ExitCode,
-                stdout = ReadLimited(stdoutPath), stderr = ReadLimited(stderrPath), timed_out = false, truncated = false };
+            return new { exit_code = process.ExitCode, stdout = ReadLimited(stdoutPath), stderr = ReadLimited(stderrPath),
+                duration_ms = Environment.TickCount64 - started, truncated = false, shell, run_as = runAs };
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {

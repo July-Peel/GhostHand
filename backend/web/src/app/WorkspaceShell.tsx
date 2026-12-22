@@ -305,11 +305,11 @@ export function WorkspaceShell({
           />
         )
       case 'device_probe':
-        return <ProbePage device={targetDevice} session={session} />
+        return <ProbePage key={targetDevice.id} device={targetDevice} session={session} />
       case 'device_terminal':
         return <TerminalPage device={targetDevice} />
       case 'device_music':
-        return <MusicPage device={targetDevice} session={session} />
+        return <MusicPage key={targetDevice.id} device={targetDevice} session={session} />
     }
   }
 

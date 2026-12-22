@@ -24,11 +24,13 @@ pub struct PriorityOutboundQueue {
     pending_reliable_frames: AtomicUsize,
     /// 当 `pending_reliable_frames` 归零时唤醒所有等待排空的调用方。
     drained_notify: Notify,
+    failure: Notify,
 }
 
 impl PriorityOutboundQueue {
     pub fn new() -> Self {
-        let (high_tx, high_rx) = mpsc::channel(128);
+        // The complete 256-frame journal may be queued before the writer starts.
+        let (high_tx, high_rx) = mpsc::channel(256);
         let (normal_tx, normal_rx) = mpsc::channel(256);
         Self {
             high_tx,
@@ -40,15 +42,31 @@ impl PriorityOutboundQueue {
             notify: Notify::new(),
             pending_reliable_frames: AtomicUsize::new(0),
             drained_notify: Notify::new(),
+            failure: Notify::new(),
         }
     }
 
+    pub(crate) fn signal_failure(&self) {
+        self.failure.notify_one();
+    }
+
+    pub(crate) async fn failed(&self) {
+        self.failure.notified().await;
+    }
+
     pub async fn send_control(&self, frame: String) -> Result<(), String> {
+        let slot = tokio::time::timeout(Duration::from_secs(5), self.high_tx.reserve())
+            .await
+            .map_err(|_| {
+                self.signal_failure();
+                "outbound control queue full".to_owned()
+            })?
+            .map_err(|_| {
+                self.signal_failure();
+                "outbound control channel closed".to_owned()
+            })?;
         self.pending_reliable_frames.fetch_add(1, Ordering::SeqCst);
-        if self.high_tx.send(frame).await.is_err() {
-            self.mark_reliable_frame_flushed();
-            return Err("outbound control channel closed".to_owned());
-        }
+        slot.send(frame);
         self.notify.notify_one();
         Ok(())
     }
@@ -63,10 +81,16 @@ impl PriorityOutboundQueue {
     }
 
     pub async fn send_normal(&self, frame: String) -> Result<(), String> {
-        self.normal_tx
-            .send(frame)
+        tokio::time::timeout(Duration::from_secs(5), self.normal_tx.send(frame))
             .await
-            .map_err(|_| "outbound normal channel closed".to_owned())?;
+            .map_err(|_| {
+                self.signal_failure();
+                "outbound normal queue full".to_owned()
+            })?
+            .map_err(|_| {
+                self.signal_failure();
+                "outbound normal channel closed".to_owned()
+            })?;
         self.notify.notify_one();
         Ok(())
     }

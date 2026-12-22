@@ -62,11 +62,13 @@ pub fn validate_config(cfg: &TtsConfigSyncPayload) -> Result<(), String> {
             .and_then(|v| v.strip_prefix(['+', '-']))
             .is_some_and(|v| {
                 v.len() <= 3
+                    && (suffix != "%" || v.len() <= 2 || v == "100")
                     && v.bytes().all(|b| b.is_ascii_digit())
                     && v.parse::<u16>().is_ok_and(|n| n <= max)
             })
     };
     if !(3..=80).contains(&cfg.voice.len())
+        || !cfg.voice.as_bytes()[0].is_ascii_alphanumeric()
         || !cfg
             .voice
             .bytes()

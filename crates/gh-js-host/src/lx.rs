@@ -61,6 +61,10 @@ pub fn parse_lx_header_metadata(script: &str) -> LxScriptMetadata {
             }
         }
     }
+    for field in [&mut meta.name,&mut meta.version,&mut meta.author,&mut meta.description,
+        &mut meta.homepage,&mut meta.repository,&mut meta.update_url] {
+        if let Some((index,_))=field.char_indices().nth(1024){field.truncate(index);}
+    }
     meta
 }
 

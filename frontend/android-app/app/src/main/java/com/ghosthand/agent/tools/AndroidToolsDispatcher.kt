@@ -81,16 +81,18 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
             val action = args.string("action")
             val mapped = when (action) {
                 "wake" -> "device.wake"
-                "screen_off" -> "device.screen_off"
+                // Go corePowerScreen：lock_workstation 与 screen_off 同样触发系统锁屏/熄屏。
+                "screen_off", "lock_workstation" -> "device.screen_off"
                 "keep_awake" -> "device.keep_awake"
-                "lock_workstation" -> throw ToolError("E_CAP_UNSUPPORTED")
                 else -> throw ToolError("E_TOOL_ARGUMENTS")
             }
             val res = AndroidOpsHandlers.handleDevicePower(service, mapped, args)
             if (!res.ok) throw ToolError(res.code)
             return res.toJsonObject()
         }
-        if (toolName == "device.get_status") return AndroidOpsHandlers.deviceStatus(service)
+        if (toolName == "device.get_status") return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            AndroidOpsHandlers.deviceStatus(service, args)
+        }
         if (toolName in setOf("fs.list", "fs.read", "fs.write")) {
             if (!call.boolean("approved") && toolName == "fs.write") throw ToolError("E_APPROVAL_REQUIRED")
             return AndroidOpsHandlers.handleFileTool(service, toolName, args)

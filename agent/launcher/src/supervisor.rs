@@ -59,7 +59,10 @@ pub async fn run_supervisor(
                         error = %err,
                         "failed to recover op_intent.json; retaining intent for retry"
                     );
-                    None
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
                 }
             };
             if pending_stage.as_deref() == Some("uninstall_accepted") {
@@ -78,14 +81,23 @@ pub async fn run_supervisor(
                 clear_op_intent(&cfg.layout);
             }
             let now = gh_protocol::now_unix_ms();
+            if let Some(trial) = versions.trial.as_mut().filter(|t| t.deadline == 0) {
+                trial.deadline = now.saturating_add(180_000);
+            }
             if versions
                 .trial
                 .as_ref()
-                .is_some_and(|t| t.deadline > 0 && now > t.deadline)
+                .is_some_and(|t| t.failures >= 3 || (t.deadline > 0 && now >= t.deadline))
             {
-                versions.rollback_trial("stage=rolled_back: trial version confirmation deadline expired");
+                versions.rollback_trial(
+                    "stage=rolled_back: trial version confirmation deadline expired",
+                );
                 if let Err(err) = write_versions(&cfg.layout, &versions) {
                     tracing::error!(error = %err, "failed to persist expired trial rollback");
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
                 }
             } else if versions.trial.is_some() {
                 // 启动候选版本前清理旧健康确认文件，并标记进入 trial_running 阶段。
@@ -93,15 +105,19 @@ pub async fn run_supervisor(
                 versions.lifecycle_state = VersionLifecycleState::TrialRunning;
                 if let Err(err) = write_versions(&cfg.layout, &versions) {
                     tracing::error!(error = %err, "failed to persist trial_running state");
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
                 }
             }
         }
-        let is_trial = !state_corrupted && versions.trial.is_some();
+        let trial = versions.trial.clone();
         let started = Instant::now();
         let res = run_single_child(
             &cfg,
             &versions.active,
-            is_trial,
+            trial.as_ref(),
             &mut events_rx,
             shutdown_rx.clone(),
         )
@@ -120,14 +136,27 @@ pub async fn run_supervisor(
                 tracing::warn!(active = %versions.active, error = %err, "core child exited unexpectedly");
                 if started.elapsed() >= Duration::from_secs(60) {
                     delay = Duration::from_secs(1);
-                } else if !state_corrupted {
-                    if let Some(ref mut trial) = versions.trial {
-                        trial.failures = trial.failures.saturating_add(1);
-                        if trial.failures >= 3 {
-                            versions.rollback_trial("trial core crashed 3 times within 60s");
-                        }
-                        if let Err(werr) = write_versions(&cfg.layout, &versions) {
-                            tracing::error!(error = %werr, "failed to persist trial failure count");
+                }
+                if let Some(started_trial) = trial.as_ref() {
+                    // A running Core may have confirmed or staged another version before exiting.
+                    if let Ok(mut latest) = read_versions(&cfg.layout) {
+                        if latest.active == versions.active
+                            && latest.trial.as_ref() == Some(started_trial)
+                        {
+                            if let Some(active) = latest.trial.as_mut() {
+                                active.failures = active.failures.saturating_add(1);
+                                if active.failures >= 3
+                                    || (active.deadline > 0
+                                        && gh_protocol::now_unix_ms() >= active.deadline)
+                                {
+                                    latest.rollback_trial(
+                                        "stage=rolled_back: trial failed or expired",
+                                    );
+                                }
+                                if let Err(werr) = write_versions(&cfg.layout, &latest) {
+                                    tracing::error!(error = %werr, "failed to persist trial failure count");
+                                }
+                            }
                         }
                     }
                 }
@@ -155,11 +184,25 @@ fn trial_confirm_window() -> Duration {
 async fn run_single_child(
     cfg: &SupervisorConfig,
     active_version: &str,
-    is_trial: bool,
+    trial: Option<&crate::service::TrialState>,
     events_rx: &mut mpsc::Receiver<ServiceEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<ChildOutcome, String> {
     let exe = cfg.layout.core_binary_path(active_version);
+    let candidate_digest = if trial.is_some() {
+        let path = exe.clone();
+        if path.ancestors().any(std::path::Path::is_symlink) || !path.is_file() {
+            return Err("invalid trial executable path".into());
+        }
+        Some(
+            tokio::task::spawn_blocking(move || gh_protocol::file_sha256_hex(&path))
+                .await
+                .map_err(|_| "trial hash worker interrupted".to_owned())?
+                .map_err(|e| format!("could not read trial executable: {e}"))?,
+        )
+    } else {
+        None
+    };
     let mut cmd = Command::new(&exe);
     cmd.arg("run");
     cmd.args(&cfg.core_args);
@@ -172,6 +215,8 @@ async fn run_single_child(
     cmd.current_dir(&cfg.layout.bootstrap);
     cmd.stdin(Stdio::piped());
 
+    cmd.kill_on_drop(true);
+    let started_ms = gh_protocol::now_unix_ms();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", exe.display()))?;
@@ -181,17 +226,18 @@ async fn run_single_child(
         .take()
         .ok_or_else(|| "child stdin pipe unavailable".to_owned())?;
 
-    let spawned_at = Instant::now();
+    let mut healthy_since: Option<Instant> = None;
+    let mut events_open = true;
     let confirm_window = trial_confirm_window();
-    let mut trial_pending = is_trial;
+    let mut trial_pending = trial.is_some();
     let mut confirm_tick = tokio::time::interval(Duration::from_secs(2));
     confirm_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     // Close stdin first to signal graceful exit, wait up to 5s, then kill.
                     drop(stdin);
                     let wait_res = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
@@ -204,40 +250,56 @@ async fn run_single_child(
             }
             status = child.wait() => {
                 return match status {
-                    Ok(st) if st.success() => Ok(ChildOutcome::Exited),
+                    Ok(st) if st.success() && !trial_pending => Ok(ChildOutcome::Exited),
+                    Ok(st) if st.success() => Err("trial exited before confirmation".into()),
                     Ok(st) => Err(format!("child exited with status {st}")),
                     Err(e) => Err(format!("child wait failed: {e}")),
                 };
             }
             _ = confirm_tick.tick(), if trial_pending => {
-                if spawned_at.elapsed() >= confirm_window && child_pid != 0 {
-                    if let Some(sig) = read_health_confirm(&cfg.layout) {
-                        if matches_trial_health_confirm(&sig, active_version, child_pid) {
-                            match read_versions(&cfg.layout) {
-                                Ok(mut latest) => {
-                                    if latest.confirm_trial(
-                                        active_version,
-                                        "stage=confirmed: core health signal verified after stability window",
-                                    ) {
-                                        if let Err(err) = write_versions(&cfg.layout, &latest) {
-                                            tracing::error!(error = %err, "failed to persist confirmed trial state");
-                                        } else {
-                                            tracing::info!(version = %active_version, pid = child_pid, "trial version confirmed");
-                                            trial_pending = false;
-                                        }
-                                    } else {
-                                        trial_pending = false;
-                                    }
+                let now = gh_protocol::now_unix_ms();
+                if trial.is_some_and(|t| t.deadline > 0 && now >= t.deadline) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err("trial confirmation deadline expired".into());
+                }
+                let valid = read_health_confirm(&cfg.layout).is_some_and(|sig| {
+                    child_pid != 0 && sig.confirmed_at >= started_ms && sig.confirmed_at <= now
+                        && !sig.core_version.trim().is_empty()
+                        && candidate_digest.as_deref() == Some(sig.core_sha256.as_str())
+                        && matches_trial_health_confirm(&sig, active_version, child_pid)
+                });
+                if !valid {
+                    healthy_since = None;
+                    continue;
+                }
+                if healthy_since.get_or_insert_with(Instant::now).elapsed() < confirm_window {
+                    continue;
+                }
+                match read_versions(&cfg.layout) {
+                    Ok(mut latest) if latest.active == active_version && latest.trial.as_ref() == trial => {
+                        if latest.confirm_trial(active_version, "stage=confirmed: core health verified after stability window") {
+                            match write_versions(&cfg.layout, &latest) {
+                                Ok(()) => {
+                                    trial_pending = false;
+                                    clear_health_confirm(&cfg.layout);
+                                    tracing::info!(version = %active_version, pid = child_pid, "trial version confirmed");
                                 }
-                                Err(err) => {
-                                    tracing::error!(error = %err, "failed to read versions.json during trial confirm");
-                                }
+                                Err(err) => tracing::error!(error = %err, "failed to persist confirmed trial state"),
                             }
                         }
                     }
+                    Ok(_) => {
+                        // A different trial or version was selected while this process was starting.
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err("trial identity changed before confirmation".into());
+                    }
+                    Err(err) => tracing::error!(error = %err, "failed to read trial state"),
                 }
             }
-            maybe_ev = events_rx.recv() => {
+            maybe_ev = events_rx.recv(), if events_open => {
+                events_open = maybe_ev.is_some();
                 if let Some(ev) = maybe_ev {
                     if ev.kind == "service_stop" {
                         drop(stdin);
@@ -249,10 +311,13 @@ async fn run_single_child(
                         return Ok(ChildOutcome::Stopped);
                     }
                     if let Ok(line) = ev.encode_json_line() {
-                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                        let forwarded = tokio::time::timeout(Duration::from_secs(2), async {
+                            stdin.write_all(line.as_bytes()).await?;
+                            stdin.flush().await
+                        }).await;
+                        if !matches!(forwarded, Ok(Ok(()))) {
                             break;
                         }
-                        let _ = stdin.flush().await;
                     }
                 }
             }

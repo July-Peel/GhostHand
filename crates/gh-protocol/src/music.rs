@@ -10,6 +10,15 @@ use crate::{sha256_hex, to_go_compat_json};
 
 pub const MAX_MUSIC_SCRIPT: usize = 1 << 20;
 pub const MAX_MUSIC_SOURCES: usize = 16;
+
+/// Controller, Core and MCP share one execution budget per music action.
+pub fn music_action_timeout_ms(action:&str)->i64 {
+    match action {
+        "music.play"=>120_000,
+        "music.download"|"download.resume"=>180_000,
+        _=>30_000,
+    }
+}
 pub const MAX_MUSIC_FRAME: usize = 7 << 20;
 pub const MAX_MUSIC_VERIFY_REPORT: usize = 256 << 10;
 pub const MAX_SPEECH_TOOL_ARGS_SIZE: usize = 640 << 10;

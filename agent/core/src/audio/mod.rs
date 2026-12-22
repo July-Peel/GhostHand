@@ -21,6 +21,7 @@ pub use tts::*;
 pub use tts_prep::*;
 pub use tts_prep_models::*;
 mod catalog;
+mod helper_backend;
 #[cfg(windows)]
 mod narration;
 #[cfg(windows)]

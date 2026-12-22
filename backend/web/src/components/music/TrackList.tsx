@@ -20,6 +20,12 @@ const PLATFORM_NAMES: Record<string, string> = {
   mg: '咪咕',
 }
 
+function preferredQuality(candidate: MusicCandidate): MusicQuality {
+  const available = new Set(candidate.qualities.map(item => item.quality))
+  const order: MusicQuality[] = ['flac', 'hires', 'atmos', 'atmos_plus', 'master', '320k', '192k', '128k']
+  return order.find(q => available.has(q)) ?? 'flac'
+}
+
 export function TrackList({
   groups,
   playingTrackId,
@@ -45,7 +51,7 @@ export function TrackList({
         const primary = group.variants[0]
         const isExpanded = Boolean(expanded[group.group_key])
         const hasMultiple = group.variants.length > 1
-        const bestQuality: MusicQuality = primary.qualities[0]?.quality ?? 'flac'
+        const bestQuality: MusicQuality = preferredQuality(primary)
 
         return (
           <div key={group.group_key} className="music-group-card" role="listitem">
@@ -106,7 +112,7 @@ export function TrackList({
             {isExpanded && hasMultiple && (
               <div className="music-variants-drawer">
                 {group.variants.map(variant => {
-                  const vq: MusicQuality = variant.qualities[0]?.quality ?? 'flac'
+                  const vq: MusicQuality = preferredQuality(variant)
                   return (
                     <div key={variant.track_id} className="music-variant-row">
                       <span className="music-platform-pill">{PLATFORM_NAMES[variant.platform] ?? variant.platform}</span>

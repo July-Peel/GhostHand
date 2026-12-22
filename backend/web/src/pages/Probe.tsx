@@ -29,7 +29,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const client = useQueryClient()
   const streamStatus = useProbeStore(s => s.streamStatus)
   const liveHost = useProbeStore(s => s.hostSnapshots[device.id] ?? null)
-  const deviceDeltaVersion = useProbeStore(s => s.deviceDeltaVersion[device.id] ?? 0)
 
   const eligibility = isDeviceProbeEligibleClient(device)
   const [tab, setTab] = useState<'network' | 'host'>('network')
@@ -87,21 +86,29 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     retry: false,
   })
 
-  // 收到当前设备的实时探针增量后，节流刷新目标配置与活动图表曲线，保证探针页实时更新（W1 修复）。
+  // Throttle from the first update. A trailing debounce never fires under
+  // continuous samples, and depending on a refetched target causes a loop.
+  const targetId = selectedTarget?.target_id
   useEffect(() => {
-    if (!eligibility.eligible || deviceDeltaVersion === 0) return
-    const timer = window.setTimeout(() => {
-      void client.invalidateQueries({ queryKey: probeConfigKey(device.id) })
-      if (tab === 'network' && selectedTarget) {
-        void client.invalidateQueries({
-          queryKey: probeTargetHistoryKey(device.id, selectedTarget.target_id, windowKey),
-        })
-      } else if (tab === 'host') {
-        void client.invalidateQueries({ queryKey: probeHostHistoryKey(device.id, windowKey) })
-      }
-    }, 1000)
-    return () => window.clearTimeout(timer)
-  }, [client, device.id, deviceDeltaVersion, eligibility.eligible, selectedTarget, tab, windowKey])
+    if (!eligibility.eligible) return
+    let timer: number | undefined
+    const unsubscribe = useProbeStore.subscribe((state, previous) => {
+      if (state.deviceDeltaVersion[device.id] === previous.deviceDeltaVersion[device.id] || timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        void client.invalidateQueries({ queryKey: probeConfigKey(device.id) }, { cancelRefetch: false })
+        if (tab === 'network' && targetId) {
+          void client.invalidateQueries({ queryKey: probeTargetHistoryKey(device.id, targetId, windowKey) }, { cancelRefetch: false })
+        } else if (tab === 'host') {
+          void client.invalidateQueries({ queryKey: probeHostHistoryKey(device.id, windowKey) }, { cancelRefetch: false })
+        }
+      }, 1000)
+    })
+    return () => {
+      unsubscribe()
+      window.clearTimeout(timer)
+    }
+  }, [client, device.id, eligibility.eligible, targetId, tab, windowKey])
 
   function handleMutationError(err: unknown) {
     if (err instanceof ApiError && err.status === 409) {
@@ -359,7 +366,9 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                 <HostMetrics
                   hostEnabled={config.host_enabled}
                   hostSupported={config.host_supported}
-                  latest={liveHost ?? config.latest_host}
+                  latest={[liveHost, config.latest_host]
+                    .filter(sample => sample?.revision === config.revision)
+                    .sort((a, b) => (b?.received_at ?? 0) - (a?.received_at ?? 0))[0] ?? null}
                   history={hostHistoryQuery.data ?? null}
                 />
               </div>

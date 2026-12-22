@@ -164,6 +164,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/devices/:device/tts/config",
             post(post_device_tts_config),
         )
+        .route("/api/devices/:device/music/status",post(post_music_status))
         .route(
             "/api/devices/:device/music/requests",
             get(get_device_music_requests).post(post_device_music_request),
@@ -447,13 +448,50 @@ fn browser_row_to_sse(row: crate::workbench::BrowserEventRow) -> Event {
         .data(data)
 }
 
+async fn send_browser_event(
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    event: Event,
+) -> Result<(), ()> {
+    tx.send_timeout(Ok(event), Duration::from_secs(5)).await.map_err(|_| ())
+}
+
+async fn replay_browser_events(
+    state: &AppState,
+    session: &crate::auth::SessionInfo,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+    cursor: &mut i64,
+) -> Result<(), ()> {
+    use crate::workbench::events::{event_window, events_after, EVENT_PAGE_LIMIT};
+    loop {
+        if now_unix_ms() >= session.expires_at_ms
+            || state.auth.verify_session(&session.token).await.is_err() { return Err(()); }
+        let batch = events_after(&state.stores.main, *cursor, state.config.demo_devices)
+            .await.map_err(|_| ())?;
+        // Check retention after reading so a prune between pages cannot silently skip events.
+        let window = event_window(&state.stores.main).await.map_err(|_| ())?;
+        if *cursor < window.oldest.saturating_sub(1) || *cursor > window.latest {
+            *cursor = window.latest;
+            send_browser_event(tx, Event::default().id(cursor.to_string()).event("refresh").data("{}")).await?;
+            return Ok(());
+        }
+        let count = batch.len();
+        for row in batch {
+            if now_unix_ms() >= session.expires_at_ms { return Err(()); }
+            let id = row.id;
+            send_browser_event(tx, browser_row_to_sse(row)).await?;
+            *cursor = id;
+        }
+        if count < EVENT_PAGE_LIMIT as usize { return Ok(()); }
+    }
+}
+
 async fn core_events_sse(
     AuthSession(session): AuthSession,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Response {
     use crate::workbench::events::{
-        event_window, events_after, resume_cursor, EVENT_PAGE_LIMIT, SSE_HEARTBEAT_SECS,
+        event_window, resume_cursor, SSE_HEARTBEAT_SECS,
         SSE_RETRY_MS,
     };
 
@@ -464,24 +502,16 @@ async fn core_events_sse(
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let include_demo = state.config.demo_devices;
-
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let task_state = state.clone();
+    let stream_session = session.clone();
     tokio::spawn(async move {
-        let win = event_window(&task_state.stores.main).await.unwrap_or(
-            crate::workbench::EventWindow {
-                oldest: 0,
-                latest: 0,
-            },
-        );
+        let Ok(win) = event_window(&task_state.stores.main).await else { return };
         let mut cursor = match resume_cursor(last_event_id.as_deref(), win.oldest, win.latest) {
             Some(c) => {
-                if tx
-                    .send(Ok(Event::default()
+                if send_browser_event(&tx, Event::default()
                         .retry(Duration::from_millis(SSE_RETRY_MS))
-                        .comment("connected")))
-                    .await
+                        .comment("connected")).await
                     .is_err()
                 {
                     return;
@@ -489,13 +519,11 @@ async fn core_events_sse(
                 c
             }
             None => {
-                if tx
-                    .send(Ok(Event::default()
+                if send_browser_event(&tx, Event::default()
                         .retry(Duration::from_millis(SSE_RETRY_MS))
                         .id(win.latest.to_string())
                         .event("refresh")
-                        .data("{}")))
-                    .await
+                        .data("{}")).await
                     .is_err()
                 {
                     return;
@@ -504,24 +532,7 @@ async fn core_events_sse(
             }
         };
 
-        // 首次连接或合法游标续传时，按 100 条分页补齐历史窗口内所有事件。
-        loop {
-            match events_after(&task_state.stores.main, cursor, include_demo).await {
-                Ok(batch) if !batch.is_empty() => {
-                    let count = batch.len() as i64;
-                    for row in batch {
-                        cursor = cursor.max(row.id);
-                        if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
-                            return;
-                        }
-                    }
-                    if count < EVENT_PAGE_LIMIT {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+        if replay_browser_events(&task_state, &session, &tx, &mut cursor).await.is_err() { return; }
 
         let mut last_refresh_seq = task_state.events.refresh_seq();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(SSE_HEARTBEAT_SECS));
@@ -537,50 +548,13 @@ async fn core_events_sse(
                     {
                         break;
                     }
-                    if tx.send(Ok(Event::default().comment("heartbeat"))).await.is_err() {
+                    if send_browser_event(&tx, Event::default().comment("heartbeat")).await.is_err() {
                         break;
                     }
                 }
                 recv = db_rx.recv() => {
-                    if now_unix_ms() >= session.expires_at_ms
-                        || task_state.auth.verify_session(&session.token).await.is_err()
-                    {
-                        break;
-                    }
-                    let _ = recv;
-                    if let Ok(cur_win) = event_window(&task_state.stores.main).await {
-                        if cur_win.oldest > 0 && cursor < cur_win.oldest.saturating_sub(1) {
-                            cursor = cur_win.latest;
-                            if tx
-                                .send(Ok(Event::default()
-                                    .id(cursor.to_string())
-                                    .event("refresh")
-                                    .data("{}")))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                    loop {
-                        match events_after(&task_state.stores.main, cursor, include_demo).await {
-                            Ok(batch) if !batch.is_empty() => {
-                                let count = batch.len() as i64;
-                                for row in batch {
-                                    cursor = cursor.max(row.id);
-                                    if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                if count < EVENT_PAGE_LIMIT {
-                                    break;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
+                    if matches!(recv, Err(tokio::sync::broadcast::error::RecvError::Closed)) { break; }
+                    if replay_browser_events(&task_state, &session, &tx, &mut cursor).await.is_err() { break; }
                 }
                 bus = bus_rx.recv() => {
                     if now_unix_ms() >= session.expires_at_ms
@@ -590,38 +564,19 @@ async fn core_events_sse(
                     }
                     match bus {
                         Ok(CoreSseEvent::DeviceChanged { .. }) => {
-                            // `device.changed` 由 `browser_events` 表统一按游标补发，避免重复发送。
-                            loop {
-                                match events_after(&task_state.stores.main, cursor, include_demo).await {
-                                    Ok(batch) if !batch.is_empty() => {
-                                        let count = batch.len() as i64;
-                                        for row in batch {
-                                            cursor = cursor.max(row.id);
-                                            if tx.send(Ok(browser_row_to_sse(row))).await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                        if count < EVENT_PAGE_LIMIT {
-                                            break;
-                                        }
-                                    }
-                                    _ => break,
-                                }
-                            }
+                            if replay_browser_events(&task_state, &session, &tx, &mut cursor).await.is_err() { break; }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Ok(CoreSseEvent::Refresh {}) | Err(_) => {
                             let cur_seq = task_state.events.refresh_seq();
                             if cur_seq != last_refresh_seq || bus.is_err() {
                                 last_refresh_seq = cur_seq;
-                                if let Ok(cur_win) = event_window(&task_state.stores.main).await {
-                                    cursor = cursor.max(cur_win.latest);
-                                }
-                                if tx
-                                    .send(Ok(Event::default()
+                                let Ok(cur_win) = event_window(&task_state.stores.main).await else { break };
+                                cursor = cur_win.latest;
+                                if send_browser_event(&tx, Event::default()
                                         .id(cursor.to_string())
                                         .event("refresh")
-                                        .data("{}")))
-                                    .await
+                                        .data("{}")).await
                                     .is_err()
                                 {
                                     break;
@@ -629,33 +584,27 @@ async fn core_events_sse(
                             }
                         }
                         Ok(CoreSseEvent::MusicSourceVerified { source_id }) => {
-                            if tx
-                                .send(Ok(Event::default()
+                            if send_browser_event(&tx, Event::default()
                                     .event("music.source.verified")
-                                    .data(json!({ "source_id": source_id }).to_string())))
-                                .await
+                                    .data(json!({ "source_id": source_id }).to_string())).await
                                 .is_err()
                             {
                                 break;
                             }
                         }
                         Ok(CoreSseEvent::MusicDeviceSync { device_id }) => {
-                            if tx
-                                .send(Ok(Event::default()
+                            if send_browser_event(&tx, Event::default()
                                     .event("music.device.sync")
-                                    .data(json!({ "device_id": device_id }).to_string())))
-                                .await
+                                    .data(json!({ "device_id": device_id }).to_string())).await
                                 .is_err()
                             {
                                 break;
                             }
                         }
                         Ok(CoreSseEvent::TtsDeviceSync { device_id }) => {
-                            if tx
-                                .send(Ok(Event::default()
+                            if send_browser_event(&tx, Event::default()
                                     .event("tts.device.sync")
-                                    .data(json!({ "device_id": device_id }).to_string())))
-                                .await
+                                    .data(json!({ "device_id": device_id }).to_string())).await
                                 .is_err()
                             {
                                 break;
@@ -667,17 +616,24 @@ async fn core_events_sse(
                             state: req_state,
                             version,
                         }) => {
-                            if tx
-                                .send(Ok(Event::default().event("music.request").data(
+                            let uid = session.user_id;
+                            let rid = request_id.clone();
+                            let device = device_id.clone();
+                            let visible = task_state.stores.main.read(move |db| db.query_row(
+                                "SELECT (SELECT action FROM music_requests WHERE request_id=?1 AND device_id=?2 AND user_id=?3)",
+                                rusqlite::params![rid, device, uid], |row| row.get::<_, Option<String>>(0),
+                            )).await;
+                            let action = match visible { Ok(Some(action)) => action, Ok(None) => continue, Err(_) => break };
+                            if send_browser_event(&tx, Event::default().event("music.request").data(
                                     json!({
                                         "request_id": request_id,
                                         "device_id": device_id,
                                         "state": req_state,
+                                        "action": action,
                                         "version": version
                                     })
                                     .to_string(),
-                                )))
-                                .await
+                                )).await
                                 .is_err()
                             {
                                 break;
@@ -689,7 +645,8 @@ async fn core_events_sse(
         }
     });
 
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .take_until(session_ended(state, stream_session));
     let mut resp = Sse::new(stream).into_response();
     resp.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -777,7 +734,8 @@ async fn probes_live_sse(
                     None
                 }
                 Ok(ProbeLiveEvent::TcpDelta { kind, tcp }) => {
-                    if filter.as_deref().is_some_and(|f| f != tcp.device_id) {
+                    if filter.as_deref().is_some_and(|f| f != tcp.device_id)
+                        || check_probe_access(&st.stores.main, &tcp.device_id, false).await.is_err() {
                         return None;
                     }
                     Some(Ok(Event::default()
@@ -785,7 +743,8 @@ async fn probes_live_sse(
                         .data(json!({ "kind": kind, "tcp": tcp }).to_string())))
                 }
                 Ok(ProbeLiveEvent::HostDelta { kind, host }) => {
-                    if filter.as_deref().is_some_and(|f| f != host.device_id) {
+                    if filter.as_deref().is_some_and(|f| f != host.device_id)
+                        || check_probe_access(&st.stores.main, &host.device_id, false).await.is_err() {
                         return None;
                     }
                     Some(Ok(Event::default()
@@ -804,6 +763,15 @@ async fn probes_live_sse(
                     if let Some(id) = filter {
                         devices.retain(|key, _| key == &id);
                     }
+                    let allowed = st.stores.main.read(|conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT d.id FROM devices d WHERE d.is_demo=0 AND d.id!='__chat__'
+                             AND EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL)
+                             AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id=d.id)")?;
+                        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()
+                    }).await.ok()?;
+                    devices.retain(|key, _| allowed.contains(key));
                     Some(Ok(Event::default()
                         .event("snapshot")
                         .data(json!({ "devices": devices }).to_string())))
@@ -855,7 +823,7 @@ async fn agent_pair(
         &headers,
         state.config.behind_cloudflare,
     );
-    if state.pair_limiter.is_blocked(&client_ip) {
+    let Some(reservation) = state.pair_limiter.reserve(&client_ip) else {
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": PairError::RateLimited.to_string() })),
@@ -864,20 +832,22 @@ async fn agent_pair(
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         return Ok(resp);
-    }
+    };
 
-    let res = redeem_pairing(&state.stores.main, &state.agent_keys, input)
-        .await
-        .map_err(|e| match e {
-            PairError::InvalidKey => {
-                state.pair_limiter.record_failure(&client_ip);
-                ApiError::unauthorized(e.to_string())
-            }
+    let result = redeem_pairing(&state.stores.main, &state.agent_keys, input).await;
+    if !matches!(&result, Err(PairError::InvalidKey)) {
+        reservation.refund();
+    }
+    let res = result.map_err(|e| match e {
+            PairError::InvalidKey => ApiError::unauthorized(e.to_string()),
             PairError::RateLimited => ApiError::too_many_requests(e.to_string()),
             PairError::Revoked => ApiError::forbidden(e.to_string()),
             PairError::InvalidInput(_) => ApiError::bad_request(e.to_string()),
             PairError::Db(db) => ApiError::from(db),
         })?;
+    if let Some(peer) = state.hub.get_peer(&res.device_id) {
+        state.hub.validate_peer_generation(&res.device_id, peer.conn_gen).await;
+    }
     state.events.device_changed(res.device_id.clone());
     Ok((
         StatusCode::CREATED,
@@ -1016,6 +986,7 @@ async fn post_revoke_device(
     revoke_device(&state.stores.main, &device, session.user_id)
         .await
         .map_err(map_device_op_err)?;
+    state.ssh_sessions.remove(&device);
     state.hub.disconnect_peer(&device);
     state.probe_windows.clear_device(&device);
     state.probe_host_cache.clear_device(&device);
@@ -1043,6 +1014,7 @@ async fn post_delete_device(
     delete_device(&state.stores.main, &device, session.user_id)
         .await
         .map_err(map_device_op_err)?;
+    state.ssh_sessions.remove(&device);
     state.hub.disconnect_peer(&device);
     let _ = process_purge_queue(
         &state.stores,
@@ -1800,9 +1772,14 @@ async fn post_tts_config(
         .await
         .map_err(ApiError::bad_request)?;
     if push {
-        for device in state.hub.audio_devices() {
-            crate::music::sync::sync_tts(&state.stores.main, &state.hub, &device, None).await?;
-        }
+        let main = &state.stores.main;
+        let hub = &state.hub;
+        stream::iter(hub.audio_devices())
+            .for_each_concurrent(8, |device| async move {
+                if let Err(err) = crate::music::sync::sync_tts(main, hub, &device, None).await {
+                    tracing::warn!(device, error = %err, "TTS push deferred until reconnect");
+                }
+            }).await;
     }
     Ok(Json(json!(saved)))
 }
@@ -1818,6 +1795,19 @@ async fn post_device_tts_config(
         .map_err(ApiError::bad_request)?;
     crate::music::sync::sync_tts(&state.stores.main, &state.hub, &device, None).await?;
     Ok(Json(json!(saved)))
+}
+
+async fn post_music_status(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let mut result=crate::integrations::mcp::audio_request(
+        &state,session.user_id,&device,"music.control",json!({"action":"status"}),None,true,
+    ).await.map_err(ApiError::service_unavailable)?;
+    let request_id=result.as_object_mut().and_then(|v|v.remove("request_id"))
+        .ok_or_else(||ApiError::service_unavailable("播放状态回执缺少请求编号。"))?;
+    Ok(Json(json!({"request_id":request_id,"state":"succeeded","result":result})))
 }
 
 async fn post_device_music_request(
@@ -1838,7 +1828,7 @@ async fn post_device_music_request(
     let generation = peer
         .as_ref()
         .filter(|p| {
-            p.music_jobs_v1
+            p.music_jobs_v1 && p.music_engine_ready
                 && (!(input.action.starts_with("download.") || input.action == "music.download")
                     || p.music_download_manage)
         })

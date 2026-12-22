@@ -5,6 +5,24 @@ use gh_protocol::Lane;
 use crate::fleet::devices::CommandDto;
 use crate::workbench::commands_models::UnifiedQuickCommand;
 
+/// Rust Core changes its capability digest with the helper and power state.
+/// Only the two parameter-free, background status queries use this fallback.
+/// Digest shape alone grants no permission to launch other kinds of task.
+pub(crate) fn supports_status_query(hash: &str, raw: &str, requested: Option<&str>) -> bool {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    serde_json::from_str::<Vec<gh_protocol::Capability>>(raw).is_ok_and(|caps| {
+        caps.iter().any(|cap| {
+            matches!(cap.id.as_str(), "device.info" | "device.battery")
+                && requested.map_or(true, |name| cap.id == name)
+                && cap.version == 1
+                && cap.lane == Lane::Bg
+                && !cap.disabled_by_default
+        })
+    })
+}
+
 /// 服务端唯一维护的快捷指令规范表（列表展示与输入解析共享同一定义，防止分叉）。
 pub const UNIFIED_QUICK_COMMANDS: &[UnifiedQuickCommand] = &[
     UnifiedQuickCommand {

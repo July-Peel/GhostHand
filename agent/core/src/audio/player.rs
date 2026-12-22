@@ -27,6 +27,7 @@ pub struct PlaybackSession {
     pub proxy_token: Option<String>,
     pub transport_retries: u32,
     pub paused_by_tts: bool,
+    pub marquee_mode: String,
 }
 
 pub struct AudioPlayerCoordinator {
@@ -69,8 +70,39 @@ impl AudioPlayerCoordinator {
         subtitles: Vec<AudioSubtitle>,
         proxy_token: Option<String>,
     ) -> (PlaybackSession, AudioPlay) {
+        self.start_named_session(
+            format!("play_{}", new_id()),
+            helper_instance,
+            track_id,
+            title,
+            artist,
+            stream_url,
+            mime_type,
+            duration_ms,
+            volume_pct,
+            marquee_mode,
+            subtitles,
+            proxy_token,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_named_session(
+        &self,
+        session_id: String,
+        helper_instance: u64,
+        track_id: String,
+        title: String,
+        artist: String,
+        stream_url: String,
+        mime_type: String,
+        duration_ms: i64,
+        volume_pct: i32,
+        marquee_mode: String,
+        subtitles: Vec<AudioSubtitle>,
+        proxy_token: Option<String>,
+    ) -> (PlaybackSession, AudioPlay) {
         let generation = self.gen_counter.fetch_add(1, Ordering::SeqCst);
-        let session_id = format!("play_{}", new_id());
         let session = PlaybackSession {
             helper_instance,
             channel: "music".into(),
@@ -88,6 +120,7 @@ impl AudioPlayerCoordinator {
             proxy_token,
             transport_retries: 0,
             paused_by_tts: false,
+            marquee_mode: marquee_mode.clone(),
         };
         *self.current.write().expect("player lock") = Some(session.clone());
 
@@ -190,6 +223,20 @@ impl AudioPlayerCoordinator {
             }
             _ => Err("unsupported music.control action"),
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn set_marquee(&self, mode: &str) -> Result<Option<PlaybackSession>, &'static str> {
+        if !matches!(
+            mode,
+            "flash_then_banner" | "full" | "banner_only" | "silent"
+        ) {
+            return Err("E_TOOL_ARGUMENTS");
+        }
+        let mut current = self.current.write().expect("player lock");
+        let session = current.as_mut().ok_or("E_PLAYER_UNAVAILABLE")?;
+        session.marquee_mode = mode.to_owned();
+        Ok(Some(session.clone()))
     }
 
     pub fn snapshot(&self) -> Option<PlaybackSession> {

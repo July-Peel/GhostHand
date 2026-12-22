@@ -31,6 +31,7 @@ export function HistoryChart({
   onChangeWindow: (key: ProbeWindowKey) => void
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const stepMs = history.step_ms ?? (history.step === '1h' ? 3_600_000 : history.step === '1m' ? 60_000 : null)
   const inspected = hoverIdx !== null ? history.points[hoverIdx] : null
 
   return (
@@ -66,7 +67,7 @@ export function HistoryChart({
             </button>
           ))}
         </div>
-        <span className="probe-step-badge">粒度：{history.step}</span>
+        <span className="probe-step-badge">粒度：{stepMs ? (stepMs % 3_600_000 === 0 ? stepMs / 3_600_000 + 'h' : stepMs / 60_000 + 'm') : '原始采样'}</span>
       </div>
 
       <LatencyChart
@@ -74,6 +75,7 @@ export function HistoryChart({
         from={history.from}
         to={history.to}
         step={history.step}
+        stepMs={stepMs}
         activeIndex={hoverIdx}
         onHoverIndex={setHoverIdx}
       />
@@ -82,6 +84,7 @@ export function HistoryChart({
         from={history.from}
         to={history.to}
         step={history.step}
+        stepMs={stepMs}
         activeIndex={hoverIdx}
         onHoverIndex={setHoverIdx}
       />

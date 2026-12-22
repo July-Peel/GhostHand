@@ -52,30 +52,33 @@ pub fn external_tool_name(internal: &str) -> String {
 
 /// 构造全部 36 个外部 MCP 规范工具清单（3 服务端 + 21 基础设备 + 5 浏览器 + 7 音视频媒体）。
 pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
+    // Go `proto/audio_mcp.go` 的公共选择器：track_id/keyword + 平台曲目身份 + 音质枚举。
     let music_selector = json!({
         "type": "object",
         "properties": {
             "track_id": { "type": "string", "maxLength": 128 },
-            "keyword": { "type": "string", "minLength": 1, "maxLength": 200 },
-            "platform": { "type": "string", "enum": ["all", "wy", "tx", "kg", "kw", "mg"] },
+            "keyword": { "type": "string", "maxLength": 200 },
+            "platform": { "type": "string", "maxLength": 40 },
             "song_id": { "type": "string", "maxLength": 128 },
             "title": { "type": "string", "maxLength": 200 },
             "artist": { "type": "string", "maxLength": 200 },
-            "quality": { "type": "string", "enum": ["128k", "192k", "320k", "flac", "hires", "atmos", "atmos_plus", "master"] }
-        }
+            "quality": { "type": "string", "enum": ["128k", "192k", "320k", "flac", "hires", "atmos", "atmos_plus", "master"], "default": "flac" }
+        },
+        "required": [],
+        "additionalProperties": false
     });
 
     let mut music_download_schema = music_selector.clone();
     if let Some(props) = music_download_schema["properties"].as_object_mut() {
         props.insert("save_dir".into(), json!({ "type": "string", "maxLength": 512 }));
-        props.insert("filename".into(), json!({ "type": "string", "maxLength": 255 }));
+        props.insert("filename".into(), json!({ "type": "string", "maxLength": 200 }));
         props.insert("include_lyric".into(), json!({ "type": "boolean" }));
         props.insert("overwrite".into(), json!({ "type": "boolean" }));
     }
 
     let mut music_play_schema = music_selector;
     if let Some(props) = music_play_schema["properties"].as_object_mut() {
-        props.insert("path".into(), json!({ "type": "string", "maxLength": 1024 }));
+        props.insert("path".into(), json!({ "type": "string", "maxLength": 512 }));
         props.insert("show_lyric".into(), json!({ "type": "boolean" }));
         props.insert("save_local".into(), json!({ "type": "boolean" }));
         props.insert("volume_pct".into(), json!({ "type": "integer", "minimum": 0, "maximum": 100 }));
@@ -84,6 +87,97 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             json!({ "type": "string", "enum": ["flash_then_banner", "full", "banner_only", "silent"] }),
         );
     }
+
+    // 浏览器工具与 Go `proto/browser_mcp.go` 逐字段对齐的公共 schema 片段。
+    let browser_frame_props = json!({
+        "tab_id": { "type": "integer", "minimum": 1 },
+        "frame_id": { "type": "integer", "minimum": 0 }
+    });
+    let browser_target_props = json!({
+        "browser": { "type": "string", "enum": ["chrome", "edge"] },
+        "tab_id": { "type": "integer", "minimum": 1 },
+        "frame_id": { "type": "integer", "minimum": 0 }
+    });
+    let browser_inspect_props = json!({
+        "filter_text": { "type": "string", "maxLength": 200 },
+        "include_text": { "type": "boolean" },
+        "max_elements": { "type": "integer", "minimum": 1, "maximum": 400 }
+    });
+    let browser_navigation_props = json!({
+        "url": { "type": "string", "maxLength": 4096 },
+        "title_contains": { "type": "string", "maxLength": 200 },
+        "title_regex": { "type": "string", "maxLength": 120 },
+        "url_contains": { "type": "string", "maxLength": 200 },
+        "index": { "type": "integer", "minimum": 0 },
+        "new_tab": { "type": "boolean" },
+        "wait_complete": { "type": "boolean" },
+        "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
+    });
+    let browser_action_props = json!({
+        "gh_id": { "type": "integer", "minimum": 1 },
+        "xpath": { "type": "string", "maxLength": 2048 },
+        "selector": { "type": "string", "maxLength": 2048 },
+        "text": { "type": "string", "maxLength": 1000 },
+        "value": { "type": ["string", "number", "boolean", "array"], "items": { "type": "string" }, "maxItems": 100 },
+        "clear_first": { "type": "boolean" },
+        "submit": { "type": "boolean" },
+        "state": { "type": "string", "enum": ["appear", "disappear", "text_contains", "complete"] },
+        "text_contains": { "type": "string", "maxLength": 1000 },
+        "all": { "type": "boolean" },
+        "attribute": { "type": "string", "maxLength": 100 },
+        "attributes": { "type": "array", "items": { "type": "string", "maxLength": 100 }, "maxItems": 32 },
+        "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
+        "distance": { "type": "integer", "minimum": 0, "maximum": 50000 },
+        "pages": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "name": { "type": "string", "maxLength": 256 },
+        "path": { "type": "string", "maxLength": 2048 },
+        "http_only": { "type": "boolean" },
+        "secure": { "type": "boolean" },
+        "same_site": { "type": "string", "enum": ["no_restriction", "lax", "strict", "unspecified"] },
+        "expiration_date": { "type": "number", "minimum": 0 }
+    });
+    let browser_tab_actions = json!(["list", "open", "navigate", "activate", "close", "reload", "back", "forward"]);
+    let browser_step_actions = json!([
+        "click", "click_link", "fill", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
+        "wait", "switch_frame", "switch_top_frame", "list_frames", "exists", "get_text", "get_html",
+        "get_attr", "get_similar", "get_value", "get_select", "get_options", "get_checked", "get_rect",
+        "get_parent", "get_children", "get_siblings", "get_title", "get_url", "get_source",
+        "cookie_get", "cookie_set", "open", "navigate", "activate", "close", "reload", "back", "forward", "inspect"
+    ]);
+    let browser_tool_actions = json!([
+        "click", "click_link", "fill", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
+        "wait", "switch_frame", "switch_top_frame", "list_frames", "exists", "get_text", "get_html",
+        "get_attr", "get_similar", "get_value", "get_select", "get_options", "get_checked", "get_rect",
+        "get_parent", "get_children", "get_siblings", "get_title", "get_url", "get_source",
+        "cookie_get", "cookie_set", "open", "navigate", "activate", "close", "reload", "back", "forward", "inspect",
+        "screenshot_element", "screenshot_tab", "batch"
+    ]);
+    let merge_props = |groups: &[&Value]| -> Value {
+        let mut merged = serde_json::Map::new();
+        for group in groups {
+            if let Some(map) = group.as_object() {
+                for (key, value) in map {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        Value::Object(merged)
+    };
+    let browser_act_props = merge_props(&[
+        &browser_frame_props,
+        &browser_inspect_props,
+        &browser_navigation_props,
+        &browser_action_props,
+    ]);
+    let browser_step_schema = json!({
+        "type": "object",
+        "properties": merge_props(&[
+            &json!({ "action": { "type": "string", "enum": browser_step_actions } }),
+            &browser_act_props,
+        ]),
+        "required": ["action"],
+        "additionalProperties": false
+    });
 
     vec![
         // 01-03: 服务端工具
@@ -148,9 +242,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "properties": {
                     "max_depth": { "type": "integer", "minimum": 1, "maximum": 12 },
                     "interactive_only": { "type": "boolean" },
-                    "window_id": { "type": "string" },
-                    "filter_text": { "type": "string" }
-                }
+                    "window_id": { "type": "string", "maxLength": 24 },
+                    "filter_text": { "type": "string", "maxLength": 120 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -166,9 +262,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "properties": {
                     "annotate": { "type": "boolean" },
                     "window_only": { "type": "boolean" },
-                    "window_id": { "type": "string" },
-                    "monitor": { "type": "integer", "minimum": 0 }
-                }
+                    "window_id": { "type": "string", "maxLength": 24 },
+                    "monitor": { "type": "integer", "minimum": 0, "maximum": 31 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -182,14 +280,16 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "element_id": { "type": "string" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
+                    "element_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+                    "x": { "type": "integer", "minimum": -32768, "maximum": 32767 },
+                    "y": { "type": "integer", "minimum": -32768, "maximum": 32767 },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "double": { "type": "boolean" },
                     "hover_only": { "type": "boolean" },
-                    "modifiers": { "type": "array", "items": { "type": "string" } }
-                }
+                    "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Ctrl", "Control", "Alt", "Shift", "Win", "LWin", "RWin"] }, "maxItems": 4 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -203,13 +303,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "element_id": { "type": "string" },
-                    "text": { "type": "string" },
-                    "mode": { "type": "string" },
+                    "element_id": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+                    "text": { "type": "string", "maxLength": 20000 },
+                    "mode": { "type": "string", "enum": ["auto", "paste", "type"] },
                     "clear_first": { "type": "boolean" },
                     "submit": { "type": "boolean" }
                 },
-                "required": ["text"]
+                "required": ["text"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -223,10 +324,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "keys": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                    "repeat": { "type": "integer", "minimum": 1, "maximum": 20 }
+                    "keys": { "type": "array", "items": { "type": "string", "maxLength": 24 }, "minItems": 1, "maxItems": 5 },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 50 }
                 },
-                "required": ["keys"]
+                "required": ["keys"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -241,12 +343,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "type": "object",
                 "properties": {
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "distance": { "type": "integer" },
-                    "x": { "type": "number" },
-                    "y": { "type": "number" },
-                    "from_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
-                    "to_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
-                }
+                    "distance": { "type": "integer", "minimum": 1, "maximum": 5000 },
+                    "x": { "type": "integer", "minimum": -32768, "maximum": 32767 },
+                    "y": { "type": "integer", "minimum": -32768, "maximum": 32767 },
+                    "from_xy": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
+                    "to_xy": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -260,12 +364,13 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name_or_path": { "type": "string", "minLength": 1 },
-                    "args": { "type": "array", "items": { "type": "string" } },
-                    "cwd": { "type": "string" },
+                    "name_or_path": { "type": "string", "maxLength": 512 },
+                    "args": { "type": "string", "maxLength": 2000 },
+                    "cwd": { "type": "string", "maxLength": 512 },
                     "run_as_admin": { "type": "boolean" }
                 },
-                "required": ["name_or_path"]
+                "required": ["name_or_path"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -279,10 +384,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string" },
-                    "sort_by": { "type": "string", "enum": ["cpu", "memory", "pid", "name"] },
+                    "filter": { "type": "string", "maxLength": 120 },
+                    "sort_by": { "type": "string", "enum": ["memory", "cpu", "pid", "name"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 300 }
-                }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -299,15 +406,15 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                     "action": {
                         "type": "string",
                         "enum": [
-                            "kill", "kill_tree", "terminate",
-                            "service_status", "service_start", "service_stop", "service_restart",
-                            "start", "stop", "restart"
+                            "kill", "kill_tree",
+                            "service_status", "service_start", "service_stop", "service_restart"
                         ]
                     },
                     "pid": { "type": "integer", "minimum": 1 },
-                    "name": { "type": "string" }
+                    "name": { "type": "string", "maxLength": 256 }
                 },
-                "required": ["action"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -321,9 +428,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "filter": { "type": "string" },
+                    "filter": { "type": "string", "maxLength": 120 },
                     "include_minimized": { "type": "boolean" }
-                }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -337,13 +446,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "window_id": { "type": "string" },
-                    "title_contains": { "type": "string" },
-                    "process_name": { "type": "string" },
+                    "window_id": { "type": "string", "maxLength": 24 },
+                    "title_contains": { "type": "string", "maxLength": 120 },
+                    "process_name": { "type": "string", "maxLength": 120 },
                     "action": { "type": "string", "enum": ["focus", "minimize", "maximize", "restore", "close", "move_resize"] },
-                    "bounds": { "type": "object" }
+                    "bounds": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 }
                 },
-                "required": ["action"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -357,12 +467,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "window_title_contains": { "type": "string" },
-                    "text_contains": { "type": "string" },
-                    "role": { "type": "string" },
-                    "state": { "type": "string" },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000 }
-                }
+                    "window_title_contains": { "type": "string", "maxLength": 120 },
+                    "text_contains": { "type": "string", "maxLength": 120 },
+                    "role": { "type": "string", "maxLength": 64 },
+                    "state": { "type": "string", "enum": ["appear", "disappear"] },
+                    "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 30000 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -376,13 +488,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string", "minLength": 1 },
-                    "shell": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 300 },
-                    "run_as": { "type": "string" }
+                    "command": { "type": "string", "maxLength": 32000 },
+                    "shell": { "type": "string", "enum": ["powershell", "pwsh", "cmd", "sh", "bash", "ash"] },
+                    "cwd": { "type": "string", "maxLength": 512 },
+                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 600 },
+                    "run_as": { "type": "string", "enum": ["admin", "system"] }
                 },
-                "required": ["command"]
+                "required": ["command"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -396,15 +509,16 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "content": { "type": "string" },
-                    "script": { "type": "string" },
-                    "path": { "type": "string" },
-                    "interpreter": { "type": "string" },
-                    "args": { "type": "array", "items": { "type": "string" } },
-                    "cwd": { "type": "string" },
+                    "content": { "type": "string", "maxLength": 100000 },
+                    "path": { "type": "string", "maxLength": 512 },
+                    "interpreter": { "type": "string", "enum": ["powershell", "pwsh", "cmd", "sh", "bash", "ash", "python", "python3", "auto"] },
+                    "args": { "type": "array", "items": { "type": "string", "maxLength": 1000 }, "maxItems": 64 },
+                    "cwd": { "type": "string", "maxLength": 512 },
                     "keep_file": { "type": "boolean" },
-                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 300 }
-                }
+                    "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 600 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -418,11 +532,13 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "shell": { "type": "string" },
-                    "command": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "title": { "type": "string" }
-                }
+                    "shell": { "type": "string", "enum": ["powershell", "pwsh", "wt", "cmd"] },
+                    "command": { "type": "string", "maxLength": 8000 },
+                    "cwd": { "type": "string", "maxLength": 512 },
+                    "title": { "type": "string", "maxLength": 120 }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -436,12 +552,13 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "minLength": 1 },
-                    "pattern": { "type": "string" },
+                    "path": { "type": "string", "maxLength": 512 },
+                    "pattern": { "type": "string", "maxLength": 120 },
                     "recursive": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -455,12 +572,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "minLength": 1 },
+                    "path": { "type": "string", "maxLength": 512 },
                     "offset_line": { "type": "integer", "minimum": 1 },
-                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 1000 },
-                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 65536 }
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 2000 }
                 },
-                "required": ["path"]
+                "required": ["path"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -474,13 +591,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "minLength": 1 },
-                    "content": { "type": "string" },
-                    "append": { "type": "boolean" },
-                    "create_only": { "type": "boolean" },
-                    "mode": { "type": "string", "enum": ["overwrite", "append", "create_new"] }
+                    "path": { "type": "string", "maxLength": 512 },
+                    "content": { "type": "string", "maxLength": 100000 },
+                    "mode": { "type": "string", "enum": ["overwrite", "append"] }
                 },
-                "required": ["path", "content"]
+                "required": ["path", "content"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -494,10 +610,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["get", "set"] },
-                    "text": { "type": "string" }
+                    "action": { "type": "string", "enum": ["get", "set", "clear"] },
+                    "text": { "type": "string", "maxLength": 100000 }
                 },
-                "required": ["action"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -512,9 +629,10 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["wake", "keep_awake", "screen_off", "lock_workstation"] },
-                    "duration_sec": { "type": "integer", "minimum": 1, "maximum": 3600 }
+                    "duration_sec": { "type": "integer", "minimum": 1, "maximum": 86400 }
                 },
-                "required": ["action"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         // 25-29: 浏览器扩展工具 (5 项)
@@ -529,13 +647,11 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "install", "uninstall", "remove", "open_management", "close_management"] },
-                    "browser": { "type": "string" },
-                    "extension_dir": { "type": "string" },
-                    "manifest_path": { "type": "string" },
-                    "install_token": { "type": "string" }
+                    "action": { "type": "string", "enum": ["status", "install", "uninstall"] },
+                    "browser": { "type": "string", "enum": ["chrome", "edge"] }
                 },
-                "required": ["action"]
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -548,21 +664,13 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             addressed: true,
             base_schema: json!({
                 "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "activate", "open", "close", "navigate", "reload", "back", "forward"] },
-                    "browser": { "type": "string" },
-                    "tab_id": { "type": "integer" },
-                    "target": { "type": "string", "maxLength": 64 },
-                    "request_id": { "type": "string", "maxLength": 128 },
-                    "url": { "type": "string", "maxLength": 4096 },
-                    "title_contains": { "type": "string" },
-                    "url_contains": { "type": "string" },
-                    "index": { "type": "integer" },
-                    "new_tab": { "type": "boolean" },
-                    "wait_complete": { "type": "boolean" },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000 }
-                },
-                "required": ["action"]
+                "properties": merge_props(&[
+                    &json!({ "action": { "type": "string", "enum": browser_tab_actions } }),
+                    &browser_target_props,
+                    &browser_navigation_props,
+                ]),
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -575,15 +683,9 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             addressed: true,
             base_schema: json!({
                 "type": "object",
-                "properties": {
-                    "browser": { "type": "string" },
-                    "tab_id": { "type": "integer" },
-                    "target": { "type": "string", "maxLength": 64 },
-                    "request_id": { "type": "string", "maxLength": 128 },
-                    "selector": { "type": "string", "maxLength": 512 },
-                    "max_depth": { "type": "integer", "minimum": 1, "maximum": 8 },
-                    "max_results": { "type": "integer", "minimum": 1, "maximum": 100 }
-                }
+                "properties": merge_props(&[&browser_target_props, &browser_inspect_props]),
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -596,24 +698,16 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             addressed: true,
             base_schema: json!({
                 "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["click", "input", "scroll", "navigate", "reload", "back", "forward", "wait", "screenshot", "batch"] },
-                    "browser": { "type": "string" },
-                    "tab_id": { "type": "integer" },
-                    "target": { "type": "string", "maxLength": 64 },
-                    "request_id": { "type": "string", "maxLength": 128 },
-                    "navigation_generation": { "type": "integer" },
-                    "element_id": { "type": "string", "maxLength": 32 },
-                    "frame_id": { "type": "integer" },
-                    "selector": { "type": "string", "maxLength": 512 },
-                    "value": { "type": "string", "maxLength": 8192 },
-                    "text": { "type": "string" },
-                    "url": { "type": "string", "maxLength": 4096 },
-                    "distance": { "type": "integer", "minimum": -5000, "maximum": 5000 },
-                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000 },
-                    "actions": { "type": "array", "maxItems": 32 }
-                },
-                "required": ["action"]
+                "properties": merge_props(&[
+                    &json!({
+                        "action": { "type": "string", "enum": browser_tool_actions },
+                        "browser": { "type": "string", "enum": ["chrome", "edge"] },
+                        "steps": { "type": "array", "minItems": 1, "maxItems": 32, "items": browser_step_schema },
+                    }),
+                    &browser_act_props,
+                ]),
+                "required": ["action"],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
@@ -621,22 +715,20 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             external_name: "browser_eval",
             origin: CanonicalToolOrigin::Browser,
             description: "受独立安全策略管控的页面脚本求值入口（默认拒绝未审批脚本）。",
-            risk_level: "system",
+            risk_level: "interactive",
             read_only: false,
             addressed: true,
             base_schema: json!({
                 "type": "object",
-                "properties": {
-                    "browser": { "type": "string" },
-                    "tab_id": { "type": "integer" },
-                    "target": { "type": "string", "maxLength": 64 },
-                    "request_id": { "type": "string", "maxLength": 128 },
-                    "navigation_generation": { "type": "integer" },
-                    "frame_id": { "type": "integer" },
-                    "script": { "type": "string", "minLength": 1, "maxLength": 32768 },
-                    "args": { "type": "array" }
-                },
-                "required": ["script"]
+                "properties": merge_props(&[
+                    &browser_target_props,
+                    &json!({
+                        "script": { "type": "string", "minLength": 1, "maxLength": 64000 },
+                        "args": { "type": "array", "maxItems": 64 },
+                    }),
+                ]),
+                "required": ["script"],
+                "additionalProperties": false
             }),
         },
         // 30-36: 音乐与 TTS 媒体工具 (7 项)
@@ -652,9 +744,9 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "type": "object",
                 "properties": {
                     "keyword": { "type": "string", "minLength": 1, "maxLength": 200 },
-                    "platform": { "type": "string", "enum": ["all", "wy", "tx", "kg", "kw", "mg"] },
-                    "page": { "type": "integer", "minimum": 1, "maximum": 20 },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 30 }
+                    "platform": { "type": "string", "maxLength": 40, "default": "all" },
+                    "page": { "type": "integer", "minimum": 1, "maximum": 20, "default": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 30, "default": 10 }
                 },
                 "required": ["keyword"],
                 "additionalProperties": false
@@ -692,7 +784,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["status", "pause", "resume", "stop", "seek", "volume", "marquee"] },
-                    "position_ms": { "type": "integer", "minimum": 0 },
+                    "position_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 },
                     "volume_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
                     "marquee_mode": { "type": "string", "enum": ["flash_then_banner", "full", "banner_only", "silent"] }
                 },
@@ -712,34 +804,36 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "maxLength": 50000 },
-                    "file_path": { "type": "string" },
+                    "file_path": { "type": "string", "maxLength": 512 },
                     "from_clipboard": { "type": "boolean" },
-                    "title": { "type": "string", "maxLength": 200 },
+                    "title": { "type": "string", "maxLength": 120 },
                     "voice": { "type": "string", "maxLength": 80 },
-                    "rate": { "type": "string", "maxLength": 24 },
-                    "pitch": { "type": "string", "maxLength": 24 },
-                    "style_preset": { "type": "string", "maxLength": 32 },
-                    "clean_markdown": { "type": "boolean" },
+                    "rate": { "type": "string", "maxLength": 16 },
+                    "pitch": { "type": "string", "maxLength": 16 },
+                    "style_preset": { "type": "string", "enum": ["default", "poetry", "document", "news"] },
+                    "clean_markdown": { "type": "boolean", "default": true },
                     "music_policy": { "type": "string", "enum": ["pause", "duck", "keep"] },
-                    "save_audio_path": { "type": "string" },
+                    "save_audio_path": { "type": "string", "maxLength": 512 },
                     "volume_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
                     "marquee_mode": { "type": "string", "enum": ["flash_then_banner", "full", "banner_only", "silent"] }
-                }
+                },
+                "required": [],
+                "additionalProperties": false
             }),
         },
         CanonicalToolSpec {
             internal_name: TOOL_TTS_CONTROL,
             external_name: "tts_control",
             origin: CanonicalToolOrigin::Audio,
-            description: "查询朗读状态或控制暂停、继续、停止、前后段、音量与字幕模式。",
+            description: "查询朗读状态或控制暂停、继续、停止、段内跳转、前后段、音量与字幕模式。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "pause", "resume", "stop", "prev", "prev_chunk", "next", "next_chunk", "seek", "volume", "marquee"] },
-                    "position_ms": { "type": "integer", "minimum": 0 },
+                    "action": { "type": "string", "enum": ["status", "pause", "resume", "stop", "seek", "next_chunk", "prev_chunk", "volume", "marquee"] },
+                    "position_ms": { "type": "integer", "minimum": 0, "maximum": 86400000 },
                     "volume_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
                     "marquee_mode": { "type": "string", "enum": ["flash_then_banner", "full", "banner_only", "silent"] }
                 },
@@ -758,8 +852,9 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             base_schema: json!({
                 "type": "object",
                 "properties": {
-                    "locale": { "type": "string", "maxLength": 24 }
+                    "locale": { "type": "string", "maxLength": 24, "default": "zh-CN" }
                 },
+                "required": [],
                 "additionalProperties": false
             }),
         },

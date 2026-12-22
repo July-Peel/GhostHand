@@ -7,13 +7,13 @@ use tokio::sync::oneshot;
 use gh_protocol::{
     now_unix_ms, sha256_hex, CapabilitiesReport, Capability, CapsReportPayload, ErrorCode, Lane,
     MCPCall, MCPResource, MCPResult, MCPTool, Platform, TaskAssignment, TaskResultPayload,
-    TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT, TOOL_BROWSER_EXT_MANAGE,
-    TOOL_BROWSER_INSPECT, TOOL_BROWSER_TABS, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
+    TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT,
+    TOOL_BROWSER_TABS, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
     TOOL_FS_READ, TOOL_FS_WRITE, TOOL_INPUT, TOOL_INSPECT, TOOL_KEY, TOOL_LAUNCH,
     TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD, TOOL_MUSIC_PLAY, TOOL_MUSIC_SEARCH, TOOL_OBSERVE,
     TOOL_POWER_SCREEN, TOOL_PROCESSES, TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SCROLL,
-    TOOL_SHELL_EXEC, TOOL_STATUS, TOOL_TERMINAL_OPEN, TOOL_TTS_CONTROL, TOOL_TTS_SPEAK,
-    TOOL_TTS_VOICES, TOOL_WAIT, TOOL_WINDOWS, TOOL_WINDOW_CONTROL, UploadTicketPayload,
+    TOOL_SHELL_EXEC, TOOL_STATUS, TOOL_TTS_CONTROL, TOOL_TTS_SPEAK,
+    TOOL_TTS_VOICES, TOOL_WAIT, UploadTicketPayload,
 };
 use serde_json::{json, value::to_raw_value, Value};
 use sha2::{Digest, Sha256};
@@ -60,6 +60,10 @@ pub fn battery() -> Option<(i32, bool)> {
 /// Core 进程启动时刻（首次调用状态采集时初始化），用于计算真实运行时长。
 static CORE_STARTED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+pub fn start_runtime_clock() {
+    CORE_STARTED_AT.get_or_init(std::time::Instant::now);
+}
+
 /// 返回当前 Core 进程已运行秒数。
 fn core_uptime_sec() -> u64 {
     CORE_STARTED_AT
@@ -97,6 +101,7 @@ pub fn status_with_tasks(
     });
     json!({
         "sampled_at": sampled_at,
+        "logical_cpu_count": std::thread::available_parallelism().ok().map(|n| n.get()),
         "device": {
             "platform": platform.as_str(),
             "arch": current_goarch(),
@@ -170,6 +175,12 @@ fn merge_native_status(mut base: Value, native: Value) -> Value {
             base_device.insert(key.clone(), value.clone());
         }
     }
+    for key in ["logical_cpu_count", "cpu_pct", "memory"] {
+        if let Some(value) = native.get(key) {
+            base[key] = value.clone();
+            base["device"][key] = value.clone();
+        }
+    }
     if let Some(sampled_at) = native.get("sampled_at") {
         base["sampled_at"] = sampled_at.clone();
     }
@@ -232,6 +243,27 @@ pub async fn capture_and_upload(
     if bytes.is_empty() || bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return Err("E_SCREEN_CAPTURE_FAILED".into());
     }
+    upload_jpeg(cfg, task_id, request_id, upload_id, ticket, bytes).await
+}
+
+/// 使用控制端票据上传一帧 JPEG 并返回附件 ID 与上传元数据（Go `uploadScreenshot` 的 HTTP 部分）。
+pub async fn upload_jpeg(
+    cfg: &crate::config::CoreConfig,
+    task_id: &str,
+    request_id: &str,
+    upload_id: &str,
+    ticket: UploadTicketPayload,
+    bytes: Vec<u8>,
+) -> Result<(String, Value), String> {
+    if ticket.task_id != task_id || ticket.request_id != request_id || ticket.upload_id != upload_id {
+        return Err("E_UPLOAD_TICKET_MISMATCH".into());
+    }
+    if ticket.expires_at <= now_unix_ms() && ticket.attachment_id.is_empty() {
+        return Err("E_UPLOAD_TICKET_EXPIRED".into());
+    }
+    if !ticket.attachment_id.is_empty() {
+        return Ok((ticket.attachment_id.clone(), json!({"attachment_id": ticket.attachment_id, "idempotent": true})));
+    }
     let digest = gh_protocol::sha256_hex(&bytes);
     let client = crate::transport::connect::build_controller_http_client(cfg).map_err(|e| e.to_string())?;
     let url = format!("{}/api/upload", cfg.server.trim_end_matches('/'));
@@ -271,16 +303,95 @@ pub fn new_upload_ids(task_id: &str) -> (String, String) {
 #[allow(dead_code)]
 pub type UploadTicketWaiter = oneshot::Receiver<UploadTicketPayload>;
 
-fn runtime_memory_cpu() -> (Option<f64>, Value) {
-    #[cfg(target_os = "linux")]
-    {
-        let memory = std::fs::read_to_string("/proc/self/status").ok().and_then(|raw| {
-            raw.lines().find_map(|line| line.strip_prefix("VmRSS:").and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<u64>().ok()).map(|kb| json!({"rss_bytes": kb * 1024})))
-        }).unwrap_or_else(|| json!({"rss_bytes": null}));
-        let cpu = std::fs::read_to_string("/proc/loadavg").ok().and_then(|raw| raw.split_whitespace().next().and_then(|v| v.parse::<f64>().ok())).map(|load| (load * 100.0).clamp(0.0, 100.0));
-        (cpu, memory)
+/// 浏览器截图上传通道：由主循环持有，`tool_call` 在收到 `browser.act` 截图结果后
+/// 经此通道请求控制端票据并上传 JPEG（对齐 Go `executeBrowserTool` 的 uploadScreenshot 闭环）。
+#[derive(Clone)]
+pub struct BrowserScreenshotUploader {
+    tx: tokio::sync::mpsc::UnboundedSender<BrowserScreenshotUpload>,
+}
+
+/// 一次浏览器截图上传请求：携带原始工具调用与 Helper 返回的 `{jpeg:"data:image/jpeg;base64,..."}` 数据。
+pub struct BrowserScreenshotUpload {
+    pub call: MCPCall,
+    pub data: Value,
+    pub reply: oneshot::Sender<MCPResult>,
+}
+
+impl BrowserScreenshotUploader {
+    pub fn new(tx: tokio::sync::mpsc::UnboundedSender<BrowserScreenshotUpload>) -> Self {
+        Self { tx }
     }
-    #[cfg(not(target_os = "linux"))]
+
+    /// 请求上传浏览器截图并等待最终 `MCPResult`（含 attachment_id 与 {tab_id,url,title}）。
+    pub async fn upload(&self, call: &MCPCall, data: Value) -> MCPResult {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request = BrowserScreenshotUpload {
+            call: call.clone(),
+            data,
+            reply: reply_tx,
+        };
+        if self.tx.send(request).is_err() {
+            return failed(call, "浏览器截图上传失败");
+        }
+        reply_rx.await.unwrap_or_else(|_| failed(call, "浏览器截图上传失败"))
+    }
+}
+
+/// 判定 `browser.act` 动作是否为截图动作（Go `browserScreenshot`）。
+pub fn browser_screenshot_action(args: &Value) -> bool {
+    matches!(
+        args.get("action").and_then(Value::as_str),
+        Some("screenshot_element" | "screenshot_tab")
+    )
+}
+
+/// 从 Helper 返回的浏览器截图中提取 JPEG 字节（Go：校验 dataURL 前缀、base64、≤2MiB、FFD8FF）。
+pub fn browser_screenshot_jpeg(data: &Value) -> Result<Vec<u8>, String> {
+    let jpeg = data
+        .get("jpeg")
+        .and_then(Value::as_str)
+        .ok_or("浏览器截图格式无效")?;
+    let encoded = jpeg
+        .strip_prefix("data:image/jpeg;base64,")
+        .ok_or("浏览器截图格式无效")?;
+    use base64::Engine;
+    // Go `base64.StdEncoding.EncodedLen(MaxScreenshotSize)`：4*ceil(n/3)。
+    if encoded.len() > (gh_protocol::MAX_SCREENSHOT_SIZE + 2) / 3 * 4 {
+        return Err("浏览器截图超出大小上限".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "浏览器截图格式无效或超出大小上限")?;
+    if bytes.len() < 3 || bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Err("浏览器截图格式无效或超出大小上限".into());
+    }
+    Ok(bytes)
+}
+
+fn runtime_memory_cpu() -> (Option<f64>, Value) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|raw| {
+            raw.lines().find_map(|line| line.strip_prefix("VmRSS:")?
+                .split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024))
+        });
+        // Use process CPU time rather than converting system load averages to percentages.
+        static PREVIOUS: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+        let cpu = (|| {
+            let mut last = PREVIOUS.lock().ok()?;
+            let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: ts is an initialized, writable timespec valid for this call.
+            if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 { return None; }
+            let now = std::time::Instant::now();
+            let elapsed = ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9;
+            let (at, prior) = last.replace((now, elapsed))?;
+            let wall = now.duration_since(at).as_secs_f64();
+            let cores = std::thread::available_parallelism().ok()?.get() as f64;
+            (wall > 0.0 && elapsed >= prior).then(|| ((elapsed - prior) / wall / cores * 100.).min(100.))
+        })();
+        (cpu, json!({"rss_bytes": rss}))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     { (None, json!({"rss_bytes": null})) }
 }
 
@@ -351,461 +462,154 @@ pub fn capabilities(
     add_cap(BRAIN_TASK_CAPABILITY, Lane::Ui);
 
     let mut tools = vec![];
-    let mut add_tool = |name: &str, risk: &str, description: &str, props: Value, required: &[&str]| {
+
+    // 工具 schema、描述与风险级别一律取自与 Go `proto.DeviceTools` 逐字段对齐的 canonical
+    // 清单（D018），杜绝两处手写 schema 漂移。
+    let canonical = gh_protocol::canonical_external_tools();
+    let mut add_canonical = |internal: &str| {
+        let Some(spec) = canonical.iter().find(|spec| spec.internal_name == internal) else {
+            return;
+        };
         tools.push(MCPTool {
-            name: name.into(),
-            description: description.into(),
-            risk_level: risk.into(),
-            input_schema: to_raw_value(&json!({
-                "type": "object",
-                "properties": props,
-                "required": required,
-                "additionalProperties": false
-            }))
-            .unwrap(),
+            name: spec.internal_name.to_owned(),
+            description: spec.description.to_owned(),
+            risk_level: spec.risk_level.to_owned(),
+            input_schema: to_raw_value(&spec.base_schema).expect("canonical schema"),
         });
     };
 
-    // 1. 通用只读状态工具。
-                add_tool(
-        TOOL_STATUS,
-        "read_only",
-        "读取节点平台、架构和电池状态",
-        json!({}),
-        &[],
-    );
-
-    // 2. Windows/Linux Core 本地文件系统、进程、命令行与脚本工具（schema 与 manifest 和 tool_exec 严格一致）。
-    if matches!(platform, Platform::Windows | Platform::Linux) {
-        add_tool(
-            TOOL_FS_LIST,
-            "read_only",
-            "列出目录中的文件与子目录（支持 glob 与递归）",
-            json!({
-                "path":{"type":"string"},
-                "pattern":{"type":"string"},
-                "recursive":{"type":"boolean"},
-                "limit":{"type":"integer","minimum":1,"maximum":500}
-            }),
-            &["path"],
-        );
-        add_tool(
-            TOOL_FS_READ,
-            "read_only",
-            "按行区间或字节上限分段读取文本文件内容",
-            json!({
-                "path":{"type":"string"},
-                "offset_line":{"type":"integer","minimum":1},
-                "max_lines":{"type":"integer","minimum":1,"maximum":1000},
-                "max_bytes":{"type":"integer","minimum":1,"maximum":65536}
-            }),
-            &["path"],
-        );
-        add_tool(
-            TOOL_FS_WRITE,
-            "high_risk",
-            "原子写入文本文件（需审批）",
-            json!({
-                "path":{"type":"string"},
-                "content":{"type":"string"},
-                "append":{"type":"boolean"},
-                "create_only":{"type":"boolean"},
-                "mode":{"type":"string","enum":["overwrite","append","create_new"]}
-            }),
-            &["path", "content"],
-        );
-        add_tool(
-            TOOL_PROCESSES,
-            "read_only",
-            "列出当前运行的结构化系统进程",
-            json!({
-                "filter":{"type":"string"},
-                "sort_by":{"type":"string","enum":["cpu","memory","pid","name"]},
-                "limit":{"type":"integer","minimum":1,"maximum":300}
-            }),
-            &[],
-        );
-        add_tool(
-            TOOL_PROCESS_MANAGE,
-            "high_risk",
-            "管理系统进程或查询/启停系统服务",
-            json!({
-                "action":{"type":"string","enum":["kill","kill_tree","terminate","service_status","service_start","service_stop","service_restart","start","stop","restart"]},
-                "pid":{"type":"integer","minimum":1},
-                "name":{"type":"string"}
-            }),
-            &["action"],
-        );
-        add_tool(
-            TOOL_SHELL_EXEC,
-            "high_risk",
-            "在受限工作目录执行单条命令（需审批）",
-            json!({
-                "command":{"type":"string"},
-                "shell":{"type":"string"},
-                "cwd":{"type":"string"},
-                "timeout_sec":{"type":"integer","minimum":1,"maximum":300},
-                "run_as":{"type":"string"}
-            }),
-            &["command"],
-        );
-        add_tool(
-            TOOL_SCRIPT_RUN,
-            "high_risk",
-            "执行受信任脚本内容或脚本文件（需审批）",
-            json!({
-                "content":{"type":"string"},
-                "script":{"type":"string"},
-                "path":{"type":"string"},
-                "interpreter":{"type":"string"},
-                "args":{"type":"array","items":{"type":"string"}},
-                "cwd":{"type":"string"},
-                "keep_file":{"type":"boolean"},
-                "timeout_sec":{"type":"integer","minimum":1,"maximum":300}
-            }),
-            &[],
-        );
-    }
-
-    // 3. 语音与音乐工具（本地交互模式或原生 Helper/APK 声明 `audio_ready` 时可用）。
     let native_ready = native.helper_state == "ready";
-    let local_playback = cfg!(windows) && platform == &Platform::Windows && interactive;
-    let can_playback = local_playback || (native_ready && native.audio_ready);
-
-    if matches!(platform, Platform::Windows | Platform::Android) {
-        add_tool(
-            TOOL_TTS_VOICES,
-            "read_only",
-            "列出内置语音",
-            json!({"locale":{"type":"string"}}),
-            &[],
-        );
-        if can_playback {
-            add_tool(
-                TOOL_TTS_SPEAK,
-                "interactive",
-                "朗读文本、文件或剪贴板内容（最多 50000 字，支持 Markdown 清理与音频导出）",
-                json!({
-                    "text":{"type":"string","minLength":1,"maxLength":50000},
-                    "file_path":{"type":"string"},
-                    "from_clipboard":{"type":"boolean"},
-                    "title":{"type":"string","maxLength":200},
-                    "voice":{"type":"string"},"rate":{"type":"string"},"pitch":{"type":"string"},
-                    "volume_pct":{"type":"integer","minimum":0,"maximum":100},
-                    "clean_markdown":{"type":"boolean"},
-                    "save_audio_path":{"type":"string"},
-                    "marquee_mode":{"type":"string","enum":["flash_then_banner","full","banner_only","silent"]},
-                    "music_policy":{"type":"string","enum":["pause","duck","keep"]},
-                    "style_preset":{"type":"string","enum":["default","poetry","document","news"]}
-                }),
-                &[],
-            );
-            add_tool(
-                TOOL_TTS_CONTROL,
-                "interactive",
-                "控制朗读状态、前后分块、进度、音量与字幕模式",
-                json!({
-                    "action":{"type":"string","enum":["status","pause","resume","stop","seek","next","next_chunk","prev","prev_chunk","volume","marquee"]},
-                    "position_ms":{"type":"integer","minimum":0},
-                    "volume_pct":{"type":"integer","minimum":0,"maximum":100},
-                    "marquee_mode":{"type":"string","enum":["flash_then_banner","full","banner_only","silent"]}
-                }),
-                &["action"],
-            );
-        }
-    }
-
-    if audio {
-        add_tool(
-            TOOL_MUSIC_SEARCH,
-            "read_only",
-            "搜索歌曲，返回当前任务可用的 track_id",
-            json!({
-                "keyword":{"type":"string","maxLength":200},
-                "platform":{"type":"string","enum":["all","wy","tx","kg","kw","mg"]},
-                "page":{"type":"integer","minimum":1,"maximum":20},
-                "limit":{"type":"integer","minimum":1,"maximum":30}
-            }),
-            &["keyword"],
-        );
-        add_tool(
-            TOOL_MUSIC_DOWNLOAD,
-            "interactive",
-            "下载指定曲目到本地音乐库",
-            json!({"track_id":{"type":"string"},"quality":{"type":"string"}}),
-            &["track_id"],
-        );
-        if can_playback {
-            add_tool(
-                TOOL_MUSIC_PLAY,
-                "interactive",
-                "播放本任务搜索得到的曲目",
-                json!({
-                    "track_id":{"type":"string"},"quality":{"type":"string"},
-                    "volume_pct":{"type":"integer","minimum":0,"maximum":100}
-                }),
-                &["track_id"],
-            );
-            add_tool(
-                TOOL_MUSIC_CONTROL,
-                "interactive",
-                "控制音乐播放或读取进度",
-                json!({
-                    "action":{"type":"string","enum":["status","pause","resume","stop","seek","volume"]},
-                    "position_ms":{"type":"integer","minimum":0},
-                    "volume_pct":{"type":"integer","minimum":0,"maximum":100}
-                }),
-                &["action"],
-            );
-        }
-    }
-
-    // 4. 仅当原生 Helper/APK 真正注册就绪且声明支持对应工具时才上报桌面/无障碍/浏览器工具，绝不虚报（Doc 08 §8）。
-    if native_ready {
-        let mut add_native_tool =
-            |name: &str, risk: &str, description: &str, props: Value, required: &[&str]| {
-                if native.supports_tool(name) {
-                    add_tool(name, risk, description, props, required);
-                }
-            };
-
-        add_native_tool(
-            TOOL_INSPECT,
-            "read_only",
-            "读取当前界面的无障碍控件树",
-            json!({"window_id":{"type":"string"},"max_depth":{"type":"integer"},"interactive_only":{"type":"boolean"},"filter_text":{"type":"string"}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_OBSERVE,
-            "read_only",
-            "截取当前屏幕画面供视觉分析",
-            json!({"window_id":{"type":"string"},"quality":{"type":"integer"},"annotate":{"type":"boolean"},"window_only":{"type":"boolean"},"monitor":{"type":"integer"}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_CLICK,
-            "interactive",
-            "点击指定坐标或控件元素",
-            json!({"x":{"type":"number"},"y":{"type":"number"},"element_id":{"type":"string"},"button":{"type":"string"},"double":{"type":"boolean"},"double_click":{"type":"boolean"},"hover_only":{"type":"boolean"},"modifiers":{"type":"array","items":{"type":"string"}}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_INPUT,
-            "interactive",
-            "在当前焦点或目标控件输入文本",
-            json!({"text":{"type":"string"},"element_id":{"type":"string"},"mode":{"type":"string"},"clear_first":{"type":"boolean"},"submit":{"type":"boolean"}}),
-            &["text"],
-        );
-        add_native_tool(
-            TOOL_KEY,
-            "interactive",
-            "发送快捷键或按键事件",
-            json!({"key":{"type":"string"},"keys":{"type":"array","items":{"type":"string"}},"repeat":{"type":"integer"},"modifiers":{"type":"array","items":{"type":"string"}}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_SCROLL,
-            "interactive",
-            "在界面执行滚动或滑动手势",
-            json!({"direction":{"type":"string"},"amount":{"type":"integer"},"distance":{"type":"integer"},"x":{"type":"number"},"y":{"type":"number"},"from_xy":{"type":"array","items":{"type":"number"}},"to_xy":{"type":"array","items":{"type":"number"}}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_WAIT,
-            "read_only",
-            "等待特定界面元素出现或消失",
-            json!({"text":{"type":"string"},"text_contains":{"type":"string"},"window_title_contains":{"type":"string"},"role":{"type":"string"},"state":{"type":"string"},"element_id":{"type":"string"},"timeout_ms":{"type":"integer"}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_LAUNCH,
-            "interactive",
-            "启动指定桌面或移动应用",
-            json!({"name_or_path":{"type":"string"},"target":{"type":"string"},"app":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"},"run_as_admin":{"type":"boolean"}}),
-            &[],
-        );
-        add_native_tool(
-            TOOL_CLIPBOARD,
-            "interactive",
-            "读取或写入系统剪贴板文本",
-            json!({"action":{"type":"string","enum":["get","set","clear"]},"text":{"type":"string"}}),
-            &["action"],
-        );
-        add_native_tool(
-            TOOL_POWER_SCREEN,
-            "high_risk",
-            "控制设备锁屏、亮屏或电源动作",
-            json!({"action":{"type":"string","enum":["wake","keep_awake","screen_off","lock_workstation"]},"duration_sec":{"type":"integer","minimum":1,"maximum":3600}}),
-            &["action"],
-        );
-
-        if platform == &Platform::Android {
-            add_native_tool(TOOL_FS_LIST, "read_only", "列出 Android 应用授权目录", json!({"path":{"type":"string"},"pattern":{"type":"string"},"recursive":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500}}), &["path"]);
-            add_native_tool(TOOL_FS_READ, "read_only", "按行读取 Android 应用授权目录中的文本文件", json!({"path":{"type":"string"},"offset_line":{"type":"integer","minimum":1},"max_lines":{"type":"integer","minimum":1,"maximum":1000},"max_bytes":{"type":"integer","maximum":65536},"offset":{"type":"integer","minimum":0}}), &["path"]);
-            add_native_tool(TOOL_FS_WRITE, "high_risk", "写入 Android 应用授权目录中的文件", json!({"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"},"create_only":{"type":"boolean"}}), &["path","content"]);
-            add_native_tool(TOOL_SHELL_EXEC, "high_risk", "执行 Android 白名单命令", json!({"command":{"type":"string"},"shell":{"type":"string"},"cwd":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":60},"run_as":{"type":"string","enum":["current"]}}), &["command"]);
-            add_native_tool(TOOL_SCRIPT_RUN, "high_risk", "执行 Android 白名单脚本", json!({"content":{"type":"string"},"script":{"type":"string"},"cwd":{"type":"string"},"timeout_sec":{"type":"integer","minimum":1,"maximum":60},"run_as":{"type":"string","enum":["current"]}}), &[]);
-            add_native_tool(TOOL_PROCESSES, "read_only", "读取 Android 可见进程列表", json!({"limit":{"type":"integer","minimum":1,"maximum":300}}), &[]);
-            add_native_tool(TOOL_PROCESS_MANAGE, "high_risk", "管理 Android 进程（受系统权限限制）", json!({"action":{"type":"string"},"pid":{"type":"integer"}}), &["action"]);
-        }
-
-        if platform == &Platform::Windows {
-            add_native_tool(
-                TOOL_WINDOWS,
-                "read_only",
-                "列出桌面顶层窗口列表",
-                json!({"filter":{"type":"string"},"include_minimized":{"type":"boolean"}}),
-                &[],
-            );
-            add_native_tool(
-                TOOL_WINDOW_CONTROL,
-                "interactive",
-                "聚焦、最小化、最大化或关闭指定窗口",
-                json!({"window_id":{"type":"string"},"title_contains":{"type":"string"},"process_name":{"type":"string"},"action":{"type":"string"},"bounds":{"type":"object"}}),
-                &["action"],
-            );
-            add_native_tool(
-                TOOL_TERMINAL_OPEN,
-                "interactive",
-                "在桌面会话中打开交互式终端",
-                json!({"shell":{"type":"string"},"command":{"type":"string"},"cwd":{"type":"string"},"title":{"type":"string"}}),
-                &[],
-            );
-            add_native_tool(
-                TOOL_BROWSER_EXT_MANAGE,
-                "high_risk",
-                "安装、卸载或查询桌面浏览器扩展状态",
-                json!({
-                    "action":{"type":"string","enum":["status","install","uninstall","remove","open_management","close_management"]},
-                    "browser":{"type":"string"},
-                    "extension_dir":{"type":"string"},
-                    "manifest_path":{"type":"string"},
-                    "install_token":{"type":"string"}
-                }),
-                &["action"],
-            );
-            if native.browser_bridge_ready {
-                add_native_tool(
-                    TOOL_BROWSER_TABS,
-                    "interactive",
-                    "列出当前浏览器打开的标签页",
-                    json!({
-                        "action":{"type":"string","enum":["list","activate","open","close","navigate","reload","back","forward"]},
-                        "browser":{"type":"string"},
-                        "tab_id":{"type":"integer"},
-                        "target":{"type":"string","maxLength":64},
-                        "request_id":{"type":"string","maxLength":128},
-                        "url":{"type":"string","maxLength":4096},
-                        "title_contains":{"type":"string"},
-                        "url_contains":{"type":"string"},
-                        "index":{"type":"integer"},
-                        "new_tab":{"type":"boolean"},
-                        "wait_complete":{"type":"boolean"},
-                        "timeout_ms":{"type":"integer","minimum":100,"maximum":30000}
-                    }),
-                    &[],
-                );
-                add_native_tool(
-                    TOOL_BROWSER_INSPECT,
-                    "read_only",
-                    "读取浏览器标签页 DOM 摘要",
-                    json!({
-                        "browser":{"type":"string"},
-                        "tab_id":{"type":"integer"},
-                        "target":{"type":"string","maxLength":64},
-                        "request_id":{"type":"string","maxLength":128},
-                        "selector":{"type":"string","maxLength":512},
-                        "max_depth":{"type":"integer","minimum":1,"maximum":8},
-                        "max_results":{"type":"integer","minimum":1,"maximum":100}
-                    }),
-                    &[],
-                );
-                add_native_tool(
-                    TOOL_BROWSER_ACT,
-                    "interactive",
-                    "在浏览器页面执行点击、输入或导航动作",
-                    json!({
-                        "browser":{"type":"string"},
-                        "tab_id":{"type":"integer"},
-                        "target":{"type":"string","maxLength":64},
-                        "request_id":{"type":"string","maxLength":128},
-                        "navigation_generation":{"type":"integer"},
-                        "element_id":{"type":"string","maxLength":32},
-                        "action":{"type":"string","enum":["click","input","scroll","navigate","reload","back","forward","wait","screenshot","batch"]},
-                        "selector":{"type":"string","maxLength":512},
-                        "value":{"type":"string","maxLength":8192},
-                        "url":{"type":"string","maxLength":4096},
-                        "distance":{"type":"integer","minimum":-5000,"maximum":5000}
-                    }),
-                    &["action"],
-                );
-                if native.supports_tool(gh_protocol::TOOL_BROWSER_EVAL) {
-                    add_native_tool(
-                        gh_protocol::TOOL_BROWSER_EVAL,
-                        "system",
-                        "经独立审批后在指定标签页执行受限脚本",
-                        json!({
-                            "browser":{"type":"string"},
-                            "tab_id":{"type":"integer"},
-                            "target":{"type":"string","maxLength":64},
-                            "request_id":{"type":"string","maxLength":128},
-                            "navigation_generation":{"type":"integer"},
-                            "frame_id":{"type":"integer"},
-                            "script":{"type":"string","minLength":1,"maxLength":32768},
-                            "args":{"type":"array"}
-                        }),
-                        &["script"],
-                    );
+    // Go `capabilitiesReport`：Windows 全量 33 工具；Linux 仅 8 个本地工具；
+    // Android 按 Helper 就绪与否上报 25/17 工具（root 集合含全部音频与本地执行工具）。
+    match platform {
+        Platform::Windows => {
+            for spec in &canonical {
+                if matches!(
+                    spec.origin,
+                    gh_protocol::CanonicalToolOrigin::Device
+                        | gh_protocol::CanonicalToolOrigin::Browser
+                        | gh_protocol::CanonicalToolOrigin::Audio
+                ) {
+                    add_canonical(spec.internal_name);
                 }
             }
         }
+        Platform::Linux => {
+            for name in [
+                TOOL_STATUS,
+                TOOL_PROCESSES,
+                TOOL_PROCESS_MANAGE,
+                TOOL_SHELL_EXEC,
+                TOOL_SCRIPT_RUN,
+                TOOL_FS_LIST,
+                TOOL_FS_READ,
+                TOOL_FS_WRITE,
+            ] {
+                add_canonical(name);
+            }
+        }
+        Platform::Android => {
+            let mut names: Vec<&str> = vec![
+                TOOL_MUSIC_SEARCH,
+                TOOL_MUSIC_DOWNLOAD,
+                TOOL_MUSIC_PLAY,
+                TOOL_MUSIC_CONTROL,
+                TOOL_TTS_SPEAK,
+                TOOL_TTS_CONTROL,
+                TOOL_TTS_VOICES,
+                TOOL_STATUS,
+                TOOL_SHELL_EXEC,
+                TOOL_SCRIPT_RUN,
+                TOOL_FS_LIST,
+                TOOL_FS_READ,
+                TOOL_FS_WRITE,
+                TOOL_PROCESSES,
+                TOOL_PROCESS_MANAGE,
+                TOOL_POWER_SCREEN,
+                TOOL_LAUNCH,
+            ];
+            if native_ready {
+                names.extend_from_slice(&[
+                    TOOL_INSPECT,
+                    TOOL_OBSERVE,
+                    TOOL_CLICK,
+                    TOOL_INPUT,
+                    TOOL_KEY,
+                    TOOL_SCROLL,
+                    TOOL_WAIT,
+                    TOOL_CLIPBOARD,
+                ]);
+            }
+            for name in names {
+                add_canonical(name);
+            }
+        }
+        Platform::Unknown => {
+            add_canonical(TOOL_STATUS);
+        }
     }
+    let can_play = (platform == &Platform::Windows && interactive) || (native_ready && native.audio_ready);
+    tools.retain(|tool| {
+        let name = tool.name.as_str();
+        if super::dispatch::is_audio_tool(name) {
+            return audio && (can_play || matches!(name, TOOL_MUSIC_SEARCH | TOOL_MUSIC_DOWNLOAD | TOOL_TTS_VOICES));
+        }
+        if is_native_delegated_tool(name) {
+            if platform == &Platform::Android && !native.accessibility_ready { return false; }
+            if matches!(name, TOOL_BROWSER_TABS | TOOL_BROWSER_ACT
+                | gh_protocol::TOOL_BROWSER_INSPECT | gh_protocol::TOOL_BROWSER_EVAL)
+                && !native.browser_bridge_ready { return false; }
+            return native.supports_tool(name);
+        }
+        true
+    });
 
-    // 5. 构建真实可读取的 MCP 设备资源列表（与原生客户端实际方法清单一致）。
-    let mut resources = vec![MCPResource {
-        uri: "ghosthand://device/status".into(),
-        name: "device_status".into(),
-        mime_type: "application/json".into(),
-    }];
-    if audio {
-        resources.push(MCPResource {
-            uri: "ghosthand://device/audio".into(),
-            name: "device_audio".into(),
-            mime_type: "application/json".into(),
-        });
-    }
-    if matches!(platform, Platform::Windows | Platform::Linux) {
-        resources.push(MCPResource {
-            uri: "ghosthand://device/processes".into(),
-            name: "device_processes".into(),
-            mime_type: "application/json".into(),
-        });
-    }
-    if native_ready {
-        if native.supports_tool(TOOL_OBSERVE) {
-            resources.push(MCPResource {
-                uri: "ghosthand://device/desktop".into(),
-                name: "device_desktop".into(),
-                mime_type: "image/jpeg".into(),
-            });
+    // 设备资源清单与 Go `DeviceResources`/`LinuxResources`/`AndroidResources` 一一对应。
+    let resource = |suffix: &str| {
+        let spec = gh_protocol::CANONICAL_DEVICE_RESOURCES
+            .iter()
+            .find(|spec| spec.suffix == suffix)
+            .expect("canonical resource");
+        MCPResource {
+            uri: format!("ghosthand://device/{}", spec.suffix),
+            name: spec.name.to_owned(),
+            mime_type: spec.mime_type.to_owned(),
         }
-        if native.supports_tool(TOOL_CLIPBOARD) {
-            resources.push(MCPResource {
-                uri: "ghosthand://device/clipboard".into(),
-                name: "device_clipboard".into(),
-                mime_type: "text/plain".into(),
-            });
+    };
+    let mut resources: Vec<MCPResource> = match platform {
+        Platform::Windows => ["audio", "status", "desktop", "windows", "processes", "clipboard"]
+            .iter()
+            .map(|suffix| resource(suffix))
+            .collect(),
+        Platform::Linux => ["status", "processes"].iter().map(|s| resource(s)).collect(),
+        Platform::Android => {
+            if native_ready {
+                ["audio", "status", "desktop", "processes", "clipboard"]
+                    .iter()
+                    .map(|s| resource(s))
+                    .collect()
+            } else {
+                ["audio", "status", "processes"]
+                    .iter()
+                    .map(|s| resource(s))
+                    .collect()
+            }
         }
-        if platform == &Platform::Windows && native.supports_tool(TOOL_WINDOWS) {
-            resources.push(MCPResource {
-                uri: "ghosthand://device/windows".into(),
-                name: "device_windows".into(),
-                mime_type: "application/json".into(),
-            });
-        }
-    }
+        Platform::Unknown => vec![resource("status")],
+    };
 
+    resources.retain(|res| {
+        let has = |name: &str| tools.iter().any(|t| t.name == name);
+        match res.uri.rsplit('/').next().unwrap_or_default() {
+            "audio" => has(TOOL_MUSIC_CONTROL) || has(TOOL_TTS_CONTROL),
+            "desktop" => has(TOOL_OBSERVE),
+            "windows" => has(gh_protocol::TOOL_WINDOWS),
+            "clipboard" => has(TOOL_CLIPBOARD),
+            "processes" => has(TOOL_PROCESSES),
+            "status" => true,
+            _ => false,
+        }
+    });
     let report = CapsReportPayload {
         capabilities,
         tools,
@@ -816,7 +620,8 @@ pub fn capabilities(
         "platform": platform.as_str(),
         "helper_state": native.helper_state,
         "browser_bridge_ready": native.browser_bridge_ready,
-        "tools": report.tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
+        "capabilities": report.capabilities,
+        "tools": report.tools,
         "resources": report.resources.iter().map(|r| &r.uri).collect::<Vec<_>>(),
     }))
     .unwrap_or_default();
@@ -920,51 +725,74 @@ pub async fn tool_call(
     call: &MCPCall,
     caps: &CapabilitiesReport,
     tasks: Option<&TaskInventory>,
+    browser_uploader: Option<&BrowserScreenshotUploader>,
 ) -> MCPResult {
     if let Err(e) = validate_mcp_call(&audio.platform, call) {
         return e;
     }
-    let Some(tool) = caps.report.tools.iter().find(|t| t.name == call.tool_name) else {
+    if !caps.report.tools.iter().any(|t| t.name == call.tool_name) {
         return failed(call, "E_CAP_UNSUPPORTED");
-    };
+    }
     let Ok(Value::Object(args)) = serde_json::from_str::<Value>(call.arguments.get()) else {
         return failed(call, "E_TOOL_ARGUMENTS");
     };
-    let schema: Value = serde_json::from_str(tool.input_schema.get()).expect("local schema");
-    if args
-        .keys()
-        .any(|key| schema["properties"].get(key).is_none())
-    {
-        return failed(call, "E_TOOL_ARGUMENTS");
-    }
 
     let local_playback = cfg!(windows) && audio.platform == Platform::Windows && !config.service_mode;
 
-    // 浏览器状态变更必须先取得独立审批：`browser.act`/`browser.eval` 始终需要审批，
-    // `browser.tabs` 仅在 `activate`/`open`/`close`/`navigate` 这类变更动作时需要。
-    let browser_mutation = match call.tool_name.as_str() {
-        gh_protocol::TOOL_BROWSER_EVAL | TOOL_BROWSER_ACT => true,
-        TOOL_BROWSER_TABS => args
-            .get("action")
-            .and_then(Value::as_str)
-            .map(|action| !action.eq_ignore_ascii_case("list"))
-            .unwrap_or(false),
+    // Go `browserNeedsApproval`：仅 `browser.eval` 与 cookie 读写（含 steps 内）需要独立审批，
+    // 其余浏览器动作交由 Helper 按页面上下文执行，不在 Core 侧额外拦截。
+    let browser_needs_approval = match call.tool_name.as_str() {
+        gh_protocol::TOOL_BROWSER_EVAL => true,
+        TOOL_BROWSER_ACT => {
+            let cookie_action = |value: &Value| {
+                value
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|action| action == "cookie_get" || action == "cookie_set")
+            };
+            cookie_action(&Value::Object(args.clone()))
+                || args
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .is_some_and(|steps| steps.iter().any(cookie_action))
+        }
         _ => false,
     };
-    if browser_mutation && !call.approved {
-        return failed(call, "E_APPROVAL_REQUIRED");
+    if browser_needs_approval && !call.approved {
+        return failed(call, "E_CONFIRM_REQUIRED");
     }
-    if call.tool_name == gh_protocol::TOOL_BROWSER_EVAL
-        && args.get("script").and_then(Value::as_str).map_or(true, |s| s.len() > 32 * 1024)
-    {
-        return failed(call, "E_TOOL_ARGUMENTS");
-    }
-    let android_native_tool = audio.platform == Platform::Android && matches!(call.tool_name.as_str(), TOOL_FS_LIST | TOOL_FS_READ | TOOL_FS_WRITE | TOOL_SHELL_EXEC | TOOL_SCRIPT_RUN | TOOL_PROCESSES | TOOL_PROCESS_MANAGE);
-    if android_native_tool {
-        if !call.approved && matches!(call.tool_name.as_str(), TOOL_FS_WRITE | TOOL_SHELL_EXEC | TOOL_SCRIPT_RUN | TOOL_PROCESS_MANAGE) { return failed(call, "E_APPROVAL_REQUIRED"); }
-        let payload = json!({"call_id": call.call_id, "task_id": call.task_id, "tool_name": call.tool_name, "arguments": Value::Object(args), "approved": call.approved});
-        let data = match native.call_method("mcp.call", payload, Duration::from_secs(30)).await { Ok(v) => v, Err(e) => return failed(call, &e) };
-        let mut reply = failed(call, ""); reply.data = to_raw_value(&data).ok(); return reply;
+    // Go Android：fs/shell/script/process 工具由 Core（含 Root shell）直接执行，不经 APK mcp.call。
+    let android_core_tool = audio.platform == Platform::Android
+        && matches!(
+            call.tool_name.as_str(),
+            TOOL_FS_LIST
+                | TOOL_FS_READ
+                | TOOL_FS_WRITE
+                | TOOL_SHELL_EXEC
+                | TOOL_SCRIPT_RUN
+                | TOOL_PROCESSES
+                | TOOL_PROCESS_MANAGE
+        );
+    if android_core_tool {
+        let value = match call.tool_name.as_str() {
+            TOOL_FS_LIST => super::tool_exec::exec_fs_list(&args),
+            TOOL_FS_READ => super::tool_exec::exec_fs_read(&args),
+            TOOL_FS_WRITE => super::tool_exec::exec_fs_write(&args),
+            TOOL_PROCESSES => super::tool_exec::exec_process_list(&args).await,
+            TOOL_PROCESS_MANAGE => super::tool_exec::exec_process_manage(&args).await,
+            TOOL_SHELL_EXEC => super::tool_exec::exec_shell(&args).await,
+            TOOL_SCRIPT_RUN => super::tool_exec::exec_script(&args).await,
+            _ => Err("E_CAP_UNSUPPORTED".into()),
+        };
+        let reply = match value {
+            Ok(data) => {
+                let mut ok = failed(call, "");
+                ok.data = to_raw_value(&data).ok();
+                ok
+            }
+            Err(err) => failed(call, &err),
+        };
+        return reply;
     }
     let data = match call.tool_name.as_str() {
         TOOL_STATUS => {
@@ -972,7 +800,7 @@ pub async fn tool_call(
             if matches!(audio.platform, Platform::Android | Platform::Windows)
                 && native.supports_tool(TOOL_STATUS)
             {
-                let payload = json!({"call_id": call.call_id, "task_id": call.task_id, "tool_name": TOOL_STATUS, "arguments": Value::Object(args), "approved": call.approved});
+                let payload = json!({"call_id": call.call_id, "task_id": call.task_id, "tool_name": TOOL_STATUS, "arguments": Value::Object(args.clone()), "approved": call.approved});
                 let mut value = res
                     .data
                     .as_ref()
@@ -1004,11 +832,22 @@ pub async fn tool_call(
                             .or_insert_with(|| json!({}));
                         if let Some(permissions) = permissions.as_object_mut() {
                             permissions.insert("helper_state".into(), json!(snap.helper_state));
+                            permissions.insert("desktop_helper".into(), json!(snap.helper_state == "ready"));
+                            permissions.insert("audio_ready".into(), json!(snap.audio_ready));
+                            permissions.insert("mcp_ready".into(), json!(snap.mcp_ready));
+                            permissions.insert("helper_version".into(), json!(snap.version));
+                            if audio.platform == Platform::Android {
+                                permissions.insert("accessibility_ready".into(), json!(snap.accessibility_ready));
+                            }
                             permissions.insert(
                                 "browser_bridge_ready".into(),
                                 json!(snap.browser_bridge_ready),
                             );
                         }
+                    }
+                    if let Some(device) = val.get_mut("device").and_then(Value::as_object_mut) {
+                        if args.get("include_disks") == Some(&Value::Bool(false)) { device.remove("disks"); }
+                        if args.get("include_network") == Some(&Value::Bool(false)) { device.remove("network"); }
                     }
                     res.data = to_raw_value(&val).ok();
                 }
@@ -1026,72 +865,26 @@ pub async fn tool_call(
             })
         }
         TOOL_TTS_SPEAK | TOOL_TTS_CONTROL => {
-            if local_playback {
-                #[cfg(windows)]
-                {
-                    let res = if call.tool_name == TOOL_TTS_SPEAK {
-                        audio.speak(config, native, &Value::Object(args)).await
-                    } else {
-                        audio.speech_control(&Value::Object(args))
-                    };
-                    match res {
-                        Ok(data) => data,
-                        Err(e) => return failed(call, e),
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    return failed(call, "E_CAP_UNSUPPORTED");
-                }
-            } else {
-                // 服务模式或 Android 平台：通过原生 IPC 交由有声桌面会话 Helper 或 APK 执行朗读。
-                let payload = json!({
-                    "call_id": call.call_id,
-                    "task_id": call.task_id,
-                    "tool_name": call.tool_name,
-                    "arguments": Value::Object(args),
-                });
-                match native
-                    .call_method("mcp.call", payload, Duration::from_secs(25))
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return failed(call, &e),
-                }
+            match audio.execute_speech(config, native, local_playback, &call.tool_name, &Value::Object(args.clone())).await {
+                Ok(data) => data,
+                Err(err) => return failed(call, &err),
             }
         }
         TOOL_MUSIC_CONTROL | TOOL_MUSIC_SEARCH | TOOL_MUSIC_PLAY | TOOL_MUSIC_DOWNLOAD => {
-            if !local_playback
-                && matches!(call.tool_name.as_str(), TOOL_MUSIC_PLAY | TOOL_MUSIC_CONTROL)
-                && native.snapshot().audio_ready
-            {
-                let payload = json!({
-                    "call_id": call.call_id,
-                    "task_id": call.task_id,
-                    "tool_name": call.tool_name,
-                    "arguments": Value::Object(args),
-                });
-                match native
-                    .call_method("mcp.call", payload, Duration::from_secs(25))
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return failed(call, &e),
-                }
-            } else {
-                let value = audio
-                    .handle_web_music_request(&json!({
-                        "request_id": call.call_id,
-                        "scope_id": format!("task_{}", call.task_id),
-                        "action": call.tool_name,
-                        "args": args
-                    }))
-                    .await;
-                if value["ok"] != true {
-                    return failed(call, value["error_code"].as_str().unwrap_or("E_INTERNAL"));
-                }
-                value["result"].clone()
+            // 全部入口统一进入 Core 音频运行时：搜索/解析/下载在 Core，播放/控制按平台
+            // 路由至本地 WinRT 或 Helper `audio.*` RPC（对齐 Go D025）。
+            let value = audio
+                .handle_with_scoped_progress(&json!({
+                    "request_id": call.call_id,
+                    "scope_id": format!("task_{}", call.task_id),
+                    "action": call.tool_name,
+                    "args": Value::Object(args.clone())
+                }), native, local_playback)
+                .await;
+            if value["ok"] != true {
+                return failed(call, value["error_code"].as_str().unwrap_or("E_INTERNAL"));
             }
+            value["result"].clone()
         }
         name if matches!(
             name,
@@ -1104,10 +897,19 @@ pub async fn tool_call(
                 | TOOL_SCRIPT_RUN
         ) || is_native_delegated_tool(name) =>
         {
-            match execute_core_or_native_tool(call, &args, native).await {
+            let value = match execute_core_or_native_tool(call, &args, native).await {
                 Ok(v) => v,
                 Err(e) => return failed(call, &e),
+            };
+            // Go `executeBrowserTool`：browser.act 截图动作的结果必须经控制端票据上传，
+            // 回填 attachment_id 与 {tab_id,url,title}，绝不把 base64 图像直接塞进工具结果。
+            if call.tool_name == TOOL_BROWSER_ACT && browser_screenshot_action(&Value::Object(args.clone())) {
+                let Some(uploader) = browser_uploader else {
+                    return failed(call, "浏览器截图上传失败");
+                };
+                return uploader.upload(call, value).await;
             }
+            value
         }
         _ => return failed(call, "E_CAP_UNSUPPORTED"),
     };

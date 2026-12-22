@@ -109,9 +109,6 @@ fn allowed_fields_for_tool(tool: &str) -> Option<&'static [&'static str]> {
             "volume_pct",
             "show_lyric",
             "save_local",
-            "save_dir",
-            "filename",
-            "overwrite",
             "marquee_mode",
         ]),
         TOOL_MUSIC_DOWNLOAD => Some(&[
@@ -127,9 +124,8 @@ fn allowed_fields_for_tool(tool: &str) -> Option<&'static [&'static str]> {
             "include_lyric",
             "overwrite",
         ]),
-        TOOL_MUSIC_CONTROL | TOOL_TTS_CONTROL => {
-            Some(&["action", "position_ms", "volume_pct", "marquee_mode"])
-        }
+        TOOL_MUSIC_CONTROL => Some(&["action", "position_ms", "volume_pct", "marquee_mode"]),
+        TOOL_TTS_CONTROL => Some(&["action", "position_ms", "volume_pct", "marquee_mode"]),
         TOOL_TTS_SPEAK => Some(&[
             "text",
             "file_path",
@@ -181,8 +177,11 @@ pub fn validate_audio_args(tool_name: &str, raw: &[u8]) -> Result<AudioArgs, Aud
         }
     }
 
-    let mut args: AudioArgs =
-        serde_json::from_value(val).map_err(|_| AudioArgsError::InvalidValue("type mismatch"))?;
+    // `obj` 借用自 `val`，反序列化需要独立的 JSON 对象（保持后续 schema 校验可继续读取 `obj`）。
+    let mut args: AudioArgs = serde_json::from_value(Value::Object(obj.clone()))
+        .map_err(|_| AudioArgsError::InvalidValue("type mismatch"))?;
+    // Go `proto.ValidateAudio` 按 schema 逐字段校验类型、枚举与上下限（字符串按 Unicode 码点计数）。
+    validate_audio_schema_fields(tool_name, obj)?;
     args.track_id = args.track_id.trim().to_owned();
     args.path = args.path.trim().to_owned();
     args.file_path = args.file_path.trim().to_owned();
@@ -204,8 +203,6 @@ pub fn validate_audio_args(tool_name: &str, raw: &[u8]) -> Result<AudioArgs, Aud
             }
             if args.platform.is_empty() {
                 args.platform = "all".to_owned();
-            } else if !matches!(args.platform.as_str(), "all" | "wy" | "tx" | "kg" | "kw" | "mg") {
-                return Err(AudioArgsError::InvalidValue("unsupported platform"));
             }
             if args.page == 0 {
                 args.page = 1;
@@ -244,10 +241,22 @@ pub fn validate_audio_args(tool_name: &str, raw: &[u8]) -> Result<AudioArgs, Aud
             if args.action.is_empty() {
                 return Err(AudioArgsError::InvalidValue("action is required"));
             }
+            let actions: &[&str] = if tool_name == TOOL_MUSIC_CONTROL {
+                &["status", "pause", "resume", "stop", "seek", "volume", "marquee"]
+            } else {
+                &["status", "pause", "resume", "stop", "seek", "next_chunk", "prev_chunk", "volume", "marquee"]
+            };
+            if !actions.contains(&args.action.as_str()) {
+                return Err(AudioArgsError::InvalidValue("unsupported control action"));
+            }
             if args.action == "seek" {
                 match args.position_ms {
-                    Some(pos) if pos >= 0 => {}
-                    _ => return Err(AudioArgsError::InvalidValue("seek requires position_ms >= 0")),
+                    Some(pos) if (0..=86_400_000).contains(&pos) => {}
+                    _ => {
+                        return Err(AudioArgsError::InvalidValue(
+                            "seek requires position_ms in 0..=86400000",
+                        ))
+                    }
                 }
             }
             if args.action == "volume" && args.volume_pct.is_none() {
@@ -283,6 +292,129 @@ pub fn validate_audio_args(tool_name: &str, raw: &[u8]) -> Result<AudioArgs, Aud
         _ => {}
     }
     Ok(args)
+}
+
+/// Go `AudioTools` schema 的字段级校验：字符串长度（码点）、枚举、整数上下限与布尔类型。
+fn validate_audio_schema_fields(
+    tool: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), AudioArgsError> {
+    let str_bound = |key: &str, min: usize, max: usize| -> Result<(), AudioArgsError> {
+        if let Some(value) = obj.get(key) {
+            let text = value
+                .as_str()
+                .ok_or(AudioArgsError::InvalidValue("expected string"))?;
+            let count = text.chars().count();
+            if count < min || count > max {
+                return Err(AudioArgsError::InvalidValue("string length out of range"));
+            }
+        }
+        Ok(())
+    };
+    let int_bound = |key: &str, min: i64, max: i64| -> Result<(), AudioArgsError> {
+        if let Some(value) = obj.get(key) {
+            let number = value
+                .as_i64()
+                .ok_or(AudioArgsError::InvalidValue("expected integer"))?;
+            if number < min || number > max {
+                return Err(AudioArgsError::InvalidValue("integer out of range"));
+            }
+        }
+        Ok(())
+    };
+    let bool_field = |key: &str| -> Result<(), AudioArgsError> {
+        if let Some(value) = obj.get(key) {
+            if !value.is_boolean() {
+                return Err(AudioArgsError::InvalidValue("expected boolean"));
+            }
+        }
+        Ok(())
+    };
+    let enum_field = |key: &str, choices: &[&str]| -> Result<(), AudioArgsError> {
+        if let Some(value) = obj.get(key) {
+            let text = value
+                .as_str()
+                .ok_or(AudioArgsError::InvalidValue("expected string"))?;
+            if !choices.contains(&text) {
+                return Err(AudioArgsError::InvalidValue("value not in enum"));
+            }
+        }
+        Ok(())
+    };
+    const QUALITIES: &[&str] = &[
+        "128k", "192k", "320k", "flac", "hires", "atmos", "atmos_plus", "master",
+    ];
+    const MARQUEES: &[&str] = &["flash_then_banner", "full", "banner_only", "silent"];
+    match tool {
+        TOOL_MUSIC_SEARCH => {
+            str_bound("keyword", 1, 200)?;
+            str_bound("platform", 0, 40)?;
+            int_bound("page", 1, 20)?;
+            int_bound("limit", 1, 30)?;
+        }
+        TOOL_MUSIC_PLAY | TOOL_MUSIC_DOWNLOAD => {
+            str_bound("track_id", 0, 128)?;
+            str_bound("keyword", 0, 200)?;
+            str_bound("platform", 0, 40)?;
+            str_bound("song_id", 0, 128)?;
+            str_bound("title", 0, 200)?;
+            str_bound("artist", 0, 200)?;
+            enum_field("quality", QUALITIES)?;
+            enum_field("marquee_mode", MARQUEES)?;
+            int_bound("volume_pct", 0, 100)?;
+            bool_field("show_lyric")?;
+            bool_field("save_local")?;
+            bool_field("include_lyric")?;
+            bool_field("overwrite")?;
+            if tool == TOOL_MUSIC_PLAY {
+                str_bound("path", 0, 512)?;
+            } else {
+                str_bound("save_dir", 0, 512)?;
+                str_bound("filename", 0, 200)?;
+            }
+        }
+        TOOL_MUSIC_CONTROL => {
+            enum_field(
+                "action",
+                &["status", "pause", "resume", "stop", "seek", "volume", "marquee"],
+            )?;
+            int_bound("position_ms", 0, 86_400_000)?;
+            int_bound("volume_pct", 0, 100)?;
+            enum_field("marquee_mode", MARQUEES)?;
+        }
+        TOOL_TTS_CONTROL => {
+            enum_field(
+                "action",
+                &[
+                    "status", "pause", "resume", "stop", "seek", "next_chunk", "prev_chunk", "volume",
+                    "marquee",
+                ],
+            )?;
+            int_bound("position_ms", 0, 86_400_000)?;
+            int_bound("volume_pct", 0, 100)?;
+            enum_field("marquee_mode", MARQUEES)?;
+        }
+        TOOL_TTS_SPEAK => {
+            str_bound("text", 0, 50_000)?;
+            str_bound("file_path", 0, 512)?;
+            str_bound("title", 0, 120)?;
+            str_bound("voice", 0, 80)?;
+            str_bound("rate", 0, 16)?;
+            str_bound("pitch", 0, 16)?;
+            str_bound("save_audio_path", 0, 512)?;
+            enum_field("style_preset", &["default", "poetry", "document", "news"])?;
+            enum_field("music_policy", &["pause", "duck", "keep"])?;
+            enum_field("marquee_mode", MARQUEES)?;
+            int_bound("volume_pct", 0, 100)?;
+            bool_field("from_clipboard")?;
+            bool_field("clean_markdown")?;
+        }
+        TOOL_TTS_VOICES => {
+            str_bound("locale", 0, 24)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Filename safety validator mirroring Go `validAudioFilename` (rejects path separators, traversal,

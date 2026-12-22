@@ -40,7 +40,7 @@ pub fn split_interval_by_minute(t0: i64, t1: i64) -> Vec<(i64, i64)> {
     let mut cur = t0;
     while cur < t1 {
         let bucket = align_bucket(cur, STEP_1M_MS);
-        let next_edge = bucket + STEP_1M_MS;
+        let next_edge = bucket.saturating_add(STEP_1M_MS);
         let seg_end = t1.min(next_edge);
         out.push((bucket, seg_end - cur));
         cur = seg_end;
@@ -59,7 +59,8 @@ pub async fn ingest_host_sample(
     // Reject invalid ranges (Stage 3 §3.5 #1).
     if payload.sample_no == 0 || payload.sample_no > i64::MAX as u64
         || !(1000..=3_600_000).contains(&payload.period_ms)
-        || payload.counter_epoch.len() > 128
+        || payload.revision > i64::MAX as u64 || conn_gen > i64::MAX as u64
+        || payload.counter_epoch.len() > 128 || payload.counter_epoch.chars().any(char::is_control)
         || payload.disk_total_bytes.is_some_and(|v| v > i64::MAX as u64)
     {
         return Ok(None);
@@ -81,12 +82,12 @@ pub async fn ingest_host_sample(
     }
 
     let now = now_unix_ms();
-    let prev = cache.get_cursor(device_id);
-    if let Some(ref p) = prev {
+    let prev = cache.previous(device_id);
+    if let Some((p, _)) = &prev {
         if conn_gen < p.conn_gen {
             return Ok(None);
         }
-        if conn_gen == p.conn_gen && payload.sample_no <= p.sample_no {
+        if conn_gen == p.conn_gen && (payload.revision < p.revision || payload.sample_no <= p.sample_no) {
             return Ok(None);
         }
     }
@@ -116,14 +117,20 @@ pub async fn ingest_host_sample(
     };
 
     let mut segments: Vec<(i64, i64, f64, i64, Option<f64>, f64, i64, i64, i64, i64)> = Vec::new();
-    if let Some(ref p) = prev {
-        let same_stream = p.conn_gen == conn_gen && p.revision == payload.revision;
+    if let Some((p, prior)) = &prev {
+        let same_stream = p.conn_gen == conn_gen && p.revision == payload.revision
+            && p.period_ms == payload.period_ms && p.sample_no.checked_add(1) == Some(payload.sample_no)
+            && p.counter_epoch == payload.counter_epoch;
         let max_gap = ((payload.period_ms.max(1000) as i64) * 3).max(15_000);
         let dt = now - p.seen_at;
-        if same_stream && dt > 0 && dt <= max_gap {
-            let same_epoch = p.counter_epoch == payload.counter_epoch;
-            let drx = bounded_counter_delta(same_epoch, p.rx_total_bytes, payload.rx_total_bytes);
-            let dtx = bounded_counter_delta(same_epoch, p.tx_total_bytes, payload.tx_total_bytes);
+        let sample_dt = payload.sampled_at.saturating_sub(prior.sampled_at);
+        if same_stream && dt > 0 && dt <= max_gap && sample_dt > 0 && sample_dt <= max_gap {
+            // Reject implausibly large deltas before converting to signed SQLite
+            // integers. Even a full hour of accepted samples must fit in i64.
+            let same_epoch = !p.counter_epoch.is_empty();
+            let max_bytes = ((i64::MAX as u128 * dt as u128) / STEP_1H_MS as u128).min(i64::MAX as u128) as u64;
+            let drx = bounded_counter_delta(same_epoch, p.rx_total_bytes, payload.rx_total_bytes).filter(|v| *v <= max_bytes);
+            let dtx = bounded_counter_delta(same_epoch, p.tx_total_bytes, payload.tx_total_bytes).filter(|v| *v <= max_bytes);
             let parts = split_interval_by_minute(p.seen_at, now);
             let total_ms = dt as u128;
             let mut rx_rem = drx.unwrap_or(0);
@@ -190,8 +197,8 @@ pub async fn ingest_host_sample(
         .write(move |tx| {
             let stale: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM metric_cursor WHERE device_id = ?1
-                 AND (conn_gen > ?2 OR (conn_gen = ?2 AND sample_no >= ?3)))",
-                params![dev, conn_gen as i64, sno], |r| r.get(0),
+                 AND (conn_gen > ?2 OR (conn_gen = ?2 AND (sample_no >= ?3 OR revision > ?4))))",
+                params![dev, conn_gen as i64, sno, rev], |r| r.get(0),
             )?;
             if stale {
                 return Ok(false);
@@ -265,7 +272,7 @@ pub async fn ingest_host_sample(
         return Ok(None);
     }
 
-    cache.set_cursor_and_latest(
+    if !cache.set_cursor_and_latest(
         device_id,
         HostCursorState {
             conn_gen,
@@ -280,7 +287,7 @@ pub async fn ingest_host_sample(
             period_ms: payload.period_ms,
         },
         snapshot.clone(),
-    );
+    ) { return Ok(None); }
     Ok(Some(snapshot))
 }
 

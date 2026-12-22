@@ -83,14 +83,9 @@ impl DownloadManager {
         if existing_offset == 0 {
             return false;
         }
-        let strong_match = match (saved_tag, new_tag) {
-            (Some(a), Some(b)) if !a.is_empty() && !a.starts_with("W/") && !b.starts_with("W/") => {
-                a == b
-            }
-            _ => false,
-        };
+        let strong_match = saved_tag == new_tag && saved_tag.is_some_and(gh_music::is_strong_etag);
         let total_match = match (saved_total, new_total) {
-            (Some(a), Some(b)) => a == b && existing_offset <= a,
+            (Some(a), Some(b)) => a == b && existing_offset < a && a <= 512 << 20,
             _ => false,
         };
         strong_match && total_match
@@ -122,14 +117,20 @@ impl DownloadManager {
         if status_code != 206 || existing_offset == 0 {
             return false;
         }
-        let Some((start, _end, total)) = content_range_hdr.and_then(Self::parse_content_range)
+        let Some((start, end, total)) = content_range_hdr.and_then(Self::parse_content_range)
         else {
             return false;
         };
-        if start != existing_offset {
+        if start != existing_offset || end + 1 != total {
             return false;
         }
-        Self::can_resume_safely(saved_etag, resp_etag, saved_total, Some(total), existing_offset)
+        Self::can_resume_safely(
+            saved_etag,
+            resp_etag,
+            saved_total,
+            Some(total),
+            existing_offset,
+        )
     }
 
     /// Execute a verified download attempt from a byte stream/chunk sequence into a unique `.part`
@@ -147,6 +148,17 @@ impl DownloadManager {
         overwrite: bool,
         lyric_content: Option<&str>,
     ) -> Result<DownloadOutcome, DownloadError> {
+        if chunks.len() > 8192
+            || total_bytes > gh_music::MAX_ENGINE_AUDIO_BYTES as u64
+            || chunks
+                .iter()
+                .try_fold(0usize, |n, b| n.checked_add(b.len()))
+                .map_or(true, |n| n > gh_music::MAX_ENGINE_AUDIO_BYTES)
+        {
+            return Err(DownloadError::IntegrityFailed(
+                "E_REQUIRES_STREAMING".into(),
+            ));
+        }
         self.execute_attempt(
             job_id,
             chunks,
@@ -483,18 +495,20 @@ impl DownloadManager {
             .get_job(job_id)?
             .ok_or(DownloadError::StaleOrCancelled)?;
         let final_path = PathBuf::from(&job.final_path);
-        if final_path.as_os_str().is_empty() {
+        if !final_path.is_absolute()
+            || final_path.is_dir()
+            || final_path.ancestors().any(Path::is_symlink)
+            || !job_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             return Err(DownloadError::UnsafePath);
-        }
-        if !overwrite && final_path.exists() {
-            return Err(DownloadError::FileExists);
         }
         let parent = final_path.parent().ok_or(DownloadError::UnsafePath)?;
         fs::create_dir_all(parent)?;
 
-        let attempt_id = attempt_override
-            .map(str::to_owned)
-            .unwrap_or_else(new_id);
+        let _path_guard = self.store.try_lock_target_path(&final_path)?;
+        let attempt_id = attempt_override.map(str::to_owned).unwrap_or_else(new_id);
         let part_path = job
             .part_path
             .as_ref()
@@ -514,7 +528,18 @@ impl DownloadManager {
             return Err(DownloadError::StaleOrCancelled);
         }
 
-        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let existing_len = match fs::symlink_metadata(&part_path) {
+            Ok(meta) if !meta.is_file() => return Err(DownloadError::UnsafePath),
+            Ok(meta)
+                if meta.len() == 0 || job.resource_tag.is_none() || job.total_bytes.is_none() =>
+            {
+                fs::remove_file(&part_path)?;
+                0
+            }
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => return Err(err.into()),
+        };
         let opts = gh_music::StreamToFileOptions {
             target_path: part_path.clone(),
             resume_offset: existing_len,
@@ -524,73 +549,103 @@ impl DownloadManager {
             expected_duration_ms,
         };
 
-        let store_ref = self.store.clone();
-        let job_owned = job_id.to_owned();
-        let attempt_owned = attempt_id.clone();
-        let mut last_checkpoint = existing_len;
-        let latest_etag = std::sync::Mutex::new(job.resource_tag.clone());
-
+        let last_checkpoint = std::sync::atomic::AtomicU64::new(existing_len);
+        let latest_etag = std::sync::Mutex::new(None::<String>);
+        let failed = tokio::sync::Notify::new();
         let engine = gh_music::RustMediaEngine::from_env();
-        let streamed = engine
-            .stream_audio_to_file(
-                url,
-                headers,
-                &opts,
-                |head| {
-                    let etag_snap = {
-                        let mut guard = latest_etag.lock().expect("etag lock");
-                        if head.strong_etag.is_some() {
-                            *guard = head.strong_etag.clone();
-                        }
-                        guard.clone()
-                    };
-                    let _ = store_ref.update_attempt_progress(
-                        &job_owned,
-                        &attempt_owned,
+        let stream = engine.stream_audio_to_file(
+            url,
+            headers,
+            &opts,
+            |head| {
+                let offset = if head.resumed { existing_len } else { 0 };
+                last_checkpoint.store(offset, std::sync::atomic::Ordering::Relaxed);
+                *latest_etag.lock().expect("etag lock") = head.strong_etag.clone();
+                if self
+                    .store
+                    .update_attempt_progress(
+                        job_id,
+                        &attempt_id,
                         "transferring",
-                        if head.resumed { existing_len } else { 0 },
+                        offset,
                         head.total_bytes,
-                        etag_snap.as_deref(),
+                        head.strong_etag.as_deref(),
                         None,
                         None,
-                    );
-                },
-                |written, total| {
-                    on_progress(written, total);
-                    if written.saturating_sub(last_checkpoint) >= (1 << 20) {
-                        last_checkpoint = written;
-                        let etag_snap = latest_etag.lock().expect("etag lock").clone();
-                        let _ = store_ref.update_attempt_progress(
-                            &job_owned,
-                            &attempt_owned,
+                    )
+                    .is_err()
+                {
+                    failed.notify_one();
+                }
+            },
+            |written, total| {
+                if written
+                    .saturating_sub(last_checkpoint.load(std::sync::atomic::Ordering::Relaxed))
+                    >= 1 << 20
+                {
+                    last_checkpoint.store(written, std::sync::atomic::Ordering::Relaxed);
+                    let tag = latest_etag.lock().expect("etag lock");
+                    if self
+                        .store
+                        .update_attempt_progress(
+                            job_id,
+                            &attempt_id,
                             "transferring",
                             written,
                             total,
-                            etag_snap.as_deref(),
+                            tag.as_deref(),
                             None,
                             None,
-                        );
+                        )
+                        .is_err()
+                    {
+                        failed.notify_one();
+                        return;
                     }
-                },
-            )
-            .await
-            .map_err(|e| DownloadError::IntegrityFailed(e.to_string()))?;
+                }
+                on_progress(written, total);
+            },
+        );
+        let streamed = tokio::select! {
+            biased;
+            _ = self.store.interrupted(job_id, &attempt_id) => return Err(DownloadError::StaleOrCancelled),
+            _ = failed.notified() => return Err(DownloadError::StaleOrCancelled),
+            outcome = stream => outcome.map_err(|e| match e {
+                gh_music::MediaError::LocalIo(error)=>DownloadError::Io(error),
+                other=>DownloadError::IntegrityFailed(other.as_code().to_owned()),
+            })?,
+        };
 
-        self.store
-            .update_attempt_progress(
-                job_id,
-                &attempt_id,
-                "committing",
-                streamed.total_written,
-                streamed.total_bytes,
-                streamed.strong_etag.as_deref(),
-                Some(&streamed.sha256),
-                None,
-            )
-            .map_err(|_| DownloadError::StaleOrCancelled)?;
+        let verified_path = final_path.with_extension(&streamed.format);
+        let _verified_guard = if verified_path != final_path {
+            Some(self.store.try_lock_target_path(&verified_path)?)
+        } else {
+            None
+        };
+        let final_path = verified_path;
+        if final_path.is_symlink() || final_path.is_dir() {
+            return Err(DownloadError::UnsafePath);
+        }
+        if !overwrite && final_path.exists() {
+            return Err(DownloadError::FileExists);
+        }
+        self.store.commit_transfer(
+            job_id,
+            &attempt_id,
+            &final_path,
+            streamed.total_written,
+            streamed.strong_etag.as_deref(),
+            &streamed.sha256,
+        )?;
 
-        publish_part_safely(&part_path, &final_path, overwrite)?;
+        if let Err(error)=publish_part_safely(&part_path, &final_path, overwrite) {
+            self.store.update_attempt_progress(job_id,&attempt_id,"failed",
+                streamed.total_written,streamed.total_bytes,streamed.strong_etag.as_deref(),
+                None,Some("E_MUSIC_DOWNLOAD_FAILED"))?;
+            return Err(error);
+        }
 
+        // If the completion write fails, preserve committing + SHA for startup recovery.
         self.store
             .update_attempt_progress(
                 job_id,
@@ -733,31 +788,96 @@ fn publish_part_safely(
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(DownloadError::FileExists)
         }
-        Err(_) => {
-            // Filesystems without hard links still require exclusive creation.
-            let mut input = File::open(part_path)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(final_path)
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        DownloadError::FileExists
-                    } else {
-                        DownloadError::Io(e)
-                    }
-                })?;
-            let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-            drop(output);
-            drop(input);
-            if let Err(e) = result {
-                let _ = fs::remove_file(final_path);
-                return Err(e.into());
+        Err(err) => {
+            // On shared storage a hard link may be unavailable. Never expose a partial copy.
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
+            let err = {
+                let _ = err;
+                match move_exclusive(part_path, final_path) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => e,
+                }
+            };
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(DownloadError::FileExists)
+            } else {
+                Err(err.into())
             }
-            let _ = fs::remove_file(part_path);
-            Ok(())
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn move_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated names live until the syscall returns. RENAME_NOREPLACE = 1.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            1u32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn move_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |path: &Path| -> std::io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (src, dst) = (wide(from)?, wide(to)?);
+    // SAFETY: MoveFileW reads two live terminated strings and refuses an existing destination.
+    if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Copy a verified cache across volumes, publishing only a complete file in the user's directory.
+pub(super) fn archive_cache(cache: &Path, dest: &Path, expected: u64) -> Result<(), DownloadError> {
+    let dir = dest.parent().ok_or(DownloadError::UnsafePath)?;
+    if dest.ancestors().any(Path::is_symlink) || cache.is_symlink() || !cache.is_file() {
+        return Err(DownloadError::UnsafePath);
+    }
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".gh-{}.part", new_id()));
+    let mut output = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result = (|| {
+        let mut input = File::open(cache)?.take(expected + 1);
+        if std::io::copy(&mut input, &mut output)? != expected {
+            return Err(DownloadError::IntegrityFailed(
+                "cache length changed".into(),
+            ));
+        }
+        output.sync_all()?;
+        drop(output);
+        publish_part_safely(&tmp, dest, false)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn write_sidecar_lrc(audio_path: &Path, lrc: &str, overwrite: bool) -> Option<String> {

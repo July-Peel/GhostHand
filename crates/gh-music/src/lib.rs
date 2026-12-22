@@ -13,10 +13,13 @@ pub mod matching;
 pub mod quality;
 pub mod registry;
 pub mod resolver;
+mod selection;
+pub use selection::{AudioChoice, AudioSelection};
 pub mod selector;
 pub mod selector_models;
 pub mod stream_models;
 pub mod track;
+mod verification;
 
 pub use catalog::*;
 pub use engine::*;

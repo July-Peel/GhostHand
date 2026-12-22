@@ -640,7 +640,14 @@ const operationNames: Record<OperationKind, string> = {
   'agent.update': '升级节点', 'agent.rollback': '回滚', 'agent.uninstall': '卸载 GhostHand',
   'android.apk_update': '升级执行器 APK', 'device.reboot': '重启手机', 'device.wake': '唤醒屏幕', 'device.screen_off': '熄屏',
 }
-const operationStates = { queued: '待处理', succeeded: '已完成', failed: '失败' }
+const operationStates = {
+  queued: '待处理', accepted: '已接收', running: '执行中', succeeded: '已完成',
+  failed: '失败', cancelled: '已取消', expired: '已过期', unknown: '待核实',
+}
+
+function operationPending(state: keyof typeof operationStates) {
+  return state === 'queued' || state === 'accepted' || state === 'running'
+}
 
 export function DeviceOperations({ device, session }: { device: Device; session: Session }) {
   const client = useQueryClient()
@@ -649,7 +656,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const [confirm, setConfirm] = useState<'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | null>(null)
   const history = useQuery({
     queryKey: key, queryFn: ({ signal }) => agentAPI.history(device.id, signal),
-    refetchInterval: query => query.state.data?.operations.some(operation => operation.state === 'queued') ? 5000 : false,
+    refetchInterval: query => query.state.data?.operations.some(operation => operationPending(operation.state)) ? 5000 : false,
   })
   const action = useMutation({
     mutationFn: async (kind: OperationKind | 'revoke' | 'restore') => {
@@ -667,7 +674,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
     },
   })
   const data = history.data
-  const outstanding = (kind: OperationKind) => data?.operations.some(op => op.kind === kind && op.state === 'queued')
+  const outstanding = (kind: OperationKind) => data?.operations.some(op => op.kind === kind && operationPending(op.state))
   const uninstallPending = outstanding('agent.uninstall')
   const updatePending = outstanding('agent.update')
   const busy = action.isPending || !data || data.revoked || uninstallPending
@@ -721,7 +728,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
           </>}
           <button type="button" className="text-button" disabled={busy} onClick={() => setConfirm('revoke')}>吊销凭证</button>
           {supportsMaintenancePlatform && <button type="button" className="secondary-button"
-            disabled={busy || !data?.can_uninstall || data.operations.some(op => op.state === 'queued')}
+            disabled={busy || !data?.can_uninstall || data.operations.some(op => operationPending(op.state))}
             onClick={() => setConfirm('agent.uninstall')}>卸载节点</button>}
         </div>
         {supportsMaintenancePlatform && data && !data.revoked && !data.can_update &&

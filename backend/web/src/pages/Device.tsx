@@ -162,7 +162,7 @@ export function DevicePage({
                   : <span>{probeEligibility.reason}</span>}
               </dd>
             </div>
-            {!device.is_demo && (device.platform === 'windows' || device.platform === 'linux' || device.platform === 'android') && (
+            {!device.is_demo && !device.revoked && (device.platform === 'windows' || device.platform === 'linux') && (
               <div>
                 <dt>执行策略</dt>
                 <dd>

@@ -24,6 +24,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -185,58 +186,69 @@ internal object AndroidOpsHandlers {
             }
             "fs.read" -> {
                 if (!rootMode && !target.isFile) throw IllegalArgumentException("path_invalid")
-                val max = args.number("max_bytes", 64 * 1024).coerceIn(1, 64 * 1024)
-                val canonicalLines = args["offset_line"] != null || args["max_lines"] != null
+                // Go readText 语义：offset_line>=1 默认 1、max_lines 默认 500 上限 2000、
+                // 输出上限 180 KiB、UTF-8 无效字节替换为 U+FFFD、先查满再探测 truncated。
                 val offsetLine = args.number("offset_line", 1).coerceAtLeast(1)
-                val maxLines = args.number("max_lines", 1000).coerceIn(1, 1000)
-                val offset = args.number("offset", 0).coerceAtLeast(0)
-                val bytes = if (rootMode) readRoot(target.path, offset.toLong(), max)
-                else target.inputStream().use { input ->
-                    input.skip(offset.toLong()); readLimited(input, max)
-                }
-                if (bytes.any { it == 0.toByte() }) throw IllegalArgumentException("binary_file")
-                val truncatedBytes = if (rootMode) {
-                    bytes.size >= max && readRoot(target.path, offset.toLong() + bytes.size, 1).isNotEmpty()
-                } else {
-                    target.length() > offset + bytes.size
-                }
+                val maxLines = args.number("max_lines", 500).coerceIn(1, 2000)
+                val maxBytes = 180 * 1024
+                val readCap = maxBytes + 64 * 1024
+                val bytes = if (rootMode) readRoot(target.path, 0, readCap)
+                else target.inputStream().use { readLimited(it, readCap) }
                 val text = bytes.toString(Charsets.UTF_8)
-                if (canonicalLines) {
-                    val all = text.split('\n')
-                    val start = (offsetLine - 1).coerceAtMost(all.size)
-                    val selected = all.drop(start).take(maxLines).joinToString("\n")
-                    val hasMore = start + maxLines < all.size || truncatedBytes
-                    buildJsonObject {
-                        put("path", if (rootMode) target.path else target.canonicalPath)
-                        put("content", selected)
-                        put("bytes_read", selected.toByteArray(Charsets.UTF_8).size)
-                        put("offset_line", offsetLine)
-                        put("next_offset", offsetLine + selected.count { it == '\n' } + if (selected.isNotEmpty()) 1 else 0)
-                        put("truncated", hasMore)
+                val lines = text.split('\n')
+                val hasTail = bytes.size >= readCap
+                val out = StringBuilder()
+                var total = 0
+                var returned = 0
+                var truncated = false
+                var index = 0
+                while (index < lines.size) {
+                    val isLast = index == lines.size - 1
+                    if (isLast && lines[index].isEmpty() && !hasTail) break
+                    if (returned >= maxLines || out.length >= maxBytes) {
+                        truncated = true
+                        break
                     }
-                } else {
-                    buildJsonObject { put("path", if (rootMode) target.path else target.canonicalPath); put("content", text); put("bytes_read", bytes.size); put("offset", offset); put("next_offset", offset + bytes.size); put("truncated", truncatedBytes) }
+                    val line = if (isLast && !hasTail) lines[index] else lines[index] + "\n"
+                    total++
+                    if (total >= offsetLine) {
+                        if (out.length + line.length > maxBytes) {
+                            truncated = true
+                            break
+                        }
+                        out.append(line)
+                        returned++
+                    }
+                    index++
+                }
+                if (hasTail && !truncated) truncated = true
+                buildJsonObject {
+                    put("path", if (rootMode) target.path else target.canonicalPath)
+                    put("content", out.toString())
+                    put("offset_line", offsetLine)
+                    put("lines_returned", returned)
+                    put("total_lines", total)
+                    put("truncated", truncated)
+                    if (truncated) put("total_lines_estimated", true)
                 }
             }
             "fs.write" -> {
-                val content = args.string("content").toByteArray(Charsets.UTF_8)
-                if (content.size > 2 * 1024 * 1024) throw IllegalArgumentException("size_limit")
-                if (!rootMode && args.boolean("create_only") && target.exists()) throw IllegalArgumentException("already_exists")
-                val append = args.boolean("append") || args.string("mode").equals("append", ignoreCase = true)
+                val rawContent = args.string("content")
+                if (rawContent.length > 100_000 || rawContent.contains('\u0000')) throw IllegalArgumentException("size_limit")
+                val mode = args.string("mode").ifBlank { "overwrite" }
+                if (mode != "overwrite" && mode != "append") throw IllegalArgumentException("E_TOOL_ARGUMENTS")
+                val append = mode == "append"
+                val content = rawContent.toByteArray(Charsets.UTF_8)
                 if (rootMode) {
-                    writeRoot(target.path, content, append, args.boolean("create_only"))
+                    writeRoot(target.path, content, append, false)
                 } else if (append) {
                     target.parentFile?.mkdirs()
                     target.outputStream(append = true).use { it.write(content) }
                 } else {
                     target.parentFile?.mkdirs()
-                    val tmp = File(target.parentFile, ".${target.name}.tmp-${System.nanoTime()}")
-                    try {
-                        tmp.outputStream().use { it.write(content) }
-                        if (!tmp.renameTo(target)) throw IllegalStateException("write_failed")
-                    } finally { if (tmp.exists()) tmp.delete() }
+                    target.outputStream().use { it.write(content) }
                 }
-                buildJsonObject { put("path", if (rootMode) target.path else target.canonicalPath); put("bytes_written", content.size); put("mode", if (append) "append" else "overwrite") }
+                buildJsonObject { put("status", "ok"); put("path", if (rootMode) target.path else target.canonicalPath); put("bytes_written", content.size); put("mode", mode) }
             }
             else -> throw IllegalArgumentException("method_not_supported")
         }
@@ -246,13 +258,15 @@ internal object AndroidOpsHandlers {
     fun handleCommandTool(tool: String, args: JsonObject): JsonObject {
         if (tool == "process.manage") return handleProcessManage(args)
         if (!rootAvailable()) throw IllegalStateException("root_unavailable")
-        val runAs = args.string("run_as").ifBlank { "current" }
-        if (!runAs.equals("current", ignoreCase = true)) throw IllegalStateException("E_CAP_UNSUPPORTED")
-        val timeout = args.number("timeout_sec", 30).coerceIn(1, 300)
+        val runAs = args.string("run_as")
+        if (runAs.isNotEmpty() && runAs != "admin" && runAs != "system") throw IllegalArgumentException("E_TOOL_ARGUMENTS")
+        val defaultTimeout = if (tool == "script.run") 120 else 60
+        val timeout = args.number("timeout_sec", defaultTimeout).coerceIn(1, 600)
         val cwd = args.string("cwd").let { if (it.isBlank()) "" else rootPath(it).path }
-        val raw = if (tool == "script.run") args.string("content").ifBlank { args.string("script") } else args.string("command")
-        if (raw.length > 64 * 1024) throw IllegalArgumentException("size_limit")
+        val raw = if (tool == "script.run") args.string("content") else args.string("command")
+        if (raw.length > 100_000 || raw.contains('\u0000')) throw IllegalArgumentException("size_limit")
         if (tool == "shell.exec" || tool == "script.run") {
+            val started = System.currentTimeMillis()
             val result = if (tool == "script.run") {
                 val b64 = android.util.Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
                 val prefix = if (cwd.isBlank()) "" else "cd -- '" + cwd.replace("'", "'\\''") + "' && "
@@ -261,15 +275,17 @@ internal object AndroidOpsHandlers {
                 val command = if (cwd.isBlank()) raw else "cd -- '" + cwd.replace("'", "'\\''") + "' && " + raw
                 Shell.cmd("timeout ${timeout}s /system/bin/sh -c '" + command.replace("'", "'\\''") + "'").exec()
             }
+            val stdout = result.out.joinToString("\n")
+            val stderr = result.err.joinToString("\n")
             return buildJsonObject {
-                put("exit_code", if (result.isSuccess) 0 else 1)
-                put("stdout", result.out.joinToString("\n").take(64 * 1024))
-                put("stderr", result.err.joinToString("\n").take(64 * 1024))
-                put("truncated", false)
-                put("platform", "android")
-                put("requested_run_as", runAs)
-                put("actual_run_as", "root")
-                put("timed_out", result.err.any { it.contains("124") })
+                put("exit_code", result.code)
+                put("stdout", stdout.take(64 * 1024))
+                put("stderr", stderr.take(64 * 1024))
+                put("duration_ms", System.currentTimeMillis() - started)
+                put("truncated", stdout.length > 64 * 1024 || stderr.length > 64 * 1024)
+                put("timed_out", result.code == 124)
+                put("shell", "sh")
+                put("run_as", "root")
             }
         }
         val parts = raw.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
@@ -286,36 +302,57 @@ internal object AndroidOpsHandlers {
         }
     }
 
+    private val androidPackageName = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+
     private fun handleProcessManage(args: JsonObject): JsonObject {
-        if (!rootAvailable()) throw IllegalStateException("E_CAP_UNSUPPORTED")
-        val action = args.string("action").ifBlank { "kill" }
+        val action = args.string("action")
         val pid = args.number("pid", 0)
-        if (action !in setOf("kill", "kill_tree", "terminate") || pid <= 1) {
-            throw IllegalArgumentException("E_TOOL_ARGUMENTS")
+        val name = args.string("name").trim()
+        if (action != "kill" && action != "kill_tree") throw IllegalArgumentException("E_TOOL_ARGUMENTS")
+        // Go Android manageProcess：无 PID 且名称为包名时经 `am force-stop` 结束应用。
+        if (pid == 0 && androidPackageName.matches(name)) {
+            if (!rootAvailable()) throw IllegalStateException("E_CAP_UNSUPPORTED")
+            val quoted = "'" + name.replace("'", "'\\''") + "'"
+            if (!Shell.cmd("am force-stop --user current $quoted").exec().isSuccess) {
+                throw IllegalStateException("E_CAP_UNSUPPORTED")
+            }
+            return buildJsonObject { put("status", "ok"); put("package", name); put("action", action) }
         }
-        val pids = if (action == "kill_tree") processTree(pid) else listOf(pid)
-        var success: Boolean
-        var remaining = emptyList<Int>()
-        if (action == "kill_tree") {
-            pids.asReversed().forEach { target -> Shell.cmd("kill -TERM $target").exec() }
-            Thread.sleep(150)
-            remaining = pids.filter { target -> Shell.cmd("test -d /proc/$target").exec().isSuccess }
-            remaining.asReversed().forEach { target -> Shell.cmd("kill -KILL $target").exec() }
-            Thread.sleep(50)
-            remaining = remaining.filter { target -> Shell.cmd("test -d /proc/$target").exec().isSuccess }
-            success = remaining.isEmpty()
-        } else {
-            val signal = if (action == "kill") "-KILL" else "-TERM"
-            success = Shell.cmd("kill $signal $pid").exec().isSuccess
+        if (!rootAvailable()) throw IllegalStateException("E_CAP_UNSUPPORTED")
+        val targets = if (pid > 0) listOf(pid) else findPidsByName(name)
+        if (targets.isEmpty()) throw IllegalStateException("未找到目标进程: $name")
+        val killed = mutableListOf<Int>()
+        targets.forEach { target ->
+            if (action == "kill_tree") {
+                val tree = processTree(target)
+                tree.asReversed().forEach { Shell.cmd("kill -TERM $it").exec() }
+                Thread.sleep(150)
+                tree.asReversed().forEach { Shell.cmd("kill -KILL $it").exec() }
+                killed += tree
+            } else {
+                val term = Shell.cmd("kill -TERM $target").exec()
+                if (!term.isSuccess) Shell.cmd("kill -KILL $target").exec()
+                killed += target
+            }
         }
         return buildJsonObject {
+            put("status", "ok")
             put("action", action)
-            put("pid", pid)
-            put("target_pids", JsonArray(pids.map { JsonPrimitive(it) }))
-            put("remaining_pids", JsonArray(remaining.map { JsonPrimitive(it) }))
-            put("new_state", if (success) "terminated" else "failed")
-            put("exit_code", if (success) 0 else 1)
+            put("pids", JsonArray(killed.distinct().map { JsonPrimitive(it) }))
+            put("detail", "已终止 ${killed.distinct().size} 个进程")
         }
+    }
+
+    private fun findPidsByName(name: String): List<Int> {
+        val needle = name.trim().lowercase()
+        if (needle.isEmpty()) return emptyList()
+        val pids = mutableListOf<Int>()
+        processTable(pidColumnsOnly = true).forEach { (pid, _) ->
+            val comm = Shell.cmd("cat /proc/$pid/comm 2>/dev/null").exec()
+            val value = comm.out.firstOrNull()?.trim()?.lowercase() ?: return@forEach
+            if (value == needle) pids += pid
+        }
+        return pids
     }
 
     private fun processTree(pid: Int): List<Int> {
@@ -336,23 +373,66 @@ internal object AndroidOpsHandlers {
 
     fun handleProcessList(context: Context, args: JsonObject): JsonObject {
         val limit = args.number("limit", 100).coerceIn(1, 300)
+        val filter = args.string("filter").trim().lowercase()
+        val sortBy = args.string("sort_by").ifBlank { "memory" }
+        val rows: List<JsonObject>
+        var totalCount: Int
         if (rootAvailable()) {
-            val rows = processTable(pidColumnsOnly = false).take(limit).map { (pid, parent) ->
-                buildJsonObject {
-                    put("pid", pid)
-                    put("ppid", parent)
-                    put("user", JsonNull)
-                    put("state", JsonNull)
-                    put("name", processName(pid))
+            val table = Shell.cmd("ps -A -o PID,PPID,RSS,NAME 2>/dev/null").exec()
+            data class Row(val pid: Int, val name: String, val rssKb: Long)
+            val parsed = mutableListOf<Row>()
+            if (table.isSuccess) {
+                table.out.drop(1).forEach { line ->
+                    val parts = line.trim().split(Regex("\\s+"), limit = 4)
+                    val pid = parts.getOrNull(0)?.toIntOrNull() ?: return@forEach
+                    val rss = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                    val name = parts.getOrNull(3)?.trim().orEmpty()
+                    parsed += Row(pid, name, rss)
                 }
             }
-            return buildJsonObject { put("processes", JsonArray(rows)); put("count", rows.size); put("source", "root") }
+            if (parsed.isEmpty()) {
+                processTable(pidColumnsOnly = true).forEach { (pid, _) ->
+                    val name = (processName(pid) as? JsonPrimitive)?.contentOrNull ?: ""
+                    parsed += Row(pid, name, 0)
+                }
+            }
+            val filtered = parsed.filter { filter.isEmpty() || it.name.lowercase().contains(filter) || it.pid.toString().contains(filter) }
+            val sorted = when (sortBy) {
+                "pid" -> filtered.sortedBy { it.pid }
+                "name" -> filtered.sortedBy { it.name }
+                "cpu" -> filtered.sortedByDescending { it.rssKb }
+                else -> filtered.sortedByDescending { it.rssKb }
+            }
+            totalCount = sorted.size
+            rows = sorted.take(limit).map { row ->
+                buildJsonObject {
+                    put("pid", row.pid)
+                    put("name", row.name)
+                    put("memory_mb", row.rssKb.toDouble() / 1024.0)
+                }
+            }
+        } else {
+            val manager = context.getSystemService(ActivityManager::class.java)
+            val apps = manager?.runningAppProcesses.orEmpty()
+                .filter { filter.isEmpty() || it.processName.lowercase().contains(filter) || it.pid.toString().contains(filter) }
+            val sorted = when (sortBy) {
+                "pid" -> apps.sortedBy { it.pid }
+                "name" -> apps.sortedBy { it.processName }
+                else -> apps.sortedBy { it.pid }
+            }
+            totalCount = sorted.size
+            rows = sorted.take(limit).map {
+                buildJsonObject {
+                    put("pid", it.pid)
+                    put("name", it.processName)
+                    put("memory_mb", JsonNull)
+                }
+            }
         }
-        val manager = context.getSystemService(ActivityManager::class.java)
-        val rows = manager?.runningAppProcesses.orEmpty().take(limit).map {
-            buildJsonObject { put("pid", it.pid); put("name", it.processName); put("importance", it.importance); put("cpu_pct", JsonNull) }
+        return buildJsonObject {
+            put("total_count", totalCount)
+            put("processes", JsonArray(rows))
         }
-        return buildJsonObject { put("processes", JsonArray(rows)); put("count", rows.size); put("source", "ActivityManager") }
     }
 
     private fun processTable(pidColumnsOnly: Boolean): List<Pair<Int, Int>> {
@@ -406,47 +486,167 @@ internal object AndroidOpsHandlers {
         return if (name.isBlank()) JsonNull else JsonPrimitive(name.take(256))
     }
 
-    fun deviceStatus(context: Context): JsonObject {
+    fun deviceStatus(context: Context, args: JsonObject): JsonObject {
+        val includeDisks = args["include_disks"] != JsonPrimitive(false)
+        val includeNetwork = args["include_network"] != JsonPrimitive(false)
+        val root = rootAvailable()
         val battery = context.getSystemService(BatteryManager::class.java)
             ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
         val errors = mutableListOf<String>()
-        val stat = runCatching { StatFs(context.filesDir.path) }.getOrNull()
-        if (stat == null) errors += "disks:unavailable"
-        val ips = runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()).flatMap { Collections.list(it.inetAddresses) }.filter { !it.isLoopbackAddress }.map { it.hostAddress.orEmpty() }.filter { it.isNotBlank() } }
+        val ips = if (!includeNetwork) emptyList() else runCatching { Collections.list(NetworkInterface.getNetworkInterfaces()).flatMap { Collections.list(it.inetAddresses) }.filter { !it.isLoopbackAddress }.map { it.hostAddress.orEmpty() }.filter { it.isNotBlank() } }
             .getOrElse {
                 errors += "network:unavailable"
                 emptyList()
             }
         if (battery == null) errors += "battery:unavailable"
+        // Go readPlatformDisks：/data 与 /sdcard 两个真实挂载点（StatFs）。
+        val disks = if (!includeDisks) emptyList() else listOf("/data", "/sdcard").mapNotNull { path ->
+            runCatching {
+                val stat = StatFs(path)
+                buildJsonObject {
+                    put("drive", path)
+                    put("total_bytes", stat.blockCountLong * stat.blockSizeLong)
+                    put("free_bytes", stat.availableBlocksLong * stat.blockSizeLong)
+                }
+            }.getOrNull()
+        }
+        if (includeDisks && disks.size < 2) errors += "disks:incomplete"
+        // Go deviceMemory：/proc/meminfo 的 MemTotal 与 MemAvailable（缺失时回退 MemFree）。
+        val memory = runCatching {
+            var totalKb = 0L
+            var availKb = -1L
+            var freeKb = -1L
+            File("/proc/meminfo").forEachLine { line ->
+                val fields = line.trim().split(Regex("\\s+"))
+                if (fields.size < 2) return@forEachLine
+                val value = fields[1].toLongOrNull() ?: return@forEachLine
+                when (fields[0]) {
+                    "MemTotal:" -> totalKb = value
+                    "MemAvailable:" -> availKb = value
+                    "MemFree:" -> freeKb = value
+                }
+            }
+            totalKb * 1024 to (if (availKb >= 0) availKb else freeKb) * 1024
+        }.getOrNull()?.takeIf { (total, avail) -> total > 0 && avail in 0L..total }
+            .let { proc ->
+                proc ?: runCatching {
+                    val manager = requireNotNull(context.getSystemService(ActivityManager::class.java))
+                    val info = ActivityManager.MemoryInfo()
+                    manager.getMemoryInfo(info)
+                    info.totalMem to info.availMem
+                }.getOrNull()
+            }?.takeIf { (total, avail) -> total > 0 && avail in 0L..total }
+            ?.let { (total, avail) ->
+                buildJsonObject {
+                    put("total_bytes", total)
+                    put("available_bytes", avail)
+                    put("used_bytes", total - avail)
+                    put("load_pct", (total - avail).toDouble() * 100.0 / total)
+                }
+            }
+        if (memory == null) errors += "memory:unavailable"
+        // Go sampleLinuxCPU：/proc/stat 两次采样计算整机 CPU 占用。
+        val cpuPct = runCatching {
+            fun sample(): Pair<Long, Long>? {
+                val line = File("/proc/stat").useLines { it.firstOrNull { l -> l.startsWith("cpu ") } } ?: return null
+                val values = line.trim().split(Regex("\\s+")).drop(1).take(8).map { it.toLongOrNull() ?: return null }
+                if (values.size < 4) return null
+                val idle = values[3] + (values.getOrNull(4) ?: 0L)
+                return values.sum() to idle
+            }
+            val first = sample() ?: return@runCatching null
+            Thread.sleep(120)
+            val second = sample() ?: return@runCatching null
+            val totalDelta = second.first - first.first
+            val idleDelta = second.second - first.second
+            if (totalDelta <= 0 || idleDelta !in 0L..totalDelta) null else (totalDelta - idleDelta).toDouble() * 100.0 / totalDelta
+        }.getOrNull()
+        if (cpuPct == null) errors += "cpu_pct:unavailable"
+        // 电池温度：BatteryManager 广播 EXTRA_TEMPERATURE（十分之一摄氏度），回退 sysfs。
+        val batteryTemp = runCatching {
+            val intent = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val tenth = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+            if (tenth != Int.MIN_VALUE) tenth / 10.0
+            else File("/sys/class/power_supply/battery/temp").readText().trim().toLongOrNull()?.div(10.0)
+        }.getOrNull()
+        // 显示器：默认 Display 的真实分辨率与刷新率。
+        val displays = runCatching {
+            val wm = requireNotNull(context.getSystemService(android.view.WindowManager::class.java))
+            @Suppress("DEPRECATION")
+            val display = wm.defaultDisplay
+            val metrics = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(metrics)
+            JsonArray(listOf(buildJsonObject {
+                put("id", display.displayId)
+                put("width", metrics.widthPixels)
+                put("height", metrics.heightPixels)
+                put("refresh_hz", display.refreshRate)
+                put("primary", display.displayId == android.view.Display.DEFAULT_DISPLAY)
+            }))
+        }.getOrNull()
+        if (displays == null) errors += "displays:unavailable"
+        if (batteryTemp == null) errors += "battery_temp_c:unavailable"
+        val desktopState = runCatching {
+            val pm = requireNotNull(context.getSystemService(PowerManager::class.java))
+            val km = requireNotNull(context.getSystemService(android.app.KeyguardManager::class.java))
+            when {
+                !pm.isInteractive -> "screen_off"
+                km.isKeyguardLocked -> "locked"
+                else -> "unlocked"
+            }
+        }.getOrDefault("unknown")
+        val charging = runCatching {
+            val intent = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            if (status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL) true
+            else context.getSystemService(BatteryManager::class.java)?.isCharging
+        }.getOrNull()
         return buildJsonObject {
             put("sampled_at", System.currentTimeMillis())
             put("device", buildJsonObject {
                 put("platform", "android")
                 put("arch", Build.SUPPORTED_ABIS.firstOrNull()?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("os_version", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                put("desktop_state", "unknown")
+                put("desktop_state", desktopState)
                 put("battery", if (battery == null) JsonNull else buildJsonObject {
                     put("percent", battery)
-                    put("charging", runCatching {
-                        val bm = context.getSystemService(BatteryManager::class.java)
-                        bm?.isCharging
-                    }.getOrNull()?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("charging", charging?.let { JsonPrimitive(it) } ?: JsonNull)
                 })
-                put("displays", JsonNull)
-                put("disks", if (stat == null) JsonNull else buildJsonArray {
-                    add(buildJsonObject {
-                        put("path", context.filesDir.canonicalPath)
-                        put("total_bytes", stat.blockCountLong * stat.blockSizeLong)
-                        put("free_bytes", stat.availableBlocksLong * stat.blockSizeLong)
-                        put("used_bytes", (stat.blockCountLong - stat.availableBlocksLong) * stat.blockSizeLong)
-                    })
+                put("battery_temp_c", batteryTemp?.let { JsonPrimitive(it) } ?: JsonNull)
+                put("displays", displays ?: JsonNull)
+                if (includeDisks) put("disks", if (disks.isEmpty()) JsonNull else JsonArray(disks))
+                if (includeNetwork) put("network", buildJsonObject { put("local_ips", JsonArray(ips.map { JsonPrimitive(it) })) })
+                put("account_privilege", if (android.os.Process.myUid() == 0) "root" else "standard")
+                put("root_manager", if (root) rootManager() else "none")
+                put("helper_permissions", buildJsonObject {
+                    put("root_available", root)
+                    put("accessibility_ready", context.ghostHand.accessibility.value != null)
                 })
-                put("network", buildJsonObject { put("local_ips", JsonArray(ips.map { JsonPrimitive(it) })) })
-                put("account_privilege", if (rootAvailable()) "root" else "standard")
-                put("helper_permissions", buildJsonObject { put("root_available", rootAvailable()) })
             })
+            put("logical_cpu_count", Runtime.getRuntime().availableProcessors())
+            put("cpu_pct", cpuPct?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("memory", memory ?: JsonNull)
             put("errors", JsonArray(errors.map { JsonPrimitive(it) }))
         }
+    }
+
+    /** Go androidRootManager：按真实安装路径识别 Magisk / KernelSU / APatch。 */
+    private fun rootManager(): String {
+        if (!rootAvailable()) return "none"
+        val candidates = listOf(
+            "Magisk" to "/data/adb/magisk/magisk",
+            "KernelSU" to "/data/adb/ksu/bin/ksud",
+            "APatch" to "/data/adb/ap/bin/apd",
+        )
+        for ((name, path) in candidates) {
+            val quoted = "'" + path.replace("'", "'\\''") + "'"
+            if (Shell.cmd("test -e $quoted").exec().isSuccess) return name
+        }
+        for (binary in listOf("magisk", "ksud", "apd")) {
+            if (Shell.cmd("command -v $binary").exec().isSuccess) return binary
+        }
+        return "root"
     }
 
     private fun safePath(root: File, raw: String): File {
@@ -658,7 +858,7 @@ internal object AndroidOpsHandlers {
                 }
             }
             "device.keep_awake" -> {
-                val seconds = params.number("duration_sec", 300).coerceIn(1, 3600)
+                val seconds = params.number("duration_sec", 60).coerceIn(1, 86400)
                 try {
                     val pm = requireNotNull(context.getSystemService(PowerManager::class.java))
                     val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK, "GhostHand:KeepAwake")

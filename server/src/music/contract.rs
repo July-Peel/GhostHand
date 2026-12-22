@@ -1,5 +1,4 @@
 //! Allowed Web arguments and safe projection of untrusted music replies.
-use gh_music::QualityTier;
 use serde_json::{json, Value};
 
 use super::requests::MusicRequestError;
@@ -41,49 +40,52 @@ pub(super) fn validate(
         Some("wy" | "tx" | "kg" | "kw" | "mg")
     );
     let valid = match action {
-        "music.search" => {
-            only(&["keyword", "platform", "page", "limit"])
-                && text("keyword")
-                && (!fields.contains_key("platform") || platform || args["platform"] == "all")
-                && fields
-                    .get("page")
-                    .map_or(true, |v| matches!(v.as_u64(), Some(1..=10000)))
-                && fields
-                    .get("limit")
-                    .map_or(true, |v| matches!(v.as_u64(), Some(1..=50)))
-        }
-        "music.play" | "music.download" => {
-            fields.iter().all(|(k, v)| match k.as_str() {
-                "track_id" | "song_id" | "title" | "artist" | "album" => {
-                    v.as_str().is_some_and(safe_text)
-                }
-                "platform" => platform,
-                "quality" => v.as_str().and_then(QualityTier::from_wire).is_some(),
-                "overwrite" | "include_lyric" => action == "music.download" && v.is_boolean(),
-                "save_dir" => {
-                    action == "music.download"
-                        && v.as_str().is_some_and(|s| {
-                            safe_text(s)
-                                && !s.starts_with(r"\\")
-                                && !s.starts_with("//")
-                                && !s.split(['/', '\\']).any(|p| p == "..")
-                        })
-                }
-                _ => false,
-            }) && (text("track_id") || (platform && text("song_id")))
-        }
-        "music.control" => match args["action"].as_str() {
-            Some("pause" | "resume" | "stop" | "status") => only(&["action"]),
-            Some("volume") => {
-                only(&["action", "volume_pct"])
-                    && matches!(args["volume_pct"].as_u64(), Some(0..=100))
+        "music.search" | "music.play" | "music.download" | "music.control" => {
+            if fields
+                .values()
+                .filter_map(Value::as_str)
+                .any(|s| !safe_text(s))
+                || (fields.contains_key("platform")
+                    && !platform
+                    && !(args["platform"] == "all" && text("keyword")))
+            {
+                return Err(InvalidArguments);
             }
-            Some("seek") => {
-                only(&["action", "position_ms"])
-                    && matches!(args["position_ms"].as_i64(), Some(0..))
+            let mut canonical = args.clone();
+            if matches!(action, "music.play" | "music.download") {
+                if fields.get("album").is_some_and(|v| !v.is_string()) {
+                    return Err(InvalidArguments);
+                }
+                canonical.as_object_mut().unwrap().remove("album");
+                // Legacy Web clients may submit a catalog ID without a display title.
+                if platform && text("song_id") && !fields.contains_key("title") {
+                    canonical["title"] = args["song_id"].clone();
+                }
+                for key in ["path", "save_dir"] {
+                    if let Some(path) = args[key].as_str() {
+                        if path.starts_with('\\')
+                            || path.starts_with("//")
+                            || path.split(['/', '\\']).any(|p| p == "..")
+                        {
+                            return Err(InvalidArguments);
+                        }
+                    }
+                }
             }
-            _ => false,
-        },
+            if action == "music.control" {
+                let allowed = match args["action"].as_str() {
+                    Some("pause" | "resume" | "stop" | "status") => only(&["action"]),
+                    Some("volume") => only(&["action", "volume_pct"]),
+                    Some("seek") => only(&["action", "position_ms"]),
+                    Some("marquee") => only(&["action", "marquee_mode"]),
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(InvalidArguments);
+                }
+            }
+            gh_music::validate_audio_args(action, canonical.to_string().as_bytes()).is_ok()
+        }
         "download.pause" | "download.resume" | "download.cancel" | "download.status" => {
             only(&["job_id"]) && text("job_id")
         }
@@ -137,6 +139,8 @@ pub(super) fn job_snapshot(value: &Value, id: &str) -> Option<Value> {
             "file_path",
             "verified_sha256",
             "sha256",
+            "lyric_path",
+            "resolved_by_source",
             "lyric_warning",
             "error_code",
             "quality",
@@ -146,6 +150,15 @@ pub(super) fn job_snapshot(value: &Value, id: &str) -> Option<Value> {
     if snapshot.as_object()?.is_empty() {
         return None;
     }
+    if matches!(snapshot["state"].as_str(),Some("completed"|"succeeded")) {
+        let path=["final_path","file_path","saved_path"].iter().any(|k|snapshot[*k].as_str().is_some_and(|s|!s.trim().is_empty()));
+        let digest=["verified_sha256","file_sha256","sha256"].iter().any(|k|snapshot[*k].as_str()
+            .is_some_and(|s|s.len()==64 && s.bytes().all(|b|b.is_ascii_hexdigit())));
+        let size=["size_bytes","received_bytes","offset_bytes"].iter().find_map(|k|snapshot[*k].as_u64()).unwrap_or_default();
+        if !path || !digest || size==0 || snapshot["total_bytes"].as_u64().is_some_and(|total|total!=size){
+            return None;
+        }
+    }
     snapshot["job_id"] = json!(id);
     Some(snapshot)
 }
@@ -154,10 +167,11 @@ pub(super) fn safe_result(action: &str, value: &Value, job_id: Option<&str>) -> 
     match action {
         "music.search" => {
             let candidates: Vec<_> = value
-                .get("candidates")?
+                .get("candidates")
+                .or_else(|| value.get("tracks"))?
                 .as_array()?
                 .iter()
-                .take(50)
+                .take(30)
                 .filter_map(|item| {
                     let mut candidate = project(
                         item,
@@ -174,19 +188,51 @@ pub(super) fn safe_result(action: &str, value: &Value, job_id: Option<&str>) -> 
                             "source_name",
                         ],
                     );
-                    candidate["track_id"].as_str()?;
+                    for field in ["track_id", "title", "platform"] {
+                        candidate[field].as_str().filter(|s| !s.is_empty())?;
+                    }
+                    for field in ["artist", "album"] {
+                        if !candidate[field].is_string() {
+                            candidate[field] = json!("");
+                        }
+                    }
                     let qualities: Vec<_> = item["qualities"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .take(16)
-                        .map(|q| project(q, &["quality", "verified"]))
+                        .filter_map(|q| {
+                            let name = q["quality"].as_str().or_else(|| q.as_str())?;
+                            let name = gh_music::QualityTier::from_wire(name)?.as_str();
+                            Some(json!({"quality":name, "verified":q["verified"] == true}))
+                        })
                         .collect();
                     candidate["qualities"] = json!(qualities);
                     Some(candidate)
                 })
                 .collect();
-            Some(json!({ "candidates": candidates }))
+            let sources: Vec<_> = value["active_sources"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| safe_text(s))
+                .take(32)
+                .collect();
+            let mut result = project(value, &["keyword", "page", "limit"]);
+            let errors:Vec<_>=value["partial_errors"].as_array().into_iter().flatten().take(5)
+                .filter_map(|row|{
+                    let platform=row["platform"].as_str()?;
+                    if !matches!(platform,"wy"|"kg"|"mg"|"tx"|"kw"|"all"){return None;}
+                    let error=row["error"].as_str().filter(|s|safe_text(s))?;
+                    Some(json!({"platform":platform,"error":error}))
+                }).collect();
+            result["partial_errors"]=Value::Array(errors);
+            result["active_sources"] = json!(sources);
+            result["total"] = json!(value["total"].as_u64().unwrap_or(candidates.len() as u64));
+            result["tracks"] = json!(candidates);
+            result["candidates"] = Value::Array(candidates);
+            Some(result)
         }
         "music.play" | "music.control" => {
             let fields = &[
@@ -203,6 +249,13 @@ pub(super) fn safe_result(action: &str, value: &Value, job_id: Option<&str>) -> 
                 "requested_quality",
                 "actual_quality",
                 "format",
+                "has_lyric",
+                "save_state",
+                "saved_path",
+                "marquee_mode",
+                "platform",
+                "resolved_by_source",
+                "size_bytes",
                 "bitrate_kbps",
                 "quality_evidence",
             ];

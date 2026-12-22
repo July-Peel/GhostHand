@@ -205,7 +205,13 @@ internal class HelperSession(
                     try {
                         val service = context.ghostHand.accessibility.value
                         val data = when (method) {
-                            "mcp.call" -> service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
+                            "mcp.call" -> if (params.string("tool_name") == "device.get_status") {
+                                withContext(Dispatchers.IO) {
+                                    AndroidOpsHandlers.deviceStatus(context, params.obj("arguments"))
+                                }
+                            } else {
+                                service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
+                            }
                             "overlay.prepare_capture" -> {
                                 prepareCapture()
                                 buildJsonObject { put("ok", true) }

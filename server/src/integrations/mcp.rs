@@ -58,32 +58,40 @@ impl McpStreams {
     }
 }
 
-pub(crate) async fn devices(main: &SqliteStore) -> Result<Vec<Value>, DbError> {
-    main.read(|db|{
+pub(crate) async fn devices(state: &AppState) -> Result<Vec<Value>, DbError> {
+    let mut list: Vec<(Value,u64)> = state.stores.main.read(|db|{
         let mut stmt=db.prepare("SELECT d.id,d.name,d.platform,d.arch,d.os_version,d.group_name,d.conn_state,
             d.helper_state,d.desktop_state,CASE WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.device_id=d.id AND t.state='waiting_user')
             THEN 'waiting_user' WHEN EXISTS(SELECT 1 FROM tasks t WHERE t.device_id=d.id AND t.state IN ('running','paused','cancelling'))
             THEN 'running' ELSE 'idle' END,d.battery_pct,d.charging,d.last_seen_at,d.task_protocol>=1,d.auto_approve,
             EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id=d.id),
-            d.task_protocol>=2 AND d.conn_state IN ('online','unstable') AND json_array_length(d.mcp_tools)>0
+            d.task_protocol>=2 AND d.conn_state IN ('online','unstable') AND CASE WHEN json_valid(d.mcp_tools) THEN json_array_length(d.mcp_tools)>0 ELSE 0 END,d.conn_gen
             FROM devices d JOIN device_credentials c ON c.device_id=d.id
             WHERE d.id<>?1 AND d.is_demo=0 AND c.revoked_at IS NULL
             ORDER BY CASE d.conn_state WHEN 'online' THEN 0 WHEN 'unstable' THEN 1 WHEN 'sleeping' THEN 2 ELSE 3 END,
             d.group_name,d.name,d.id")?;
-        let rows=stmt.query_map([FREE_CHAT_DEVICE_ID],|r|Ok(json!({
+        let rows=stmt.query_map([FREE_CHAT_DEVICE_ID],|r|Ok((json!({
             "id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"platform":r.get::<_,String>(2)?,
             "arch":r.get::<_,String>(3)?,"os_version":r.get::<_,String>(4)?,"group":r.get::<_,String>(5)?,
             "conn_state":r.get::<_,String>(6)?,"helper_state":r.get::<_,String>(7)?,"desktop_state":r.get::<_,String>(8)?,
             "task_state":r.get::<_,String>(9)?,"battery_pct":r.get::<_,Option<i32>>(10)?,"charging":r.get::<_,Option<bool>>(11)?,
             "last_seen_at":r.get::<_,i64>(12)?,"task_protocol":r.get::<_,bool>(13)?,"is_demo":false,
             "auto_approve":r.get::<_,bool>(14)?,"ssh_managed":r.get::<_,bool>(15)?,"mcp_ready":r.get::<_,bool>(16)?
-        })))?;
+        }),r.get(17)?)))?;
         rows.collect()
-    }).await
+    }).await?;
+    for (device, generation) in &mut list {
+        let connected = matches!(device["conn_state"].as_str(),Some("online"|"unstable"))
+            && device["id"].as_str().and_then(|id|state.hub.get_peer(id))
+                .is_some_and(|p|p.conn_gen==*generation);
+        if !connected {device["mcp_ready"]=json!(false);}
+        device["source"]=json!(if connected {"connected_snapshot"} else {"last_reported_snapshot"});
+    }
+    Ok(list.into_iter().map(|(d,_)|d).collect())
 }
 
 fn find<'a>(list: &'a [Value], target: &str) -> Option<&'a Value> {
-    if target.is_empty() || target.len() > 80 {
+    if target.is_empty() || target.chars().count() > 80 || target.chars().any(char::is_control) {
         return None;
     }
     if let Some(item) = list.iter().find(|d| d["id"] == target) {
@@ -138,8 +146,20 @@ pub async fn handle_mcp_jsonrpc(
         "ping" => json!({}),
         "tools/list" => {
             let require_device = device.is_empty();
+            let Ok(list) = devices(state).await else {return error(-32603,"读取设备列表失败。");};
+            let target = if require_device {None} else {
+                let Some(d)=find(&list,device) else {return error(-32002,"设备不可用。");};
+                Some(d)
+            };
+            let ssh = target.map_or_else(||list.iter().any(|d| d["ssh_managed"]==true),|d|d["ssh_managed"]==true);
+            let capabilities = live_capabilities(state,target.and_then(|d|d["id"].as_str())).await;
             let tools: Vec<Value> = gh_protocol::canonical_external_tools()
                 .iter()
+                .filter(|spec| match spec.external_name {
+                    "devices_list" | "device_get_status" => true,
+                    "ssh_connect" | "ssh_disconnect" => ssh,
+                    _ => capabilities.iter().any(|c|c.supports(spec.internal_name)),
+                })
                 .map(|spec| gh_protocol::build_addressed_tool_json(spec, require_device))
                 .collect();
             json!({ "tools": tools })
@@ -161,20 +181,17 @@ pub async fn handle_mcp_jsonrpc(
             let list = if device.is_empty() {
                 vec![]
             } else {
-                let Ok(devs) = devices(main).await else {
+                let Ok(devs) = devices(state).await else {
                     return error(-32603, "读取设备列表失败。");
                 };
                 if let Some(d) = find(&devs, device) {
                     let dev_id = d["id"].as_str().unwrap_or_default();
-                    let advertised = load_device_advertised_resources(main, dev_id).await;
-                    let audio_ok = matches!(d["platform"].as_str(), Some("windows" | "android"))
-                        && d["ssh_managed"] != true;
+                    let live = live_capabilities(state,Some(dev_id)).await;
                     gh_protocol::CANONICAL_DEVICE_RESOURCES
                         .iter()
                         .filter(|res| {
                             res.suffix == "status"
-                                || (res.suffix == "audio" && audio_ok)
-                                || advertised.iter().any(|u| u.ends_with(&format!("/{}", res.suffix)))
+                                || live.iter().any(|c|c.has_resource(res))
                         })
                         .map(|res| {
                             json!({
@@ -196,7 +213,7 @@ pub async fn handle_mcp_jsonrpc(
                 Ok(parsed) => parsed,
                 Err(msg) => return error(-32002, msg),
             };
-            let Ok(list) = devices(main).await else {
+            let Ok(list) = devices(state).await else {
                 return error(-32603, "读取设备列表失败。");
             };
             let Some(dev_obj) = find(&list, &target) else {
@@ -206,19 +223,12 @@ pub async fn handle_mcp_jsonrpc(
                 return error(-32002, "资源不可用。");
             }
             let dev_id = dev_obj["id"].as_str().unwrap_or_default();
+            if res_spec.suffix != "status" && !live_capabilities(state,Some(dev_id)).await.iter().any(|c|c.has_resource(res_spec)) {
+                return error(-32002,"设备离线或未声明该资源及对应工具。");
+            }
             match res_spec.suffix {
                 "status" => {
-                    let mut payload = dev_obj.clone();
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert(
-                            "source".into(),
-                            json!(if state.hub.get_peer(dev_id).is_some() {
-                                "connected_snapshot"
-                            } else {
-                                "last_reported_snapshot"
-                            }),
-                        );
-                    }
+                    let payload=dev_obj;
                     json!({
                         "contents": [{
                             "uri": uri,
@@ -233,15 +243,18 @@ pub async fn handle_mcp_jsonrpc(
                     {
                         return error(-32002, "该设备不支持音频与朗读状态资源。");
                     }
-                    let music_state = music_request(
-                        state,
-                        user,
-                        dev_id,
-                        "music.control",
-                        json!({ "action": "status" }),
-                    )
-                    .await
-                    .unwrap_or_else(|e| json!({ "available": false, "error": e }));
+                    let status = json!({"action":"status"});
+                    let (music, speech) = tokio::join!(
+                        tokio::time::timeout(std::time::Duration::from_secs(5),
+                            audio_request(state, user, dev_id, "music.control", status.clone(), None, true)),
+                        tokio::time::timeout(std::time::Duration::from_secs(5),
+                            audio_request(state, user, dev_id, "tts.control", status.clone(), None, true)),
+                    );
+                    let music_state = music.ok().and_then(Result::ok)
+                        .map(|value| public_playback_status(&value))
+                        .unwrap_or_else(|| json!({"available":false}));
+                    let speech_state = speech.ok().and_then(Result::ok)
+                        .unwrap_or_else(|| json!({"available":false}));
                     let tts_cfg = crate::music::load_effective_tts_config(main, dev_id)
                         .await
                         .ok()
@@ -257,6 +270,7 @@ pub async fn handle_mcp_jsonrpc(
                         "device_id": dev_id,
                         "music": music_state,
                         "tts": tts_cfg,
+                        "speech": speech_state,
                     });
                     json!({
                         "contents": [{
@@ -267,16 +281,6 @@ pub async fn handle_mcp_jsonrpc(
                     })
                 }
                 "desktop" | "windows" | "processes" | "clipboard" => {
-                    let advertised = load_device_advertised_resources(main, dev_id).await;
-                    let supported = advertised
-                        .iter()
-                        .any(|u| u.ends_with(&format!("/{}", res_spec.suffix)));
-                    if !supported || state.hub.get_peer(dev_id).is_none() {
-                        return error(
-                            -32002,
-                            "目标设备当前离线或未授权上报该实时资源，已拒绝读取。",
-                        );
-                    }
                     let (tool_name, tool_args) = match res_spec.suffix {
                         "desktop" => (gh_protocol::TOOL_OBSERVE, json!({})),
                         "windows" => (gh_protocol::TOOL_WINDOWS, json!({})),
@@ -284,16 +288,21 @@ pub async fn handle_mcp_jsonrpc(
                         "clipboard" => (gh_protocol::TOOL_CLIPBOARD, json!({ "action": "get" })),
                         _ => return error(-32002, "资源不可用。"),
                     };
-                    let mcp_res = match dispatch_device_mcp_tool(
-                        state, dev_id, tool_name, tool_args, false, 20,
-                    )
-                    .await
-                    {
-                        Ok(r) => r,
-                        Err(msg) => return error(-32002, &msg),
+                    let mcp_res = match tokio::time::timeout(std::time::Duration::from_secs(10),
+                        dispatch_device_mcp_tool(state, dev_id, tool_name, tool_args, false, 9)).await {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(msg)) => return error(-32002, &msg),
+                        Err(_) => return error(-32002, "实时资源读取超时。"),
                     };
+                    let max = if res_spec.suffix == "desktop" {
+                        4 * gh_protocol::MAX_SCREENSHOT_SIZE.div_ceil(3) + 4096
+                    } else { 256 << 10 };
+                    if mcp_res.data.as_ref().is_some_and(|r| r.get().len() > max) {
+                        return error(-32002, "实时资源内容过大。");
+                    }
                     if res_spec.suffix == "desktop" {
-                        let blob = extract_desktop_jpeg_blob(state, &mcp_res).await;
+                        let blob = tokio::time::timeout(std::time::Duration::from_secs(5),
+                            extract_desktop_jpeg_blob(state, dev_id, &mcp_res)).await.ok().flatten();
                         match blob {
                             Some(b64) => json!({
                                 "contents": [{
@@ -310,10 +319,9 @@ pub async fn handle_mcp_jsonrpc(
                             .as_deref()
                             .and_then(|r| serde_json::from_str(r.get()).ok())
                             .unwrap_or_else(|| json!({}));
-                        let text = parsed
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
+                        let Some(text)=parsed.get("text").and_then(Value::as_str) else {
+                            return error(-32002,"设备未返回有效的剪贴板数据。");
+                        };
                         json!({
                             "contents": [{
                                 "uri": uri,
@@ -322,11 +330,12 @@ pub async fn handle_mcp_jsonrpc(
                             }]
                         })
                     } else {
-                        let text = mcp_res
-                            .data
-                            .as_deref()
-                            .map(|r| r.get().to_owned())
-                            .unwrap_or_else(|| "{}".into());
+                        let Some(mut resource) = mcp_res.data.as_deref()
+                            .and_then(|r| serde_json::from_str::<Value>(r.get()).ok()) else {
+                            return error(-32002, "设备未返回有效资源。");
+                        };
+                        redact_resource(&mut resource);
+                        let text = resource.to_string();
                         json!({
                             "contents": [{
                                 "uri": uri,
@@ -344,7 +353,7 @@ pub async fn handle_mcp_jsonrpc(
             let Some(args) = params.get("arguments").unwrap_or(&empty).as_object() else {
                 return error(-32602, "工具参数须为对象。");
             };
-            let Ok(list) = devices(main).await else {
+            let Ok(list) = devices(state).await else {
                 return error(-32603, "读取设备列表失败。");
             };
             let tool_name = params["name"].as_str().unwrap_or_default();
@@ -401,25 +410,13 @@ pub async fn handle_mcp_jsonrpc(
                         .unwrap_or_default();
                     let allowed_keys = args
                         .keys()
-                        .all(|k| matches!(k.as_str(), "device_id" | "include_disks" | "include_network"));
+                        .all(|k| k=="device_id" || (matches!(k.as_str(),"include_disks"|"include_network") && args[k].is_boolean()));
                     match find(&list, target) {
                         Some(d)
                             if allowed_keys
                                 && (device.is_empty() || find(&list, device) == Some(d)) =>
                         {
-                            let mut out = d.clone();
-                            if let Some(obj) = out.as_object_mut() {
-                                let dev_id = d["id"].as_str().unwrap_or_default();
-                                obj.insert(
-                                    "source".into(),
-                                    json!(if state.hub.get_peer(dev_id).is_some() {
-                                        "connected_snapshot"
-                                    } else {
-                                        "last_reported_snapshot"
-                                    }),
-                                );
-                            }
-                            tool_result(out)
+                            tool_result(d.clone())
                         }
                         _ => tool_error("请指定有效的设备 ID 或唯一名称，且不得传入未知参数。"),
                     }
@@ -434,9 +431,6 @@ pub async fn handle_mcp_jsonrpc(
                         }
                         _ => tool_error("请指定有效的设备 ID 或唯一名称。"),
                     }
-                }
-                "browser_eval" => {
-                    tool_error("browser_eval 默认拒绝执行未通过独立安全策略评审的任意脚本。")
                 }
                 _ => {
                     let mut args_map = args.clone();
@@ -456,31 +450,69 @@ pub async fn handle_mcp_jsonrpc(
                         }));
                     }
                     let dev_id = d["id"].as_str().unwrap_or_default();
-                    let approved =
-                        d["auto_approve"] == true && d["platform"].as_str() != Some("android");
-                    if spec.risk_level == "high_risk" && !approved {
-                        tool_error(&format!(
-                            "工具 {} 属于高风险操作，当前设备未开启自动审批（且 Android 禁止自动审批），已拒绝执行。",
-                            spec.external_name
-                        ))
+                    // Approval is derived from server policy, never from tool arguments.
+                    let approved = d["auto_approve"] == true && d["platform"].as_str() != Some("android");
+                    if let Err(err) = gh_protocol::validate_base_tool(
+                        spec.internal_name,
+                        Value::Object(args_map.clone()).to_string().as_bytes(),
+                    ) {
+                        tool_error(&err)
                     } else {
                         match dispatch_device_mcp_tool(
                             state,
                             dev_id,
                             spec.internal_name,
-                            Value::Object(args_map),
+                            Value::Object(args_map.clone()),
                             approved,
-                            30,
+                            // Go `mcpTTL`：toolTimeout+10，非 quiet 再 +toolTimeout+45。
+                            gh_protocol::tool_timeout_secs(
+                                spec.internal_name,
+                                Value::Object(args_map.clone()).to_string().as_bytes(),
+                            ) * 2 + 55,
                         )
                         .await
                         {
                             Ok(res) => {
-                                let payload: Value = res
+                                // Go `read`：浏览器工具的非对象结果统一包装为 `{"data": ...}`。
+                                let raw_data = res
                                     .data
                                     .as_deref()
-                                    .and_then(|r| serde_json::from_str(r.get()).ok())
-                                    .unwrap_or_else(|| json!({ "ok": true }));
-                                tool_result(payload)
+                                    .map(|r| r.get().trim().to_owned())
+                                    .unwrap_or_default();
+                                let payload: Value = if gh_protocol::is_browser_tool(spec.internal_name)
+                                    && !raw_data.starts_with('{')
+                                {
+                                    let inner: Value = serde_json::from_str(&raw_data)
+                                        .unwrap_or(Value::Null);
+                                    json!({ "data": inner })
+                                } else {
+                                    serde_json::from_str(&raw_data)
+                                        .unwrap_or_else(|_| json!({ "attachment_id": res.attachment_id }))
+                                };
+                                // Go `read`：observe 或带附件的结果（浏览器截图）附加 image content。
+                                if spec.internal_name == gh_protocol::TOOL_OBSERVE
+                                    || !res.attachment_id.is_empty()
+                                {
+                                    match extract_desktop_jpeg_blob(state, dev_id, &res).await {
+                                        Some(b64) => {
+                                            let mut out = tool_result(payload);
+                                            if let Some(content) = out
+                                                .get_mut("content")
+                                                .and_then(Value::as_array_mut)
+                                            {
+                                                content.push(json!({
+                                                    "type": "image",
+                                                    "data": b64,
+                                                    "mimeType": "image/jpeg"
+                                                }));
+                                            }
+                                            out
+                                        }
+                                        None => tool_error("设备截图不可用。"),
+                                    }
+                                } else {
+                                    tool_result(payload)
+                                }
                             }
                             Err(msg) => tool_error(&msg),
                         }
@@ -493,50 +525,53 @@ pub async fn handle_mcp_jsonrpc(
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-/// 读取设备最近上报的 `mcp_resources` URI 列表。
-async fn load_device_advertised_resources(main: &SqliteStore, device_id: &str) -> Vec<String> {
-    let dev = device_id.to_owned();
-    let raw: Option<String> = main
-        .read(move |conn| {
-            use rusqlite::OptionalExtension;
-            conn.query_row(
-                "SELECT COALESCE(mcp_resources, '[]') FROM devices WHERE id = ?1",
-                [dev],
-                |r| r.get(0),
-            )
-            .optional()
-        })
-        .await
-        .ok()
-        .flatten();
-    raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.get("uri").and_then(|u| u.as_str()).map(str::to_owned))
-        .collect()
+/// Only current, authenticated connections can contribute native capabilities.
+pub(crate) struct LiveCapabilities {
+    generation:u64,
+    pub(crate) tools:Vec<gh_protocol::MCPTool>,
+    resources:Vec<gh_protocol::MCPResource>,
 }
 
-/// 读取设备最近上报的 `mcp_tools` 内部工具名列表。
-pub(crate) async fn load_device_advertised_tools(main: &SqliteStore, device_id: &str) -> Vec<String> {
-    let dev = device_id.to_owned();
-    let raw: Option<String> = main
-        .read(move |conn| {
-            use rusqlite::OptionalExtension;
-            conn.query_row(
-                "SELECT COALESCE(mcp_tools, '[]') FROM devices WHERE id = ?1",
-                [dev],
-                |r| r.get(0),
-            )
-            .optional()
-        })
-        .await
-        .ok()
-        .flatten();
-    raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.get("name").and_then(|u| u.as_str()).map(str::to_owned))
-        .collect()
+impl LiveCapabilities {
+    fn supports(&self,name:&str)->bool {
+        self.tools.iter().any(|tool|tool.name==name)
+    }
+
+    fn has_resource(&self,res:&gh_protocol::CanonicalResourceSpec)->bool {
+        self.supports(res.backing_tool) && self.resources.iter().any(|r|
+            r.uri==format!("ghosthand://device/{}",res.suffix) && r.mime_type==res.mime_type)
+    }
+}
+
+pub(crate) async fn live_capabilities(state:&AppState,target:Option<&str>)->Vec<LiveCapabilities> {
+    let target=target.map(str::to_owned);
+    let rows=state.stores.main.read(move|db|{
+        let mut stmt=db.prepare("SELECT d.id,d.conn_gen,d.task_protocol,d.mcp_tools,d.mcp_resources
+            FROM devices d JOIN device_credentials c ON c.device_id=d.id
+            WHERE (?1 IS NULL OR d.id=?1) AND d.id<>'__chat__' AND d.is_demo=0 AND c.revoked_at IS NULL
+            AND d.conn_state IN ('online','unstable') ORDER BY d.id")?;
+        let rows=stmt.query_map([target],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,
+            r.get::<_,i64>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }).await.unwrap_or_default();
+    let specs=gh_protocol::canonical_external_tools();
+    rows.into_iter().filter_map(|(id,generation,protocol,raw,res)|{
+        let peer=state.hub.get_peer(&id).filter(|p|p.conn_gen==generation)?;
+        let reported:Vec<gh_protocol::MCPTool>=serde_json::from_str(&raw).ok()?;
+        let mut tools=Vec::new();
+        for spec in &specs {
+            if spec.origin==gh_protocol::CanonicalToolOrigin::Server || !reported.iter().any(|t|t.name==spec.internal_name) {continue;}
+            if protocol<2 && !(gh_protocol::is_audio_tool_name(spec.internal_name) && peer.music_jobs_v1) {continue;}
+            if gh_protocol::is_browser_tool(spec.internal_name) && !peer.browser_supported {continue;}
+            // Descriptions and schemas are controller data, never device-supplied instructions.
+            tools.push(gh_protocol::MCPTool{
+                name:spec.internal_name.into(),description:spec.description.into(),risk_level:spec.risk_level.into(),
+                input_schema:serde_json::value::to_raw_value(&spec.base_schema).ok()?,
+            });
+        }
+        let resources=serde_json::from_str(&res).unwrap_or_default();
+        Some(LiveCapabilities{generation,tools,resources})
+    }).collect()
 }
 
 /// 向在线目标设备（含宿主节点代理的 SSH 受管设备）下发一次性工具调用并等待真实 `MCPResult`（绝不写入 `chat_messages`）。
@@ -548,17 +583,20 @@ pub(crate) async fn dispatch_device_mcp_tool(
     approved: bool,
     timeout_sec: u64,
 ) -> Result<gh_protocol::MCPResult, String> {
+    let timeout_sec=timeout_sec.clamp(1,1800);
     // 若目标设备为通过宿主节点代理的活跃 SSH 会话，经宿主节点下发 `ssh.mcp_call` 并由 `SshMcpResult` 回传（Doc 08 §3）。
     if let Some(ssh_rec) = state.ssh_sessions.get(device_id) {
-        if let crate::fleet::SshTransportMode::HostAgent { host_agent_id } = ssh_rec.mode {
-            let Some(host_peer) = state.hub.get_peer(&host_agent_id) else {
+        if let crate::fleet::SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } = ssh_rec.mode {
+            if ssh_rec.phase != gh_protocol::SshSessionPhase::Ready || ssh_rec.host_key_fp.is_empty() {
+                return Err("SSH 会话尚未通过主机身份核验。".into());
+            }
+            let Some(host_peer) = state.hub.get_peer(&host_agent_id).filter(|peer| peer.conn_gen == host_conn_gen) else {
                 return Err("目标 SSH 设备的托管宿主节点当前离线。".into());
             };
             let task_id = crate::workbench::reports::new_task_id();
             let call_id = gh_protocol::new_id();
             let rx = host_peer
-                .register_mcp_pending(call_id.clone())
-                .await
+                .register_scoped_pending(call_id.clone(), Some(task_id.clone()), crate::agents::peer::ReplySource::Ssh { target: device_id.to_owned(), generation: ssh_rec.generation })
                 .map_err(str::to_owned)?;
             let raw_args = serde_json::value::to_raw_value(&args)
                 .map_err(|e| format!("序列化工具参数失败：{e}"))?;
@@ -575,11 +613,9 @@ pub(crate) async fn dispatch_device_mcp_tool(
                 .send_zero_seq(gh_protocol::MessageType::SshMcpCall, &payload)
                 .await
             {
-                host_peer.remove_mcp_pending(&call_id).await;
                 return Err(format!("向宿主节点下发 SSH 工具调用失败：{err}"));
             }
             let waited = tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), rx).await;
-            host_peer.remove_mcp_pending(&call_id).await;
             let res = match waited {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => return Err("宿主节点在 SSH 工具执行期间断开连接。".into()),
@@ -588,15 +624,18 @@ pub(crate) async fn dispatch_device_mcp_tool(
             if !res.error.is_empty() {
                 return Err(format_mcp_error_code(&res.error));
             }
-            return Ok(res);
+            if !state.hub.get_peer(&host_agent_id).is_some_and(|p|p.conn_gen==host_conn_gen)
+                || !state.ssh_sessions.get(device_id).is_some_and(|r|r.generation==ssh_rec.generation && r.phase==gh_protocol::SshSessionPhase::Ready) {
+                return Err("SSH 会话已变更，已丢弃旧回执。".into());
+            }
+            return checked_reply(res);
         }
     }
 
     let Some(peer) = state.hub.get_peer(device_id) else {
         return Err("目标设备当前离线，无法执行该工具。".into());
     };
-    let advertised = load_device_advertised_tools(&state.stores.main, device_id).await;
-    if !advertised.iter().any(|t| t == internal_name) {
+    if !live_capabilities(state,Some(device_id)).await.iter().any(|c|c.generation==peer.conn_gen && c.supports(internal_name)) {
         return Err(format!(
             "目标设备未上报或未授权能力 {}，已拒绝调用。",
             internal_name
@@ -609,8 +648,7 @@ pub(crate) async fn dispatch_device_mcp_tool(
     let expires_at = now + ((timeout_sec + 5) * 1000) as i64;
 
     let rx = peer
-        .register_mcp_pending(call_id.clone())
-        .await
+        .register_task_pending(call_id.clone(), Some(task_id.clone()))
         .map_err(str::to_owned)?;
 
     let assign = gh_protocol::TaskAssignment {
@@ -624,14 +662,12 @@ pub(crate) async fn dispatch_device_mcp_tool(
         .send_zero_seq(gh_protocol::MessageType::TaskAssign, &assign)
         .await
     {
-        peer.remove_mcp_pending(&call_id).await;
         return Err(format!("向设备下发任务失败：{err}"));
     }
 
     let raw_args = match serde_json::value::to_raw_value(&args) {
         Ok(raw) => raw,
         Err(e) => {
-            peer.remove_mcp_pending(&call_id).await;
             let _ = peer
                 .send_zero_seq(
                     gh_protocol::MessageType::McpTaskFinish,
@@ -664,7 +700,6 @@ pub(crate) async fn dispatch_device_mcp_tool(
         .send_zero_seq(gh_protocol::MessageType::McpToolCall, &call)
         .await
     {
-        peer.remove_mcp_pending(&call_id).await;
         let _ = peer
             .send_zero_seq(
                 gh_protocol::MessageType::McpTaskFinish,
@@ -679,7 +714,6 @@ pub(crate) async fn dispatch_device_mcp_tool(
 
     let waited = tokio::time::timeout(std::time::Duration::from_secs(timeout_sec), rx).await;
     // 统一在全部退出路径（成功、断连、超时、取消）幂等清理 pending 并释放 Core 侧临时任务槽位（Doc 08 §13）。
-    peer.remove_mcp_pending(&call_id).await;
     let _ = peer
         .send_zero_seq(
             gh_protocol::MessageType::McpTaskFinish,
@@ -703,6 +737,16 @@ pub(crate) async fn dispatch_device_mcp_tool(
     if !res.error.is_empty() {
         return Err(format_mcp_error_code(&res.error));
     }
+    if !live_capabilities(state,Some(device_id)).await.iter().any(|c|c.generation==peer.conn_gen && c.supports(internal_name)) {
+        return Err("设备连接或授权发生变化，已丢弃旧回执。".into());
+    }
+    checked_reply(res)
+}
+
+fn checked_reply(res:gh_protocol::MCPResult)->Result<gh_protocol::MCPResult,String>{
+    if res.attachment_id.is_empty() && res.data.as_ref().map_or(true,|v|v.get().trim()=="null"){
+        return Err("设备未返回工具结果。".into());
+    }
     Ok(res)
 }
 
@@ -718,17 +762,23 @@ fn format_mcp_error_code(code: &str) -> String {
         "E_CANCELLED" => "操作已被取消或用户拒绝（E_CANCELLED）。".into(),
         "E_TIMEOUT" => "设备执行该工具超时（E_TIMEOUT）。".into(),
         "E_BUSY" => "目标设备当前并发任务已满，请稍后重试（E_BUSY）。".into(),
-        other => format!("设备工具执行失败：{other}"),
+        other if other.starts_with("E_") && other.len() <= 80
+            && other.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            => format!("设备工具执行失败（{other}）。"),
+        _ => "设备工具执行失败。".into(),
     }
 }
 
 /// 从 `screen.observe` 返回的 `MCPResult` 中提取 Base64 JPEG 截图载荷（支持内联字段或附件读取）。
-async fn extract_desktop_jpeg_blob(state: &AppState, res: &gh_protocol::MCPResult) -> Option<String> {
+async fn extract_desktop_jpeg_blob(state: &AppState, device: &str, res: &gh_protocol::MCPResult) -> Option<String> {
     if let Some(raw) = res.data.as_deref() {
         if let Ok(val) = serde_json::from_str::<Value>(raw.get()) {
             for key in ["image_base64", "jpeg_base64", "blob", "data"] {
                 if let Some(s) = val.get(key).and_then(Value::as_str) {
-                    if !s.is_empty() {
+                    if s.len() > 4 * gh_protocol::MAX_SCREENSHOT_SIZE.div_ceil(3) { return None; }
+                    use base64::Engine as _;
+                    let decoded = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+                    if decoded.len() <= gh_protocol::MAX_SCREENSHOT_SIZE && decoded.starts_with(&[255,216,255]) {
                         return Some(s.to_owned());
                     }
                 }
@@ -736,14 +786,62 @@ async fn extract_desktop_jpeg_blob(state: &AppState, res: &gh_protocol::MCPResul
         }
     }
     if !res.attachment_id.is_empty() {
+        let (device, task, file) = (device.to_owned(), res.task_id.clone(), res.attachment_id.clone());
+        let allowed = state.stores.main.read(move |db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachments a JOIN tasks t ON t.id=a.task_id
+             JOIN device_credentials c ON c.device_id=t.device_id WHERE a.id=?1 AND a.task_id=?2
+             AND t.device_id=?3 AND c.revoked_at IS NULL AND a.size BETWEEN 1 AND ?4)",
+            rusqlite::params![file,task,device,gh_protocol::MAX_SCREENSHOT_SIZE as i64], |r| r.get::<_,bool>(0),
+        )).await.ok()?;
+        if !allowed { return None; }
         if let Ok(Some(bytes)) =
             crate::workbench::attachments::read(state, &res.attachment_id, false).await
         {
             use base64::Engine as _;
+            if bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE { return None; }
             return Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
         }
     }
     None
+}
+
+// Keep paths, local filenames, session identifiers and provider details out
+// of the read-only status resource, including the nested playback snapshot.
+fn public_playback_status(value: &Value) -> Value {
+    let select = |data: &Value| {
+        let mut status = json!({});
+        for key in ["status", "state", "engine", "position_ms", "duration_ms", "volume_pct",
+            "requested_quality", "actual_quality", "format", "has_lyric", "save_state",
+            "marquee_mode", "platform", "bitrate_kbps"] {
+            if let Some(v) = data.get(key).filter(|v| v.is_boolean() || v.is_number()
+                || v.as_str().is_some_and(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))) {
+                status[key] = v.clone();
+            }
+        }
+        status
+    };
+    let mut result = select(value);
+    if value["playback"].is_object() {
+        result["playback"] = select(&value["playback"]);
+    }
+    result
+}
+
+fn redact_resource(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(redact_resource),
+        Value::Object(map) => {
+            map.retain(|key, _| {
+                let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+                !matches!(key.as_str(), "args" | "argv" | "arguments" | "cmdline" | "commandline"
+                    | "command" | "env" | "environment" | "headers" | "authorization" | "url")
+                    && !["password","passwd","secret","token","cookie","credential","apikey","privatekey","sessionid","accesskey","authorization"]
+                        .iter().any(|part| key.contains(*part))
+            });
+            map.values_mut().for_each(redact_resource);
+        }
+        _ => {}
+    }
 }
 
 async fn audio_call(
@@ -751,7 +849,7 @@ async fn audio_call(
     user: i64,
     device: &Value,
     name: &str,
-    mut args: Value,
+    args: Value,
 ) -> Value {
     let id = device["id"].as_str().unwrap_or_default();
     if !matches!(device["platform"].as_str(), Some("windows" | "android"))
@@ -760,76 +858,100 @@ async fn audio_call(
         return tool_error("该设备不支持音频功能。");
     }
     let action = name.replace('_', ".");
-    let Some(spec) = gh_protocol::find_canonical_tool_by_external(name) else {
-        return tool_error("未知音频工具。");
-    };
-    if args
-        .as_object()
-        .unwrap()
-        .keys()
-        .any(|k| spec.base_schema["properties"].get(k).is_none())
-        || (!matches!(name, "tts_speak" | "tts_control")
-            && gh_music::validate_audio_args(&action, args.to_string().as_bytes()).is_err())
-    {
-        return tool_error("无效的音频参数。");
-    }
-    if matches!(name, "tts_speak" | "tts_control") {
-        let Some(_peer) = state.hub.get_peer(id).filter(|p| p.tts_ready) else {
-            return tool_error("目标设备当前离线或未启用语音朗读能力。");
-        };
-        match dispatch_device_mcp_tool(state, id, &action, args, false, 30).await {
-            Ok(res) => {
-                let payload: Value = res
-                    .data
-                    .as_deref()
-                    .and_then(|r| serde_json::from_str(r.get()).ok())
-                    .unwrap_or_else(|| json!({ "ok": true }));
-                return tool_result(payload);
-            }
-            Err(msg) => return tool_error(&msg),
-        }
-    }
-    if name == "tts_voices" {
-        let locale = args["locale"].as_str().unwrap_or("zh-CN");
-        if locale.len() > 24 {
-            return tool_error("无效的区域标识。");
-        }
-        let Ok(cfg) = crate::music::load_effective_tts_config(&state.stores.main, id).await else {
-            return tool_error("读取语音配置失败。");
-        };
-        return tool_result(
-            json!({"voice":cfg.voice,"rate":cfg.rate,"pitch":cfg.pitch,"volume_pct":cfg.volume_pct,
-            "voices":gh_tts::builtin_voices(locale)}),
-        );
-    }
-    if matches!(name, "music_play" | "music_download") {
-        if let Some(keyword) = args.as_object_mut().unwrap().remove("keyword") {
-            if args.get("track_id").is_some() {
-                return tool_error("请只选用 keyword 或 track_id 之一。");
-            }
-            let result =
-                match music_request(state, user, id, "music.search", json!({"keyword":keyword}))
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return tool_error(&e),
-                };
-            let Some(first) = result["candidates"][0]["track_id"].as_str() else {
-                return tool_error("未找到匹配曲目。");
-            };
-            args["track_id"] = json!(first);
-        }
-    }
-    match music_request(state, user, id, &action, args).await {
+    match audio_request(state,user,id,&action,args,None,false).await {
         Ok(v) => tool_result(v),
         Err(e) => tool_error(&e),
     }
 }
 
+/// Shared transport for chat and external audio calls. Bind the capability,
+/// live connection and (for chat) active task to the same database snapshot.
+pub(crate) async fn audio_request(
+    state:&AppState, user:i64, device:&str, action:&str, args:Value,
+    chat:Option<(&str,u64)>, resource:bool,
+) -> Result<Value,String> {
+    if !gh_protocol::is_audio_tool_name(action)
+        || (resource && (!matches!(action,"tts.control"|"music.control") || args["action"]!="status"))
+        || gh_music::validate_audio_args(action,args.to_string().as_bytes()).is_err() {
+        return Err("无效的音频参数。".into());
+    }
+    let spec=gh_protocol::find_canonical_tool_by_external(&action.replace('.',"_")).ok_or("未知音频工具。")?;
+    if !args.as_object().is_some_and(|obj|obj.keys().all(|k|spec.base_schema["properties"].get(k).is_some())){
+        return Err("无效的音频字段。".into());
+    }
+    let peer = state.hub.get_peer(device).ok_or("目标设备当前离线。")?;
+    let generation=peer.conn_gen;
+    if chat.is_some_and(|(_,g)|g!=generation) {return Err("音频连接已更换。".into());}
+    let task=chat.map(|(id,_)|id.to_owned());
+    let dev=device.to_owned();
+    let tool=action.to_owned();
+    let authorized=state.stores.main.read(move|conn|{
+        let tx=conn.unchecked_transaction()?;
+        if !crate::music::sync::eligible(&tx,&dev,Some(generation))? {return Ok(false);}
+        tx.query_row("SELECT EXISTS(SELECT 1 FROM devices d WHERE d.id=?1
+             AND EXISTS(SELECT 1 FROM json_each(d.mcp_tools) m WHERE json_extract(m.value,'$.name')=?2)
+             AND (?3 IS NULL OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?3 AND t.created_by=?4
+                 AND t.state='running' AND t.expires_at>?5 AND t.source IN ('brain','chat')
+                 AND (t.device_id='__chat__' OR EXISTS(SELECT 1 FROM device_credentials c
+                    WHERE c.device_id=t.device_id AND c.revoked_at IS NULL)))))",
+             rusqlite::params![dev,tool,task,user,gh_protocol::now_unix_ms()], |r|r.get::<_,bool>(0))
+    }).await.map_err(|_|"无法核验音频能力。")?;
+    if !authorized || !state.hub.get_peer(device).is_some_and(|p|p.conn_gen==generation) {
+        return Err("设备未声明该音频能力、连接已更换或任务已停止。".into());
+    }
+    match action {
+        "tts.speak"|"tts.control"=>speech_request(&peer,action,&args,resource).await,
+        "tts.voices"=>{
+            let locale=args["locale"].as_str().filter(|v|!v.is_empty()).unwrap_or("zh-CN");
+            if locale.len()>24 {return Err("无效的区域标识。".into());}
+            let cfg=crate::music::load_effective_tts_config(&state.stores.main,device).await
+                .map_err(|_|"读取语音配置失败。")?;
+            Ok(json!({"voice":cfg.voice,"rate":cfg.rate,"pitch":cfg.pitch,"volume_pct":cfg.volume_pct,
+                "voices":gh_tts::builtin_voices(locale)}))
+        }
+        "music.control" if args["action"]=="status"=>state.music_requests.playback_status(&peer,user).await,
+        _=>music_request(state,user,&peer,action,args).await,
+    }
+}
+
+// Speech is transient. Do not retain source text, subtitles or local input paths in the
+// music request history, SSE or a replayable outbox.
+async fn speech_request(
+    peer: &crate::agents::ConnectedPeer, action: &str, args:&Value, resource:bool,
+) -> Result<Value,String> {
+    use std::time::Duration;
+    if !peer.tts_ready || !peer.music_jobs_v1 {return Err("设备未启用朗读通道。".into());}
+    let id = format!("tts_{}", gh_protocol::new_id());
+    let reply = peer.register_scoped_pending(id.clone(), Some(id.clone()), crate::agents::peer::ReplySource::Speech)?;
+    let secs = if resource { 4 } else if action == "tts.control" { 15 } else { 90 };
+    let payload = json!({"request_id":id, "action":action, "args":args,
+        "deadline_ms":gh_protocol::now_unix_ms() + (secs * 1000) as i64});
+    let result = tokio::time::timeout(Duration::from_secs(secs + 1), async {
+        peer.send_zero_seq(gh_protocol::MessageType::MusicRequest, &payload).await?;
+        reply.await.map_err(|_| "朗读期间设备已断开。".to_owned())
+    }).await.map_err(|_| "等待朗读回执超时。")??;
+    if !result.error.is_empty() { return Err(format_mcp_error_code(&result.error)); }
+    let data: Value = result.data.as_ref().and_then(|r| serde_json::from_str(r.get()).ok())
+        .ok_or("朗读回执为空。")?;
+    let mut out = json!({});
+    for key in ["status","state","chunk_index","total_chunks","position_ms","duration_ms",
+        "volume_pct","marquee_mode","voice","voice_label","rate","pitch","total_chars","error_code","save_state",
+        "estimated_duration_ms","music_policy_applied","music_policy","source","title","save_audio_path","saved_audio_path","session_id"] {
+        if resource && matches!(key, "title" | "save_audio_path" | "saved_audio_path" | "session_id") { continue; }
+        let val = &data[key];
+        if val.is_number() || val.is_boolean() || val.as_str().is_some_and(|s|
+            s.len() <= 1024 && !s.contains("://") && !s.chars().any(char::is_control)) {
+            out[key] = val.clone();
+        }
+    }
+    if out.as_object().is_some_and(|obj| obj.is_empty()) { return Err("朗读回执无有效字段。".into()); }
+    Ok(out)
+}
+
 async fn music_request(
     state: &AppState,
     user: i64,
-    device: &str,
+    peer: &crate::agents::ConnectedPeer,
     action: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -840,15 +962,10 @@ async fn music_request(
         MusicRequestError::Db(_) => "读写音乐请求失败。".to_owned(),
         _ => e.to_string(),
     };
-    let peer = state
-        .hub
-        .get_peer(device)
-        .filter(|p| {
-            p.music_jobs_v1
-                && p.music_engine_ready
-                && (action != "music.download" || p.music_download_manage)
-        })
-        .ok_or_else(|| err(MusicRequestError::DeviceUnavailable))?;
+    let device=peer.device_id.as_str();
+    if !peer.music_jobs_v1 || !peer.music_engine_ready || (action=="music.download" && !peer.music_download_manage) {
+        return Err(err(MusicRequestError::DeviceUnavailable));
+    }
     let service = &state.music_requests;
     let mut events = state.events.subscribe();
     let (dto, new) = service
@@ -865,13 +982,18 @@ async fn music_request(
         .map_err(err)?;
     if new {
         service
-            .dispatch(&peer, &dto, args, None)
+            .dispatch(peer, &dto, args, None)
             .await
             .map_err(err)?;
     }
     let wait = async {
+        // Disconnect recovery can settle a request without emitting another live event.
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match events.recv().await {
+            tokio::select! {
+                _ = poll.tick() => {}
+                event = events.recv() => match event {
                 Ok(CoreSseEvent::MusicRequest {
                     request_id, state, ..
                 }) if request_id == dto.request_id
@@ -879,6 +1001,7 @@ async fn music_request(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => return Err("音乐事件流已关闭。".to_owned()),
                 _ => continue,
+                },
             }
             let row = service
                 .get_request(user, device, &dto.request_id)
@@ -896,7 +1019,7 @@ async fn music_request(
         }
     };
     tokio::time::timeout(
-        Duration::from_secs(if action == "music.download" { 140 } else { 35 }),
+        Duration::from_millis(gh_protocol::music_action_timeout_ms(action) as u64 + 5000),
         wait,
     )
     .await

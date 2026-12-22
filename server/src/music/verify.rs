@@ -43,6 +43,19 @@ pub(crate) async fn import(url: &str) -> Result<String, ApiError> {
     }
 }
 
+// Each verification ID is generated once by the controller. Release the slot on
+// timeout, disconnect or cancellation even when the response never arrives.
+struct PendingVerification<'a>(&'a crate::agents::ConnectedPeer, &'a str);
+impl Drop for PendingVerification<'_> {
+    fn drop(&mut self) {
+        self.0
+            .verify_pending
+            .lock()
+            .expect("pending verifications")
+            .remove(self.1);
+    }
+}
+
 async fn remote(
     state: &AppState,
     device: &str,
@@ -55,12 +68,16 @@ async fn remote(
         .ok_or("验证节点不可用。")?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
-        let mut pending = peer.verify_pending.lock().await;
+        let mut pending = peer.verify_pending.lock().expect("pending verifications");
+        if pending.contains_key(&request.id) {
+            return Err("音源验证已在进行中。".into());
+        }
         if pending.len() >= 2 {
             return Err("验证节点繁忙。".into());
         }
         pending.insert(request.id.clone(), tx);
     }
+    let _registration = PendingVerification(&peer, &request.id);
     let result = tokio::time::timeout(Duration::from_secs(110), async {
         peer.send_zero_seq(MessageType::MusicSourceVerify, request)
             .await
@@ -83,7 +100,6 @@ async fn remote(
         serde_json::from_str::<Value>(report.get()).map_err(|_| "验证报告格式无效。")
     })
     .await;
-    peer.verify_pending.lock().await.remove(&request.id);
     Ok(result.map_err(|_| "节点音源验证超时。")??)
 }
 

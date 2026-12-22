@@ -58,8 +58,7 @@ pub fn bounded_counter_delta(
 
 #[derive(Default)]
 pub struct HostStateCache {
-    cursors: RwLock<HashMap<String, HostCursorState>>,
-    latest: RwLock<HashMap<String, HostSnapshotDto>>,
+    samples: RwLock<HashMap<String, (HostCursorState, HostSnapshotDto)>>,
 }
 
 impl HostStateCache {
@@ -67,8 +66,12 @@ impl HostStateCache {
         Self::default()
     }
 
+    pub(super) fn previous(&self, device_id: &str) -> Option<(HostCursorState, HostSnapshotDto)> {
+        self.samples.read().expect("host sample lock").get(device_id).cloned()
+    }
+
     pub fn get_cursor(&self, device_id: &str) -> Option<HostCursorState> {
-        self.cursors.read().expect("host cursor lock").get(device_id).cloned()
+        self.previous(device_id).map(|(cursor, _)| cursor)
     }
 
     pub fn set_cursor_and_latest(
@@ -76,24 +79,23 @@ impl HostStateCache {
         device_id: &str,
         cursor: HostCursorState,
         latest: HostSnapshotDto,
-    ) {
-        self.cursors
-            .write()
-            .expect("host cursor lock")
-            .insert(device_id.to_owned(), cursor);
-        self.latest
-            .write()
-            .expect("host latest lock")
-            .insert(device_id.to_owned(), latest);
+    ) -> bool {
+        let mut samples = self.samples.write().expect("host sample lock");
+        if samples.get(device_id).is_some_and(|(prev, _)| {
+            (prev.conn_gen, prev.sample_no) >= (cursor.conn_gen, cursor.sample_no)
+        }) {
+            return false;
+        }
+        samples.insert(device_id.to_owned(), (cursor, latest));
+        true
     }
 
     pub fn latest_snapshot(&self, device_id: &str) -> Option<HostSnapshotDto> {
-        self.latest.read().expect("host latest lock").get(device_id).cloned()
+        self.previous(device_id).map(|(_, snapshot)| snapshot)
     }
 
     pub fn clear_device(&self, device_id: &str) {
-        self.cursors.write().expect("host cursor lock").remove(device_id);
-        self.latest.write().expect("host latest lock").remove(device_id);
+        self.samples.write().expect("host sample lock").remove(device_id);
     }
 }
 

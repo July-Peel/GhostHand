@@ -71,7 +71,7 @@ export type ConnectionHistory = {
   operations: {
     id: string
     kind: OperationKind
-    state: 'queued' | 'succeeded' | 'failed'
+    state: 'queued' | 'accepted' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'expired' | 'unknown'
     detail: string
     created_at: number
     finished_at: number | null

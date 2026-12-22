@@ -5,7 +5,7 @@ import { mockMusicControl, mockMusicDownload, mockMusicDownloads, mockMusicPlay,
 export type MusicVersionTag = 'original' | 'live' | 'dj' | 'remix' | 'cover' | 'accompaniment'
 export type MusicQuality = '128k' | '192k' | '320k' | 'flac' | 'hires' | 'atmos' | 'atmos_plus' | 'master'
 export type PlaybackStatus = 'idle' | 'resolving' | 'buffering' | 'playing' | 'paused' | 'ended' | 'failed'
-export type DownloadState = 'queued' | 'resolving' | 'downloading' | 'verifying' | 'paused' | 'succeeded' | 'failed' | 'cancelled'
+export type DownloadState = 'queued' | 'resolving' | 'downloading' | 'verifying' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
 
 export type MusicCandidate = {
   track_id: string
@@ -78,14 +78,55 @@ export type MusicDownloadJob = {
 export type MusicRequestResponse = {
   request_id: string
   state: 'accepted' | 'sent' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
-  result?: {
+  session_id?: string | null
+  result?: Partial<DevicePlaybackState> & {
+    state?: string
     candidates?: MusicCandidate[]
+    total?: number
+    page?: number
+    limit?: number
     partial_errors?: { platform: string; error: string }[]
-    playback?: DevicePlaybackState
+    playback?: Partial<DevicePlaybackState> & { state?: string }
     download?: MusicDownloadJob
   }
   error_code?: string
   error_message?: string
+}
+
+// WinRT returns a nested playback snapshot. Helper/APK replies can carry
+// the same fields directly, with state instead of status.
+export function readPlayback(
+  deviceId: string,
+  response: MusicRequestResponse,
+  previous: DevicePlaybackState | null,
+): DevicePlaybackState | null {
+  const result = response.result
+  if (!result) return previous
+  const data = { ...result, ...result.playback }
+  const sessionId = data.session_id || response.session_id
+  const prior = sessionId && sessionId !== previous?.session_id ? null : previous
+  const raw = result.playback?.status ?? result.playback?.state ?? result.status ?? result.state
+  if (raw === 'idle' || raw === 'stopped') return null
+  const status = raw === 'error' ? 'failed' : raw ?? prior?.status
+  if (status !== 'playing' && status !== 'paused' && status !== 'buffering' &&
+      status !== 'resolving' && status !== 'ended' && status !== 'failed') return prior
+  return {
+    device_id: deviceId, status,
+    session_id: sessionId ?? prior?.session_id ?? null,
+    track_id: data.track_id ?? prior?.track_id ?? null,
+    title: data.title ?? prior?.title ?? '设备播放',
+    artist: data.artist ?? prior?.artist ?? '',
+    position_ms: data.position_ms ?? prior?.position_ms ?? 0,
+    duration_ms: data.duration_ms ?? prior?.duration_ms ?? 0,
+    volume_pct: data.volume_pct ?? prior?.volume_pct ?? 100,
+    requested_quality: data.requested_quality ?? prior?.requested_quality ?? null,
+    actual_quality: data.actual_quality ?? prior?.actual_quality ?? null,
+    format: data.format ?? prior?.format ?? null,
+    bitrate_kbps: data.bitrate_kbps ?? prior?.bitrate_kbps ?? null,
+    quality_evidence: data.quality_evidence ?? prior?.quality_evidence ?? 'unknown',
+    failover_reason: data.failover_reason ?? null,
+    error_reason: data.error_reason ?? null,
+  }
 }
 
 export class MusicApiUnavailableError extends Error {
@@ -203,17 +244,24 @@ async function fetchMusicRequest(
 async function waitForMusicRequest(
   deviceId: string,
   initial: MusicRequestResponse,
-  signal?: AbortSignal,
-  timeoutMs = 20_000,
+  signal: AbortSignal | undefined,
+  action: string,
 ): Promise<MusicRequestResponse> {
   let current = initial
-  const deadline = Date.now() + timeoutMs
+  const transfer = action === 'music.download' || action === 'download.resume'
+  const deadline = Date.now() + (transfer ? 185_000 : action === 'music.play' ? 125_000 : 35_000)
   let attempt = 0
 
   while (!isTerminalMusicState(current.state)) {
+    // Once Core reports the job, the queue owns progress and cancellation.
+    // Accepted/sent alone does not mean the job exists on the device.
+    if (transfer && current.state === 'running' && current.result?.state &&
+        ['queued', 'resolving', 'transferring', 'downloading', 'verifying', 'paused'].includes(current.result.state)) {
+      return current
+    }
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
-      throw new ApiError(504, '等待设备返回音乐结果超时，请确认节点在线后重试。')
+      throw new ApiError(504, '等待设备回执超时，结果尚未确认，请先查看设备状态。')
     }
     const waitMs = Math.min(remaining, attempt < 2 ? 250 : attempt < 6 ? 500 : 800)
     await waitForWakeupOrDelay(current.request_id, waitMs, signal)
@@ -221,6 +269,9 @@ async function waitForMusicRequest(
     attempt += 1
   }
 
+  if (current.state === 'unknown') {
+    throw new ApiError(504, '设备回执中断，结果待核实，请先查看设备状态。')
+  }
   if (current.state !== 'succeeded') {
     const detail = current.error_message || current.error_code || '设备音乐请求执行失败。'
     throw new ApiError(502, detail)
@@ -243,7 +294,7 @@ async function submitRequest(
         signal,
       },
     )
-    return await waitForMusicRequest(deviceId, accepted, signal)
+    return await waitForMusicRequest(deviceId, accepted, signal, action)
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501)) {
       throw new MusicApiUnavailableError()
@@ -259,11 +310,12 @@ export const musicService = {
     platform: string,
     csrf: string,
     signal?: AbortSignal,
+    page = 1,
   ): Promise<MusicRequestResponse> {
     if (isDevMockEnabled()) {
-      return mockMusicSearch(deviceId, keyword, platform, signal)
+      return mockMusicSearch(deviceId, keyword, platform, signal, page)
     }
-    return submitRequest(deviceId, 'music.search', { keyword, platform, page: 1, limit: 20 }, csrf, signal)
+    return submitRequest(deviceId, 'music.search', { keyword, platform, page, limit: 20 }, csrf, signal)
   },
 
   async playTrack(
@@ -276,6 +328,20 @@ export const musicService = {
       return mockMusicPlay(deviceId, trackId, quality)
     }
     return submitRequest(deviceId, 'music.play', { track_id: trackId, quality }, csrf)
+  },
+
+  async status(deviceId: string, csrf: string, signal?: AbortSignal): Promise<MusicRequestResponse> {
+    if (isDevMockEnabled()) return mockMusicControl(deviceId, 'status')
+    try {
+      return await request<MusicRequestResponse>(
+        `/api/devices/${encodeURIComponent(deviceId)}/music/status`,
+        { ...post({}, csrf), signal },
+      )
+    } catch (error) {
+      // Controllers deployed before the live status route use the job API.
+      if (!(error instanceof ApiError) || ![404, 405, 501].includes(error.status)) throw error
+      return submitRequest(deviceId, 'music.control', { action: 'status' }, csrf, signal)
+    }
   },
 
   async control(
@@ -304,7 +370,8 @@ export const musicService = {
     if (isDevMockEnabled()) {
       return mockMusicDownload(deviceId, input)
     }
-    return submitRequest(deviceId, 'music.download', input, csrf)
+    const { save_dir, ...args } = input
+    return submitRequest(deviceId, 'music.download', save_dir ? input : args, csrf)
   },
 
   async manageDownload(

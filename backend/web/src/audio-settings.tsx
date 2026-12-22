@@ -146,22 +146,6 @@ export function AudioSettings({ csrf, onDirty }: { csrf: string; onDirty?: (dirt
       await refresh()
     },
   })
-  useEffect(() => {
-    const events = new EventSource('/api/events')
-    for (const [event, key] of [
-      ['music.source.verified', keys.sources], ['device.changed', keys.devices], ['tts.device.sync', keys.config],
-    ] as const) {
-      events.addEventListener(event, () => { void client.invalidateQueries({ queryKey: key }) })
-    }
-    events.addEventListener('music.device.sync', () => {
-      void client.invalidateQueries({ queryKey: keys.devices })
-      void client.invalidateQueries({ queryKey: keys.sources })
-    })
-    events.addEventListener('refresh', () => {
-      for (const key of [keys.sources, keys.devices, keys.config]) void client.invalidateQueries({ queryKey: key })
-    })
-    return () => events.close()
-  }, [client])
   const toggle = (id: string, values: string[], set: (value: string[]) => void) =>
     set(values.includes(id) ? values.filter(value => value !== id) : [...values, id])
   const submitImport = (event: FormEvent<HTMLFormElement>) => {

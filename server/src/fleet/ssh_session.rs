@@ -26,14 +26,7 @@ use crate::http::session::AppState;
 
 impl Drop for ServerSshTempDir {
     fn drop(&mut self) {
-        if let Some(ref k) = self.key_file {
-            let _ = fs::write(k, vec![0u8; 64]);
-            let _ = fs::remove_file(k);
-        }
-        if let Some(ref a) = self.askpass_file {
-            let _ = fs::write(a, vec![0u8; 64]);
-            let _ = fs::remove_file(a);
-        }
+        // Do not follow replacement symlinks to overwrite arbitrary files.
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -44,6 +37,20 @@ impl SshSessionManager {
         Self::default()
     }
 
+    pub(crate) async fn lock_device(&self,id:&str)->tokio::sync::OwnedMutexGuard<()> {
+        let lock={
+            let mut active=self.operations.lock().expect("ssh operations");
+            active.retain(|_,entry|entry.strong_count()>0);
+            let entry=active.entry(id.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(||{
+                let lock=std::sync::Arc::new(tokio::sync::Mutex::new(()));
+                *entry=std::sync::Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
     /// 分配新的单调递增连接代号。
     pub fn alloc_generation(&self) -> u64 {
         self.next_gen.fetch_add(1, Ordering::SeqCst) + 1
@@ -51,10 +58,24 @@ impl SshSessionManager {
 
     /// 登记或覆盖一条活跃 SSH 会话记录。
     pub fn insert(&self, record: SshSessionRecord) {
-        self.sessions
-            .write()
-            .expect("ssh sessions lock")
-            .insert(record.device_id.clone(), record);
+        let mut map = self.sessions.write().expect("ssh sessions lock");
+        if !map.get(&record.device_id).is_some_and(|old| old.generation >= record.generation) {
+            map.insert(record.device_id.clone(), record);
+        }
+    }
+
+    pub(crate) fn remove_generation(&self, device_id: &str, generation: u64) {
+        let mut map = self.sessions.write().expect("ssh sessions lock");
+        if map.get(device_id).is_some_and(|rec| rec.generation == generation) {
+            map.remove(device_id);
+        }
+    }
+
+    pub(crate) fn retire_host(&self, host: &str, conn_gen: u64) {
+        self.sessions.write().expect("ssh sessions lock").retain(|_, rec| {
+            !matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
+                if host_agent_id == host && *host_conn_gen == conn_gen)
+        });
     }
 
     /// 移除并返回指定设备的 SSH 会话记录。
@@ -74,40 +95,109 @@ impl SshSessionManager {
             .cloned()
     }
 
-    /// 按连接代安全更新代理 SSH 会话阶段，自动丢弃旧代迟到状态。
-    pub fn apply_agent_state(&self, payload: &SshStatePayload) -> bool {
+    /// Only the assigned host connection can report on this exact attempt.
+    /// Observed keys must never replace a pin, including on failure or first use.
+    pub(crate) fn persist_agent_state(
+        &self, conn: &mut rusqlite::Connection, host_id: &str, conn_gen: u64,
+        payload: &SshStatePayload,
+    ) -> rusqlite::Result<bool> {
+        use gh_protocol::{ConnState, SshSessionPhase as Phase};
         let mut map = self.sessions.write().expect("ssh sessions lock");
-        let Some(rec) = map.get_mut(&payload.ssh_device_id) else {
-            return false;
+        let Some(rec) = map.get_mut(&payload.ssh_device_id) else { return Ok(false); };
+        if !matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, attempt_id }
+            if host_agent_id == host_id && *host_conn_gen == conn_gen && *attempt_id == payload.attempt_id)
+            || payload.generation == 0 || payload.generation != rec.generation
+            || matches!(rec.phase, Phase::Failed | Phase::Closed | Phase::AwaitingHostKey)
+            || payload.arch.len() > 128 || payload.os_version.len() > 512
+            || payload.arch.chars().chain(payload.os_version.chars()).any(char::is_control)
+        {
+            return Ok(false);
+        }
+        let fp = normalize_host_key_fingerprint(&payload.host_key_fp);
+        let phase = match (payload.phase.as_str(), payload.state) {
+            ("ready", ConnState::Online) if !rec.host_key_fp.is_empty()
+                && rec.host_key_fp == fp && payload.error.is_empty() => Phase::Ready,
+            ("ready", ConnState::Online) => Phase::Failed,
+            ("awaiting_host_key", ConnState::Offline) => Phase::AwaitingHostKey,
+            ("failed", ConnState::Offline) => Phase::Failed,
+            ("closed", ConnState::Offline) => Phase::Closed,
+            ("authenticating", ConnState::Offline) => Phase::Authenticating,
+            ("connecting", ConnState::Offline) => Phase::Connecting,
+            ("reconnecting", ConnState::Unstable | ConnState::Offline) => Phase::Reconnecting,
+            _ => return Ok(false),
         };
-        if payload.generation > 0 && payload.generation < rec.generation {
-            return false;
+        if matches!((rec.phase.clone(),phase.clone()),(Phase::Ready,Phase::Connecting|Phase::Authenticating)|(Phase::Authenticating,Phase::Connecting)){
+            return Ok(false);
         }
-        rec.phase = match payload.phase.as_str() {
-            "ready" => SshSessionPhase::Ready,
-            "awaiting_host_key" => SshSessionPhase::AwaitingHostKey,
-            "authenticating" => SshSessionPhase::Authenticating,
-            "reconnecting" => SshSessionPhase::Reconnecting,
-            "closed" => SshSessionPhase::Closed,
-            "failed" => SshSessionPhase::Failed,
-            _ => SshSessionPhase::Connecting,
+        let ready = phase == Phase::Ready;
+        let error = match phase {
+            Phase::AwaitingHostKey => E_SSH_HOST_KEY_UNCONFIRMED,
+            Phase::Failed if !fp.is_empty() && fp != rec.host_key_fp => E_SSH_HOST_KEY_MISMATCH,
+            Phase::Failed => match payload.error.as_str() {
+                E_SSH_AUTH_FAILED => E_SSH_AUTH_FAILED,
+                E_SSH_PRIVATE_KEY_INVALID => E_SSH_PRIVATE_KEY_INVALID,
+                E_SSH_KEEPALIVE_TIMEOUT => E_SSH_KEEPALIVE_TIMEOUT,
+                E_SSH_HOST_KEY_MISMATCH => E_SSH_HOST_KEY_MISMATCH,
+                _ => E_SSH_DISCONNECTED,
+            },
+            _ => "",
         };
-        if !payload.host_key_fp.is_empty() {
-            rec.host_key_fp = normalize_host_key_fingerprint(&payload.host_key_fp);
+        let tx = conn.transaction()?;
+        let pin: Option<String> = tx.query_row(
+            "SELECT s.host_key_fp FROM device_ssh_credentials s
+             JOIN devices d ON d.id=s.host_agent_id
+             JOIN device_credentials c ON c.device_id=d.id
+             JOIN device_credentials t ON t.device_id=s.device_id AND t.revoked_at IS NULL
+             WHERE s.device_id=?1 AND s.host_agent_id=?2 AND d.conn_gen=?3
+               AND c.revoked_at IS NULL AND s.host=?4 AND s.port=?5 AND s.username=?6 AND s.auth_kind=?7",
+            params![rec.device_id, host_id, conn_gen as i64, rec.host, rec.port, rec.username, rec.auth_kind],
+            |r| r.get(0),
+        ).optional()?;
+        if !pin.is_some_and(|key| normalize_host_key_fingerprint(&key) == rec.host_key_fp) {
+            return Ok(false);
         }
-        if !payload.os_version.is_empty() {
-            rec.os_version = payload.os_version.clone();
+        let now = now_unix_ms();
+        tx.execute("UPDATE device_ssh_credentials SET enabled=?1,last_error=?2,updated_at=?3 WHERE device_id=?4",
+            params![ready, error, now, rec.device_id])?;
+        tx.execute("UPDATE devices SET conn_state=?1,
+                    os_version=CASE WHEN ?2 THEN ?3 ELSE os_version END,
+                    arch=CASE WHEN ?2 THEN ?4 ELSE arch END,last_seen_at=?5 WHERE id=?6",
+            params![if ready {"online"} else {"offline"}, ready, payload.os_version, payload.arch, now, rec.device_id])?;
+        crate::workbench::events::record_change_in_tx(&tx, &rec.device_id)?;
+        // Keep the generation locked through commit. A failed commit must
+        // never publish a Ready phase to readers of the in-memory registry.
+        tx.commit()?;
+        rec.phase = phase;
+        if ready {
+            rec.os_version.clone_from(&payload.os_version);
+            rec.arch.clone_from(&payload.arch);
         }
-        if !payload.arch.is_empty() {
-            rec.arch = payload.arch.clone();
-        }
-        true
+        Ok(true)
     }
 
     /// 清空全部内存 SSH 会话（停服或批量回收时调用）。
     pub fn clear_all(&self) {
         self.sessions.write().expect("ssh sessions lock").clear();
     }
+}
+
+/// Called inside the host generation change, disconnect or revocation transaction.
+pub(crate) fn retire_host_devices(
+    tx: &rusqlite::Transaction<'_>, host: &str, now: i64,
+) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT s.device_id FROM device_ssh_credentials s JOIN devices d ON d.id=s.device_id
+         WHERE s.host_agent_id=?1 AND (s.enabled=1 OR d.conn_state<>'offline')",
+    )?;
+    let ids = stmt.query_map([host], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        tx.execute("UPDATE device_ssh_credentials SET enabled=0,last_error=?1,updated_at=?2 WHERE device_id=?3",
+            params![E_SSH_DISCONNECTED, now, id])?;
+        tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&id])?;
+        crate::workbench::events::record_change_in_tx(tx, &id)?;
+    }
+    Ok(())
 }
 
 /// 建立或重连指定的 SSH 受管设备：直连执行真实主机公钥校验 + 密码/私钥认证 + `uname` 探测；代理模式向宿主节点下发完整 `SshConnectPayload`（Doc 08 §3）。
@@ -117,6 +207,7 @@ pub async fn reconnect_ssh_device(
     user_id: i64,
 ) -> Result<SshReconnectOutcome, SshError> {
     let dev = device_id.to_owned();
+    let _operation=state.ssh_sessions.lock_device(device_id).await;
     let row: Option<SshCredentialRow> = state
         .stores
         .main
@@ -124,7 +215,10 @@ pub async fn reconnect_ssh_device(
             conn.query_row(
                 "SELECT host, port, username, auth_kind, secret_ciphertext,
                         COALESCE(host_agent_id, ''), COALESCE(host_key_fp, '')
-                 FROM device_ssh_credentials WHERE device_id = ?1",
+                 FROM device_ssh_credentials s WHERE s.device_id = ?1
+                   AND EXISTS (SELECT 1 FROM device_credentials c WHERE c.device_id=s.device_id AND c.revoked_at IS NULL)
+                   AND (s.host_agent_id IS NULL OR EXISTS (
+                        SELECT 1 FROM device_credentials h WHERE h.device_id=s.host_agent_id AND h.revoked_at IS NULL))",
                 params![dev],
                 |r| {
                     Ok((
@@ -146,7 +240,12 @@ pub async fn reconnect_ssh_device(
     else {
         return Err(SshError::NotFound);
     };
+    if !crate::fleet::ssh::valid_ssh_destination(&host, &username) || !(1..=65535).contains(&port_i64)
+        || !matches!(auth_kind.as_str(), SSH_AUTH_PASSWORD | SSH_AUTH_PRIVATE_KEY) {
+        return Err(SshError::Invalid("SSH 连接配置无效"));
+    }
     let port = port_i64 as u16;
+    state.ssh_sessions.remove(device_id);
     let stored_fp = normalize_host_key_fingerprint(&stored_fp_raw);
 
     // 仅在内存解密凭据，严禁写入日志或错误消息。
@@ -193,15 +292,6 @@ pub async fn reconnect_ssh_device(
             // host, port and user scope.
             confirm_host_key: !stored_fp.is_empty(),
         };
-        if let Err(err) = host_peer
-            .send_zero_seq(MessageType::SshConnect, &connect_payload)
-            .await
-        {
-            let msg = format!("向宿主节点下发 SSH 连接失败：{err}");
-            persist_ssh_error(state, device_id, &msg, user_id).await;
-            return Err(SshError::Invalid("向宿主节点下发 SSH 连接失败"));
-        }
-
         state.ssh_sessions.insert(SshSessionRecord {
             device_id: device_id.to_owned(),
             generation,
@@ -213,12 +303,24 @@ pub async fn reconnect_ssh_device(
             known_host_line: String::new(),
             mode: SshTransportMode::HostAgent {
                 host_agent_id: host_agent_id.clone(),
+                host_conn_gen: host_peer.conn_gen,
+                attempt_id: connect_payload.attempt_id.clone(),
             },
             host_key_fp: stored_fp.clone(),
             os_version: String::new(),
             arch: String::new(),
             connected_at: now,
         });
+        if let Err(err) = host_peer
+            .send_zero_seq(MessageType::SshConnect, &connect_payload)
+            .await
+        {
+            state.ssh_sessions.remove_generation(device_id, generation);
+            let msg = format!("向宿主节点下发 SSH 连接失败：{err}");
+            persist_ssh_error(state, device_id, &msg, user_id).await;
+            return Err(SshError::Invalid("向宿主节点下发 SSH 连接失败"));
+        }
+
         state.events.device_changed(device_id.to_owned());
         return Ok(SshReconnectOutcome {
             device_id: device_id.to_owned(),
@@ -278,6 +380,17 @@ pub async fn reconnect_ssh_device(
         }
     };
 
+    persist_ssh_connected(
+        state,
+        device_id,
+        user_id,
+        &observed_fp,
+        &os_version,
+        &arch,
+        "direct",
+        now,
+    )
+    .await?;
     state.ssh_sessions.insert(SshSessionRecord {
         device_id: device_id.to_owned(),
         generation,
@@ -293,17 +406,6 @@ pub async fn reconnect_ssh_device(
         arch: arch.clone(),
         connected_at: now,
     });
-    persist_ssh_connected(
-        state,
-        device_id,
-        user_id,
-        &observed_fp,
-        &os_version,
-        &arch,
-        "direct",
-        now,
-    )
-    .await?;
     state.events.device_changed(device_id.to_owned());
 
     Ok(SshReconnectOutcome {
@@ -325,9 +427,10 @@ pub async fn disconnect_ssh_session(
     device_id: &str,
     user_id: i64,
 ) -> Result<bool, SshError> {
+    let _operation=state.ssh_sessions.lock_device(device_id).await;
     if let Some(record) = state.ssh_sessions.remove(device_id) {
-        if let SshTransportMode::HostAgent { host_agent_id } = record.mode {
-            if let Some(peer) = state.hub.get_peer(&host_agent_id) {
+        if let SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } = record.mode {
+            if let Some(peer) = state.hub.get_peer(&host_agent_id).filter(|p| p.conn_gen == host_conn_gen) {
                 let _ = peer
                     .send_zero_seq(
                         MessageType::SshDisconnect,
@@ -394,7 +497,13 @@ async fn authenticate_direct_ssh(
     known_host_line: &str,
 ) -> Result<(String, String), &'static str> {
     let dir = std::env::temp_dir().join(format!("gh-srv-ssh-{}", new_id()));
-    fs::create_dir_all(&dir).map_err(|_| E_SSH_DISCONNECTED)?;
+    let mut builder=fs::DirBuilder::new();
+    #[cfg(unix)] {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(|_|E_SSH_DISCONNECTED)?;
+    let _guard=ServerSshTempDir{dir:dir.clone()};
     #[cfg(windows)]
     secure_windows_credential_file(&dir).map_err(|_| E_SSH_DISCONNECTED)?;
     #[cfg(unix)]
@@ -416,12 +525,16 @@ async fn authenticate_direct_ssh(
 
     let (key_file, askpass_file) = if auth_kind == SSH_AUTH_PRIVATE_KEY {
         let kf = dir.join("id_key");
-        fs::write(&kf, secret.as_bytes()).map_err(|_| E_SSH_PRIVATE_KEY_INVALID)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&kf, fs::Permissions::from_mode(0o600));
+        let mut options=fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut key=options.open(&kf).map_err(|_|E_SSH_PRIVATE_KEY_INVALID)?;
+        #[cfg(windows)]
+        secure_windows_credential_file(&kf)?;
+        std::io::Write::write_all(&mut key,secret.as_bytes()).map_err(|_|E_SSH_PRIVATE_KEY_INVALID)?;
         (Some(kf), None)
     } else if auth_kind == SSH_AUTH_PASSWORD {
         let af = if cfg!(windows) {
@@ -438,19 +551,13 @@ async fn authenticate_direct_ssh(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).map_err(|_|E_SSH_AUTH_FAILED)?;
             }
             p
         };
         (None, Some(af))
     } else {
         return Err(E_SSH_AUTH_FAILED);
-    };
-
-    let _guard = ServerSshTempDir {
-        dir,
-        key_file: key_file.clone(),
-        askpass_file: askpass_file.clone(),
     };
 
     let port_s = port.to_string();
@@ -525,9 +632,11 @@ async fn authenticate_direct_ssh(
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
-    let sys = lines.next().unwrap_or("Linux");
-    let mach = lines.next().unwrap_or("amd64");
-    let rel = lines.next().unwrap_or("");
+    let (Some(sys),Some(mach),Some(rel))=(lines.next(),lines.next(),lines.next()) else{return Err(E_SSH_DISCONNECTED);};
+    if lines.next().is_some() || sys.len()+rel.len()>510 || mach.len()>128 ||
+        [sys,mach,rel].iter().any(|field|field.chars().any(char::is_control)){
+        return Err(E_SSH_DISCONNECTED);
+    }
     let arch = match mach {
         "x86_64" => "amd64",
         "aarch64" | "arm64" => "arm64",
@@ -575,15 +684,17 @@ async fn persist_ssh_connected(
     let os_db = os_version.to_owned();
     let arch_db = arch.to_owned();
     let mode_db = mode.to_owned();
-    state
+    let saved=state
         .stores
         .main
         .write(move |tx| {
+            let pin=tx.query_row("SELECT host_key_fp FROM device_ssh_credentials s JOIN device_credentials c
+                ON c.device_id=s.device_id WHERE s.device_id=?1 AND c.revoked_at IS NULL AND s.host_agent_id IS NULL",
+                [&dev],|r|r.get::<_,String>(0)).optional()?;
+            if !pin.is_some_and(|p|normalize_host_key_fingerprint(&p)==fp_db){return Ok(false);}
             tx.execute(
-                "UPDATE device_ssh_credentials
-                 SET enabled = 1, host_key_fp = ?1, last_error = '', updated_at = ?2
-                 WHERE device_id = ?3",
-                params![fp_db, now, dev],
+                "UPDATE device_ssh_credentials SET enabled=1,last_error='',updated_at=?1 WHERE device_id=?2",
+                params![now,dev],
             )?;
             tx.execute(
                 "UPDATE devices SET conn_state = 'online', os_version = ?1, arch = ?2, last_seen_at = ?3 WHERE id = ?4",
@@ -600,9 +711,10 @@ async fn persist_ssh_connected(
                 ],
             )?;
             crate::workbench::events::record_change_in_tx(tx, &dev)?;
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !saved{return Err(SshError::Invalid("SSH 设备身份或主机指纹已变更"));}
     Ok(())
 }
 

@@ -86,6 +86,13 @@ async fn dispatch_rust_engine(
                 .verify_script(script, &platforms, lossless, env)
                 .await
                 .map_err(|e| e.as_code())?;
+            if serde_json::to_vec(&meta)
+                .map_err(|_| "E_MUSIC_SOURCE_INVALID")?
+                .len()
+                > gh_protocol::MAX_MUSIC_VERIFY_REPORT
+            {
+                return Err("E_MUSIC_SOURCE_INVALID");
+            }
             Ok(MediaReply {
                 metadata: meta,
                 chunks: Vec::new(),
@@ -95,7 +102,10 @@ async fn dispatch_rust_engine(
         "load" => {
             let sources: Vec<gh_protocol::MusicSourceItem> =
                 serde_json::from_value(input["sources"].clone()).map_err(|_| "E_TOOL_ARGUMENTS")?;
-            let meta = engine.load_sources(&sources);
+            if sources.len() > gh_protocol::MAX_MUSIC_SOURCES {
+                return Err("E_TOOL_ARGUMENTS");
+            }
+            let meta = engine.load_sources(&sources).await;
             Ok(MediaReply {
                 metadata: meta,
                 chunks: Vec::new(),
@@ -108,7 +118,14 @@ async fn dispatch_rust_engine(
             let page = input["page"].as_u64().unwrap_or(1) as u32;
             let limit = input["limit"].as_u64().unwrap_or(10) as u32;
             let res = engine
-                .search_catalog(keyword, platform, page, limit)
+                .search_available(
+                    keyword,
+                    platform,
+                    page,
+                    limit,
+                    input.get("available_platforms"),
+                    None,
+                )
                 .await
                 .map_err(|e| e.as_code())?;
             let meta = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
@@ -125,21 +142,95 @@ async fn dispatch_rust_engine(
             let quality = input["quality"].as_str().unwrap_or("flac");
             let music_info = &input["music_info"];
             let duration_ms = input["duration_ms"].as_u64();
-            if let Some(path) = input["stream_path"].as_str().filter(|p| !p.trim().is_empty()) {
-                let resolved = engine.resolve_track_url(&sources, platform, quality, music_info).await.map_err(|e| e.as_code())?;
+            if let Some(path) = input["stream_path"]
+                .as_str()
+                .filter(|p| !p.trim().is_empty())
+            {
+                let resolved = engine
+                    .resolve_track_url(&sources, platform, quality, music_info)
+                    .await
+                    .map_err(|e| e.as_code())?;
                 let quality_tier = QualityTier::from_wire(quality).unwrap_or(QualityTier::Flac);
-                let outcome = engine.stream_audio_to_file(
-                    &resolved.url,
-                    &resolved.headers,
-                    &crate::stream_models::StreamToFileOptions { target_path: std::path::PathBuf::from(path), resume_offset: 0, expected_etag: None, expected_total: None, quality: quality_tier, expected_duration_ms: duration_ms },
-                    |_| {}, |bytes, total| progress(bytes as usize, total),
-                ).await.map_err(|e| e.as_code())?;
-                return Ok(MediaReply { metadata: json!({"size": outcome.total_written, "format": outcome.format, "mime_type": outcome.mime_type, "sha256": outcome.sha256, "streamed": true, "path": path}), chunks: Vec::new(), bytes: outcome.total_written as usize });
+                let outcome = engine
+                    .stream_audio_to_file(
+                        &resolved.url,
+                        &resolved.headers,
+                        &crate::stream_models::StreamToFileOptions {
+                            target_path: std::path::PathBuf::from(path),
+                            resume_offset: 0,
+                            expected_etag: None,
+                            expected_total: None,
+                            quality: quality_tier,
+                            expected_duration_ms: duration_ms,
+                        },
+                        |_| {},
+                        |bytes, total| progress(bytes as usize, total),
+                    )
+                    .await
+                    .map_err(|e| e.as_code())?;
+                return Ok(MediaReply {
+                    metadata: json!({"size": outcome.total_written, "format": outcome.format, "mime_type": outcome.mime_type, "sha256": outcome.sha256, "streamed": true, "path": path}),
+                    chunks: Vec::new(),
+                    bytes: outcome.total_written as usize,
+                });
             }
             Err("E_REQUIRES_STREAMING")
         }
         _ => Err("E_TOOL_ARGUMENTS"),
     }
+}
+
+pub async fn search_registry(
+    snapshot: std::sync::Arc<crate::RegistrySnapshot>,
+    health: &crate::MusicHealthTracker,
+    keyword: &str,
+    platform: &str,
+    page: u32,
+    limit: u32,
+) -> Result<crate::EngineSearchOutput, &'static str> {
+    let _permit = WORKERS.try_acquire().map_err(|_| "E_MUSIC_BUSY")?;
+    let mut qualities = std::collections::BTreeMap::new();
+    for source in &snapshot.sources {
+        for (name, caps) in &source.capabilities {
+            if !caps.actions.iter().any(|a| a == "musicUrl") {
+                continue;
+            }
+            let supported = qualities
+                .entry(name.clone())
+                .or_insert_with(std::collections::BTreeSet::new);
+            if health.is_in_cooldown(&source.sha256, name) {
+                continue;
+            }
+            if caps.qualitys.is_empty() {
+                supported.extend(crate::quality_attempt_order(QualityTier::Master, false));
+            } else {
+                supported.extend(
+                    caps.qualitys
+                        .iter()
+                        .filter_map(|q| QualityTier::from_wire(q)),
+                );
+            }
+        }
+    }
+    let platforms = json!(qualities.keys().collect::<Vec<_>>());
+    let mut result = RustMediaEngine::from_env()
+        .search_available(
+            keyword,
+            platform,
+            page,
+            limit,
+            Some(&platforms),
+            Some(snapshot),
+        )
+        .await
+        .map_err(|e| e.as_code())?;
+    for row in &mut result.candidates {
+        if let Some(supported) = row["platform"].as_str().and_then(|p| qualities.get(p)) {
+            row["available_qualities"] =
+                json!(supported.iter().map(|q| q.as_str()).collect::<Vec<_>>());
+        }
+    }
+    Ok(result)
 }
 
 /// 便捷验证入口：在纯 Rust 沙盒中验证单个音源脚本。

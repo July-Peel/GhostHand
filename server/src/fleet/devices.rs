@@ -66,7 +66,8 @@ pub async fn list_devices_with_probes(
                         EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id) AS is_ssh,
                         EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id = d.id AND c.revoked_at IS NOT NULL) AS is_revoked,
                         EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state = 'waiting_user') AS has_waiting_user,
-                        EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state IN ('queued','dispatched','running','paused','cancelling')) AS has_running_task
+                        EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state IN ('queued','dispatched','running','paused','cancelling')) AS has_running_task,
+                        d.task_protocol, COALESCE(d.caps_json, '[]')
                  FROM devices d
                  WHERE d.id <> ?1 AND (d.is_demo = 0 OR ?2 = 1)
                  ORDER BY d.group_name ASC, d.name ASC, d.id ASC",
@@ -92,6 +93,8 @@ pub async fn list_devices_with_probes(
                     r.get::<_, i64>(16)? != 0,
                     r.get::<_, i64>(17)? != 0,
                     r.get::<_, i64>(18)? != 0,
+                    r.get::<_, i64>(19)? > 0,
+                    r.get::<_, String>(20)?,
                 ))
             })?;
             let mut list = Vec::new();
@@ -123,6 +126,8 @@ pub async fn list_devices_with_probes(
         revoked,
         has_waiting_user,
         has_running_task,
+        negotiated_tasks,
+        caps_json,
     ) in raw_rows
     {
         let probe = match check_probe_access(main, &id, false).await {
@@ -151,13 +156,10 @@ pub async fn list_devices_with_probes(
             .map(|p| p.music_download_manage)
             .unwrap_or(false);
 
-        let platform_enum = match platform.as_str() {
-            "windows" => gh_protocol::Platform::Windows,
-            "linux" => gh_protocol::Platform::Linux,
-            "android" => gh_protocol::Platform::Android,
-            _ => gh_protocol::Platform::Unknown,
-        };
-        let task_protocol = gh_protocol::supports_tasks(&platform_enum, &caps_hash) || ssh_managed;
+        let task_protocol = !revoked
+            && (negotiated_tasks
+                || ssh_managed
+                || crate::workbench::commands::supports_status_query(&caps_hash, &caps_json, None));
 
         out.push(DeviceDto {
             id,

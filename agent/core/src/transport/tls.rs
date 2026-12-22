@@ -5,7 +5,9 @@ use std::sync::Arc;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCertStore, SignatureScheme,
+};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
@@ -67,10 +69,13 @@ pub async fn connect_controller_ws(
     let ws_url = websocket_url(&cfg.server);
     let tls = build_controller_tls_config(cfg)?;
     let connector = Connector::Rustls(Arc::new(tls));
-    let (stream, _) =
-        tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, false, Some(connector))
-            .await
-            .map_err(|e| ConnectError::Ws(format!("connect {ws_url}: {e}")))?;
+    let (stream, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio_tungstenite::connect_async_tls_with_config(&ws_url, None, false, Some(connector)),
+    )
+    .await
+    .map_err(|_| ConnectError::Ws("controller websocket handshake timed out".into()))?
+    .map_err(|e| ConnectError::Ws(format!("connect {ws_url}: {e}")))?;
     Ok(stream)
 }
 

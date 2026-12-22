@@ -11,6 +11,7 @@ pub mod ssh;
 pub mod terminal;
 pub mod tool_manifest;
 pub mod tool_manifest_models;
+pub mod tool_validate;
 pub mod tools;
 pub mod update;
 pub mod wire;
@@ -23,6 +24,7 @@ pub use ssh::*;
 pub use terminal::*;
 pub use tool_manifest::*;
 pub use tool_manifest_models::*;
+pub use tool_validate::*;
 pub use tools::*;
 pub use update::*;
 pub use wire::*;
@@ -68,4 +70,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
+}
+
+/// Hash an on-disk executable without allocating a buffer the size of the file.
+pub fn file_sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let expected = file.metadata()?.len();
+    if expected == 0 || std::io::copy(&mut file, &mut hash)? != expected {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(hex::encode(hash.finalize()))
 }

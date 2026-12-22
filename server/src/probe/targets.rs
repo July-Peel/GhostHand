@@ -20,7 +20,9 @@ pub const MAX_ACTIVE_TARGETS_PER_DEVICE: usize = 8;
 pub enum TargetRepoError {
     #[error("参数校验失败：{0}")]
     Validation(#[from] TargetValidationError),
-    #[error("目标地址被安全策略拒绝（禁止云元数据、未指定地址、广播或多播；内网地址需明确许可）。")]
+    #[error(
+        "目标地址被安全策略拒绝（禁止云元数据、未指定地址、广播或多播；内网地址需明确许可）。"
+    )]
     DestinationPolicyDenied,
     #[error("每台设备最多配置 {MAX_ACTIVE_TARGETS_PER_DEVICE} 个未退役监测目标。")]
     TooManyTargets,
@@ -90,11 +92,14 @@ pub fn check_destination_policy(host: &str, allow_private: bool) -> Result<(), T
                 if v4.is_unspecified()
                     || v4.is_broadcast()
                     || v4.is_multicast()
-                    || v4.is_link_local() // blocks 169.254.169.254 cloud metadata
+                    || v4.is_link_local()
+                // blocks 169.254.169.254 cloud metadata
                 {
                     return Err(TargetRepoError::DestinationPolicyDenied);
                 }
-                if !allow_private && (v4.is_private() || v4.is_loopback() || v4 == Ipv4Addr::new(100, 64, 0, 1)) {
+                if !allow_private
+                    && (v4.is_private() || v4.is_loopback() || v4 == Ipv4Addr::new(100, 64, 0, 1))
+                {
                     return Err(TargetRepoError::DestinationPolicyDenied);
                 }
             }
@@ -145,42 +150,48 @@ pub async fn list_device_targets(
     include_retired: bool,
 ) -> Result<Vec<StoredProbeTarget>, DbError> {
     let dev = device_id.to_owned();
-    main.read(move |conn| {
-        let sql = if include_retired {
-            "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
+    main.read(move |conn| read_device_targets(conn, &dev, include_retired))
+        .await
+}
+
+pub(super) fn read_device_targets(
+    conn: &rusqlite::Connection,
+    dev: &str,
+    include_retired: bool,
+) -> rusqlite::Result<Vec<StoredProbeTarget>> {
+    let sql = if include_retired {
+        "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
                     enabled, created_at, updated_at, retired_at
              FROM probe_targets WHERE device_id = ?1
              ORDER BY retired_at IS NOT NULL ASC, created_at ASC, target_id ASC"
-        } else {
-            "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
+    } else {
+        "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
                     enabled, created_at, updated_at, retired_at
              FROM probe_targets WHERE device_id = ?1 AND retired_at IS NULL
              ORDER BY created_at ASC, target_id ASC"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![dev], |r| {
-            Ok(StoredProbeTarget {
-                target_id: r.get(0)?,
-                device_id: r.get(1)?,
-                label: r.get(2)?,
-                host: r.get(3)?,
-                port: r.get::<_, i64>(4)? as u16,
-                family: parse_family(&r.get::<_, String>(5)?),
-                interval_ms: r.get::<_, i64>(6)? as u32,
-                timeout_ms: r.get::<_, i64>(7)? as u32,
-                enabled: r.get::<_, i64>(8)? != 0,
-                created_at: r.get(9)?,
-                updated_at: r.get(10)?,
-                retired_at: r.get(11)?,
-            })
-        })?;
-        let mut list = Vec::new();
-        for item in rows {
-            list.push(item?);
-        }
-        Ok(list)
-    })
-    .await
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![dev], |r| {
+        Ok(StoredProbeTarget {
+            target_id: r.get(0)?,
+            device_id: r.get(1)?,
+            label: r.get(2)?,
+            host: r.get(3)?,
+            port: r.get::<_, i64>(4)? as u16,
+            family: parse_family(&r.get::<_, String>(5)?),
+            interval_ms: r.get::<_, i64>(6)? as u32,
+            timeout_ms: r.get::<_, i64>(7)? as u32,
+            enabled: r.get::<_, i64>(8)? != 0,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            retired_at: r.get(11)?,
+        })
+    })?;
+    let mut list = Vec::new();
+    for item in rows {
+        list.push(item?);
+    }
+    Ok(list)
 }
 
 pub async fn create_probe_target(

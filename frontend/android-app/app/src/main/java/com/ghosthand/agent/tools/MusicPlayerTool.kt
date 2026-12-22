@@ -406,7 +406,7 @@ internal class MusicPlayerTool(
         val info = c.info
         put("state", if (c.name == "tts" && c.state == "playing") "speaking" else c.state)
         if (info != null) {
-            for (key in listOf("title", "artist", "voice", "chunk_index", "total_chunks")) info[key]?.let { put(key, it) }
+            for (key in listOf("session_id", "revision", "title", "artist", "voice", "chunk_index", "total_chunks")) info[key]?.let { put(key, it) }
             put("marquee_mode", (c.modeOverride ?: info.string("marquee_mode")).ifBlank { "flash_then_banner" })
             put("position_ms", c.player.currentPosition)
             put("duration_ms", duration(c))

@@ -1,7 +1,7 @@
 //! MCP tool, resource, and call/result wire definitions matching `proto/mcp.go`.
 
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
+use serde_json::{value::RawValue, Value};
 
 use crate::wire::TaskState;
 
@@ -48,6 +48,40 @@ pub const TOOL_MUSIC_CONTROL: &str = "music.control";
 pub const TOOL_TTS_SPEAK: &str = "tts.speak";
 pub const TOOL_TTS_CONTROL: &str = "tts.control";
 pub const TOOL_TTS_VOICES: &str = "tts.voices";
+
+/// 对齐 Go 1.0 `workbench.toolTimeout`：按工具与参数计算单次工具调用的等待时长（秒）。
+/// music.download 180s、music.play 120s、browser.act 截图 95s、shell/script 取
+/// max(75, timeout_sec+20)（script 无 timeout 时 140s），其余默认 75s。
+pub fn tool_timeout_secs(tool: &str, args: &[u8]) -> u64 {
+    if tool == TOOL_MUSIC_DOWNLOAD {
+        return 180;
+    }
+    if tool == TOOL_MUSIC_PLAY {
+        return 120;
+    }
+    let mut timeout = 75u64;
+    if tool == TOOL_BROWSER_ACT {
+        if let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(args) {
+            if matches!(
+                fields.get("action").and_then(Value::as_str),
+                Some("screenshot_element" | "screenshot_tab")
+            ) {
+                return 95;
+            }
+        }
+    }
+    if tool == TOOL_SHELL_EXEC || tool == TOOL_SCRIPT_RUN {
+        let parsed_timeout = serde_json::from_slice::<Value>(args)
+            .ok()
+            .and_then(|value| value.get("timeout_sec").and_then(Value::as_u64));
+        if let Some(secs) = parsed_timeout.filter(|secs| *secs > 0) {
+            timeout = timeout.max(secs + 20);
+        } else if tool == TOOL_SCRIPT_RUN {
+            timeout = 140;
+        }
+    }
+    timeout
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MCPTool {

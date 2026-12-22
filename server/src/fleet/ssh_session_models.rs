@@ -17,6 +17,8 @@ pub enum SshTransportMode {
     HostAgent {
         /// 托管宿主设备的 26 位 ULID。
         host_agent_id: String,
+        host_conn_gen: u64,
+        attempt_id: String,
     },
 }
 
@@ -81,18 +83,13 @@ pub struct SshSessionManager {
     pub(crate) sessions: RwLock<HashMap<String, SshSessionRecord>>,
     /// 单调递增的连接代号计数器。
     pub(crate) next_gen: AtomicU64,
+    pub(crate) operations:std::sync::Mutex<HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>,
 }
 
-/// 临时直连 SSH 凭据目录守卫模型，退出作用域时由 `Drop` 覆写敏感文件并递归清理目录。
+/// Only the uniquely created directory belongs to this attempt.
 pub struct ServerSshTempDir {
-    /// 隔离临时目录路径。
     pub dir: PathBuf,
-    /// 临时私钥文件路径（若使用私钥认证）。
-    pub key_file: Option<PathBuf>,
-    /// 临时 `SSH_ASKPASS` 脚本路径（若使用密码认证）。
-    pub askpass_file: Option<PathBuf>,
 }
-
 
 /// SSH 凭据表的单行读取结果：host、port、username、auth_kind、密文、宿主节点 ID 与已登记主机指纹。
 pub type SshCredentialRow = (String, i64, String, String, Vec<u8>, String, String);

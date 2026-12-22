@@ -109,7 +109,7 @@ pub fn estimate_bitrate_kbps(bytes: u64, duration_ms: u64) -> Option<u32> {
     if duration_ms == 0 {
         return None;
     }
-    Some(((bytes as u128 * 8) / (duration_ms as u128)) as u32)
+    Some(((bytes as u128 * 8) / (duration_ms as u128)).min(u32::MAX as u128) as u32)
 }
 
 /// Evaluate audio payload integrity combining magic bytes, expected duration, received byte count,
@@ -160,53 +160,38 @@ pub fn verify_audio_integrity(
         }
     }
 
-    let ref_duration = actual_duration_ms.or(expected_duration_ms);
-    let bitrate_kbps = ref_duration.and_then(|d| estimate_bitrate_kbps(size_bytes, d));
-
-    // Average bitrate sanity floor (e.g. 240s track with 192KB => 6kbps -> suspected preview/corrupt).
-    if let (Some(dur), Some(kbps)) = (ref_duration, bitrate_kbps) {
-        if dur >= 90_000 && kbps < 32 {
-            return AudioIntegrityVerdict {
-                valid: false,
-                format,
-                bitrate_kbps: Some(kbps),
-                actual_quality: None,
-                quality_evidence: QualityEvidence::SuspectedPreview,
-                reason: Some(format!("average bitrate {kbps}kbps too low for {dur}ms track")),
-            };
-        }
-    }
-
-    // Never treat M4A or MP3 blindly as lossless; detect fake FLAC when lossless requested.
-    let is_lossless_container = matches!(format, AudioFormat::Flac | AudioFormat::Wav);
-    if requested_quality.is_lossless_or_above() && format == AudioFormat::Flac {
-        if let Some(kbps) = bitrate_kbps {
-            if kbps < 400 {
-                return AudioIntegrityVerdict {
-                    valid: true,
-                    format,
-                    bitrate_kbps: Some(kbps),
-                    actual_quality: Some("unknown".into()),
-                    quality_evidence: QualityEvidence::FakeLossless,
-                    reason: Some("FLAC bitrate below lossless threshold".into()),
-                };
-            }
-        }
-    }
-
-    let (actual_quality, evidence) = if is_lossless_container {
-        (Some("flac".to_owned()), QualityEvidence::VerifiedLossless)
-    } else if let Some(kbps) = bitrate_kbps {
-        let q = if kbps >= 260 {
-            "320k"
-        } else if kbps >= 160 {
-            "192k"
-        } else {
-            "128k"
+    let ref_duration=actual_duration_ms.filter(|n|*n>0).or(expected_duration_ms.filter(|n|*n>0));
+    let bitrate_kbps=ref_duration.and_then(|ms|estimate_bitrate_kbps(size_bytes,ms));
+    let lossless=matches!(format,AudioFormat::Flac|AudioFormat::Wav);
+    // Keep these thresholds in sync with Go ValidateAudioSize. Very short
+    // recordings and missing durations need byte floors instead of a rate.
+    let (standard,high,short_floor)=match format {
+        AudioFormat::Flac|AudioFormat::Wav=>(350,0,256 << 10),
+        AudioFormat::Mp3=>(80,160,128 << 10),
+        _=>(60,150,128 << 10),
+    };
+    let trial=match ref_duration{
+        Some(ms) if ms>=45_000=>bitrate_kbps.unwrap_or_default()<standard,
+        Some(_)=>size_bytes<short_floor,
+        None=>size_bytes<1 << 20,
+    };
+    if trial || (lossless && ref_duration.is_none() && size_bytes<4 << 20){
+        return AudioIntegrityVerdict{
+            valid:false,format,bitrate_kbps,actual_quality:None,
+            quality_evidence:if trial{QualityEvidence::SuspectedPreview}else{QualityEvidence::FakeLossless},
+            reason:Some(if trial{"trial or incomplete audio clip"}else{"insufficient data to verify lossless audio"}.into()),
         };
-        (Some(q.to_owned()), QualityEvidence::VerifiedLossy)
-    } else {
-        (None, QualityEvidence::Unknown)
+    }
+    let (actual_quality,evidence)=if lossless {
+        let q=if requested_quality.is_lossless_or_above(){requested_quality}else{QualityTier::Flac};
+        (Some(q.as_str().to_owned()),QualityEvidence::VerifiedLossless)
+    }else{
+        let high_quality=bitrate_kbps.map_or(size_bytes>=2 << 20,|kbps|kbps>=high);
+        let q=if !high_quality {QualityTier::K128}
+            else if bitrate_kbps.is_some_and(|kbps|kbps>=300) || (bitrate_kbps.is_none() && requested_quality==QualityTier::K320) {QualityTier::K320}
+            else if bitrate_kbps.is_none() && requested_quality==QualityTier::K128 {QualityTier::K128}
+            else {QualityTier::K192};
+        (Some(q.as_str().to_owned()),QualityEvidence::VerifiedLossy)
     };
 
     AudioIntegrityVerdict {

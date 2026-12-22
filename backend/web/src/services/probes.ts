@@ -113,6 +113,7 @@ export type TcpTargetHistory = {
   from: number
   to: number
   step: 'raw' | '1m' | '1h'
+  step_ms?: number | null
   full_raw_window: boolean
   summary: TcpWindowStats
   points: TcpHistoryPoint[]
@@ -335,10 +336,17 @@ export const probeService = {
     }
     const qs = new URLSearchParams({ from: String(from), to: String(to), step })
     try {
-      return await request<TcpTargetHistory>(
+      const load = () => request<TcpTargetHistory>(
         `${deviceProbeBase(deviceId)}/targets/${encodeURIComponent(targetId)}/history?${qs.toString()}`,
         { signal },
       )
+      const history = await load()
+      // Keep the entire selected interval when a raw page is truncated.
+      if (step === 'auto' && history.next_cursor) {
+        qs.set('step', '1m')
+        return await load()
+      }
+      return history
     } catch (err) {
       wrapLegacyNotFound(err)
     }

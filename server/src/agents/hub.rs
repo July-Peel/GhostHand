@@ -1,6 +1,9 @@
 //! Agent WebSocket Hub (`/api/agent/connect`): authenticates hello/welcome, manages conn_gen,
 //! dispatches probe snapshots, ingests TCPing/host frames, and routes music/task/state frames.
 
+const LOST_OPERATION: &str = "节点已重新连接，未收到最终回执，无法确认操作结果。";
+pub(crate) const TRIAL_TIMEOUT: &str = "已受理版本切换，但等待最终健康确认超时。";
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -8,11 +11,11 @@ use std::time::Duration;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use gh_protocol::{
-    now_unix_ms, supports_brain, supports_core_update, supports_tasks, token_hash,
+    now_unix_ms, supports_brain, supports_tasks, token_hash,
     CapabilitiesReport, DesktopPolicy, DeviceState, Envelope, HelloPayload, MessageType,
     MusicSourceSyncResultPayload, OperationOutcome, Platform, ProbeAppliedPayload,
     ProbeFactsPayload, ProbeHostSamplePayload, ProbeTcpResultPayload, TerminalFrame, TtsSyncResult,
-    WelcomePayload, PROTOCOL_VERSION,
+    WelcomePayload,
 };
 use rusqlite::{params, OptionalExtension};
 use subtle::ConstantTimeEq;
@@ -22,22 +25,27 @@ use crate::agents::ack::{AckTracker, SeqDecision};
 use crate::agents::heartbeat::{is_valid_device_state, negotiate_heartbeat};
 use crate::agents::operations::CORE_UPDATE_COMPONENT;
 use crate::agents::outbox::load_outbox_batch;
-use crate::agents::peer::ConnectedPeer;
+use crate::agents::peer::{ConnectedPeer, ReplySource};
 use crate::db::DbStores;
 use crate::fleet::terminal_models::TerminalWsEvent;
 use crate::http::sse::CoreEventBus;
 use crate::music::requests::MusicRequestService;
 use crate::probe::{
     build_device_probe_detail, check_probe_access, ingest_host_sample, ingest_tcp_result,
-    record_agent_probe_capability, record_probe_applied_revision, summarize_probe_detail,
+    record_probe_applied_revision, summarize_probe_detail,
     HostStateCache, ProbeHostDeltaDto, ProbeLiveHub, ProbeRuntimeRegistry, ProbeTcpDeltaDto,
     TcpWindowCache,
 };
 use crate::workbench::reports::apply_agent_task_frame;
 
+type OpenedSession = (
+    u64, u64, bool, bool, String, String, Option<DesktopPolicy>, Vec<gh_protocol::TaskControl>,
+);
+
 #[derive(Clone)]
 pub struct AgentHub {
     peers: Arc<RwLock<HashMap<String, ConnectedPeer>>>,
+    pub(crate) ssh_sessions: Arc<crate::fleet::SshSessionManager>,
     pub(crate) agent_keys: Arc<crate::auth::AgentKeys>,
     stores: DbStores,
     events: CoreEventBus,
@@ -64,6 +72,7 @@ impl AgentHub {
     ) -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
+            ssh_sessions: Arc::new(crate::fleet::SshSessionManager::new()),
             agent_keys,
             stores,
             events,
@@ -103,18 +112,38 @@ impl AgentHub {
 
     /// 主动断开并清理指定设备的在线会话（立即终止 WS 读写循环并清空运行时状态，T3 修复）。
     pub fn disconnect_peer(&self, device_id: &str) {
-        if let Some(old) = self
-            .peers
-            .write()
-            .expect("hub peers lock")
-            .remove(device_id)
-        {
-            old.detach_all_terminals();
+        self.disconnect_matching_peer(device_id, None);
+    }
+
+    fn disconnect_matching_peer(&self, device_id: &str, expected: Option<u64>) {
+        let mut map = self.peers.write().expect("hub peers lock");
+        if expected.is_some() && map.get(device_id).map(|p| p.conn_gen) != expected {
+            return;
+        }
+        if let Some(old) = map.remove(device_id) {
             old.force_close();
+            old.detach_all_terminals();
+            self.ssh_sessions.retire_host(device_id, old.conn_gen);
         }
         self.probe_runtime.invalidate(device_id);
         self.probe_host_cache.clear_device(device_id);
         self.probe_live.publish_reset(device_id);
+    }
+
+    /// Recheck after registration as revocation or re-pairing may have committed
+    /// between the handshake transaction and insertion into the in-memory map.
+    pub(crate) async fn validate_peer_generation(&self, device_id: &str, generation: u64) -> bool {
+        let dev = device_id.to_owned();
+        let valid = self.stores.main.read(move |db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+             WHERE d.id=?1 AND d.conn_gen=?2 AND c.revoked_at IS NULL AND d.conn_state<>'offline')",
+            params![dev, generation], |r| r.get::<_, bool>(0),
+        )).await;
+        if !matches!(valid, Ok(true)) {
+            self.disconnect_matching_peer(device_id, Some(generation));
+            return false;
+        }
+        self.get_peer(device_id).is_some_and(|p| p.conn_gen == generation)
     }
 
     /// 向在线且协商成功的节点下发最新 `probe.configure` 快照；指标库降级时自动暂停采集但保留主库期望配置（D2/T1/T3 修复）。
@@ -125,6 +154,10 @@ impl AgentHub {
         if !peer.probe_v1 {
             return;
         }
+        let _push = peer.probe_push.lock().await;
+        let Some(peer) = self.get_peer(device_id).filter(|p| p.conn_gen == peer.conn_gen) else {
+            return;
+        };
         let metrics_degraded = self.stores.metrics.is_none();
         match self
             .probe_runtime
@@ -138,11 +171,18 @@ impl AgentHub {
             .await
         {
             Ok(cfg) => {
-                if !cfg.enabled {
-                    self.probe_host_cache.clear_device(device_id);
-                    self.probe_live.publish_reset(device_id);
-                } else if !cfg.host_enabled {
-                    self.probe_host_cache.clear_device(device_id);
+                {
+                    let map = self.peers.read().expect("hub peers lock");
+                    if map.get(device_id).map(|p| p.conn_gen) != Some(peer.conn_gen) {
+                        self.probe_runtime.invalidate_generation(device_id, peer.conn_gen);
+                        return;
+                    }
+                    if !cfg.enabled || !cfg.host_enabled {
+                        self.probe_host_cache.clear_device(device_id);
+                    }
+                    if !cfg.enabled {
+                        self.probe_live.publish_reset(device_id);
+                    }
                 }
                 let _ = peer.send_zero_seq(MessageType::ProbeConfigure, &cfg).await;
             }
@@ -166,7 +206,7 @@ impl AgentHub {
         };
         let hello_env: Envelope = match serde_json::from_str::<Envelope>(&first_text) {
             Ok(env)
-                if env.version == PROTOCOL_VERSION
+                if env.validate().is_ok()
                     && env.msg_type == MessageType::Hello
                     && env.seq == 0
                     && env.ack == 0 =>
@@ -185,7 +225,7 @@ impl AgentHub {
                 return;
             }
         };
-        if hello.device_id.len() != 26
+        if !gh_protocol::is_valid_ulid(&hello.device_id)
             || hello.device_id == crate::agents::inventory::FREE_CHAT_DEVICE_ID
             || !is_valid_device_state(&hello.state)
             || (hello.fresh && (hello.last_ack != 0 || !hello.running_tasks.is_empty()))
@@ -222,6 +262,7 @@ impl AgentHub {
             core_update_id,
             token_rotate,
             desktop_policy,
+            mut deferred_cancels,
         )) = auth_res
         else {
             let _ = ws_tx
@@ -251,17 +292,6 @@ impl AgentHub {
         // 3. 协商 2.0 探针能力：降级回旧 Core 时刷新并清除已记录的旧探针能力（T3 修复）。
         let probe_v1 = !is_ssh && hello.supports_tcping_v1();
         let host_v1 = probe_v1 && hello.probe_fields.iter().any(|f| f == "host_v1");
-        if probe_v1 {
-            let _ = record_agent_probe_capability(
-                &self.stores.main,
-                &device_id,
-                1,
-                &hello.probe_fields,
-            )
-            .await;
-        } else if !is_ssh {
-            let _ = record_agent_probe_capability(&self.stores.main, &device_id, 0, &[]).await;
-        }
         let music_jobs_v1 = !is_ssh && hello.music_jobs_v1;
 
         // 4. Send `welcome`.
@@ -286,7 +316,7 @@ impl AgentHub {
         let Ok(welcome_str) = serde_json::to_string(&welcome_env) else {
             return;
         };
-        if ws_tx.send(Message::Text(welcome_str)).await.is_err() {
+        if !matches!(tokio::time::timeout(Duration::from_secs(5), ws_tx.send(Message::Text(welcome_str))).await, Ok(Ok(()))) {
             let _ = self.mark_disconnected(&device_id, conn_gen).await;
             return;
         }
@@ -325,14 +355,22 @@ impl AgentHub {
             if let Some(prev) = map.insert(device_id.clone(), peer.clone()) {
                 prev.detach_all_terminals();
                 prev.force_close();
+                self.ssh_sessions.retire_host(&device_id, prev.conn_gen);
             }
+            self.probe_runtime.invalidate(&device_id);
+            self.probe_host_cache.clear_device(&device_id);
+            self.probe_live.publish_reset(&device_id);
+        }
+        if !self.validate_peer_generation(&device_id, conn_gen).await {
+            let _ = self.mark_disconnected(&device_id, conn_gen).await;
+            return;
         }
         self.events.device_changed(device_id.clone());
 
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(text) = out_rx.recv().await {
-                if ws_tx.send(Message::Text(text)).await.is_err() {
-                    break;
+                if !matches!(tokio::time::timeout(Duration::from_secs(5), ws_tx.send(Message::Text(text))).await, Ok(Ok(()))) {
+                    return;
                 }
             }
             let _ = ws_tx.close().await;
@@ -348,9 +386,6 @@ impl AgentHub {
         let mut outbox_fallback_tick = tokio::time::interval(Duration::from_secs(2));
         outbox_fallback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        self.probe_runtime.invalidate(&device_id);
-        self.probe_host_cache.clear_device(&device_id);
-        self.probe_live.publish_reset(&device_id);
         if probe_v1 {
             self.push_probe_config(&device_id).await;
         }
@@ -361,7 +396,7 @@ impl AgentHub {
                 &self.stores.main,
                 &self,
                 &device_id,
-                Some(&hello.music_sources_hash),
+                Some((conn_gen, &hello.music_sources_hash)),
             )
             .await
             {
@@ -373,7 +408,7 @@ impl AgentHub {
                 &self.stores.main,
                 &self,
                 &device_id,
-                Some(&hello.tts_config_hash),
+                Some((conn_gen, &hello.tts_config_hash)),
             )
             .await
             {
@@ -388,23 +423,17 @@ impl AgentHub {
         // 7. 收包与 `outbox` 可靠下发主循环（新旧 Agent 共用可靠序号通道，探针帧仍走独立 seq=0 通道）。
         let mut ack_tracker = AckTracker::new(last_ack, 0);
         let mut sent_outbox_seq: u64 = if hello.fresh { 0 } else { hello.last_ack };
-        let _ = self
-            .drain_outbox_to_peer(
-                &peer,
-                &device_id,
-                &mut sent_outbox_seq,
-                ack_tracker.peer_ack,
-            )
-            .await;
-
+        // The interval ticks immediately. Use the same error and teardown path for the first batch.
         let mut marked_unstable = false;
+        let mut last_power = (hello.state.battery_pct, hello.state.charging);
         let mut unstable_deadline = tokio::time::Instant::now() + hb.unstable_after;
         let mut idle_deadline = tokio::time::Instant::now() + hb.offline_after;
         loop {
             let frame = tokio::select! {
                 biased;
-                _ = close_rx.changed() => {
-                    if *close_rx.borrow() {
+                _ = &mut writer_task => break,
+                changed = close_rx.changed() => {
+                    if changed.is_err() || *close_rx.borrow() {
                         break;
                     }
                     continue;
@@ -416,6 +445,9 @@ impl AgentHub {
                     continue;
                 }
                 _ = outbox_fallback_tick.tick() => {
+                    if crate::agents::inventory::retry_cancellations(
+                        &self.stores.main, &device_id, conn_gen, &mut deferred_cancels,
+                    ).await.is_err() { break; }
                     if self.drain_outbox_to_peer(&peer, &device_id, &mut sent_outbox_seq, ack_tracker.peer_ack).await.is_err() {
                         break;
                     }
@@ -501,9 +533,9 @@ impl AgentHub {
                             device_id,
                             expected,
                             got,
-                            "dropping out-of-order reliable frame without advancing ack"
+                            "reliable frame gap, closing for replay"
                         );
-                        continue;
+                        break;
                     }
                     SeqDecision::ZeroSeqAllowed => {}
                 }
@@ -545,20 +577,42 @@ impl AgentHub {
                     .commit_controller_ack(&device_id, conn_gen, env.ack)
                     .await;
             }
+            if matches!(env.msg_type, MessageType::Ping | MessageType::StateUpdate | MessageType::StateSleeping) {
+                if let Some(requested) = env.parse_payload::<DeviceState>().ok()
+                    .filter(is_valid_device_state).and_then(|state| state.heartbeat_sec) {
+                    let next = negotiate_heartbeat(&hello.platform, Some(requested), self.behind_cloudflare);
+                    if next.heartbeat_sec != hb.heartbeat_sec {
+                        hb = next;
+                        let now = tokio::time::Instant::now();
+                        unstable_deadline = now + hb.unstable_after;
+                        idle_deadline = now + hb.offline_after;
+                        let renewal = Duration::from_secs(hb.heartbeat_sec.max(30) as u64);
+                        lease_ticker = tokio::time::interval_at(now + renewal, renewal);
+                        lease_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        {
+                            let mut peers = self.peers.write().expect("hub peers lock");
+                            let Some(current) = peers.get_mut(&device_id).filter(|p| p.conn_gen == conn_gen) else { break };
+                            current.heartbeat_sec = hb.heartbeat_sec;
+                        }
+                        if probe_v1 { self.push_probe_config(&device_id).await; }
+                    }
+                }
+            }
             match env.msg_type {
                 MessageType::Ping => {
                     if let Ok(st) = env.parse_payload::<DeviceState>() {
-                        if let Some(req_hb) = st.heartbeat_sec {
-                            hb = negotiate_heartbeat(
-                                &hello.platform,
-                                Some(req_hb),
-                                self.behind_cloudflare,
-                            );
-                            unstable_deadline = tokio::time::Instant::now() + hb.unstable_after;
-                            idle_deadline = tokio::time::Instant::now() + hb.offline_after;
+                        if is_valid_device_state(&st) && (st.battery_pct != last_power.0 || st.charging != last_power.1)
+                            && (st.battery_pct.is_some() || st.charging.is_some()) {
+                            let power = DeviceState { helper_state: String::new(), desktop_state: String::new(),
+                                battery_pct: st.battery_pct, charging: st.charging, heartbeat_sec: None };
+                            if self.update_device_state(&device_id, conn_gen, "online", &power).await.is_ok() {
+                                last_power = (st.battery_pct, st.charging);
+                                self.events.device_changed(device_id.clone());
+                            }
+                        } else {
+                            let _ = self.touch_last_seen(&device_id, conn_gen).await;
                         }
                     }
-                    let _ = self.touch_last_seen(&device_id, conn_gen).await;
                     if let Ok(mut pong) = Envelope::new(
                         MessageType::Pong,
                         &serde_json::json!({ "ts": now_unix_ms() }),
@@ -572,15 +626,8 @@ impl AgentHub {
                         if !is_valid_device_state(&st) {
                             continue;
                         }
-                        if let Some(req_hb) = st.heartbeat_sec {
-                            hb = negotiate_heartbeat(
-                                &hello.platform,
-                                Some(req_hb),
-                                self.behind_cloudflare,
-                            );
-                            unstable_deadline = tokio::time::Instant::now() + hb.unstable_after;
-                            idle_deadline = tokio::time::Instant::now() + hb.offline_after;
-                        }
+
+                        last_power = (st.battery_pct, st.charging);
                         let conn_state = if env.msg_type == MessageType::StateSleeping {
                             "sleeping"
                         } else {
@@ -592,52 +639,28 @@ impl AgentHub {
                         self.events.device_changed(device_id.clone());
                     }
                 }
-                MessageType::SshState => {
+                MessageType::SshState if env.seq == 0 => {
                     if let Ok(st) = env.parse_payload::<gh_protocol::SshStatePayload>() {
-                        let ssh_dev = st.ssh_device_id.clone();
-                        let conn_s = match st.state {
-                            gh_protocol::ConnState::Online => "online",
-                            gh_protocol::ConnState::Unstable => "unstable",
-                            gh_protocol::ConnState::Sleeping => "sleeping",
-                            _ => "offline",
-                        };
-                        let fp = gh_protocol::normalize_host_key_fingerprint(&st.host_key_fp);
-                        let os_v = st.os_version.clone();
-                        let arch = st.arch.clone();
-                        let err = st.error.clone();
-                        let enabled = if conn_s == "online" { 1i64 } else { 0i64 };
-                        let now = now_unix_ms();
-                        let ssh_dev_db = ssh_dev.clone();
-                        let _ = self
-                            .stores
-                            .main
-                            .write(move |tx| {
-                                tx.execute(
-                                    "UPDATE device_ssh_credentials
-                                     SET enabled = ?1,
-                                         host_key_fp = CASE WHEN ?2 <> '' THEN ?2 ELSE host_key_fp END,
-                                         last_error = ?3, updated_at = ?4
-                                     WHERE device_id = ?5",
-                                    params![enabled, fp, err, now, ssh_dev_db],
-                                )?;
-                                tx.execute(
-                                    "UPDATE devices
-                                     SET conn_state = ?1,
-                                         os_version = CASE WHEN ?2 <> '' THEN ?2 ELSE os_version END,
-                                         arch = CASE WHEN ?3 <> '' THEN ?3 ELSE arch END,
-                                         last_seen_at = ?4
-                                     WHERE id = ?5",
-                                    params![conn_s, os_v, arch, now, ssh_dev_db],
-                                )?;
-                                crate::workbench::events::record_change_in_tx(tx, &ssh_dev_db)?;
-                                Ok(())
-                            })
-                            .await;
-                        self.events.device_changed(ssh_dev);
+                        let target = st.ssh_device_id.clone();
+                        let host = device_id.clone();
+                        let sessions = Arc::clone(&self.ssh_sessions);
+                        let applied = self.stores.main.exec_maintenance(move |conn| {
+                            sessions.persist_agent_state(conn, &host, conn_gen, &st)
+                        }).await;
+                        if matches!(applied, Ok(true)) {
+                            self.stores.main.notify_changed();
+                            self.events.device_changed(target);
+                        }
                     }
                 }
                 MessageType::SshMcpResult => {
                     if let Ok(res) = env.parse_payload::<gh_protocol::SshMcpResultPayload>() {
+                        if !self.ssh_sessions.get(&res.target_device_id).is_some_and(|rec| {
+                            rec.phase == gh_protocol::SshSessionPhase::Ready &&
+                            rec.generation == res.generation &&
+                            matches!(rec.mode, crate::fleet::SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
+                                if host_agent_id == device_id && host_conn_gen == conn_gen)
+                        }) { continue; }
                         let mcp_res = gh_protocol::MCPResult {
                             call_id: res.call_id,
                             task_id: res.task_id,
@@ -645,38 +668,28 @@ impl AgentHub {
                             attachment_id: String::new(),
                             error: res.error,
                         };
-                        let _ = peer.complete_mcp_pending(conn_gen, mcp_res).await;
+                        peer.complete_scoped_pending(conn_gen, mcp_res, ReplySource::Ssh {
+                            target: res.target_device_id, generation: res.generation,
+                        });
                     }
                 }
                 MessageType::RdpResult if env.seq == 0 => {
                     if let Ok(result) = env.parse_payload::<gh_protocol::DesktopResult>() {
-                        if let Some(tx) = peer
-                            .rdp_pending
-                            .lock()
-                            .await
-                            .remove(&result.operation_id)
-                        {
-                            let _ = tx.send(result);
+                        if matches!(result.kind,MessageType::RdpPreflight|MessageType::RdpUnlock|MessageType::RdpLock) {
+                            peer.desktop_queries.complete(conn_gen,result);
                         }
                     }
                 }
                 MessageType::BrowserExtStatusResult if peer.browser_supported && env.seq == 0 => {
                     if let Ok(result) = env.parse_payload::<gh_protocol::DesktopResult>() {
                         if result.kind == MessageType::BrowserExtStatus && result.stage.is_empty() {
-                            if let Some(tx) = peer
-                                .browser_queries
-                                .lock()
-                                .await
-                                .remove(&result.operation_id)
-                            {
-                                let _ = tx.send(result);
-                            }
+                            peer.desktop_queries.complete(conn_gen,result);
                         }
                     }
                 }
                 MessageType::MusicSourceVerifyResult if peer.verify_max > 0 && env.seq == 0 => {
                     if let Ok(reply) = env.parse_payload::<gh_protocol::MusicSourceVerifyReply>() {
-                        if let Some(tx) = peer.verify_pending.lock().await.remove(&reply.id) {
+                        if let Some(tx) = peer.verify_pending.lock().expect("pending verifications").remove(&reply.id) {
                             let _ = tx.send(reply);
                         }
                     }
@@ -839,6 +852,10 @@ impl AgentHub {
                                 )
                                 .await
                                 {
+                                    if !self.probe_runtime.get(&device_id).is_some_and(|rt| {
+                                        rt.conn_gen == conn_gen && rt.enabled && rt.host_enabled
+                                            && rt.revision == dto.revision && now_unix_ms() <= rt.lease_expires_at
+                                    }) { continue; }
                                     self.probe_live.publish_host_delta(ProbeHostDeltaDto {
                                         device_id: device_id.clone(),
                                         conn_gen,
@@ -855,6 +872,26 @@ impl AgentHub {
                     if music_jobs_v1 && env.seq == 0 =>
                 {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(env.payload.get()) {
+                        if let Some(id) = val["request_id"].as_str()
+                            .filter(|s| s.starts_with("tts_") || s.starts_with("mreq_live_")) {
+                            let speech=id.starts_with("tts_");
+                            let supported=if speech {peer.tts_ready} else {peer.music_engine_ready};
+                            if supported && env.msg_type == MessageType::MusicResult && id.len() <= 80 {
+                                let ok = val["ok"] == true && val["result"].is_object();
+                                let code = val["error_code"].as_str().filter(|s| s.starts_with("E_")
+                                    && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+                                let result = gh_protocol::MCPResult {
+                                    task_id: id.to_owned(),
+                                    call_id: id.to_owned(),
+                                    data: if ok { serde_json::value::to_raw_value(&val["result"]).ok() } else { None },
+                                    attachment_id: String::new(),
+                                    error: if ok { String::new() } else { code.unwrap_or(if speech {"E_TTS_SYNTH_FAILED"} else {"E_PLAYER_UNAVAILABLE"}).to_owned() },
+                                };
+                                peer.complete_scoped_pending(conn_gen, result,
+                                    if speech {ReplySource::Speech} else {ReplySource::PlaybackStatus});
+                            }
+                            continue;
+                        }
                         let _ = self
                             .music_requests
                             .handle_agent_event(&device_id, conn_gen, &env.msg_type, &val)
@@ -866,25 +903,25 @@ impl AgentHub {
         }
 
         // 8. Cleanup on disconnect (only if this conn_gen is still the active peer).
-        peer.browser_queries.lock().await.clear();
-        peer.verify_pending.lock().await.clear();
+        peer.force_close();
+        self.ssh_sessions.retire_host(&device_id, conn_gen);
+        peer.desktop_queries.clear();
         peer.clear_mcp_pending().await;
-        peer.rdp_pending.lock().await.clear();
         peer.detach_all_terminals();
         writer_task.abort();
         let removed = {
             let mut map = self.peers.write().expect("hub peers lock");
             if map.get(&device_id).map(|p| p.conn_gen) == Some(conn_gen) {
                 map.remove(&device_id);
+                self.probe_runtime.invalidate(&device_id);
+                self.probe_host_cache.clear_device(&device_id);
+                self.probe_live.publish_reset(&device_id);
                 true
             } else {
                 false
             }
         };
         if removed {
-            self.probe_runtime.invalidate(&device_id);
-            self.probe_host_cache.clear_device(&device_id);
-            self.probe_live.publish_reset(&device_id);
             let _ = self.mark_disconnected(&device_id, conn_gen).await;
             self.events.device_changed(device_id);
         }
@@ -899,7 +936,8 @@ impl AgentHub {
         agent_ack: u64,
     ) -> Result<(), ()> {
         let Ok(batch) = load_outbox_batch(&self.stores.main, device_id, *sent_seq).await else {
-            return Ok(());
+            tracing::warn!(device_id, sent = *sent_seq, "outbox read or sequence validation failed");
+            return Err(());
         };
         for (seq, mut frame) in batch {
             frame.ack = agent_ack;
@@ -941,47 +979,69 @@ impl AgentHub {
         tx: &rusqlite::Transaction<'_>,
         device_id: &str,
         core_sha256: &str,
+        reply_kind: &MessageType,
         outcome: &OperationOutcome,
     ) -> rusqlite::Result<()> {
         if outcome.id.len() != 26 || outcome.detail.len() > 4096 {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let dev = device_id.to_owned();
-        let sha = core_sha256.to_owned();
-        let op_id = outcome.id.clone();
-        let detail = outcome.detail.clone();
-        let success_flag = outcome.success as i64;
-        let status = if outcome.success {
-            "succeeded"
-        } else {
-            "failed"
+        let row: Option<(String, String, String)> = tx.query_row(
+            "SELECT kind,state,detail FROM device_operations WHERE id=?1 AND device_id=?2",
+            params![outcome.id, device_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+        ).optional()?;
+        let Some((kind, previous, prior_detail)) = row else { return Ok(()); };
+        let update = matches!(kind.as_str(), "agent.update" | "agent.rollback");
+        let accepted = match reply_kind {
+            MessageType::AgentUpdateResult => update || kind == "android.apk_update",
+            MessageType::LogReady => kind == "log.collect",
+            MessageType::OperationResult => !matches!(kind.as_str(), "agent.update" | "log.collect"),
+            _ => false,
         };
-        let now = now_unix_ms();
+        if !accepted { return Ok(()); }
 
-        tx.execute(
-                    "UPDATE device_operations
-                     SET state = ?1, detail = ?2, finished_at = ?3,
-                         ticket_hash = NULL, ticket_expiry = NULL
-                     WHERE id = ?4 AND device_id = ?5
-                       AND (state = 'queued' OR (kind = 'agent.uninstall' AND state = 'succeeded' AND ?6 = 0))
-                       AND (kind <> 'log.collect' OR ?6 = 0 OR uploaded_at IS NOT NULL)
-                       AND (kind <> 'agent.update' OR ?6 = 0 OR NOT EXISTS (
-                           SELECT 1 FROM agent_releases r
-                           WHERE r.id = device_operations.release_id
-                             AND r.component = ?7
-                             AND r.sha256 <> ?8
-                       ))",
-                    params![
-                        status,
-                        detail,
-                        now,
-                        op_id,
-                        dev,
-                        success_flag,
-                        CORE_UPDATE_COMPONENT,
-                        sha,
-                    ],
-                )?;
+        // Staging is reversible. Only the next process can report a confirmed
+        // image, or the fallback process a failed trial. A late outcome may
+        // resolve a lost connection, never overwrite a final result.
+        let staged = outcome.success && match kind.as_str() {
+            "agent.update" => outcome.detail.starts_with("stage=staged:"),
+            "agent.rollback" => outcome.detail.starts_with("stage=rollback_requested:"),
+            _ => false,
+        };
+        let confirmed = outcome.success && outcome.detail.starts_with("stage=confirmed:");
+        let rolled_back = !outcome.success && outcome.detail.starts_with("stage=rolled_back:");
+        let late = previous == "unknown" && update && (confirmed || rolled_back)
+            && matches!(prior_detail.as_str(), LOST_OPERATION | TRIAL_TIMEOUT);
+        let uninstall_failure = kind == "agent.uninstall" && previous == "succeeded" && !outcome.success;
+        if previous != "queued" && !late && !uninstall_failure { return Ok(()); }
+        if staged && !prior_detail.is_empty() { return Ok(()); }
+        if update && outcome.success && !staged && prior_detail.starts_with("stage=") && !confirmed {
+            return Ok(());
+        }
+        let status = if staged { "queued" } else if outcome.success { "succeeded" } else { "failed" };
+        let now = now_unix_ms();
+        let changed = tx.execute(
+            "UPDATE device_operations
+             SET state=?1, detail=?2, finished_at=CASE WHEN ?1='queued' THEN NULL ELSE ?3 END,
+                 ticket_hash=NULL,ticket_expiry=NULL
+             WHERE id=?4 AND device_id=?5 AND state=?6
+               AND (kind<>'log.collect' OR NOT ?7 OR uploaded_at IS NOT NULL)
+               AND (kind<>'agent.update' OR NOT ?7 OR ?8 OR EXISTS (
+                   SELECT 1 FROM agent_releases r
+                   WHERE r.id=device_operations.release_id AND r.component=?9 AND length(?10)=64
+                   AND r.sha256=?10))",
+            params![status,outcome.detail,now,outcome.id,device_id,previous,outcome.success,
+                staged,CORE_UPDATE_COMPONENT,core_sha256],
+        )?;
+        if changed != 0 && (update || kind == "android.apk_update") {
+            tx.execute(
+                "INSERT INTO audit_logs(device_id,action,detail_json,created_at)
+                 VALUES(?1,'device.update.result',json_object('operation_id',?2,'kind',?3,
+                        'state',?4,'stage',?5,'late',?6),?7)",
+                params![device_id,outcome.id,kind,status,
+                    if staged {"accepted"} else if confirmed {"confirmed"} else if rolled_back {"rolled_back"} else {status},
+                    late,now],
+            )?;
+        }
         Ok(())
     }
 
@@ -992,47 +1052,59 @@ impl AgentHub {
         conn_gen: u64,
         result: &MusicSourceSyncResultPayload,
     ) -> Result<bool, ()> {
-        let dev = device_id.to_owned();
-        if !matches!(result.state.as_str(), "synced" | "partial" | "failed") {
+        use crate::music::sync::{bounded_detail,eligible};
+        if !matches!(result.state.as_str(), "synced" | "partial" | "failed")
+            || result.operation_id.is_empty() || result.operation_id.len()>128
+            || result.loaded_sources.len()>gh_protocol::MAX_MUSIC_SOURCES
+            || (!result.applied_bundle_hash.is_empty() && (result.applied_bundle_hash.len()!=64
+                || !result.applied_bundle_hash.bytes().all(|c|c.is_ascii_hexdigit())))
+        {return Ok(false);}
+        let mut ids=std::collections::HashSet::new();
+        if result.loaded_sources.iter().any(|r|!ids.insert(&r.id)
+            || !matches!(r.state.as_str(),"loaded"|"failed"|"deprecated")
+            || r.init_ms<0 || r.id.is_empty() || r.id.len()>128) {
             return Ok(false);
         }
-        let operation = result.operation_id.clone();
-        let applied_hash = result.applied_bundle_hash.clone();
-        let state = result.state.clone();
-        let detail = result.detail.clone();
-        let loaded_json =
-            serde_json::to_string(&result.loaded_sources).unwrap_or_else(|_| "[]".into());
-        let applied_at = if result.applied_at > 0 {
-            result.applied_at
-        } else {
-            now_unix_ms()
-        };
-        let now = now_unix_ms();
-        self.stores
-            .main
-            .write(move |tx| {
-                let n = tx.execute(
-                    "UPDATE device_music_sync_state SET applied_bundle_hash=?2, sync_state=?3,
-                     last_sync_detail=?4, loaded_sources_json=?5, applied_at=?6, updated_at=?7
-                     WHERE device_id=?1 AND last_operation_id=?8 AND sync_state='pushing'
-                       AND (?3<>'synced' OR desired_bundle_hash=?2)
-                       AND EXISTS(SELECT 1 FROM devices WHERE id=?1 AND conn_gen=?9)",
-                    params![
-                        dev,
-                        applied_hash,
-                        state,
-                        detail,
-                        loaded_json,
-                        applied_at,
-                        now,
-                        operation,
-                        conn_gen
-                    ],
-                )?;
-                Ok(n > 0)
-            })
-            .await
-            .map_err(|_| ())
+        let Ok(raw) = serde_json::to_string(&result.loaded_sources) else {return Ok(false);};
+        if raw.len()>gh_protocol::MAX_MUSIC_VERIFY_REPORT {return Ok(false);}
+        let dev = device_id.to_owned();
+        let reply=result.clone();
+        let detail=bounded_detail(&reply.detail);
+        self.stores.main.write(move |tx| {
+            if !eligible(tx,&dev,Some(conn_gen))? { return Ok(false); }
+            let current:Option<(String,String)> = tx.query_row(
+                "SELECT desired_bundle_hash,applied_bundle_hash FROM device_music_sync_state
+                 WHERE device_id=?1 AND last_operation_id=?2 AND sync_state='pushing'",
+                params![dev,reply.operation_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let Some((desired,previous))=current else {return Ok(false);};
+            let failed=reply.state=="failed";
+            if !failed {
+                let (_,mut items)=crate::music::sources::desired_bundle(tx,&dev)?;
+                if reply.loaded_sources.len()!=items.len() || reply.loaded_sources.iter().any(|r|
+                    !items.iter().any(|src|src.id==r.id && src.sha256==r.sha256)) {return Ok(false);}
+                let total=items.len();
+                items.retain(|src| reply.loaded_sources.iter().any(|r|r.id==src.id && r.state=="loaded"));
+                if reply.state=="synced" {
+                    if items.len()!=total || reply.applied_bundle_hash!=desired {return Ok(false);}
+                } else if items.is_empty() || items.len()==total ||
+                    (reply.applied_bundle_hash!=desired && reply.applied_bundle_hash!=gh_protocol::music_bundle_hash(&items)) {
+                    // Early 2.0 agents identified a partial load by its successful subset.
+                    return Ok(false);
+                }
+            }
+            // A failure may carry the previous bundle's statuses. Do not record
+            // those as a new deployment, or accept an uncorrelated source list.
+            let keep = failed && previous==reply.applied_bundle_hash;
+            let now=now_unix_ms();
+            let applied_at=if failed {None} else if reply.applied_at>0 {Some(reply.applied_at)} else {Some(now)};
+            let loaded=if failed {"[]"} else {raw.as_str()};
+            let n=tx.execute("UPDATE device_music_sync_state SET applied_bundle_hash=?2,sync_state=?3,
+                last_sync_detail=?4,loaded_sources_json=CASE WHEN ?8 THEN loaded_sources_json ELSE ?5 END,
+                applied_at=CASE WHEN ?8 THEN applied_at ELSE ?6 END,updated_at=?7
+                WHERE device_id=?1 AND last_operation_id=?9 AND sync_state='pushing'",
+                params![dev,reply.applied_bundle_hash,reply.state,detail,loaded,applied_at,now,keep,reply.operation_id])?;
+            Ok(n>0)
+        }).await.map_err(|_|())
     }
 
     /// 持久化节点 TTS 配置同步回执（`tts.config_sync_result`）。
@@ -1044,7 +1116,7 @@ impl AgentHub {
     ) -> Result<bool, ()> {
         let dev = device_id.to_owned();
         let sha = result.config_sha256.clone();
-        let err_msg = result.error.clone();
+        let err_msg = crate::music::sync::bounded_detail(&result.error);
         let now = now_unix_ms();
         self.stores
             .main
@@ -1055,7 +1127,10 @@ impl AgentHub {
                 }
                 let n = tx.execute(
                     "INSERT INTO device_tts_sync_state(device_id, config_sha256, error, synced_at)
-                     SELECT ?1, ?2, ?3, ?4 FROM devices WHERE id=?1 AND conn_gen=?5
+                     SELECT ?1, ?2, ?3, ?4 FROM devices d WHERE d.id=?1 AND d.conn_gen=?5
+                     AND d.conn_state<>'offline' AND d.is_demo=0 AND d.platform IN ('windows','android')
+                     AND EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id AND revoked_at IS NULL)
+                     AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials WHERE device_id=d.id)
                      ON CONFLICT(device_id) DO UPDATE SET
                         config_sha256 = excluded.config_sha256,
                         error = excluded.error,
@@ -1073,7 +1148,7 @@ impl AgentHub {
         hello: &HelloPayload,
         token_digest: &str,
         remote_ip: &str,
-    ) -> Result<(u64, u64, bool, bool, String, String, Option<DesktopPolicy>), ()> {
+    ) -> Result<OpenedSession, ()> {
         let dev = hello.device_id.clone();
         let digest = token_digest.to_owned();
         let agent_ver = hello.agent_version.clone();
@@ -1104,7 +1179,7 @@ impl AgentHub {
             .stores
             .main
             .write_result(
-                move |tx| -> Result<(u64, u64, bool, bool, String, String, Option<DesktopPolicy>), ()> {
+                move |tx| -> Result<OpenedSession, ()> {
                     let cred: Option<(String, Option<String>, i64, Option<i64>)> = tx
                         .query_row(
                             "SELECT token_hash, pending_hash, COALESCE(rotated_at, 0), revoked_at
@@ -1162,7 +1237,7 @@ impl AgentHub {
                             |r| r.get::<_, i64>(0),
                         )
                         .map(|v| v != 0)
-                        .unwrap_or(false);
+                        .map_err(|_| ())?;
 
                     let (stored_platform, old_caps_hash, cur_gen, mut agent_ack, server_seq, server_ack): (
                         String,
@@ -1190,7 +1265,7 @@ impl AgentHub {
                             },
                         )
                         .map_err(|_| ())?;
-                    if !is_ssh && stored_platform != hello_platform.as_str() {
+                    if is_ssh || stored_platform != hello_platform.as_str() {
                         return Err(());
                     }
 
@@ -1205,16 +1280,18 @@ impl AgentHub {
                         .map(|keep_system_awake| DesktopPolicy { keep_system_awake });
 
                 // 核对是否存在与当前启动 Core 摘要一致的排队热更新操作（对齐 Go `matchingCoreUpdate`）。
-                let core_update_id: String = if supports_core_update(&hello_platform, &caps_hash)
-                    && !core_sha256.is_empty()
+                // Match an already issued operation by the running image. The
+                // new Core can advertise a different capability hash.
+                let core_update_id: String = if core_sha256.len() == 64
+                    && core_sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 {
                     tx.query_row(
                         "SELECT o.id FROM device_operations o
                          JOIN agent_releases r ON r.id = o.release_id
                          WHERE o.device_id = ?1 AND o.kind = 'agent.update' AND o.state = 'queued'
-                           AND r.sha256 = ?2 AND r.component = ?3
-                         LIMIT 1",
-                        params![dev, core_sha256, CORE_UPDATE_COMPONENT],
+                           AND r.sha256 = ?2 AND r.component = ?3 AND r.platform=?4
+                         ORDER BY o.created_at DESC LIMIT 1",
+                        params![dev, core_sha256, CORE_UPDATE_COMPONENT, hello_platform.as_str()],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()
@@ -1236,15 +1313,12 @@ impl AgentHub {
                     .map_err(|_| ())?;
                     tx.execute(
                         "UPDATE device_operations
-                         SET state = CASE WHEN kind IN ('agent.restart', 'device.reboot') THEN 'succeeded' ELSE 'failed' END,
-                             detail = CASE kind
-                                 WHEN 'agent.restart' THEN '节点已重新启动'
-                                 WHEN 'device.reboot' THEN '手机已重新连接'
-                                 WHEN 'agent.update' THEN '节点已重新连接，但运行中的 Core 与目标文件不一致'
-                                 ELSE '节点已重新连接' END,
+                         SET state = 'unknown',
+                             detail = ?4,
                              finished_at = ?1, ticket_hash = NULL, ticket_expiry = NULL
-                         WHERE device_id = ?2 AND state = 'queued' AND id <> ?3",
-                        params![now, dev, core_update_id],
+                         WHERE device_id = ?2 AND state = 'queued' AND id <> ?3
+                           AND NOT (kind='agent.rollback' AND detail LIKE 'stage=rollback_requested:%')",
+                        params![now, dev, core_update_id, LOST_OPERATION],
                     )
                     .map_err(|_| ())?;
                     agent_ack = 0;
@@ -1264,8 +1338,17 @@ impl AgentHub {
                     .map_err(|_| ())?;
                 }
 
-                crate::agents::inventory::reconcile_tasks(tx,&dev,&inventory,now).map_err(|_|())?;
-                let next_gen = cur_gen + 1;
+                let deferred_cancels = crate::agents::inventory::reconcile_tasks(tx, &dev, &inventory, now)
+                    .map_err(|_| ())?;
+                let probe = inventory.supports_tcping_v1();
+                crate::probe::config::record_capability_in_tx(
+                    tx, &dev, u32::from(probe), if probe { &inventory.probe_fields } else { &[] },
+                ).map_err(|_| ())?;
+                let next_gen = cur_gen.checked_add(1).ok_or(())?;
+                tx.execute(
+                    "UPDATE device_sessions SET disconnected_at=?1, reason='replaced'
+                     WHERE device_id=?2 AND disconnected_at IS NULL", params![now, dev],
+                ).map_err(|_| ())?;
                 let task_protocol = if supports_brain(&hello_platform, &caps_hash) {
                     2i64
                 } else if supports_tasks(&hello_platform, &caps_hash) {
@@ -1273,11 +1356,17 @@ impl AgentHub {
                 } else {
                     0i64
                 };
-                let need_caps = old_caps_hash != caps_hash || fresh || music_engine_ready;
+                // A previous connection may have closed before sending its
+                // requested capability report. A hash alone is not a report.
+                let missing_caps:bool=tx.query_row(
+                    "SELECT COALESCE(caps_json,'[]')='[]' AND COALESCE(mcp_tools,'[]')='[]'
+                     FROM devices WHERE id=?1",[&dev],|r|r.get(0)).map_err(|_|())?;
+                let need_caps = old_caps_hash != caps_hash || fresh || music_engine_ready || missing_caps;
                 if old_caps_hash!=caps_hash || fresh{
                     tx.execute("UPDATE devices SET caps_json='[]',mcp_tools='[]',mcp_resources='[]' WHERE id=?1",[&dev]).map_err(|_|())?;
                 }
 
+                crate::fleet::retire_host_devices(tx, &dev, now).map_err(|_| ())?;
                 MusicRequestService::interrupt_in_tx(tx, Some(&dev), now).map_err(|_| ())?;
                 tx.execute(
                     "UPDATE devices
@@ -1316,6 +1405,7 @@ impl AgentHub {
                     core_update_id,
                     token_rotate,
                     desktop_policy,
+                    deferred_cancels,
                 ))
             })
             .await
@@ -1414,16 +1504,16 @@ impl AgentHub {
         let agent_seq = frame.seq;
         let controller_ack = frame.ack;
         let dev = device_id.to_owned();
-        let now = now_unix_ms();
         self.stores
             .main
             .write(move |tx| {
+                let now = now_unix_ms();
                 let changed = tx.execute(
                     "UPDATE devices
                      SET agent_ack = MAX(agent_ack, ?1),
                          controller_ack = CASE WHEN ?2 > controller_ack THEN ?2 ELSE controller_ack END,
                          last_seen_at = ?3
-                     WHERE id = ?4 AND conn_gen = ?5 AND (?1=0 OR agent_ack=?1-1)",
+                     WHERE id = ?4 AND conn_gen = ?5 AND ?2 <= controller_seq AND (?1=0 OR agent_ack=?1-1)",
                     params![agent_seq as i64, controller_ack as i64, now, dev, conn_gen as i64],
                 )?;
                 if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
@@ -1441,7 +1531,7 @@ impl AgentHub {
                     }
                     MessageType::OperationResult|MessageType::AgentUpdateResult|MessageType::LogReady=>{
                         let outcome=frame.parse_payload().map_err(|_|rusqlite::Error::InvalidQuery)?;
-                        Self::apply_operation_outcome(tx,&dev,&sha,&outcome)?;
+                        Self::apply_operation_outcome(tx,&dev,&sha,&frame.msg_type,&outcome)?;
                     }
                     _=>return apply_agent_task_frame(tx,&dev,&frame,now),
                 }
@@ -1464,7 +1554,7 @@ impl AgentHub {
             .write(move |tx| {
                 let changed = tx.execute(
                     "UPDATE devices SET controller_ack = ?1
-                     WHERE id = ?2 AND conn_gen = ?3 AND controller_ack < ?1",
+                     WHERE id = ?2 AND conn_gen = ?3 AND controller_ack < ?1 AND ?1 <= controller_seq",
                     params![controller_ack as i64, dev, conn_gen as i64],
                 )?;
                 if changed > 0 {
@@ -1491,6 +1581,7 @@ impl AgentHub {
                     params![now, dev, conn_gen as i64],
                 )?;
                 if changed > 0 {
+                    crate::fleet::retire_host_devices(tx, &dev, now)?;
                     MusicRequestService::interrupt_in_tx(tx, Some(&dev), now)?;
                     crate::workbench::events::record_change_in_tx(tx, &dev)?;
                 }

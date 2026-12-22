@@ -30,9 +30,9 @@ impl NetRateTracker {
                 let drx = (rx_total_bytes - self.last_rx_bytes) as u128;
                 let dtx = (tx_total_bytes - self.last_tx_bytes) as u128;
                 // bps = 8 * delta_bytes / (dt_ms / 1000) = 8000 * delta_bytes / dt_ms
-                let rx_bps = ((drx * 8_000) / dt_ms) as u64;
-                let tx_bps = ((dtx * 8_000) / dt_ms) as u64;
-                Some((rx_bps, tx_bps))
+                let rx_bps = u64::try_from((drx * 8_000) / dt_ms).ok();
+                let tx_bps = u64::try_from((dtx * 8_000) / dt_ms).ok();
+                rx_bps.zip(tx_bps)
             }
             _ => None,
         };

@@ -104,7 +104,18 @@ impl LocalAudioProxyState {
     /// 写入端通知新增已落盘字节，唤醒阻塞等待未来区段的播放器读取协程。
     pub fn publish_progress(&self, token: &str, bytes_on_disk: u64) {
         if let Some(entry) = self.get_active(token) {
-            entry.published_bytes.fetch_max(bytes_on_disk, Ordering::AcqRel);
+            if entry.finished.load(Ordering::Acquire) || entry.failed.load(Ordering::Acquire) {
+                return;
+            }
+            if bytes_on_disk > MAX_PROXY_CACHE_BYTES
+                || (entry.total_bytes > 0 && bytes_on_disk > entry.total_bytes)
+            {
+                entry.failed.store(true, Ordering::Release);
+            } else {
+                entry
+                    .published_bytes
+                    .fetch_max(bytes_on_disk, Ordering::AcqRel);
+            }
             entry.progress_notify.notify_waiters();
         }
     }
@@ -112,8 +123,16 @@ impl LocalAudioProxyState {
     /// 写入端标记渐进缓存完成或失败并立即唤醒全部等待读取者。
     pub fn mark_stream_ended(&self, token: &str, final_bytes: u64, ok: bool) {
         if let Some(entry) = self.get_active(token) {
-            entry.published_bytes.store(final_bytes, Ordering::Release);
-            if ok {
+            if entry.finished.load(Ordering::Acquire) || entry.failed.load(Ordering::Acquire) {
+                return;
+            }
+            if ok
+                && final_bytes > 0
+                && final_bytes <= MAX_PROXY_CACHE_BYTES
+                && final_bytes >= entry.published_bytes.load(Ordering::Acquire)
+                && (entry.total_bytes == 0 || final_bytes == entry.total_bytes)
+            {
+                entry.published_bytes.store(final_bytes, Ordering::Release);
                 entry.finished.store(true, Ordering::Release);
             } else {
                 entry.failed.store(true, Ordering::Release);
@@ -123,7 +142,12 @@ impl LocalAudioProxyState {
     }
 
     pub fn revoke(&self, token: &str) {
-        if let Some(entry) = self.entries.write().expect("audio proxy lock").remove(token) {
+        if let Some(entry) = self
+            .entries
+            .write()
+            .expect("audio proxy lock")
+            .remove(token)
+        {
             entry.failed.store(true, Ordering::Release);
             entry.progress_notify.notify_waiters();
         }
@@ -152,6 +176,8 @@ pub struct RunningAudioProxy {
     pub addr: SocketAddr,
     pub state: LocalAudioProxyState,
     handle: tokio::task::JoinHandle<()>,
+    producer: Option<tokio::task::AbortHandle>,
+    temporary: Option<PathBuf>,
 }
 
 impl RunningAudioProxy {
@@ -169,6 +195,8 @@ impl RunningAudioProxy {
             addr,
             state,
             handle,
+            producer: None,
+            temporary: None,
         })
     }
 
@@ -176,9 +204,26 @@ impl RunningAudioProxy {
         format!("http://127.0.0.1:{}/stream/{token}", self.addr.port())
     }
 
+    pub(super) fn own_cache(&mut self, path: PathBuf, task: Option<tokio::task::AbortHandle>) {
+        self.temporary = Some(path);
+        self.producer = task;
+    }
+
     pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for RunningAudioProxy {
+    fn drop(&mut self) {
+        if let Some(task) = self.producer.take() {
+            task.abort();
+        }
         self.state.revoke_all();
         self.handle.abort();
+        if let Some(path) = self.temporary.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -191,19 +236,21 @@ async fn handle_stream(
     let Some(entry) = state.get_active(&token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let total = entry.total_bytes;
+    if entry.failed.load(Ordering::Acquire) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let total = if entry.total_bytes == 0 && entry.finished.load(Ordering::Acquire) {
+        entry.published_bytes.load(Ordering::Acquire)
+    } else {
+        entry.total_bytes
+    };
     let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
     let (status, start, end_opt) = match (range_hdr, total) {
         (None, 0) => (StatusCode::OK, 0u64, None),
         (None, t) => (StatusCode::OK, 0u64, Some(t.saturating_sub(1))),
-        (Some(_), 0) => {
-            // 未知总长流不支持随机 Range 定位，返回 416 以促使播放器顺序拉流。
-            let mut resp = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            resp.headers_mut()
-                .insert(header::CONTENT_RANGE, HeaderValue::from_static("bytes */*"));
-            return resp;
-        }
+        // Unknown-length streams can ignore Range and send a sequential 200 response.
+        (Some(_), 0) => (StatusCode::OK, 0, None),
         (Some(raw), t) => match parse_byte_range(raw, t) {
             Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, Some(e)),
             None => {
@@ -222,15 +269,24 @@ async fn handle_stream(
     } else {
         // 仅等待起点处首个可读字节，绝不等待整曲下完；随后按 64 KiB 渐进流式推送（H02.5）。
         if !wait_for_progress(&entry, start.saturating_add(1), Duration::from_secs(15)).await {
-            return StatusCode::GATEWAY_TIMEOUT.into_response();
+            return if entry.failed.load(Ordering::Acquire) {
+                StatusCode::BAD_GATEWAY.into_response()
+            } else {
+                StatusCode::GATEWAY_TIMEOUT.into_response()
+            };
         }
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
         let entry_clone = entry.clone();
         tokio::spawn(async move {
-            let Ok(mut file) = tokio::fs::File::open(&entry_clone.file_path).await else {
-                return;
+            let mut file = match tokio::fs::File::open(&entry_clone.file_path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
             };
-            if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            if let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await {
+                let _ = tx.send(Err(err)).await;
                 return;
             }
             let mut pos = start;
@@ -242,10 +298,14 @@ async fn handle_stream(
                         break;
                     }
                 }
-                let published = entry_clone.published_bytes.load(Ordering::Acquire);
                 let finished = entry_clone.finished.load(Ordering::Acquire);
-                let failed = entry_clone.failed.load(Ordering::Acquire);
-                if failed {
+                let published = entry_clone.published_bytes.load(Ordering::Acquire);
+                if entry_clone.failed.load(Ordering::Acquire)
+                    || now_unix_ms() >= entry_clone.expires_at_ms
+                {
+                    let _ = tx
+                        .send(Err(std::io::Error::other("audio stream interrupted")))
+                        .await;
                     break;
                 }
                 let avail = published.saturating_sub(pos);
@@ -253,13 +313,18 @@ async fn handle_stream(
                     if finished {
                         break;
                     }
-                    if !wait_for_progress(
-                        &entry_clone,
-                        pos.saturating_add(1),
-                        Duration::from_secs(15),
-                    )
-                    .await
-                    {
+                    let ready = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = wait_for_progress(&entry_clone, pos + 1, Duration::from_secs(15)) => result,
+                    };
+                    if !ready {
+                        if !entry_clone.finished.load(Ordering::Acquire)
+                            || entry_clone.failed.load(Ordering::Acquire)
+                        {
+                            let _ = tx
+                                .send(Err(std::io::Error::other("audio stream interrupted")))
+                                .await;
+                        }
                         break;
                     }
                     continue;
@@ -274,6 +339,9 @@ async fn handle_stream(
                 match file.read(&mut buf[..to_read]).await {
                     Ok(0) => {
                         if finished {
+                            let _ = tx
+                                .send(Err(std::io::Error::other("truncated audio cache")))
+                                .await;
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -361,18 +429,19 @@ pub async fn wait_for_progress(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if entry.failed.load(Ordering::Acquire) {
+        let notified = entry.progress_notify.notified();
+        if entry.failed.load(Ordering::Acquire) || now_unix_ms() >= entry.expires_at_ms {
             return false;
         }
+        let finished = entry.finished.load(Ordering::Acquire);
         let published = entry.published_bytes.load(Ordering::Acquire);
-        if published >= needed_end || entry.finished.load(Ordering::Acquire) {
+        if published >= needed_end || finished {
             return published >= needed_end;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return false;
         }
-        let notified = entry.progress_notify.notified();
         if tokio::time::timeout(remaining, notified).await.is_err() {
             return false;
         }

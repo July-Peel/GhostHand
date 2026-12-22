@@ -120,7 +120,7 @@ pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), 
         session_locks: Default::default(),
         pair_limiter: Arc::new(crate::agents::PairRateLimiter::new()),
         rdp_ops: Arc::new(crate::agents::RdpOperationManager::new()),
-        ssh_sessions: Arc::new(crate::fleet::SshSessionManager::new()),
+        ssh_sessions: Arc::clone(&hub.ssh_sessions),
         config: Arc::new(config),
         stores,
         auth,
@@ -200,6 +200,7 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
     let cleanup_shutdown = shutdown.clone();
     let cleanup = tokio::spawn(async move {
         let mut last_backup_day = None;
+        let mut metrics_backup_day = None;
         let mut last_prune_day = None;
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -218,6 +219,14 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
                         {
                             Err(e) => tracing::warn!(error = %e, "daily backup failed"),
                             Ok(()) => last_backup_day = Some(day),
+                        }
+                    }
+                    if metrics_backup_day != Some(day) {
+                        if let Some(metrics) = cleanup_state.stores.metrics.as_ref() {
+                            match crate::db::daily_metrics_backup(metrics, &cleanup_state.config.data_dir, day).await {
+                                Ok(()) => metrics_backup_day = Some(day),
+                                Err(e) => tracing::warn!(error = %e, "metrics backup failed"),
+                            }
                         }
                     }
                     if last_prune_day != Some(day) {

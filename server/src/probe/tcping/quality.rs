@@ -200,7 +200,10 @@ pub async fn build_device_probe_detail(
             r.error_code.as_deref().or_else(|| r.target_errors.values().next().map(String::as_str))
         }
     });
-    let latest_host = latest_host.filter(|h| host_running && h.revision == auth_dev.revision);
+    let latest_host = latest_host.filter(|h| {
+        host_running && h.revision == auth_dev.revision
+            && now_unix_ms().saturating_sub(h.received_at) <= (i64::from(h.period_ms) * 3).max(15_000)
+    });
 
     let supported = auth_dev.protocol_version >= 1
         && auth_dev.fields.iter().any(|f| f == "tcping_v1");
@@ -230,7 +233,8 @@ pub async fn build_device_probe_detail(
         "stale"
     } else if auth_dev.applied_revision != Some(auth_dev.revision) || !rt.as_ref().is_some_and(|r| r.acknowledged) {
         "awaiting_apply"
-    } else if last_sample_at.is_none() && has_enabled_targets {
+    } else if (last_sample_at.is_none() && has_enabled_targets)
+        || (host_running && latest_host.is_none()) {
         "awaiting_first_sample"
     } else if running {
         "measuring"
