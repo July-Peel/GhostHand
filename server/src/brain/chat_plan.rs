@@ -399,17 +399,25 @@ pub fn is_high_risk_level(risk: &str) -> bool {
         || risk.eq_ignore_ascii_case("system")
 }
 
+pub(crate) fn is_read_only_call(
+    call: &PlannedChatCall,
+    tool_risks: &HashMap<String, String>,
+) -> bool {
+    let canonical = controller_risk(&call.tool_name);
+    canonical == "read_only"
+        && tool_risks.get(&call.tool_name).map(String::as_str).unwrap_or(canonical) == "read_only"
+        && call.arguments["from_clipboard"] != true
+        && call.arguments.get("file_path").is_none()
+        && call.arguments.get("save_audio_path").is_none()
+        && call.arguments["overwrite"] != true
+}
+
 /// 仅只读请求可跨设备并发，审批和交互步骤始终保持模型给出的原序。
 pub fn should_serialize_calls(
     planned: &[PlannedChatCall],
     tool_risks: &HashMap<String, String>,
 ) -> bool {
-    if planned.iter().filter(|c|c.plan_error.is_none()).any(|c| {
-        let risk=tool_risks.get(&c.tool_name).map(String::as_str).unwrap_or_else(||controller_risk(&c.tool_name));
-        risk!="read_only" || controller_risk(&c.tool_name)!="read_only"
-            || c.arguments["from_clipboard"]==true || c.arguments.get("file_path").is_some()
-            || c.arguments.get("save_audio_path").is_some() || c.arguments["overwrite"]==true
-    }) {
+    if planned.iter().any(|c| c.plan_error.is_none() && !is_read_only_call(c, tool_risks)) {
         return true;
     }
     let distinct: BTreeSet<&str> = planned

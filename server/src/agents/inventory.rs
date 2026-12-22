@@ -132,6 +132,7 @@ pub(crate) fn reconcile_tasks(
             )?;
         }
         tx.execute("UPDATE tasks SET state=?1,error_code=?2,step_name=?3,finished_at=?4,control='',stalled=0 WHERE id=?5",params![state,code,detail,now,id])?;
+        crate::workbench::reports::finish_active_step(tx, &id, state, now)?;
         tx.execute("UPDATE confirmations SET decision='cancelled',decided_at=?1 WHERE task_id=?2 AND decision='pending'",params![now,id])?;
         append_task_event_in_tx(
             tx,

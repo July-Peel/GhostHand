@@ -591,7 +591,7 @@ impl AgentHub {
                 let silent = env.msg_type == MessageType::TaskHeartbeat
                     && env
                         .parse_payload::<gh_protocol::TaskStatus>()
-                        .is_ok_and(|s| s.heartbeat_only);
+                        .is_ok_and(|s| s.heartbeat_only && s.call_id.is_empty());
                 match self
                     .commit_report(&device_id, conn_gen, &core_sha256, env)
                     .await

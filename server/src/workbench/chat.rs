@@ -759,7 +759,7 @@ pub async fn submit_user_message(
                     &task_id,
                     "brain",
                     "AI 任务启动",
-                    "running",
+                    "succeeded",
                     "控制器大脑开始分析指令",
                     0,
                     0,

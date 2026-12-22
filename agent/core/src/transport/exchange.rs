@@ -412,7 +412,7 @@ pub async fn run_single_connection(
     let mut source_sync: Option<
         futures_util::future::BoxFuture<'_, gh_protocol::MusicSourceSyncResultPayload>,
     > = None;
-    let mut pending = std::collections::HashMap::<String, AbortHandle>::new();
+    let mut pending = std::collections::HashMap::<String, (AbortHandle, String)>::new();
     let mut upload_waiters = std::collections::HashMap::<String, oneshot::Sender<UploadTicketPayload>>::new();
     let mut upload_workers = std::collections::HashMap::<String, tokio::task::JoinHandle<()>>::new();
     let mut upload_tasks = std::collections::HashMap::<String, String>::new();
@@ -527,7 +527,15 @@ pub async fn run_single_connection(
                 }
             }
             Some((id,result))=calls.next(), if !calls.is_empty()=>{
+                let result: gh_protocol::MCPResult = result;
                 pending.remove(&id);
+                if welcome.task_heartbeat && welcome.active_task_heartbeat {
+                    let status = TaskStatus {
+                        task_id: result.task_id.clone(), state: TaskState::Running, step_index: 0,
+                        heartbeat_only: true, call_id: result.call_id.clone(), returning: true,
+                    };
+                    let _ = send_reply(journal, &outbound, MessageType::TaskHeartbeat, &status, false).await;
+                }
                 let _ = send_reply(journal,&outbound,MessageType::McpToolResult,&result,true).await;
             }
             Some(upload) = browser_upload_rx.recv() => {
@@ -698,7 +706,7 @@ pub async fn run_single_connection(
                 for task in ctx.tasks.list(){
                     let id=task.task_id;
                     if ctx.tasks.deadline(&id).is_some_and(|t|t<=now_unix_ms()){
-                        if let Some(handle)=pending.get(&id){handle.abort()}
+                        if let Some((handle, _))=pending.get(&id){handle.abort()}
                         if let Some(upload_id) = upload_tasks.remove(&id) {
                             upload_waiters.remove(&upload_id);
                             if let Some(worker) = upload_workers.remove(&upload_id) { worker.abort(); }
@@ -708,7 +716,8 @@ pub async fn run_single_connection(
                         let expired=session::outcome(id,TaskState::Expired,Some(ErrorCode::Timeout),None);
                         let _ = send_reply(journal,&outbound,MessageType::TaskResult,&expired,true).await;
                     }else if welcome.task_heartbeat && welcome.active_task_heartbeat{
-                        let status=TaskStatus{task_id:id,state:task.state,step_index:task.step_index,heartbeat_only:true};
+                        let call_id = pending.get(&id).map(|(_, call)| call.clone()).unwrap_or_default();
+                        let status=TaskStatus{task_id:id,state:task.state,step_index:task.step_index,heartbeat_only:true,call_id,returning:false};
                         let _ = send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,false).await;
                     }
                 }
@@ -1049,7 +1058,7 @@ pub async fn run_single_connection(
                         let Ok(ctrl)=env.parse_payload::<TaskControl>() else{continue};
                         let id=ctrl.task_id;
                         if env.msg_type!=MessageType::TaskResume{
-                            if let Some(handle)=pending.get(&id){handle.abort()}
+                            if let Some((handle, _))=pending.get(&id){handle.abort()}
                         }
                         match env.msg_type{
                             MessageType::TaskCancel=>{
@@ -1074,7 +1083,7 @@ pub async fn run_single_connection(
                                 let state=if env.msg_type==MessageType::TaskPause{TaskState::Paused}else{TaskState::Running};
                                 if let Some(task)=ctx.tasks.list().into_iter().find(|t|t.task_id==id){
                                     ctx.tasks.update_state(&id,state,task.step_index);
-                                    let status=TaskStatus{task_id:id,state,step_index:task.step_index,heartbeat_only:false};
+                                    let status=TaskStatus{task_id:id,state,step_index:task.step_index,heartbeat_only:false,call_id:String::new(),returning:false};
                                     let _ = send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,true).await;
                                 }
                             }
@@ -1091,7 +1100,14 @@ pub async fn run_single_connection(
                         }
                         ctx.tasks.update_state(&id,TaskState::Running,call.display.step_index);
                         let (handle,registration)=AbortHandle::new_pair();
-                        pending.insert(id.clone(),handle);
+                        pending.insert(id.clone(), (handle, call.call_id.clone()));
+                        if welcome.task_heartbeat && welcome.active_task_heartbeat {
+                            let status = TaskStatus {
+                                task_id: id.clone(), state: TaskState::Running, step_index: call.display.step_index,
+                                heartbeat_only: true, call_id: call.call_id.clone(), returning: false,
+                            };
+                            let _ = send_reply(journal, &outbound, MessageType::TaskHeartbeat, &status, false).await;
+                        }
                         let audio=ctx.audio.clone();
                         let native=ctx.native_helper.clone();
                         let caps=caps.clone();
@@ -1355,7 +1371,7 @@ pub async fn run_single_connection(
     };
 
     // 6. 断连强制清理：停表、关闭全部终端子进程、清理 SSH 代理会话、清队列、中止写任务。
-    for (id, handle) in pending.drain() {
+    for (id, (handle, _)) in pending.drain() {
         handle.abort();
         if ctx.tasks.deadline(&id).is_some() {
             task_journal.mark_uncertain(&id);

@@ -28,7 +28,9 @@ const stateText: Record<TaskCard['state'], string> = {
 }
 const stepText: Record<string, string> = {
   running: '开始', waiting_user: '待确认', succeeded: '完成', failed: '失败', cancelled: '已取消', expired: '已过期',
+  queued: '排队中', returning: '等待回传', unknown: '待核实',
 }
+const pendingToolStates = new Set(['queued', 'running', 'returning'])
 const taskErrors: Record<string, string> = {
   E_DESKTOP_LOCKED: '请登录或解锁 Windows 桌面后重新截图。',
   E_HELPER_UNAVAILABLE: 'Windows 执行器暂时不可用。',
@@ -760,12 +762,21 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
   }
   const remoteSteps = card.timeline.filter(event => event.step_key === 'remote_tool')
   const runningRemoteSteps = remoteSteps.filter(event => event.status === 'running')
+  const toolSteps = card.timeline.filter(event => event.step_key.startsWith('tool:'))
+  const activeTool = toolSteps.find(event => pendingToolStates.has(event.status))
+  const needsReview = toolSteps.some(event => event.status === 'unknown')
+  const canRetry = card.source !== 'chat' && !needsReview && (card.state === 'failed' || card.state === 'expired')
   const showLocalSteps = remoteSteps.length === 0 || card.timeline.some(event => event.attempt > 0)
-  const stepIndex = (showLocalSteps ? card.step_index : 0) + remoteSteps.length - runningRemoteSteps.length
-  const stepTotal = (showLocalSteps ? card.step_total : 0) + remoteSteps.length
+  // AI 的后续调用数由模型动态决定，保留最后一步给任务总结。
+  const stepTotal = toolSteps.length > 0 ? toolSteps.length + remoteSteps.length + 1
+    : (showLocalSteps ? card.step_total : 0) + remoteSteps.length
+  const stepIndex = toolSteps.length > 0
+    ? card.state === 'succeeded' ? stepTotal : [...toolSteps, ...remoteSteps].filter(event => event.status === 'succeeded').length
+    : (showLocalSteps ? card.step_index : 0) + remoteSteps.length - runningRemoteSteps.length
   const remoteLabel = runningRemoteSteps.map(event => event.step_name).join(' · ')
-  const subtitle = card.state === 'queued' ? queueText : remoteLabel ||
-    (showLocalSteps ? card.step_name : remoteSteps.at(-1)?.step_name)
+  const subtitle = card.state === 'queued' ? queueText
+    : card.state === 'running' && activeTool ? `${activeTool.step_name} · ${activeTool.detail}`
+    : remoteLabel || (showLocalSteps ? card.step_name : remoteSteps.at(-1)?.step_name)
   const elapsed = card.started_at === null ? null : Math.max(card.elapsed_ms, (card.finished_at ?? now) - card.started_at) / 1000
   const pendingText = { pause: '正在暂停', resume: '正在继续', cancel: '终止中', force: '强制终止中' }
   const error = card.error_code && card.state === 'failed' ? taskErrors[card.error_code] ?? card.error_code : null
@@ -773,12 +784,11 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
     card.state === 'succeeded' ? 'green'
       : card.state === 'failed' ? 'red'
       : card.state === 'running' ? 'violet'
-      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired'].includes(card.state) ? 'amber'
+      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired', 'unknown'].includes(card.state) ? 'amber'
       : 'gray'
   const hasActions = (controllable && !card.control && (card.state === 'running' || card.state === 'paused'))
     || canCancel || (device.is_demo && card.state === 'queued')
-    || awaitingForce
-    || (card.source !== 'chat' && (card.state === 'failed' || card.state === 'expired'))
+    || awaitingForce || canRetry
 
   return (
     <PinTaskCard
@@ -790,15 +800,23 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
       stepTotal={stepTotal}
       progressNote={subtitle || undefined}
       elapsedText={elapsed !== null ? `${elapsed.toFixed(1)} s` : null}
-      defaultStepsOpen={remoteSteps.length > 0}
-      steps={card.timeline.map(event => ({
-        key: event.seq,
-        label: [event.step_name, event.detail !== event.step_name && event.detail, event.step_name && stepText[event.status]].filter(Boolean).join(' · '),
-        done: event.status === 'succeeded',
-        meta: (event.attempt > 0 || event.step_key === 'remote_tool') && event.status !== 'running'
-          ? (event.elapsed_ms / 1000).toFixed(2) + ' s'
-          : timeFormat.format(event.created_at),
-      }))}
+      defaultStepsOpen={remoteSteps.length > 0 || needsReview || toolSteps.some(event => event.status === 'failed')}
+      steps={card.timeline.map(event => {
+        const tool = event.step_key.startsWith('tool:')
+        const pending = tool && pendingToolStates.has(event.status)
+        const duration = pending ? Math.max(event.elapsed_ms, (card.finished_at ?? now) - event.created_at) : event.elapsed_ms
+        const label = tool
+          ? [event.step_name, event.status === 'failed' && '失败', event.detail || stepText[event.status]]
+          : [event.step_name, event.detail !== event.step_name && event.detail, event.step_name && stepText[event.status]]
+        return {
+          key: event.seq,
+          label: label.filter(Boolean).join(' · '),
+          done: event.status === 'succeeded',
+          meta: tool || ((event.attempt > 0 || event.step_key === 'remote_tool') && event.status !== 'running')
+            ? (duration / 1000).toFixed(2) + ' s'
+            : timeFormat.format(event.created_at),
+        }
+      })}
       actions={hasActions ? (
         <div className="task-controls">
           {controllable && !card.control && card.state === 'running' &&
@@ -809,7 +827,7 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
             <button className="text-button" type="button" disabled={control.isPending} onClick={() => control.mutate('cancel')}>{card.state === 'queued' ? '撤回' : '终止'}</button>}
           {awaitingForce &&
             <button className="text-button task-force" type="button" disabled={control.isPending} onClick={() => control.mutate('force')}>强制终止</button>}
-          {card.source !== 'chat' && (card.state === 'failed' || card.state === 'expired') &&
+          {canRetry &&
             <button className="text-button" type="button" disabled={control.isPending} onClick={() => control.mutate('retry')}>重试</button>}
         </div>
       ) : undefined}

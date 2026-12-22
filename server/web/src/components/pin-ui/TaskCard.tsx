@@ -89,6 +89,9 @@ export function PinTaskCard({
   const reduced = useReducedMotion()
   const uid = useId()
   const [expanded, setExpanded] = useState(defaultStepsOpen)
+  useEffect(() => {
+    if (defaultStepsOpen) setExpanded(true)
+  }, [defaultStepsOpen])
   const [dpr, setDpr] = useState(1)
   const pctRef = useRef<HTMLSpanElement>(null)
   const prevPct = useRef(0)

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use gh_protocol::{
-    new_id, now_unix_ms, sha256_hex, MCPCall, MCPResult, MCPTool, MessageType, TaskDisplay,
+    new_id, now_unix_ms, sha256_hex, MCPCall, MCPTool, MessageType, TaskDisplay,
     TaskRef, TaskState, TOOL_CONFIRM,
 };
 use rusqlite::{params, OptionalExtension};
@@ -173,6 +173,8 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         .input_items
         .push(json!({"role":"user","content":prompt}));
 
+    let mut uncertain_write = false;
+    let mut assignment_closed = false;
     for step in 1..=MAX_BRAIN_STEPS {
         // 每轮前核查任务是否被暂停或取消（严格遵守人工控制指令）。
         if !wait_while_paused_or_check_active(&state, &task.id).await {
@@ -186,7 +188,13 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
             let mut mentions=super::mentions::resolve(&state,&task.device_id,&task.prompt).await;
             mentions.retain(|m|m["device_id"].as_str().map_or(true,|id|pinned.contains(id)));
             let allowed:std::collections::BTreeSet<String>=mentions.iter().filter_map(|m|m["device_id"].as_str().map(str::to_owned)).collect();
-            let tools=turn_tools(&state,&task,&allowed).await;
+            let mut tools=turn_tools(&state,&task,&allowed).await;
+            if assignment_closed {
+                tools.clear();
+            } else if uncertain_write {
+                tools.retain(|t| t.name == "devices_list" ||
+                    (t.risk_level == "read_only" && super::chat_plan::controller_risk(&t.name) == "read_only"));
+            }
             let risks:HashMap<String,String>=tools.iter().map(|t|(t.name.clone(),t.risk_level.clone())).collect();
             let (api_tools,name_map)=build_response_tools(&tools);
             session.tools_hash=sha256_hex(serde_json::to_string(&api_tools).unwrap_or_default().as_bytes());
@@ -208,11 +216,18 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
             if !wait_while_paused_or_check_active(&state, &task.id).await {
                 return;
             }
+            let turn_instructions = if assignment_closed {
+                format!("{instructions}\n本次设备任务已停止下发。请根据现有回执总结，说明哪些结果尚未确认，不要声称已执行成功。")
+            } else if uncertain_write {
+                format!("{instructions}\n先前操作可能已部分执行。本任务仅允许只读核实，禁止重试或继续修改。请说明未核实的结果和安全的检查方法。")
+            } else {
+                instructions.clone()
+            };
             let result = call_openai_responses(
                 &settings.llm.base_url,
                 &settings.llm.api_key,
                 &settings.llm.model,
-                &instructions,
+                &turn_instructions,
                 &input,
                 &api_tools,
                 &name_map,
@@ -235,12 +250,12 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 Err(err) if err == super::provider::OVERFLOW && !retried => {
                     retried = true;
                     if !super::compact::overflow(&mut session, &settings.llm).await {
-                        finish_brain_failure(&state, &task, &err).await;
+                        finish_brain(&state, &task, &err, None, uncertain_write).await;
                         return;
                     }
                 }
                 Err(err) => {
-                    finish_brain_failure(&state, &task, &err).await;
+                    finish_brain(&state, &task, &err, None, uncertain_write).await;
                     return;
                 }
             }
@@ -250,7 +265,9 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         session.last_cached_tokens = turn.cached_tokens;
 
         if turn.calls.is_empty() {
-            let reply = if turn.text.trim().is_empty() {
+            let reply = if turn.text.trim().is_empty() && (uncertain_write || assignment_closed) {
+                "未能确认工具执行结果，请先核对设备状态。".to_owned()
+            } else if turn.text.trim().is_empty() {
                 "已完成处理。".to_owned()
             } else {
                 turn.text.clone()
@@ -260,7 +277,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 "content": reply
             }));
             session.quick_message_id = session.quick_message_id.max(pending_quick_msg_id);
-            finish_brain(&state, &task, &reply, Some(session)).await;
+            finish_brain(&state, &task, &reply, Some(session), uncertain_write || assignment_closed).await;
             return;
         }
 
@@ -309,6 +326,14 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         Some(json!({ "error": err }).to_string());
                     continue;
                 }
+                let read_only = super::chat_plan::is_read_only_call(call, &tool_risks);
+                // 同一轮可能一次给出多条命令，必须在每次下发（含自动审批）前重新判断。
+                if assignment_closed || (uncertain_write && !read_only && call.tool_name != "devices_list") {
+                    planned_outputs[call.original_index] = Some(json!({
+                        "error":"前一调用结果待核实，已阻止后续操作。","not_executed":true
+                    }).to_string());
+                    continue;
+                }
                 if call.tool_name == "devices_list" {
                     let list_json = build_devices_list_tool_output(&state).await;
                     planned_outputs[call.original_index] = Some(list_json);
@@ -347,7 +372,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         // The decision transaction already cancelled the task and wrote the reply.
                         Ok(Approval::Denied) => return,
                         Err(reason) => {
-                            finish_brain_failure(&state, &task, &reason).await;
+                            finish_brain(&state, &task, &reason, None, uncertain_write).await;
                             return;
                         }
                     }
@@ -422,10 +447,14 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         // The decision transaction already cancelled the task and wrote the reply.
                         Ok(_) => return,
                         Err(reason) => {
-                            finish_brain_failure(&state, &task, &reason).await;
+                            finish_brain(&state, &task, &reason, None, uncertain_write).await;
                             return;
                         }
                     }
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&out) {
+                    assignment_closed |= value["assignment_closed"] == true;
+                    uncertain_write |= !read_only && outcome_unknown(&value);
                 }
                 planned_outputs[call.original_index] = Some(out);
             }
@@ -456,7 +485,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                 for (idx,out) in items {planned_outputs[idx]=Some(out);}
                             }
                             Ok(Err(Some(reason))) => {
-                                finish_brain_failure(&state, &task, &reason).await;
+                                finish_brain(&state, &task, &reason, None, uncertain_write).await;
                                 return;
                             }
                             Ok(Err(None)) => return,
@@ -552,7 +581,12 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                 Err(reason) => return Err(Some(reason)),
                             }
                         }
+                        let closed = same_device && serde_json::from_str::<serde_json::Value>(&out)
+                            .is_ok_and(|v| v["assignment_closed"] == true);
                         group_out.push((call.original_index, out));
+                        if closed {
+                            break;
+                        }
                     }
                     Ok(group_out)
                 });
@@ -565,7 +599,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         }
                     }
                     Ok(Err(Some(reason))) => {
-                        finish_brain_failure(&state, &task, &reason).await;
+                        finish_brain(&state, &task, &reason, None, uncertain_write).await;
                         return;
                     }
                     Ok(Err(None)) => return,
@@ -575,6 +609,11 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         }
 
         for (call, out) in planned.iter().zip(planned_outputs.into_iter()) {
+            if !serialize && call.target_device_id == task.device_id {
+                assignment_closed |= out.as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .is_some_and(|v| v["assignment_closed"] == true);
+            }
             session.input_items.push(json!({
                 "type": "function_call_output",
                 "call_id": call.call_id,
@@ -586,7 +625,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         // never become input to the next turn.
     }
 
-    finish_brain_failure(&state, &task, "AI 任务已达到最大推理步数限制。").await;
+    finish_brain(&state, &task, "AI 任务已达到最大推理步数限制。", None, uncertain_write).await;
 }
 
 /// 读取并认领指定大脑任务元数据。
@@ -1189,9 +1228,22 @@ async fn chat_audio(
     value.to_string()
 }
 
+fn outcome_unknown(value: &serde_json::Value) -> bool {
+    if value["timed_out"] == true || value["outcome_unknown"] == true {
+        return true;
+    }
+    // 跨设备和音频工具还会返回面向用户的错误描述。
+    let error = value["error"].as_str().unwrap_or_default();
+    ["E_TIMEOUT", "E_EXTERNAL_UNKNOWN", "超时", "断开连接", "已断开", "丢弃旧回执"]
+        .iter().any(|code| error.contains(*code))
+}
+
 /// Go `confirmationHint`：识别设备执行点返回的人工确认错误码。
 fn confirmation_hint(tool_output: &str) -> Option<&'static str> {
     let value: serde_json::Value = serde_json::from_str(tool_output).ok()?;
+    if outcome_unknown(&value) {
+        return None;
+    }
     let error = value.get("error").and_then(|v| v.as_str())?;
     if error.contains("E_CONFIRM_EDIT_WINDOW_REQUIRED") {
         Some("允许此任务在当前窗口继续填写普通文本。提交和其他需确认的操作仍会单独询问。")
@@ -1482,115 +1534,39 @@ async fn dispatch_and_wait_mcp_call(
                 AND d.conn_gen=?5 AND d.is_demo=0 AND d.conn_state IN ('online','unstable')
                 AND EXISTS (SELECT 1 FROM json_each(d.mcp_tools) m WHERE json_extract(m.value,'$.name')=?6))",
                 params![tid,dev,now_unix_ms(),auto,generation,tname],|r|r.get::<_,bool>(0))?;
-            if !active{return Ok(false)}
+            if !active{return Ok(None)}
             tx.execute(
                 "INSERT INTO brain_calls(id, task_id, tool, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![cid, tid, tname, now],
             )?;
-            enqueue_outbox_in_tx(tx, &dev, MessageType::McpToolCall, &mcp_call)?;
+            let seq = enqueue_outbox_in_tx(tx, &dev, MessageType::McpToolCall, &mcp_call)?;
             append_task_event_in_tx(
                 tx,
                 &tid,
-                "tool",
+                &format!("tool:{cid}"),
                 &format!("调用 {tname}"),
-                "running",
-                &format!("已下发工具调用 {tname}"),
+                "queued",
+                "排队中，等待节点接收",
                 0,
                 0,
                 now,
             )?;
-            Ok(true)
+            crate::workbench::events::record_change_in_tx(tx, &dev)?;
+            Ok(Some(seq))
         })
-        .await
-        ;
-    if !matches!(queued, Ok(true)) {
+        .await;
+    let Ok(Some(seq)) = queued else {
         return json!({ "error": "工具调用入队失败。" }).to_string();
-    }
+    };
     state.hub.wake_outbox(&task.device_id);
     state.events.device_changed(task.device_id.clone());
 
-    // 对齐 Go `toolTimeout`：按工具与参数计算等待时长，长工具（shell 600s、音乐下载、浏览器截图）不再被固定 60s 提前超时。
-    let deadline = tokio::time::Instant::now()
-        + Duration::from_secs(gh_protocol::tool_timeout_secs(
-            tool_name,
-            args_json.as_bytes(),
-        ));
-    let mut changes = state.stores.main.subscribe_changes();
-    while tokio::time::Instant::now() < deadline {
-        if !wait_while_paused_or_check_active(state, &task.id).await {
-            return json!({ "error": "任务已被取消。" }).to_string();
-        }
-        let cid_q = call_id.clone();
-        let tid = task.id.clone();
-        let result = state
-            .stores
-            .main
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT result_json FROM brain_calls WHERE id=?1 AND task_id=?2",
-                    params![cid_q, tid],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()
-            })
-            .await;
-        match result {
-            Ok(Some(Some(raw))) => return tool_output(&raw),
-            Ok(None) => return json!({"error":"任务已清除。"}).to_string(),
-            _ => {}
-        }
-        tokio::select! {
-            _ = changes.recv() => tokio::time::sleep(Duration::from_millis(50)).await,
-            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now()+Duration::from_secs(2))) => {}
-        }
-    }
-
-    let tid = task.id.clone();
-    let dev = task.device_id.clone();
-    let timeout = json!({"call_id":call_id,"task_id":tid,"error":"E_TIMEOUT"}).to_string();
-    // Serialize the deadline decision with commit_report. If a valid result
-    // won the race, use that result instead of failing a completed call.
-    let settled=state.stores.main.write(move|tx|{
-        if tx.execute("UPDATE brain_calls SET result_json=?1 WHERE id=?2 AND task_id=?3 AND result_json IS NULL",
-            params![timeout,call_id,tid])?==0 {
-            return tx.query_row("SELECT result_json FROM brain_calls WHERE id=?1 AND task_id=?2",
-                params![call_id,tid],|r|r.get::<_,String>(0)).optional();
-        }
-        tx.execute("UPDATE outbox SET envelope_json=json_set(envelope_json,'$.type','mcp.task_finish',
-            '$.payload',json_object('task_id',?1)) WHERE device_id=?2
-            AND json_extract(envelope_json,'$.type')='mcp.tool_call'
-            AND json_extract(envelope_json,'$.payload.call_id')=?3",
-            params![tid,dev,call_id])?;
-        tx.execute("DELETE FROM screenshot_tickets WHERE task_id=?1 AND upload_id=?2",
-            params![tid,call_id])?;
-        Ok(None)
-    }).await;
-    if let Ok(Some(raw)) = settled {
-        return tool_output(&raw);
-    }
-    let message = format!("等待工具 {tool_name} 的执行结果超时，请核对设备状态后再重试。");
-    finish_brain_failure(state, task, &message).await;
-    json!({"error":message}).to_string()
-}
-
-fn tool_output(raw: &str) -> String {
-    let Ok(result) = serde_json::from_str::<MCPResult>(raw) else {
-        return json!({"error":"工具回执格式无效。"}).to_string();
-    };
-    if !result.error.is_empty() {
-        return json!({ "error": result.error }).to_string();
-    }
-    if let Some(data) = result.data {
-        return data.get().to_owned();
-    }
-    if result.attachment_id.is_empty() {
-        return json!({"error":"工具未返回数据或附件。"}).to_string();
-    }
-    json!({ "attachment_id": result.attachment_id }).to_string()
+    let budget = gh_protocol::tool_timeout_secs(tool_name, args_json.as_bytes());
+    super::tool_wait::wait_for_call(state, task, call_id, seq, budget).await
 }
 
 async fn finish_brain_failure(state: &AppState, task: &BrainTaskRecord, err_msg: &str) {
-    finish_brain(state, task, err_msg, None).await;
+    finish_brain(state, task, err_msg, None, false).await;
 }
 
 // Final text, usage, quick-command cursor, terminal event and device release
@@ -1600,6 +1576,7 @@ async fn finish_brain(
     task: &BrainTaskRecord,
     reply: &str,
     session: Option<PersistedLlmSession>,
+    unconfirmed: bool,
 ) {
     let session = session.map(Arc::new);
     let mut retries = 0u32;
@@ -1616,8 +1593,12 @@ async fn finish_brain(
                 Some("waiting_user") if snapshot.is_none() => {}
                 _ => return Ok(Some(false)),
             }
-            let (status, step, code, event, detail) = if let Some(session) = snapshot {
-                save_session_in_tx(tx, &dev, &session)?;
+            if let Some(ref session) = snapshot {
+                save_session_in_tx(tx, &dev, session)?;
+            }
+            let (status, step, code, event, detail) = if unconfirmed {
+                ("unknown", "执行结果待核实", "E_EXTERNAL_UNKNOWN", "finish", "未确认完整执行结果，已停止自动修改")
+            } else if snapshot.is_some() {
                 ("succeeded", "已完成", "", "finish", "AI 任务执行完成")
             } else {
                 ("failed", "执行失败", "E_BRAIN_FAILED", "error", text.as_str())

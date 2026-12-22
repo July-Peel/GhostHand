@@ -1506,83 +1506,72 @@ async fn run_bounded_command_inner(
     let pid = child.id();
     #[cfg(windows)]
     let _job = WindowsJob::attach(&child);
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let wait = async {
+        match tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait()).await {
+            Ok(Ok(status)) => Ok((status.code().unwrap_or(-1), false)),
+            Ok(Err(err)) => Err(format!("等待进程退出失败: {err}")),
+            Err(_) => {
+                if let Some(p) = pid {
+                    terminate_process_tree(p).await;
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                Ok((-1, true))
+            }
+        }
+    };
+    // 子进程可能继承管道。主进程退出后只再等两秒，保留已经读到的内容。
+    // 读取与进程等待同属本次调用，取消时一并释放管道。
+    let ((exit_code, timed_out), truncated) = {
+        let pipes = async {
+            let (a, b) = tokio::join!(
+                drain_pipe(stdout, &mut out, stdout_limit),
+                drain_pipe(stderr, &mut err, stderr_limit),
+            );
+            a || b
+        };
+        tokio::pin!(wait, pipes);
+        tokio::select! {
+            result = &mut wait => {
+                let status = result?;
+                let truncated = tokio::time::timeout(Duration::from_secs(2), pipes)
+                    .await.unwrap_or(true);
+                (status, truncated)
+            }
+            truncated = &mut pipes => (wait.await?, truncated),
+        }
+    };
+    Ok(LocalExecOutput {
+        exit_code,
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        timed_out,
+        truncated,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
 
-    let read_out = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut truncated = false;
-        if let Some(mut r) = stdout_pipe.take() {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = r.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let remain = stdout_limit.saturating_sub(buf.len());
-                if remain > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(remain)]);
-                }
-                if n > remain {
-                    truncated = true;
-                }
+async fn drain_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> bool {
+    let Some(mut pipe) = pipe else { return false };
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) => return truncated,
+            Ok(n) => {
+                let keep = n.min(limit.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..keep]);
+                truncated |= keep < n;
             }
-        }
-        (buf, truncated)
-    });
-    let read_err = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut truncated = false;
-        if let Some(mut r) = stderr_pipe.take() {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = r.read(&mut chunk).await {
-                if n == 0 {
-                    break;
-                }
-                let remain = stderr_limit.saturating_sub(buf.len());
-                if remain > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(remain)]);
-                }
-                if n > remain {
-                    truncated = true;
-                }
-            }
-        }
-        (buf, truncated)
-    });
-
-    match tokio::time::timeout(Duration::from_secs(timeout_sec), child.wait()).await {
-        Ok(Ok(status)) => {
-            let (out_b, out_trunc) = read_out.await.unwrap_or_default();
-            let (err_b, err_trunc) = read_err.await.unwrap_or_default();
-            Ok(LocalExecOutput {
-                exit_code: status.code().unwrap_or(-1),
-                stdout: String::from_utf8_lossy(&out_b).into_owned(),
-                stderr: String::from_utf8_lossy(&err_b).into_owned(),
-                timed_out: false,
-                truncated: out_trunc || err_trunc,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            })
-        }
-        Ok(Err(err)) => Err(format!("启动进程失败: {err}")),
-        Err(_) => {
-            // 超时时清理整个子进程树，防止后台孤儿进程残留。
-            if let Some(p) = pid {
-                terminate_process_tree(p).await;
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let (out_b, out_trunc) = read_out.await.unwrap_or_default();
-            let (err_b, err_trunc) = read_err.await.unwrap_or_default();
-            // Go 超时不向 stderr 追加文本；空 stderr 由 marshal_shell_result 补中文提示。
-            let stderr = String::from_utf8_lossy(&err_b).into_owned();
-            Ok(LocalExecOutput {
-                exit_code: -1,
-                stdout: String::from_utf8_lossy(&out_b).into_owned(),
-                stderr,
-                timed_out: true,
-                truncated: out_trunc || err_trunc,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            })
+            Err(_) => return true,
         }
     }
 }

@@ -855,6 +855,11 @@ pub struct TaskStatus {
     pub step_index: i32,
     #[serde(rename = "heartbeat_only", default, skip_serializing_if = "is_false")]
     pub heartbeat_only: bool,
+    /// Only an active tool may renew its own wait. Older agents omit both fields.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub returning: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

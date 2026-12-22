@@ -82,6 +82,7 @@ pub(crate) fn apply_agent_task_frame(
                     || prog.elapsed_ms < 0
                     || !(0..=600_000).contains(&prog.timeout_ms)
                     || prog.step_key.is_empty()
+                    || prog.step_key.starts_with("tool:")
                     || prog.step_key.len() > 40
                     || prog.step_name.len() > 120
                     || prog.detail.len() > 512
@@ -181,6 +182,27 @@ pub(crate) fn apply_agent_task_frame(
                     "UPDATE tasks SET last_heartbeat_at=?1,stalled=0 WHERE id=?2",
                     params![now, hb.task_id],
                 )?;
+                // A regular task heartbeat (including one from an older Core) is
+                // not evidence that a specific command is still making progress.
+                if hb.heartbeat_only && previous == "running" && hb.state == TaskState::Running
+                    && gh_protocol::is_valid_ulid(&hb.call_id)
+                {
+                    let (phase, detail) = if hb.returning {
+                        ("returning", "等待结果回传")
+                    } else {
+                        ("running", "节点执行中")
+                    };
+                    let changed = tx.execute(
+                        "UPDATE task_events SET status=?1,detail=?2,elapsed_ms=MAX(elapsed_ms,?3-created_at)
+                         WHERE task_id=?4 AND step_key='tool:'||?5 AND status IN ('queued','running')
+                           AND EXISTS(SELECT 1 FROM brain_calls WHERE task_id=?4 AND id=?5 AND result_json IS NULL)",
+                        params![phase, detail, now, hb.task_id, hb.call_id],
+                    )?;
+                    if changed > 0 {
+                        crate::workbench::events::record_change_in_tx(tx, dev)?;
+                        return Ok(false);
+                    }
+                }
                 // Zero-sequence heartbeat frames cannot move steps, acknowledge
                 // controls or resume a suspended approval.
                 if hb.heartbeat_only || previous == "cancelling" {
@@ -443,6 +465,8 @@ pub(crate) fn apply_agent_task_frame(
                 {
                     return Ok(false);
                 }
+                let (status, detail) = tool_result_status(&res);
+                settle_tool_event(tx, &res.task_id, &res.call_id, status, &detail, now)?;
                 // Only the first successful result can publish its media. A
                 // duplicate, cancelled or stale call never reaches this point.
                 if res.error.is_empty() && !res.attachment_id.is_empty() {
@@ -471,12 +495,70 @@ pub(crate) fn apply_agent_task_frame(
     Ok(wrote_outbox)
 }
 
+fn tool_result_status(res: &MCPResult) -> (&'static str, String) {
+    let data = res.data.as_deref().and_then(|v| serde_json::from_str::<Value>(v.get()).ok());
+    if matches!(res.error.as_str(), "E_TIMEOUT" | "E_EXTERNAL_UNKNOWN")
+        || data.as_ref().is_some_and(|v| v["timed_out"] == true)
+    {
+        return ("unknown", if res.error == "E_EXTERNAL_UNKNOWN" {
+            "执行结果待核实".into()
+        } else {
+            "节点执行超时，可能已部分执行".into()
+        });
+    }
+    if !res.error.is_empty() {
+        // Never put raw output, command text or credentials in the event stream.
+        let code = res.error.split([':', ' ']).next().unwrap_or_default();
+        let label = if code.starts_with("E_") && code.len() <= 64
+            && code.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        {
+            code
+        } else {
+            "节点返回执行错误"
+        };
+        return ("failed", label.to_owned());
+    }
+    if let Some(code) = data.as_ref().and_then(|v| v["exit_code"].as_i64()).filter(|c| *c != 0) {
+        return ("failed", format!("命令退出码 {code}"));
+    }
+    if data.is_none() && res.attachment_id.is_empty() {
+        return ("unknown", "未返回数据，执行结果待核实".into());
+    }
+    if data.as_ref().is_some_and(|v| v["truncated"] == true) {
+        return ("succeeded", "已收到结果，输出已截断".into());
+    }
+    ("succeeded", "已收到结果".into())
+}
+
+pub(crate) fn settle_tool_event(
+    tx: &rusqlite::Transaction<'_>,
+    task: &str,
+    call: &str,
+    status: &str,
+    detail: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE task_events SET status=?1,detail=?2,elapsed_ms=MAX(elapsed_ms,?3-created_at)
+         WHERE task_id=?4 AND step_key='tool:'||?5 AND status IN ('queued','running','returning')",
+        params![status,detail,now,task,call],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn finish_active_step(
     tx: &rusqlite::Transaction<'_>,
     task_id: &str,
     status: &str,
     now: i64,
 ) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE task_events SET status=CASE WHEN ?1='cancelled' THEN 'cancelled' ELSE 'unknown' END,
+            detail='任务已结束，未收到工具回执',elapsed_ms=MAX(elapsed_ms,?2-created_at)
+         WHERE task_id=?3 AND step_key LIKE 'tool:%' AND status IN ('queued','running','returning')
+           AND EXISTS(SELECT 1 FROM tasks WHERE id=?3 AND finished_at IS NOT NULL)",
+        params![status, now, task_id],
+    )?;
     tx.execute(
         "UPDATE task_events SET status=?1,elapsed_ms=MAX(elapsed_ms,?2-created_at)
         WHERE task_id=?3 AND status='running' AND seq=(

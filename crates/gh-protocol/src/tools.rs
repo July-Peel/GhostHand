@@ -75,7 +75,8 @@ pub fn tool_timeout_secs(tool: &str, args: &[u8]) -> u64 {
             .ok()
             .and_then(|value| value.get("timeout_sec").and_then(Value::as_u64));
         if let Some(secs) = parsed_timeout.filter(|secs| *secs > 0) {
-            timeout = timeout.max(secs + 20);
+            // 与参数校验中的 600 秒上限保持一致，校验前也能安全计算等待时长。
+            timeout = timeout.max(secs.min(600) + 20);
         } else if tool == TOOL_SCRIPT_RUN {
             timeout = 140;
         }
