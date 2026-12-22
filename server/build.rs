@@ -1,4 +1,4 @@
-//! Embeds `../backend/web/dist/` into the Rust server binary when built.
+//! Embeds `web/dist/` into the Rust server binary when built.
 //! Falls back cleanly to an empty asset map if `dist/` has not been built yet so
 //! `cargo test` and `cargo build` succeed independently of Node/Vite.
 
@@ -28,8 +28,8 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let dist_dir = manifest_dir.join("../backend/web/dist");
-    println!("cargo:rerun-if-changed=../backend/web/dist");
+    let dist_dir = manifest_dir.join("web/dist");
+    println!("cargo:rerun-if-changed=web/dist");
 
     let mut files = Vec::new();
     if dist_dir.is_dir() {

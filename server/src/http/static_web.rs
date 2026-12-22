@@ -88,7 +88,7 @@ pub fn serve_static_request(
         if is_spa {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "Web 产物尚未嵌入，请先构建 backend/web。",
+                "Web 产物尚未嵌入，请先构建 server/web。",
             )
                 .into_response();
         }
