@@ -10,6 +10,15 @@ import { useOverviewStore } from '../state/overview'
 import { useProbeStore } from '../state/probeStore'
 import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
 
+function isOnline(device: Device) {
+  return device.conn_state === 'online' || device.conn_state === 'unstable'
+}
+
+function overviewPriority(device: Device) {
+  if (isOnline(device)) return device.ssh_managed ? 1 : 0
+  return device.ssh_managed ? 2 : 3
+}
+
 export function OverviewPage({
   devices,
   loading,
@@ -71,19 +80,22 @@ export function OverviewPage({
     return ['all', ...Array.from(names)]
   }, [devices])
 
-  const grouped = useMemo(() => {
+  // 仅排序总览的副本，同一优先级保留接口返回的顺序。
+  const sortedDevices = useMemo(
+    () => [...devices].sort((a, b) => overviewPriority(a) - overviewPriority(b)),
+    [devices],
+  )
+
+  const visibleDevices = useMemo(() => {
     const needle = filter.trim().toLowerCase()
-    const map = new Map<string, Device[]>()
-    for (const d of devices) {
+    return sortedDevices.filter(d => {
       const g = d.group || '未分组'
-      if (group !== 'all' && g !== group) continue
-      if (needle && ![d.name, d.os_version, g, d.id].some(f => f.toLowerCase().includes(needle))) continue
-      const list = map.get(g)
-      if (list) list.push(d)
-      else map.set(g, [d])
-    }
-    return map
-  }, [devices, filter, group])
+      if (group !== 'all' && g !== group) return false
+      return !needle || [d.name, d.os_version, g, d.id].some(f => f.toLowerCase().includes(needle))
+    })
+  }, [sortedDevices, filter, group])
+  const showGroup = group === 'all' && allGroups.length > 2
+  const sectionName = group !== 'all' ? group : allGroups.length === 2 ? allGroups[1] : '全部设备'
 
   const searchItems = useMemo<SearchCardItem[]>(() => {
     const toneByPlatform: Record<Device['platform'], SearchCardItem['tileTone']> = {
@@ -92,7 +104,7 @@ export function OverviewPage({
       linux: 'indigo',
       chat: 'amber',
     }
-    return devices.map(device => ({
+    return sortedDevices.map(device => ({
       id: device.id,
       title: device.name,
       subtitle: `${device.group || '未分组'} · ${device.os_version || device.arch}`,
@@ -101,9 +113,9 @@ export function OverviewPage({
       icon: <DeviceIcon device={device} />,
       tileTone: toneByPlatform[device.platform] ?? 'slate',
     }))
-  }, [devices])
+  }, [sortedDevices])
 
-  const onlineCount = devices.filter(d => d.conn_state === 'online' || d.conn_state === 'unstable').length
+  const onlineCount = devices.filter(isOnline).length
   const sleepingCount = devices.filter(d => d.conn_state === 'sleeping').length
 
   function rememberAnd(device: Device, fn: () => void) {
@@ -217,18 +229,19 @@ export function OverviewPage({
             </button>
           </div>
         )}
-        {!loading && !error && devices.length > 0 && grouped.size === 0 && (
+        {!loading && !error && devices.length > 0 && visibleDevices.length === 0 && (
           <p className="probe-empty-note">没有符合筛选条件的设备。</p>
         )}
 
-        {[...grouped.entries()].map(([groupName, items]) => (
-          <section key={groupName} className="overview-group" aria-label={groupName}>
-            <h2 className="overview-group-title">{groupName} <span>{items.length}</span></h2>
+        {visibleDevices.length > 0 && (
+          <section className="overview-group" aria-label={sectionName}>
+            <h2 className="overview-group-title">{sectionName} <span>{visibleDevices.length}</span></h2>
             <div className="device-card-grid">
-              {items.map((device, idx) => (
+              {visibleDevices.map((device, idx) => (
                 <DeviceCard
                   key={device.id}
                   device={device}
+                  showGroup={showGroup}
                   index={idx}
                   focused={device.id === lastFocusedId}
                   onOpenDetail={d => rememberAnd(d, () => onOpenDetail(d))}
@@ -238,7 +251,7 @@ export function OverviewPage({
               ))}
             </div>
           </section>
-        ))}
+        )}
       </div>
     </div>
   )

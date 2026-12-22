@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use ghosthand_server::config::ServerConfig;
 use ghosthand_server::db::{
     inspect_health, verify_readonly_data_dir, LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES,
-    MAIN_V16_NEW_TABLES, METRICS_V1_TABLES,
+    MAIN_TARGET_VERSION, MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, METRICS_V1_TABLES,
 };
 use ghosthand_server::spawn_server;
 use gh_protocol::{
@@ -55,7 +55,7 @@ async fn legacy_v15_upgrades_cleanly_to_v16_preserving_data_and_restarts_idempot
         .await
         .expect("start server on v15 db");
     let health = inspect_health(&srv.state.stores).await.unwrap();
-    assert_eq!(health.main_user_version, 16);
+    assert_eq!(health.main_user_version, MAIN_TARGET_VERSION);
     assert!(health.main_integrity_ok);
     assert_eq!(health.main_fk_violations, 0);
     assert!(health.metrics_ready);
@@ -85,7 +85,7 @@ async fn legacy_v15_upgrades_cleanly_to_v16_preserving_data_and_restarts_idempot
 
     // 只读体检命令必须在不创建或写入任何文件的前提下通过（D2 回归）。
     let ro = verify_readonly_data_dir(dir.path()).expect("readonly verify-db");
-    assert_eq!(ro.main_user_version, 16);
+    assert_eq!(ro.main_user_version, MAIN_TARGET_VERSION);
     assert!(ro.main_integrity_ok);
     assert_eq!(ro.main_fk_violations, 0);
 }
@@ -806,4 +806,155 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
     assert!(!op["detail"].as_str().unwrap().is_empty());
     drop(ws);
     srv.stop().await;
+}
+
+/// 验证 v16 升级到 v17 后默认最大推理步数为 188，并支持通过系统设置接口修改、校验与持久化。
+#[tokio::test]
+async fn llm_max_brain_steps_upgrades_from_v16_defaults_to_188_and_persists_via_settings_api() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ghosthand.db");
+
+    // 构造已有 LLM 配置行的 v16 数据库，验证升级到 v17 时默认值自动补全为 188。
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |r| r.get(0)).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let tx = conn.transaction().unwrap();
+        for (_name, ver, sql) in LEGACY_MAIN_MIGRATIONS {
+            tx.execute_batch(sql).unwrap();
+            if *ver > 1 {
+                tx.execute_batch(&format!("PRAGMA user_version={ver};")).unwrap();
+            }
+        }
+        tx.execute_batch(MAIN_V16_MIGRATION).unwrap();
+        tx.execute(
+            "INSERT INTO integration_settings(kind, endpoint, label, secret, updated_at, instructions, compact_threshold)
+             VALUES ('llm', 'https://api.openai.com/v1', 'gpt-4o', NULL, 1800000000000, '', 60000)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let srv = spawn_server(ServerConfig::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("start server on v16 db");
+    let health = inspect_health(&srv.state.stores).await.unwrap();
+    assert_eq!(health.main_user_version, MAIN_TARGET_VERSION);
+
+    let base = format!("http://{}", srv.local_addr);
+    let client = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let login_resp: Value = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let csrf = login_resp["csrf_token"].as_str().unwrap().to_owned();
+
+    // 1. 升级后的默认最大推理步数应为 188。
+    let initial: Value = client
+        .get(format!("{base}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["llm"]["max_brain_steps"], 188);
+
+    // 2. 越界值（0 或 1000）必须被拒绝。
+    for bad in [0, 1000] {
+        let status = client
+            .post(format!("{base}/api/settings/llm"))
+            .header("X-CSRF-Token", &csrf)
+            .json(&json!({
+                "base_url": "https://api.openai.com/v1",
+                "model": "gpt-4o",
+                "compact_threshold": 60000,
+                "max_brain_steps": bad,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status.as_u16(), 400);
+    }
+
+    // 3. 修改为 999（最大允许值）并验证读取生效。
+    let save_status = client
+        .post(format!("{base}/api/settings/llm"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o",
+            "compact_threshold": 60000,
+            "max_brain_steps": 999,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(save_status.as_u16(), 204);
+
+    let updated: Value = client
+        .get(format!("{base}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["llm"]["max_brain_steps"], 999);
+
+    // 4. 省略 max_brain_steps 保存时应保留原值 999。
+    let keep_status = client
+        .post(format!("{base}/api/settings/llm"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o",
+            "compact_threshold": 60000,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(keep_status.as_u16(), 204);
+
+    let preserved: Value = client
+        .get(format!("{base}/api/settings"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preserved["llm"]["max_brain_steps"], 999);
+
+    srv.stop().await;
+
+    // 5. 重启服务后 v17 键预检与持久化值应保持正常。
+    let srv2 = spawn_server(ServerConfig::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("restart server on v17 db");
+    let reloaded = ghosthand_server::integrations::read_system_settings(
+        &srv2.state.stores.main,
+        &srv2.state.cipher,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reloaded.llm.max_brain_steps, 999);
+    srv2.stop().await;
 }

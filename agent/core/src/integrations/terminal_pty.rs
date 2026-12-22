@@ -101,6 +101,23 @@ pub(crate) struct PtySpawn {
     pub(crate) used_pty: bool,
 }
 
+/// Linux 本机和 SSH 中转共用交互终端启动逻辑。只在目标机上选择 Shell，
+/// 用 exec 保留 PTY 的会话进程，并让 Bash 正常加载用户的 ~/.bashrc。
+pub(super) const INTERACTIVE_UNIX_SHELL: &str = r#"
+export TERM=xterm-256color
+case "$HOME" in
+    /*) cd "$HOME" 2>/dev/null || : ;;
+esac
+for shell in /bin/bash /usr/bin/bash; do
+    if [ -f "$shell" ] && [ -x "$shell" ]; then
+        export SHELL="$shell" PS1='\h:\w\$ '
+        exec "$shell" -i
+    fi
+done
+export SHELL=/bin/sh
+exec /bin/sh -i
+"#;
+
 /// Build the native shell command without stdio wiring.
 fn shell_std_command(shell: Option<gh_protocol::TerminalShell>) -> std::process::Command {
     #[cfg(windows)]
@@ -118,10 +135,21 @@ fn shell_std_command(shell: Option<gh_protocol::TerminalShell>) -> std::process:
     }
     #[cfg(not(windows))]
     {
-        let mut c = match shell.unwrap_or(gh_protocol::TerminalShell::Sh) {
-            gh_protocol::TerminalShell::Powershell => std::process::Command::new("pwsh"),
-            _ => std::process::Command::new("/bin/sh"),
-        };
+        if shell == Some(gh_protocol::TerminalShell::Powershell) {
+            let mut c = std::process::Command::new("pwsh");
+            c.arg("-i");
+            return c;
+        }
+        let mut c = std::process::Command::new("/bin/sh");
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            // systemd 启动的 Core 可能没有 HOME，Unix 下 home_dir 也会查询账号数据库。
+            if let Some(home) = std::env::home_dir().filter(|dir| dir.is_absolute() && dir.is_dir()) {
+                c.env("HOME", home);
+            }
+            c.args(["-c", INTERACTIVE_UNIX_SHELL]);
+        }
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
         c.arg("-i");
         c
     }

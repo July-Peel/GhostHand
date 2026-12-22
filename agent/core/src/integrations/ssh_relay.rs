@@ -583,11 +583,13 @@ impl CoreSshRelayManager {
             if frame.rows > 0 { frame.rows } else { 32 },
         );
         let (cols, rows) = (cols as u16, rows as u16);
-        let shell = match frame.shell.unwrap_or(gh_protocol::TerminalShell::Sh) {
-            gh_protocol::TerminalShell::Powershell => "pwsh",
-            _ => "/bin/sh",
+        let remote = match frame.shell.unwrap_or(gh_protocol::TerminalShell::Sh) {
+            gh_protocol::TerminalShell::Powershell => "exec pwsh -i".to_owned(),
+            _ => format!(
+                "exec /bin/sh -c {}",
+                shell_quote(crate::integrations::terminal_pty::INTERACTIVE_UNIX_SHELL)
+            ),
         };
-        let remote = format!("exec {shell} -i", shell = shell);
         let cmd = {
             let auth_dir_guard = channel.auth_dir.lock().await;
             let Some(auth_dir) = auth_dir_guard.as_ref() else {

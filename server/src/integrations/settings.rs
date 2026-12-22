@@ -8,6 +8,8 @@ use crate::auth::SettingsCipher;
 use crate::db::{DbError, SqliteStore};
 
 pub const DEFAULT_COMPACT_THRESHOLD: i64 = 60_000;
+pub const DEFAULT_MAX_BRAIN_STEPS: i32 = 188;
+pub const MAX_BRAIN_STEPS: i32 = 999;
 pub const DEFAULT_LLM_INSTRUCTIONS: &str =
     "你是 GhostHand 设备控制助手。请先观察设备状态再执行最小必要步骤，高风险操作必须向管理员确认。";
 
@@ -26,6 +28,7 @@ pub struct LlmSettingsDto {
     pub instructions: String,
     pub default_instructions: String,
     pub compact_threshold: i64,
+    pub max_brain_steps: i32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,16 +59,17 @@ pub struct SaveLlmInput {
     #[serde(default)]
     pub instructions: Option<String>,
     pub compact_threshold: Option<i64>,
+    pub max_brain_steps: Option<i32>,
 }
 
 pub async fn read_system_settings(
     main: &SqliteStore,
     cipher: &SettingsCipher,
 ) -> Result<SystemSettingsDto, DbError> {
-    let rows: Vec<(String, String, String, Option<Vec<u8>>, String, i64)> = main
+    let rows: Vec<(String, String, String, Option<Vec<u8>>, String, i64, i32)> = main
         .read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT kind, endpoint, label, secret, COALESCE(instructions, ''), COALESCE(compact_threshold, 60000)
+                "SELECT kind, endpoint, label, secret, COALESCE(instructions, ''), COALESCE(compact_threshold, 60000), max_brain_steps
                  FROM integration_settings",
             )?;
             let mapped = stmt.query_map([], |r| {
@@ -76,6 +80,7 @@ pub async fn read_system_settings(
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })?;
             let mut list = Vec::new();
@@ -98,9 +103,10 @@ pub async fn read_system_settings(
         instructions: DEFAULT_LLM_INSTRUCTIONS.to_owned(),
         default_instructions: DEFAULT_LLM_INSTRUCTIONS.to_owned(),
         compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+        max_brain_steps: DEFAULT_MAX_BRAIN_STEPS,
     };
 
-    for (kind, endpoint, label, secret, instructions, compact_threshold) in rows {
+    for (kind, endpoint, label, secret, instructions, compact_threshold, max_brain_steps) in rows {
         if !matches!(kind.as_str(), "llm" | "webdav") {
             continue;
         }
@@ -130,6 +136,7 @@ pub async fn read_system_settings(
                 },
                 default_instructions: DEFAULT_LLM_INSTRUCTIONS.to_owned(),
                 compact_threshold,
+                max_brain_steps: max_brain_steps.clamp(1, MAX_BRAIN_STEPS),
             };
         }
     }
@@ -174,6 +181,7 @@ pub async fn save_webdav_settings(
         input.password,
         None,
         None,
+        None,
     )
     .await
 }
@@ -194,6 +202,7 @@ pub async fn save_llm_settings(
         input.api_key,
         input.instructions,
         input.compact_threshold,
+        input.max_brain_steps,
     )
     .await
 }
@@ -221,6 +230,7 @@ async fn save(
     secret: Option<String>,
     instructions: Option<String>,
     threshold: Option<i64>,
+    max_brain_steps: Option<i32>,
 ) -> Result<(), String> {
     use super::webdav::{endpoint, Dav};
     let address = raw.trim().to_owned();
@@ -228,6 +238,9 @@ async fn save(
     let instructions = instructions.map(|v| v.trim().to_owned());
     if threshold.is_some_and(|n| n != 0 && !(20_000..=200_000).contains(&n)) {
         return Err("自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。".into());
+    }
+    if max_brain_steps.is_some_and(|n| !(1..=MAX_BRAIN_STEPS).contains(&n)) {
+        return Err(format!("最大推理步数须为 1 至 {MAX_BRAIN_STEPS} 的整数。"));
     }
     if instructions
         .as_ref()
@@ -311,12 +324,13 @@ async fn save(
         if kind=="webdav" && address.is_empty(){
             tx.execute("DELETE FROM integration_settings WHERE kind='webdav'",[])?;
         }else{
-            tx.execute("INSERT INTO integration_settings(kind,endpoint,label,secret,updated_at,instructions,compact_threshold)
-                VALUES(?1,?2,?3,?4,?5,COALESCE(?6,''),COALESCE(?7,60000))
+            tx.execute("INSERT INTO integration_settings(kind,endpoint,label,secret,updated_at,instructions,compact_threshold,max_brain_steps)
+                VALUES(?1,?2,?3,?4,?5,COALESCE(?6,''),COALESCE(?7,60000),COALESCE(?8,?9))
                 ON CONFLICT(kind) DO UPDATE SET endpoint=excluded.endpoint,label=excluded.label,
                 secret=excluded.secret,updated_at=excluded.updated_at,instructions=COALESCE(?6,integration_settings.instructions),
-                compact_threshold=COALESCE(?7,integration_settings.compact_threshold)",
-                params![kind,address,label,sealed,now,instructions,threshold])?;
+                compact_threshold=COALESCE(?7,integration_settings.compact_threshold),
+                max_brain_steps=COALESCE(?8,integration_settings.max_brain_steps)",
+                params![kind,address,label,sealed,now,instructions,threshold,max_brain_steps,DEFAULT_MAX_BRAIN_STEPS])?;
         }
         tx.execute("INSERT INTO audit_logs(user_id,action,detail_json,created_at)
             VALUES(?1,'settings.update',json_object('kind',?2),?3)",params![user,kind,now])?;

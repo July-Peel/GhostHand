@@ -1,4 +1,4 @@
-//! Dual database handle (`DbStores`) managing `ghosthand.db` (v16) and `metrics.db` (v1).
+//! Dual database handle (`DbStores`) managing `ghosthand.db` and `metrics.db`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ impl SqliteStore {
 
 /// Top-level dual store container.
 /// If `metrics.db` fails migration while `ghosthand.db` succeeds, `metrics` is `None` (degraded mode,
-/// Stage 3 §3.1 #5: main remains at v16, probe collection disabled, core chat/devices keep working).
+/// Stage 3 §3.1 #5: main remains upgraded, probe collection disabled, core chat/devices keep working).
 #[derive(Clone)]
 pub struct DbStores {
     pub main: SqliteStore,

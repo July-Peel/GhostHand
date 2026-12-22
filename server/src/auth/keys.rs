@@ -71,7 +71,7 @@ pub(crate) fn preflight_keys(dir: &Path, env_key: Option<&str>) -> Result<(), Ke
         .map_err(crate::db::DbError::Sqlite)?;
     let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(crate::db::DbError::Sqlite)?;
-    if !matches!(version, 15 | 16) { return Ok(()); }
+    if !(crate::db::MAIN_LEGACY_VERSION..=crate::db::MAIN_TARGET_VERSION).contains(&version) { return Ok(()); }
     let settings = dir.join("settings.key");
     if settings.try_exists()? {
         if fs::metadata(settings)?.len() != 32 { return Err(KeyError::InvalidSettingsKeyLength); }

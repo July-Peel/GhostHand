@@ -45,6 +45,7 @@ function MiniSparkline({ values, tone }: { values: (number | null)[]; tone: 'ok'
 
 export function DeviceCard({
   device,
+  showGroup = false,
   focused,
   index = 0,
   onOpenDetail,
@@ -52,6 +53,7 @@ export function DeviceCard({
   onOpenProbe,
 }: {
   device: Device
+  showGroup?: boolean
   focused?: boolean
   index?: number
   onOpenDetail: (device: Device) => void
@@ -63,6 +65,7 @@ export function DeviceCard({
   const tcp = probe?.tcp_summary ?? null
 
   const isSSH = Boolean(device.ssh_managed)
+  const subtitle = [showGroup && (device.group || '未分组'), device.os_version || device.arch].filter(Boolean).join(' · ')
   const isLegacyServer = probe === undefined
   const isLegacyAgent = !isSSH && !isLegacyServer && !probe.supported
   const canOpenProbe = !isSSH && !device.is_demo && !device.revoked && !isLegacyAgent
@@ -88,7 +91,7 @@ export function DeviceCard({
           >
             {device.name}
           </button>
-          <p className="device-card-os" title={device.os_version}>{device.os_version || device.arch}</p>
+          <p className="device-card-os" title={subtitle}>{subtitle}</p>
         </div>
         {device.is_demo && <span className="demo-label">模拟</span>}
       </header>

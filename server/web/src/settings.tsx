@@ -206,6 +206,7 @@ function ModelForm({ initial, token }: { initial: SystemSettings['llm']; token: 
   const [model, setModel] = useState(initial.model)
   const [instructions, setInstructions] = useState(initial.instructions)
   const [compactThreshold, setCompactThreshold] = useState(String(initial.compact_threshold))
+  const [maxBrainSteps, setMaxBrainSteps] = useState(String(initial.max_brain_steps ?? 188))
   const [models, setModels] = useState<string[] | null>(null)
   const [pending, setPending] = useState<'list' | 'save' | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
@@ -238,11 +239,16 @@ function ModelForm({ initial, token }: { initial: SystemSettings['llm']; token: 
       setFeedback({ ok: false, text: '自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。' })
       return
     }
+    const maxSteps = Number(maxBrainSteps)
+    if (!maxBrainSteps.trim() || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 999) {
+      setFeedback({ ok: false, text: '最大推理步数须为 1 至 999 的整数。' })
+      return
+    }
     setPending('save')
     setFeedback(null)
     try {
       const custom = instructions.trim()
-      await api.saveLLM(endpoint, endpoint ? model : '', endpoint ? key : '', custom === initial.default_instructions ? '' : custom, threshold, token)
+      await api.saveLLM(endpoint, endpoint ? model : '', endpoint ? key : '', custom === initial.default_instructions ? '' : custom, threshold, maxSteps, token)
       setURL(endpoint)
       setInstructions(custom || initial.default_instructions)
       if (!endpoint) {
@@ -303,6 +309,12 @@ function ModelForm({ initial, token }: { initial: SystemSettings['llm']; token: 
             onChange={event => { setCompactThreshold(event.target.value); setFeedback(null) }} />
         </label>
         <p className="settings-hint">每个设备持续使用同一个会话并复用 Prompt Cache。达到阈值时压缩较早对话，默认 60000，填 0 可关闭。点击聊天右上角「清空记录」可重置会话。</p>
+        <label>
+          最大推理步数（轮）
+          <input type="number" min={1} max={999} step={1} required value={maxBrainSteps}
+            onChange={event => { setMaxBrainSteps(event.target.value); setFeedback(null) }} />
+        </label>
+        <p className="settings-hint">单次 AI 任务最多执行的模型推理轮数，范围 1 至 999，默认 188。同一轮内的多个工具调用共用一个推理步。</p>
       </fieldset>
       <p className="settings-hint">获取模型后选定一个并保存。清空地址后保存可移除配置。</p>
       {feedback && <p className={feedback.ok ? 'settings-saved' : 'inline-error'} role={feedback.ok ? 'status' : 'alert'}>{feedback.text}</p>}

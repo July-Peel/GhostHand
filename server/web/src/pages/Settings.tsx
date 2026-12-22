@@ -277,6 +277,7 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
   const [model, setModel] = useState(initial.model)
   const [instructions, setInstructions] = useState(initial.instructions)
   const [compactThreshold, setCompactThreshold] = useState(String(initial.compact_threshold))
+  const [maxBrainSteps, setMaxBrainSteps] = useState(String(initial.max_brain_steps ?? 188))
   const [models, setModels] = useState<string[] | null>(null)
   const [pending, setPending] = useState<'list' | 'save' | null>(null)
   const [feedback, setFeedback] = useState<Feedback | null>(null)
@@ -307,11 +308,16 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
       setFeedback({ ok: false, text: '自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。' })
       return
     }
+    const maxSteps = Number(maxBrainSteps)
+    if (!maxBrainSteps.trim() || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 999) {
+      setFeedback({ ok: false, text: '最大推理步数须为 1 至 999 的整数。' })
+      return
+    }
     setPending('save')
     setFeedback(null)
     try {
       const custom = instructions.trim()
-      await api.saveLLM(endpoint, endpoint ? model : '', endpoint ? key : '', custom === initial.default_instructions ? '' : custom, threshold, token)
+      await api.saveLLM(endpoint, endpoint ? model : '', endpoint ? key : '', custom === initial.default_instructions ? '' : custom, threshold, maxSteps, token)
       setURL(endpoint)
       setInstructions(custom || initial.default_instructions)
       if (!endpoint) { setKey(''); setModel(''); setModels(null) }
@@ -348,6 +354,8 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
         <label>系统提示词（Instructions）<textarea rows={8} maxLength={16000} value={instructions} spellCheck={false} onChange={e => { setInstructions(e.target.value); onDirty(true) }} /></label>
         <button type="button" className="secondary-button settings-reset-prompt" onClick={() => { setInstructions(initial.default_instructions); onDirty(true) }}>恢复默认提示词</button>
         <label>自动压缩阈值（Tokens）<input type="number" min={0} max={200000} step={1} required value={compactThreshold} onChange={e => { setCompactThreshold(e.target.value); onDirty(true) }} /></label>
+        <label>最大推理步数（轮）<input type="number" min={1} max={999} step={1} required value={maxBrainSteps} onChange={e => { setMaxBrainSteps(e.target.value); onDirty(true) }} /></label>
+        <p className="settings-hint">单次 AI 任务最多执行的模型推理轮数，范围 1 至 999，默认 188。同一轮内的多个工具调用共用一个推理步。</p>
       </fieldset>
       {feedback && <p className={feedback.ok ? 'settings-saved' : 'inline-error'} role={feedback.ok ? 'status' : 'alert'}>{feedback.text}</p>}
       <button className="primary-button" type="submit" disabled={pending !== null}>{pending === 'save' ? '保存中…' : '保存设置'}</button>

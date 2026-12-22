@@ -14,19 +14,19 @@ pub async fn backup_sqlite(store: &SqliteStore, dest_path: &Path) -> Result<(), 
         .await
 }
 
-/// Take a consistent snapshot including committed WAL pages before the first v16 write.
+/// Take a consistent snapshot including committed WAL pages before a schema upgrade.
 pub(super) fn backup_before_upgrade(
     conn: &rusqlite::Connection,
     data_dir: &Path,
 ) -> Result<(), DbError> {
-    use crate::db::{check_integrity, verify_main_schema, MAIN_LEGACY_VERSION};
+    use crate::db::{check_integrity, verify_main_schema, MAIN_LEGACY_VERSION, MAIN_TARGET_VERSION};
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version != MAIN_LEGACY_VERSION {
+    if !(MAIN_LEGACY_VERSION..MAIN_TARGET_VERSION).contains(&version) {
         return Ok(());
     }
     verify_main_schema(conn, version)?;
     check_integrity(conn)?;
-    let dest = data_dir.join(format!("ghosthand-v15-{}.db", gh_protocol::new_id()));
+    let dest = data_dir.join(format!("ghosthand-v{version}-{}.db", gh_protocol::new_id()));
     let staging =
         SnapshotFile::reserve(&dest.with_extension("tmp")).map_err(crate::db::MigrateError::Io)?;
     conn.execute("VACUUM INTO ?1", [staging.0.to_string_lossy().as_ref()])?;
@@ -44,7 +44,7 @@ pub(super) fn backup_before_upgrade(
     staging
         .publish(&dest)
         .map_err(crate::db::MigrateError::Io)?;
-    tracing::info!("verified pre-upgrade v15 snapshot");
+    tracing::info!(version, "verified pre-upgrade snapshot");
     Ok(())
 }
 

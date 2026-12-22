@@ -1,7 +1,7 @@
-//! Embedded SQL migrations: exact 15 legacy Go v15 scripts, v16 probe/music migration, and metrics v1.
+//! Embedded SQL migrations for the legacy Go database, Rust controller and metrics.
 
 pub const MAIN_LEGACY_VERSION: i32 = 15;
-pub const MAIN_TARGET_VERSION: i32 = 16;
+pub const MAIN_TARGET_VERSION: i32 = 17;
 pub const METRICS_TARGET_VERSION: i32 = 1;
 
 /// Exact 15-step replay order matching `backend/internal/db/db.go`.
@@ -24,6 +24,7 @@ pub const LEGACY_MAIN_MIGRATIONS: &[(&str, i32, &str)] = &[
 ];
 
 pub const MAIN_V16_MIGRATION: &str = include_str!("../../migrations/main/016_probe_music.sql");
+pub const MAIN_V17_MIGRATION: &str = include_str!("../../migrations/main/017_llm_max_steps.sql");
 pub const METRICS_V1_MIGRATION: &str = include_str!("../../migrations/metrics/001_metrics.sql");
 
 /// All 30 legacy v15 business tables.

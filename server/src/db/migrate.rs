@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::db::legacy::{
     LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES, MAIN_LEGACY_VERSION, MAIN_TARGET_VERSION,
-    MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION,
+    MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V17_MIGRATION, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION,
     METRICS_V1_TABLES,
 };
 
@@ -23,7 +23,7 @@ pub enum MigrateError {
     LockBusy(String),
     #[error("unexpected journal mode `{0}`, expected `wal`")]
     InvalidJournalMode(String),
-    #[error("database schema version {0} is unsupported (expected 0, 15, or 16)")]
+    #[error("database schema version {0} is unsupported (expected 0, 15, 16, or 17)")]
     UnsupportedMainVersion(i32),
     #[error("legacy schema version {0} (< 15) must first be upgraded to v15 on a backup before migrating to 2.0")]
     LegacyVersionNeedsV15First(i32),
@@ -145,14 +145,17 @@ fn verify_manifest(conn: &Connection, scripts: &[&str]) -> Result<(), MigrateErr
 }
 
 pub fn verify_main_schema(conn: &Connection, version: i32) -> Result<(), MigrateError> {
-    if !matches!(version, MAIN_LEGACY_VERSION | MAIN_TARGET_VERSION) {
+    if !(MAIN_LEGACY_VERSION..=MAIN_TARGET_VERSION).contains(&version) {
         return Err(MigrateError::UnsupportedMainVersion(version));
     }
     verify_expected_tables(conn, LEGACY_V15_TABLES)?;
     let mut scripts: Vec<_> = LEGACY_MAIN_MIGRATIONS.iter().map(|step| step.2).collect();
-    if version == MAIN_TARGET_VERSION {
+    if version >= 16 {
         verify_expected_tables(conn, MAIN_V16_NEW_TABLES)?;
         scripts.push(MAIN_V16_MIGRATION);
+    }
+    if version >= 17 {
+        scripts.push(MAIN_V17_MIGRATION);
     }
     verify_manifest(conn, &scripts)
 }
@@ -190,7 +193,7 @@ fn verify_expected_tables(conn: &Connection, expected: &[&str]) -> Result<(), Mi
     Ok(())
 }
 
-/// Migrate `ghosthand.db` from v0 (fresh) or v15 (legacy Go) to v16, or verify existing v16.
+/// Apply missing migrations in order to a fresh or supported existing database.
 pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     configure_connection(conn)?;
     let initial: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -200,7 +203,7 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
             if !tables.is_empty() { return Err(MigrateError::DirtyVersionZero(tables.into_iter().collect())); }
         }
         1..=14 => return Err(MigrateError::LegacyVersionNeedsV15First(initial)),
-        MAIN_LEGACY_VERSION | MAIN_TARGET_VERSION => verify_main_schema(conn, initial)?,
+        MAIN_LEGACY_VERSION..=MAIN_TARGET_VERSION => verify_main_schema(conn, initial)?,
         _ => return Err(MigrateError::UnsupportedMainVersion(initial)),
     }
     enable_wal(conn)?;
@@ -222,25 +225,23 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
                     tx.execute_batch(&format!("PRAGMA user_version = {step_ver};"))?;
                 }
             }
-            verify_expected_tables(&tx, LEGACY_V15_TABLES)?;
-            tx.execute_batch(MAIN_V16_MIGRATION)?;
         }
         1..=14 => {
             return Err(MigrateError::LegacyVersionNeedsV15First(version));
         }
-        v if v == MAIN_LEGACY_VERSION => {
-            // Existing Go v15 database: verify all 30 legacy tables, then apply ONLY 016.
-            verify_expected_tables(&tx, LEGACY_V15_TABLES)?;
-            tx.execute_batch(MAIN_V16_MIGRATION)?;
-        }
-        v if v == MAIN_TARGET_VERSION => {
-            // Re-verify full 34-table structure even when user_version is already 16.
-        }
+        MAIN_LEGACY_VERSION..=MAIN_TARGET_VERSION => {}
         other => {
             return Err(MigrateError::UnsupportedMainVersion(other));
         }
     }
 
+    if version < 16 {
+        verify_expected_tables(&tx, LEGACY_V15_TABLES)?;
+        tx.execute_batch(MAIN_V16_MIGRATION)?;
+    }
+    if version < 17 {
+        tx.execute_batch(MAIN_V17_MIGRATION)?;
+    }
     verify_critical_columns(&tx)?;
     check_foreign_keys(&tx)?;
     tx.commit()?;

@@ -20,8 +20,13 @@ use crate::integrations::read_system_settings;
 use crate::workbench::models::BrainTaskRecord;
 use crate::workbench::reports::append_task_event_in_tx;
 
-const MAX_BRAIN_STEPS: usize = 24;
 const MAX_CONFIRM_WAIT_SECS: u64 = 300;
+
+#[derive(Clone, Copy)]
+struct BrainStep {
+    index: i32,
+    limit: i32,
+}
 
 #[derive(Default)]
 pub(crate) struct SessionLocks(Mutex<HashMap<String, Weak<Mutex<()>>>>);
@@ -175,12 +180,15 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
 
     let mut uncertain_write = false;
     let mut assignment_closed = false;
-    for step in 1..=MAX_BRAIN_STEPS {
+    // 每项任务使用启动时读取的上限。同一轮内的多个工具调用共用一个推理步。
+    let limit = settings.llm.max_brain_steps;
+    for index in 1..=limit {
+        let step = BrainStep { index, limit };
         // 每轮前核查任务是否被暂停或取消（严格遵守人工控制指令）。
         if !wait_while_paused_or_check_active(&state, &task.id).await {
             return;
         }
-        update_brain_step(&state, &task.id, step as i32, "模型推理中").await;
+        update_brain_step(&state, &task.id, step).await;
 
         let mut retried = false;
         let (turn,allowed_mention_ids,tool_risks) = loop {
@@ -383,7 +391,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                     dispatch_and_wait_mcp_call(
                         &state,
                         &task,
-                        step as i32,
+                        step,
                         &call.tool_name,
                         &args_str,
                         target_auto_approve,
@@ -426,7 +434,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                 dispatch_and_wait_mcp_call(
                                     &state,
                                     &task,
-                                    step as i32,
+                                    step,
                                     &call.tool_name,
                                     &args_str,
                                     true,
@@ -495,7 +503,6 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 }
                 let st = state.clone();
                 let t = task.clone();
-                let step_i32 = step as i32;
                 let c_lock = Arc::clone(&confirm_lock);
                 join_set.spawn(async move {
                     let mut group_out = Vec::with_capacity(group.len());
@@ -512,7 +519,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                             dispatch_and_wait_mcp_call(
                                 &st,
                                 &t,
-                                step_i32,
+                                step,
                                 &call.tool_name,
                                 &args_str,
                                 t.auto_approve
@@ -559,7 +566,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                         dispatch_and_wait_mcp_call(
                                             &st,
                                             &t,
-                                            step_i32,
+                                            step,
                                             &call.tool_name,
                                             &args_str,
                                             true,
@@ -625,7 +632,8 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         // never become input to the next turn.
     }
 
-    finish_brain(&state, &task, "AI 任务已达到最大推理步数限制。", None, uncertain_write).await;
+    let message = format!("AI 任务已达到最大推理步数限制（{limit} 步）。");
+    finish_brain(&state, &task, &message, None, uncertain_write).await;
 }
 
 /// 读取并认领指定大脑任务元数据。
@@ -1293,9 +1301,9 @@ async fn wait_while_paused_or_check_active(state: &AppState, task_id: &str) -> b
 }
 
 /// 更新大脑任务当前步号与步骤名称并刷新心跳。
-async fn update_brain_step(state: &AppState, task_id: &str, step_index: i32, step_name: &str) {
+async fn update_brain_step(state: &AppState, task_id: &str, step: BrainStep) {
     let tid = task_id.to_owned();
-    let name = step_name.to_owned();
+    let name = format!("模型推理中（第 {} 轮，上限 {} 轮）", step.index, step.limit);
     let now = now_unix_ms();
     let _ = state
         .stores
@@ -1303,7 +1311,7 @@ async fn update_brain_step(state: &AppState, task_id: &str, step_index: i32, ste
         .write(move |tx| {
             tx.execute(
                 "UPDATE tasks SET step_index = ?1, step_name = ?2, last_heartbeat_at = ?3 WHERE id = ?4 AND state='running'",
-                params![step_index, name, now, tid],
+                params![step.index, name, now, tid],
             )?;
             Ok(())
         })
@@ -1479,7 +1487,7 @@ async fn wait_for_admin_confirmation(
 async fn dispatch_and_wait_mcp_call(
     state: &AppState,
     task: &BrainTaskRecord,
-    step_index: i32,
+    step: BrainStep,
     tool_name: &str,
     args_json: &str,
     approved: bool,
@@ -1511,8 +1519,8 @@ async fn dispatch_and_wait_mcp_call(
         display: TaskDisplay {
             task_id: task.id.clone(),
             title: task.title.clone(),
-            step_index,
-            step_total: MAX_BRAIN_STEPS as i32,
+            step_index: step.index,
+            step_total: step.limit,
             step_name: format!("调用工具：{tool_name}"),
             state: TaskState::Running,
         },

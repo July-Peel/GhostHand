@@ -1,4 +1,4 @@
-//! Dual SQLite database layer (`ghosthand.db` v16 + `metrics.db` v1).
+//! Dual SQLite database layer (`ghosthand.db` + `metrics.db`).
 
 pub mod backup;
 pub mod health;
