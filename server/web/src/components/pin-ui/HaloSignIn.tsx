@@ -91,7 +91,6 @@ export function HaloSignIn({ onLogin, theme, onThemeChange, notice }: HaloSignIn
               <h1 id="hsi-title" className="hsi__title">
                 登录 GhostHand
               </h1>
-              <p className="hsi__lede">使用管理员账号接入并编排你的多端设备</p>
             </motion.header>
 
             {notice && (
@@ -182,15 +181,6 @@ export function HaloSignIn({ onLogin, theme, onThemeChange, notice }: HaloSignIn
               </motion.div>
             </form>
           </motion.div>
-
-          <motion.p
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 0.85, duration: 0.6 }}
-            className="hsi__foot"
-          >
-            GhostHand 2.0 · 自托管多端 AI 控制中心
-          </motion.p>
         </motion.section>
       </main>
     </MotionConfig>

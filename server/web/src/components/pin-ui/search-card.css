@@ -87,6 +87,11 @@
   outline: none;
 }
 
+.psearch__input:focus,
+.psearch__input:focus-visible {
+  outline: none;
+}
+
 .psearch__input::placeholder {
   color: var(--psearch-placeholder);
   opacity: 1;

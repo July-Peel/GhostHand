@@ -78,6 +78,7 @@
   box-shadow: 0 0 0 3px var(--accent-bg);
 }
 .overview-search input { width: 100%; min-width: 0; color: var(--text); outline: none; background: transparent; }
+.overview-search input:focus, .overview-search input:focus-visible { outline: none; }
 
 .group-pills {
   display: flex;

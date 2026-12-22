@@ -67,6 +67,11 @@
   line-height: 1.5;
 }
 
+.pcmp__controls textarea:focus,
+.pcmp__controls textarea:focus-visible {
+  outline: none;
+}
+
 .pcmp__controls textarea::placeholder {
   color: var(--pcmp-quiet);
 }

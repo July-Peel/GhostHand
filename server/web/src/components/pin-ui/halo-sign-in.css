@@ -276,6 +276,11 @@
   outline: none;
 }
 
+.hsi__input:focus,
+.hsi__input:focus-visible {
+  outline: none;
+}
+
 .hsi__input::placeholder {
   color: var(--hsi-muted);
   opacity: 1;
