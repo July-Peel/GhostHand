@@ -124,12 +124,17 @@ async fn run_android_loopback_server(
     };
     if let (Ok(addr), Some(ref desc_path)) = (listener.local_addr(), &cfg.android_descriptor_path) {
         let payload = json!({ "port": addr.port(), "nonce": cfg.nonce }).to_string();
-        if let Some(parent) = desc_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = desc_path.with_extension("json.tmp");
-        if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, desc_path);
+        // The module can start before Android has created the APK's data directory.
+        let mut warned = false;
+        while let Err(error) = super::android_socket::publish_descriptor(desc_path, payload.as_bytes()) {
+            if !warned {
+                tracing::warn!(%error, "waiting to publish Android IPC descriptor");
+                warned = true;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
         }
     }
     while !*shutdown_rx.borrow() {
@@ -176,11 +181,38 @@ pub async fn serve_native_connection<R, W>(
     let mut decoder = LineFrameDecoder::new(cfg.max_frame_bytes);
     let mut buf = [0u8; 8192];
     let mut registered_instance: Option<u64> = None;
+    let mut overlays = bridge.overlay.subscribe();
+    let mut online = bridge.online.subscribe();
+    let mut send_status = false;
+    let mut show_overlays = false;
+    let mut displayed = String::new();
     let idle_limit = Duration::from_secs(150);
 
     loop {
         let read_res = tokio::select! {
             _ = shutdown_rx.changed() => break,
+            Ok(()) = online.changed(), if send_status => {
+                if registered_instance != Some(bridge.snapshot().instance_id) { break; }
+                let msg = json!({"jsonrpc":"2.0", "method":"core.status",
+                    "params":{"online": *online.borrow_and_update()}});
+                if out_tx.send(format!("{msg}\n")).await.is_err() { break; }
+                continue;
+            }
+            Ok(()) = overlays.changed(), if show_overlays => {
+                if registered_instance != Some(bridge.snapshot().instance_id) { break; }
+                let Some(mut update) = overlays.borrow_and_update().clone() else { continue };
+                // Rapid task changes may coalesce. Always dismiss the window this APK actually saw.
+                if update.visible {
+                    displayed.clone_from(&update.display.task_id);
+                } else if displayed.is_empty() {
+                    continue;
+                } else {
+                    update.display.task_id = std::mem::take(&mut displayed);
+                }
+                let msg = json!({"jsonrpc":"2.0", "method":"task.overlay", "params":update});
+                if out_tx.send(format!("{msg}\n")).await.is_err() { break; }
+                continue;
+            }
             res = tokio::time::timeout(idle_limit, reader.read(&mut buf)) => res,
         };
         let n = match read_res {
@@ -264,8 +296,6 @@ pub async fn serve_native_connection<R, W>(
                                             reg.tools.clone(),
                                         )
                                         .await;
-                                    bridge.attach_writer(inst, out_tx.clone());
-                                    registered_instance = Some(inst);
                                     let resp = format!(
                                         "{}\n",
                                         json!({
@@ -274,6 +304,8 @@ pub async fn serve_native_connection<R, W>(
                                             "result": {
                                                 "ok": true,
                                                 "proof": reply.proof,
+                                                "core_version": crate::config::CORE_VERSION,
+                                                "online": *online.borrow_and_update(),
                                                 "idle_heartbeat_sec": 45,
                                                 "screen_off_heartbeat_sec": 90,
                                                 "accessibility_heartbeat": true
@@ -281,6 +313,11 @@ pub async fn serve_native_connection<R, W>(
                                         })
                                     );
                                     let _ = out_tx.send(resp).await;
+                                    bridge.attach_writer(inst, out_tx.clone());
+                                    registered_instance = Some(inst);
+                                    show_overlays = bridge.snapshot().supports_method("task.overlay");
+                                    send_status = reg.methods.iter().any(|m| m == "core.status");
+                                    overlays.mark_changed();
                                     true
                                 }
                                 Err(_) => false,
@@ -367,8 +404,12 @@ pub async fn serve_native_connection<R, W>(
                         }
                     }
                 }
-                "task.control" => {
-                    tracing::debug!(instance = inst, method, "received native ipc notification");
+                "task.control" if show_overlays && msg.get("id").is_none() => {
+                    if let Ok(control) = serde_json::from_value::<gh_protocol::OverlayControl>(params) {
+                        if bridge.snapshot().instance_id == inst && control.task.task_id == displayed {
+                            let _ = bridge.controls.send((inst, control));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -385,6 +426,73 @@ pub async fn serve_native_connection<R, W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn android_replays_active_task_after_auth_and_routes_controls() {
+        use crate::tasks::overlay::TaskBar;
+        use gh_protocol::{Lane, TaskAssignment, TaskState};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let bridge = Arc::new(NativeHelperBridge::new(&Platform::Android));
+        let mut controls = bridge.controls.subscribe();
+        let mut bar = TaskBar::new(&bridge.overlay);
+        let task = TaskAssignment {
+            task_id: "active".into(), title: "测试任务".into(),
+            capability: gh_protocol::BRAIN_TASK_CAPABILITY.into(), lane: Lane::Ui,
+            expires_at: i64::MAX,
+        };
+        bar.begin(&task);
+        for round in 0..2 {
+            let cfg = default_native_ipc_config(&Platform::Android);
+            let challenge = "a".repeat(64);
+            let proof = crate::ipc::android_proof(&cfg.nonce, "helper", &challenge);
+            let (server, client) = tokio::io::duplex(8192);
+            let (read, write) = tokio::io::split(server);
+            let (_stop, rx) = watch::channel(false);
+            let worker = tokio::spawn(serve_native_connection(
+                read, write, Platform::Android, cfg, bridge.clone(), rx,
+            ));
+            let (input, mut output) = tokio::io::split(client);
+            let mut lines = BufReader::new(input).lines();
+            let reg = json!({"jsonrpc":"2.0","id":1,"method":"helper.register","params":{
+                "challenge":challenge,"proof":proof,"android":true,"tasks":true,"methods":["task.overlay","core.status"]
+            }});
+            output.write_all(format!("{reg}\n").as_bytes()).await.unwrap();
+            let next = |line: String| serde_json::from_str::<Value>(&line).unwrap();
+            macro_rules! read_frame {
+                () => { next(tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                    .await.unwrap().unwrap().unwrap()) }
+            }
+            let reply = read_frame!();
+            assert_eq!(reply["result"]["ok"], true);
+            assert_eq!(reply["result"]["core_version"], crate::config::CORE_VERSION);
+            let overlay = read_frame!();
+            assert_eq!(overlay["method"], "task.overlay");
+            assert_eq!(overlay["params"]["task_id"], "active");
+            assert_eq!(overlay["params"]["visible"], true);
+            if round == 1 {
+                bridge.online.send_replace(true);
+                let status = read_frame!();
+                assert_eq!(status["method"], "core.status");
+                assert_eq!(status["params"]["online"], true);
+                for id in ["stale", "active"] {
+                    let ctrl = json!({"jsonrpc":"2.0","method":"task.control",
+                        "params":{"task_id":id,"action":"pause"}});
+                    output.write_all(format!("{ctrl}\n").as_bytes()).await.unwrap();
+                }
+                let (instance, ctrl) = tokio::time::timeout(Duration::from_secs(2), controls.recv())
+                    .await.unwrap().unwrap();
+                assert_eq!(instance, bridge.snapshot().instance_id);
+                assert_eq!(bar.control(&ctrl), Some(TaskState::Paused));
+                bar.state("active", TaskState::Paused);
+                assert_eq!(read_frame!()["params"]["state"], "paused");
+                bar.finish("active", TaskState::Cancelled);
+                assert_eq!(read_frame!()["params"]["visible"], false);
+            }
+            drop(lines);
+            drop(output);
+            worker.await.unwrap();
+        }
+    }
 
     /// 端到端校验生产 IPC 读写循环：Windows Helper 注册握手、心跳更新、双向 RPC 请求/响应与断线自动清理。
     #[tokio::test]

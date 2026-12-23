@@ -3,11 +3,12 @@
 
 #[cfg(not(target_os = "windows"))]
 use std::fs;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", feature = "android-module")))]
 use std::path::Path;
 
 use gh_protocol::{sha256_hex, Platform};
 
+#[cfg(not(any(target_os = "android", all(target_os = "linux", feature = "android-module"))))]
 use crate::config::default_hostname;
 
 /// 计算桌面端标准 SHA-256 设备指纹：`sha256("ghosthand-machine-v1:" + goos + ":" + lower(raw))`。
@@ -40,7 +41,7 @@ pub fn generate_android_machine_id(serial_or_token: &str) -> String {
 pub fn current_platform() -> Platform {
     if cfg!(target_os = "windows") {
         Platform::Windows
-    } else if cfg!(target_os = "android") {
+    } else if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
         Platform::Android
     } else if cfg!(target_os = "linux") {
         Platform::Linux
@@ -53,7 +54,7 @@ pub fn current_platform() -> Platform {
 pub fn current_goos() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
-    } else if cfg!(target_os = "android") {
+    } else if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
         "android"
     } else if cfg!(target_os = "linux") {
         "linux"
@@ -81,19 +82,19 @@ pub fn read_machine_fingerprint() -> Result<String, String> {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "linux", feature = "android-module")))]
     {
         return read_or_create_android_machine_id(Path::new("/data/adb/ghosthand/machine_id"));
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", all(target_os = "linux", feature = "android-module"))))]
     {
         let raw = read_raw_machine_id();
         format_machine_fingerprint(current_goos(), &raw).map_err(|e| e.to_owned())
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", all(target_os = "linux", feature = "android-module")))]
 /// 读取现有 Android `machine_id` 文件；不存在时按 Go `machine_android_agent.go` 规则生成并原子写入 0600 文件。
 fn read_or_create_android_machine_id(path: &Path) -> Result<String, String> {
     match fs::read_to_string(path) {
@@ -125,7 +126,7 @@ fn read_or_create_android_machine_id(path: &Path) -> Result<String, String> {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", all(target_os = "linux", feature = "android-module"))))]
 fn read_raw_machine_id() -> String {
     #[cfg(target_os = "windows")]
     {

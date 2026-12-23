@@ -1,6 +1,7 @@
 package com.ghosthand.agent
 
 import android.content.Context
+import com.ghosthand.agent.ipc.AndroidOpsHandlers
 import com.ghosthand.agent.ipc.string
 import com.topjohnwu.superuser.Shell
 import java.io.File
@@ -53,8 +54,10 @@ internal data class RootStatus(val root: Boolean, val installed: Boolean = false
 internal class RootSetup(private val context: Context) {
     private val base = "/data/adb/ghosthand"
 
-    suspend fun status(): RootStatus = withContext(Dispatchers.IO) {
-        if (!Shell.getShell().isRoot) return@withContext RootStatus(false)
+    suspend fun status(retryDenied: Boolean = false): RootStatus = withContext(Dispatchers.IO) {
+        if (!AndroidOpsHandlers.rootAvailable(forceRefresh = true, retryDenied = retryDenied)) {
+            return@withContext RootStatus(false)
+        }
         val output = Shell.cmd("test -x $base/bin/ghosthand-core && echo installed; cat $base/run/status.json 2>/dev/null")
             .exec().out
         val snapshot = output.firstOrNull { it.startsWith("{") }?.let {
@@ -115,7 +118,7 @@ internal class RootSetup(private val context: Context) {
     }
 
     private fun requireRoot() {
-        check(Shell.getShell().isRoot) { "请在 Root 管理器中授权 GhostHand" }
+        check(AndroidOpsHandlers.rootAvailable(retryDenied = true)) { "请在 Root 管理器中授权 GhostHand，然后刷新状态" }
     }
 
     private fun runRoot(command: String) {

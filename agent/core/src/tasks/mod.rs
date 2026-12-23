@@ -3,6 +3,7 @@
 pub mod control;
 pub mod dispatch;
 pub mod inventory;
+pub(crate) mod overlay;
 pub mod tool_exec;
 pub mod tool_exec_models;
 pub mod tools;

@@ -49,14 +49,20 @@ internal object AndroidOpsHandlers {
     }
 
     /** True only after libsu has a root shell; never inferred from package flags. */
-    fun rootAvailable(forceRefresh: Boolean = false): Boolean {
+    @Synchronized
+    fun rootAvailable(forceRefresh: Boolean = false, retryDenied: Boolean = false): Boolean {
         val cached = cachedRootAvailable
-        if (!forceRefresh && cached != null) return cached
+        if (!forceRefresh && !retryDenied && cached != null) return cached
         val available = runCatching {
+            // libsu can keep a fallback sh alive after a denial or a timed-out prompt.
+            // Only retry from a foreground user interaction, never on every heartbeat.
+            if (retryDenied) Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
             val shell = Shell.getShell()
-            shell.isRoot && Shell.cmd("id -u").exec().let { it.isSuccess && it.out.any { line -> line.trim() == "0" } }
+            shell.isRoot && shell.newJob().add("id -u").to(mutableListOf()).exec().let {
+                it.isSuccess && it.out.any { line -> line.trim() == "0" }
+            }
         }.getOrDefault(false)
-        if (forceRefresh && cached != available) cachedRootAllowedRoots = null
+        if (cached != available) cachedRootAllowedRoots = null
         cachedRootAvailable = available
         return available
     }
@@ -71,6 +77,7 @@ internal object AndroidOpsHandlers {
     fun supportedRpcMethods(): JsonArray = JsonArray(
         listOf(
             "task.overlay",
+            "core.status",
             "screen.cancel",
             "overlay.prepare_capture",
             "overlay.finish_capture",
@@ -489,7 +496,7 @@ internal object AndroidOpsHandlers {
     fun deviceStatus(context: Context, args: JsonObject): JsonObject {
         val includeDisks = args["include_disks"] != JsonPrimitive(false)
         val includeNetwork = args["include_network"] != JsonPrimitive(false)
-        val root = rootAvailable()
+        val root = rootAvailable(forceRefresh = true)
         val battery = context.getSystemService(BatteryManager::class.java)
             ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 0..100 }
         val errors = mutableListOf<String>()
@@ -617,10 +624,11 @@ internal object AndroidOpsHandlers {
                 put("displays", displays ?: JsonNull)
                 if (includeDisks) put("disks", if (disks.isEmpty()) JsonNull else JsonArray(disks))
                 if (includeNetwork) put("network", buildJsonObject { put("local_ips", JsonArray(ips.map { JsonPrimitive(it) })) })
-                put("account_privilege", if (android.os.Process.myUid() == 0) "root" else "standard")
+                put("account_privilege", if (root) "root" else "standard")
                 put("root_manager", if (root) rootManager() else "none")
                 put("helper_permissions", buildJsonObject {
                     put("root_available", root)
+                    put("overlay_allowed", android.provider.Settings.canDrawOverlays(context))
                     put("accessibility_ready", context.ghostHand.accessibility.value != null)
                 })
             })

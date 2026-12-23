@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "ghosthand-core"
 path = "src/main.rs"
 
+[features]
+# Statically linked Linux/musl binary running in the Android root module.
+android-module = []
+
 [dependencies]
 axum = "0.7"
 base64.workspace = true

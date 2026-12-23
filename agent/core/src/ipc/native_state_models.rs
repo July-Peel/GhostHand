@@ -46,4 +46,7 @@ pub struct NativeHelperBridge {
     pub(crate) pending: PendingIpcRequests,
     pub(crate) music_events: tokio::sync::watch::Sender<Option<(u64, AudioState)>>,
     pub(crate) speech_events: tokio::sync::watch::Sender<Option<(u64, AudioState)>>,
+    pub(crate) overlay: tokio::sync::watch::Sender<Option<gh_protocol::TaskOverlay>>,
+    pub(crate) online: tokio::sync::watch::Sender<bool>,
+    pub(crate) controls: tokio::sync::broadcast::Sender<(u64, gh_protocol::OverlayControl)>,
 }

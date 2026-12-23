@@ -892,7 +892,7 @@ fn look_path(name: &str) -> Option<String> {
 
 /// Linux/Android shell 解析（Go `resolveUnixShell`）：Android 固定 /system/bin/sh。
 fn resolve_unix_shell(requested: &str) -> (String, String) {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
         return ("/system/bin/sh".into(), "sh".into());
     }
     let candidates: &[&str] = match requested {
@@ -1325,7 +1325,7 @@ async fn exec_script_unix(
     let mut shown_path = script_path.clone();
     if script_path.is_empty() {
         let content = content.ok_or("缺少脚本内容")?;
-        let dir = if cfg!(target_os = "android") {
+        let dir = if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
             PathBuf::from("/data/adb/ghosthand/tmp")
         } else {
             std::env::temp_dir()

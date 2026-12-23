@@ -31,6 +31,10 @@ internal class CoreIpcClient private constructor(
         private set
     var accessibilityHeartbeat = false
         private set
+    var coreVersion = ""
+        private set
+    var online: Boolean? = null
+        private set
     private var registeredReady = false
     private var registeredRoot: Boolean? = null
     private var registeredAccessibilityReady: Boolean? = null
@@ -107,6 +111,8 @@ internal class CoreIpcClient private constructor(
             MessageDigest.isEqual(result.string("proof").toByteArray(), proof(nonce, "core", challenge).toByteArray())) {
             "Core IPC 认证失败"
         }
+        coreVersion = result.string("core_version")
+        online = (result["online"] as? JsonPrimitive)?.booleanOrNull
         idleHeartbeatMillis = (result.number("idle_heartbeat_sec").takeIf { it in 30..60 } ?: 10) * 1_000L
         screenOffHeartbeatMillis = (result.number("screen_off_heartbeat_sec").takeIf { it in 60..120 } ?: 10) * 1_000L
         accessibilityHeartbeat = result.boolean("accessibility_heartbeat")

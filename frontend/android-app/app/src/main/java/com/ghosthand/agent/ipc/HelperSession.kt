@@ -10,6 +10,7 @@ import android.view.Choreographer
 import com.ghosthand.agent.RateLimitedLog
 import com.ghosthand.agent.ghostHand
 import com.ghosthand.agent.overlay.OverlayWindowHost
+import com.ghosthand.agent.overlay.OverlayPermission
 import com.ghosthand.agent.overlay.TaskMarqueeOverlay
 import com.ghosthand.agent.tools.MusicPlayerTool
 import com.ghosthand.agent.tools.MediaBadge
@@ -79,6 +80,8 @@ internal class HelperSession(
                 connection.use {
                     if (!connection.accessibilityHeartbeat && context.ghostHand.accessibility.value !== access) return@use
                     context.ghostHand.lastIpcIssue.value = null
+                    context.ghostHand.coreVersion.value = connection.coreVersion
+                    context.ghostHand.coreOnline.value = connection.online
                     context.ghostHand.connected.value = true
                     coroutineScope {
                         val heartbeat = launch {
@@ -113,6 +116,8 @@ internal class HelperSession(
             } finally {
                 client = null
                 context.ghostHand.connected.value = false
+                context.ghostHand.coreVersion.value = ""
+                context.ghostHand.coreOnline.value = null
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
                     calls.values.forEach { it.job.cancel() }
                     calls.clear()
@@ -167,6 +172,7 @@ internal class HelperSession(
         val params = frame.obj("params")
         when (val method = frame.string("method")) {
             "" -> return // Heartbeat acknowledgment.
+            "core.status" -> context.ghostHand.coreOnline.value = params.boolean("online")
             "task.overlay" -> {
                 if (params.boolean("visible")) showTask(params)
                 else if (currentTask?.string("task_id") == params.string("task_id")) {
@@ -208,6 +214,13 @@ internal class HelperSession(
                             "mcp.call" -> if (params.string("tool_name") == "device.get_status") {
                                 withContext(Dispatchers.IO) {
                                     AndroidOpsHandlers.deviceStatus(context, params.obj("arguments"))
+                                }
+                            } else if (params.string("tool_name") == "screen.observe" && !captureHidden) {
+                                try {
+                                    prepareCapture()
+                                    service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
+                                } finally {
+                                    finishCapture()
                                 }
                             } else {
                                 service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
@@ -272,19 +285,33 @@ internal class HelperSession(
     }
 
     private fun refreshTaskOverlay() {
-        val target = OverlayWindowHost.contextFor(context)
-        if (target !== overlayContext) {
-            taskOverlay?.remove()
-            overlayContext = target
-            taskOverlay = target?.let { TaskMarqueeOverlay(OverlayWindowHost(it)) }
-            if (currentTask == null) audio.taskVisible(false)
+        val task = currentTask ?: return
+        for (target in OverlayWindowHost.candidates(context)) {
+            if (target !== overlayContext) {
+                taskOverlay?.remove()
+                taskOverlay = null
+                overlayContext = null
+            }
+            try {
+                val overlay = taskOverlay ?: TaskMarqueeOverlay(OverlayWindowHost(target))
+                overlayContext = target
+                taskOverlay = overlay
+                overlay.setCaptureHidden(captureHidden)
+                overlay.show(task, ::control)
+                if (overlay.hasWindows) return
+            } catch (failure: RuntimeException) {
+                log.warn("任务悬浮窗初始化失败", failure)
+            }
         }
-        taskOverlay?.setCaptureHidden(captureHidden)
-        currentTask?.let { taskOverlay?.show(it, ::control) }
+        taskOverlay?.remove()
+        taskOverlay = null
+        overlayContext = null
     }
 
     private fun showTask(task: JsonObject?, completed: Boolean = false) {
+        val newTask = task != null && currentTask?.string("task_id") != task.string("task_id")
         currentTask = task
+        context.ghostHand.taskActive.value = task != null
         taskActive = when (task?.string("state")) {
             "running", "cancelling" -> true
             else -> false
@@ -293,10 +320,23 @@ internal class HelperSession(
         if (task != null) {
             audio.taskVisible(true)
             refreshTaskOverlay()
+            if (newTask && taskOverlay == null) {
+                scope.launch {
+                    if (OverlayPermission.ensure(context) && !closed) refreshTaskOverlay()
+                }
+            }
         } else if (completed && taskOverlay != null) {
-            taskOverlay?.complete { if (currentTask == null) audio.taskVisible(false) }
+            taskOverlay?.complete {
+                if (currentTask == null) {
+                    taskOverlay = null
+                    overlayContext = null
+                    audio.taskVisible(false)
+                }
+            }
         } else {
             taskOverlay?.remove()
+            taskOverlay = null
+            overlayContext = null
             audio.taskVisible(false)
         }
     }
@@ -383,6 +423,7 @@ internal class HelperSession(
 
     override fun close() {
         closed = true
+        context.ghostHand.taskActive.value = false
         captureHandler.removeCallbacks(restoreCapture)
         taskOverlay?.remove()
         scope.cancel()

@@ -90,7 +90,7 @@ fn speech_path(raw: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "linux", feature = "android-module")))]
     let path = if let Ok(relative) = path.strip_prefix("/sdcard") {
         fs::canonicalize("/sdcard").ok()?.join(relative)
     } else {

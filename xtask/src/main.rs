@@ -142,7 +142,7 @@ fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactS
     }
     if opts.dry_run {
         println!(
-            "DRY-RUN: cargo build --release --package ghosthand-core --target {}",
+            "DRY-RUN: cargo build --release --package ghosthand-core --features android-module --target {}",
             opts.rust_target
         );
         if !opts.skip_gradle {
@@ -160,6 +160,8 @@ fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactS
             "--release",
             "--package",
             "ghosthand-core",
+            "--features",
+            "android-module",
             "--target",
             &opts.rust_target,
         ])

@@ -64,6 +64,11 @@ internal class OverlayWindowHost(service: Context) {
     companion object {
         private val log = RateLimitedLog("GhostHandOverlay")
 
+        fun candidates(foreground: Context): List<Context> = listOfNotNull(
+            foreground.ghostHand.accessibility.value,
+            foreground.takeIf { Settings.canDrawOverlays(it) },
+        )
+
         fun contextFor(foreground: Context): Context? =
             foreground.ghostHand.accessibility.value ?: foreground.takeIf { Settings.canDrawOverlays(it) }
     }

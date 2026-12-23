@@ -21,13 +21,24 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.ghosthand.agent.ipc.*
+import com.ghosthand.agent.overlay.OverlayPermission
+import com.ghosthand.agent.overlay.OverlayWindowHost
+import com.ghosthand.agent.overlay.TaskMarqueeOverlay
 import com.ghosthand.agent.service.KeepAliveForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 class MainActivity : ComponentActivity() {
     private val resumeCount = mutableIntStateOf(0)
+    private var preview by mutableStateOf(false)
+
+    override fun onPause() {
+        preview = false
+        super.onPause()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,9 +61,14 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         val access by ghostHand.accessibility.collectAsState()
         val connected by ghostHand.connected.collectAsState()
+        val coreVersion by ghostHand.coreVersion.collectAsState()
+        val online by ghostHand.coreOnline.collectAsState()
+        val taskActive by ghostHand.taskActive.collectAsState()
         val lastIpcIssue by ghostHand.lastIpcIssue.collectAsState()
         var pairing by remember { mutableStateOf(Pairing()) }
         var status by remember { mutableStateOf<RootStatus?>(null) }
+        var overlayAllowed by remember { mutableStateOf(Settings.canDrawOverlays(this@MainActivity)) }
+        var refresh by remember { mutableIntStateOf(0) }
         var busy by remember { mutableStateOf(false) }
         var scan by remember { mutableStateOf(false) }
         var message by remember { mutableStateOf("") }
@@ -71,7 +87,7 @@ class MainActivity : ComponentActivity() {
             scope.launch {
                 try {
                     work()
-                    status = setup.status()
+                    refresh++
                     message = success
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -88,32 +104,60 @@ class MainActivity : ComponentActivity() {
                 .verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("GhostHand", style = MaterialTheme.typography.headlineMedium)
+            Text("GhostHand ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.headlineMedium)
             Text("Android ${Build.VERSION.RELEASE} · ${Build.MODEL}")
             val snapshot = status?.snapshot
-            val rootLabel = when (status?.root) { true -> "已授权"; false -> "未授权"; null -> "待检查" }
-            Text("Root $rootLabel · 核心模块${if (status?.installed == true) "已安装" else "待安装"}")
-            Text("Core ${if (snapshot?.boolean("online") == true) "在线" else "待连接"}" +
-                (snapshot?.string("version")?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""))
+            val rootLabel = when (status?.root) { true -> "已授权"; false -> "暂不可用"; null -> "检查中…" }
+            val moduleLabel = when {
+                status?.root != true -> "待检查"
+                status?.installed == true -> "已安装"
+                else -> "待安装"
+            }
+            Text("Root $rootLabel · 核心模块$moduleLabel")
+            if (status?.root == false) Text("请在 Root 管理器中允许 GhostHand，然后点「刷新状态」重试。")
+            val coreLabel = when {
+                connected && online == true -> "在线"
+                connected && online == false -> "控制端未连接"
+                connected -> "本地已连接"
+                else -> "待连接"
+            }
+            Text("Core $coreLabel" + if (connected && coreVersion.isNotBlank()) " · $coreVersion" else "")
+            if (connected && coreVersion.isBlank()) {
+                Text("当前 Core 未上报版本。请更新核心模块，以支持任务悬浮窗和实时状态。")
+            } else if (status?.installed == true && !connected) {
+                Text("如果刚升级应用，请一并更新核心模块。已有配对会保留。")
+            }
             val accessEnabled = KeepAliveForegroundService.accessibilityEnabled(this@MainActivity)
-            val overlayAllowed = Settings.canDrawOverlays(this@MainActivity)
             val accessState = when {
                 access != null -> "已连接"
                 accessEnabled -> "等待系统绑定"
                 else -> "未启用"
             }
             Text("无障碍 $accessState · 本地 IPC ${if (connected) "已连接" else "待连接"}")
-            Text("应用悬浮窗 ${if (overlayAllowed) "已授权" else "未授权"}")
-            lastIpcIssue?.let { Text("最近 IPC 异常：$it", style = MaterialTheme.typography.bodySmall) }
+            Text(when {
+                overlayAllowed -> "悬浮窗已授权 · 任务时显示控制条和边缘灯"
+                access != null -> "应用悬浮窗未授权 · 可使用无障碍悬浮窗"
+                else -> "悬浮窗未授权 · 任务控制可通过通知栏使用"
+            })
+            if (overlayAllowed || access != null) {
+                OutlinedButton(enabled = !preview && !taskActive, onClick = { preview = true }) {
+                    Text(if (taskActive) "任务执行中" else "测试悬浮窗和边缘灯")
+                }
+            }
+            if (busy || status == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (message.isNotBlank()) Text(message)
+            if (status?.installed == true) {
+                lastIpcIssue?.let { Text("最近 IPC 异常：$it", style = MaterialTheme.typography.bodySmall) }
+            }
             if (snapshot != null && "battery_pct" in snapshot) {
                 val charging = if (snapshot.boolean("charging")) " · 充电中" else ""
                 Text("电量 ${snapshot.number("battery_pct")}%$charging")
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(enabled = !busy, onClick = { action("状态已刷新") {} }) { Text("刷新状态") }
+                OutlinedButton(enabled = !busy, onClick = { message = ""; refresh++ }) { Text("刷新状态") }
                 OutlinedButton(enabled = !busy, onClick = {
-                    action("核心模块已安装，可以配对") { setup.install() }
-                }) { Text("安装核心模块") }
+                    action("核心模块已安装。已配对的设备会自动重连。") { setup.install() }
+                }) { Text(if (status?.installed == true) "更新核心模块" else "安装核心模块") }
             }
             OutlinedButton(onClick = { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }) {
                 Text("后台电池设置")
@@ -127,6 +171,15 @@ class MainActivity : ComponentActivity() {
                 }) { Text("用 Root 启用执行器") }
             }
             if (!overlayAllowed) {
+                if (status?.root == true) {
+                    OutlinedButton(enabled = !busy, onClick = {
+                        action("悬浮窗已授权") {
+                            check(OverlayPermission.ensure(applicationContext, manual = true)) {
+                                "系统未允许悬浮窗，请在系统设置中手动开启"
+                            }
+                        }
+                    }) { Text("用 Root 开启悬浮窗") }
+                }
                 OutlinedButton(onClick = {
                     startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
                 }) { Text("允许显示悬浮窗") }
@@ -170,21 +223,53 @@ class MainActivity : ComponentActivity() {
                     pairing = pairing.copy(key = "")
                 }
             }) { Text("保存配对并上线") }
-            if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (message.isNotBlank()) Text(message)
         }
 
-        LaunchedEffect(resumeCount.intValue, connected, status?.root) {
-            if (status?.root == true) {
-                try {
-                    repeat(5) {
-                        status = setup.status()
-                        if (status?.snapshot?.boolean("online") == true || status?.root != true) return@LaunchedEffect
-                        delay(1_500)
+        LaunchedEffect(resumeCount.intValue, refresh) {
+            overlayAllowed = Settings.canDrawOverlays(this@MainActivity)
+            try {
+                val next = setup.status(retryDenied = true)
+                status = next
+                if (next.root) {
+                    overlayAllowed = OverlayPermission.ensure(applicationContext)
+                    // Refresh both helper capabilities and an already running task.
+                    KeepAliveForegroundService.start(this@MainActivity)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                message = failure.message ?: "读取状态失败"
+            }
+        }
+        LaunchedEffect(preview, taskActive, access) {
+            if (!preview || taskActive) {
+                preview = false
+                return@LaunchedEffect
+            }
+            // Local preview only. Its buttons never send a command to Core.
+            try {
+                for (target in OverlayWindowHost.candidates(applicationContext)) {
+                    val overlay = runCatching { TaskMarqueeOverlay(OverlayWindowHost(target)) }.getOrNull() ?: continue
+                    try {
+                        fun draw(paused: Boolean) {
+                            overlay.show(buildJsonObject {
+                                put("title", "悬浮窗测试 · 5 秒后关闭")
+                                put("state", if (paused) "paused" else "running")
+                            }) { action ->
+                                if (action == "cancel") preview = false else draw(action == "pause")
+                            }
+                        }
+                        draw(false)
+                        if (!overlay.hasWindows) continue
+                        delay(5_000)
+                        return@LaunchedEffect
+                    } finally {
+                        overlay.remove()
                     }
                 }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { message = failure.message ?: "读取状态失败" }
+                message = "悬浮窗测试失败，请检查系统悬浮窗设置或无障碍服务。"
+            } finally {
+                preview = false
             }
         }
     }

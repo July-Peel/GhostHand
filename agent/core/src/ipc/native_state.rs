@@ -61,6 +61,9 @@ impl NativeHelperBridge {
             pending: PendingIpcRequests::new(),
             music_events: tokio::sync::watch::channel(None).0,
             speech_events: tokio::sync::watch::channel(None).0,
+            overlay: tokio::sync::watch::channel(None).0,
+            online: tokio::sync::watch::channel(false).0,
+            controls: tokio::sync::broadcast::channel(16).0,
         }
     }
 

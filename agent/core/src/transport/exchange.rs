@@ -98,6 +98,7 @@ pub async fn run_core_loop(
         );
     }
     let mut first_connect = true;
+    crate::platform::android::write_status(false);
 
     while !*shutdown_rx.borrow() {
         if let Err(err) = ensure_paired(&mut cfg).await {
@@ -437,6 +438,11 @@ pub async fn run_single_connection(
         .await;
 
     let android = platform == Platform::Android;
+    crate::platform::android::write_status(true);
+    if android { ctx.native_helper.online.send_replace(true); }
+    let mut bar = crate::tasks::overlay::TaskBar::new(&ctx.native_helper.overlay);
+    if android { bar.restore(&hello.running_tasks); }
+    let mut controls = ctx.native_helper.controls.subscribe();
     let mut stable = 0u8;
     let mut hb_policy = HeartbeatPolicy {
         active_sec: welcome.heartbeat_sec,
@@ -466,6 +472,33 @@ pub async fn run_single_connection(
                 }
             }
             _ = outbound.failed() => break "outbound queue interrupted".into(),
+            Ok((instance, control)) = controls.recv(), if android => {
+                let snap = ctx.native_helper.snapshot();
+                if instance != snap.instance_id || snap.helper_state != "ready" { continue; }
+                let Some(state) = bar.control(&control) else { continue };
+                let id = control.task.task_id;
+                let Some(task) = ctx.tasks.list().into_iter().find(|t| t.task_id == id) else { continue };
+                if state != TaskState::Running {
+                    if let Some((handle, _)) = pending.get(&id) { handle.abort(); }
+                }
+                if state == TaskState::Cancelled {
+                    if let Some(upload) = upload_tasks.remove(&id) {
+                        upload_waiters.remove(&upload);
+                        if let Some(worker) = upload_workers.remove(&upload) { worker.abort(); }
+                        task_journal.cancel_upload(&id);
+                    }
+                    ctx.tasks.remove(&id);
+                    bar.finish(&id, state);
+                    let result = session::outcome(id, state, Some(ErrorCode::Cancelled), None);
+                    let _ = send_reply(journal, &outbound, MessageType::TaskResult, &result, true).await;
+                } else {
+                    ctx.tasks.update_state(&id, state, task.step_index);
+                    bar.state(&id, state);
+                    let status = TaskStatus { task_id: id, state, step_index: task.step_index,
+                        heartbeat_only: false, call_id: String::new(), returning: false };
+                    let _ = send_reply(journal, &outbound, MessageType::TaskHeartbeat, &status, true).await;
+                }
+            }
             result = &mut check_update, if checking_update => {
                 checking_update = false;
                 if let Some(outcome) = result {
@@ -713,6 +746,7 @@ pub async fn run_single_connection(
                             task_journal.cancel_upload(&id);
                         }
                         ctx.tasks.remove(&id);
+                        bar.finish(&id, TaskState::Expired);
                         let expired=session::outcome(id,TaskState::Expired,Some(ErrorCode::Timeout),None);
                         let _ = send_reply(journal,&outbound,MessageType::TaskResult,&expired,true).await;
                     }else if welcome.task_heartbeat && welcome.active_task_heartbeat{
@@ -930,7 +964,10 @@ pub async fn run_single_connection(
                             continue;
                         }
                         let task=TaskRef{task_id:a.task_id.clone()};
-                        let result=session::assign(&ctx.tasks,&platform,a);
+                        let result=session::assign(&ctx.tasks,&platform,a.clone());
+                        if android && result.is_none() && !is_screenshot {
+                            bar.begin(&a);
+                        }
                         if result.as_ref().map_or(true,|r|r.state==TaskState::Succeeded){
                             let _ = send_reply(journal,&outbound,MessageType::TaskAccepted,&task,true).await;
                         }
@@ -1054,6 +1091,11 @@ pub async fn run_single_connection(
                             upload_workers.insert(worker_key, worker);
                         }
                     }
+                    MessageType::McpTaskDisplay if android => {
+                        if let Ok(display) = env.parse_payload::<gh_protocol::TaskDisplay>() {
+                            if ctx.tasks.running(&display.task_id) { bar.step(display); }
+                        }
+                    }
                     MessageType::TaskPause|MessageType::TaskResume|MessageType::TaskCancel|MessageType::McpTaskFinish=>{
                         let Ok(ctrl)=env.parse_payload::<TaskControl>() else{continue};
                         let id=ctrl.task_id;
@@ -1062,6 +1104,7 @@ pub async fn run_single_connection(
                         }
                         match env.msg_type{
                             MessageType::TaskCancel=>{
+                                bar.finish(&id, TaskState::Cancelled);
                                 if let Some(upload_id) = upload_tasks.remove(&id) {
                                     upload_waiters.remove(&upload_id);
                                     if let Some(worker) = upload_workers.remove(&upload_id) { worker.abort(); }
@@ -1072,6 +1115,8 @@ pub async fn run_single_connection(
                                 let _ = send_reply(journal,&outbound,MessageType::TaskResult,&result,true).await;
                             }
                             MessageType::McpTaskFinish=>{
+                                // The controller sends a TaskRef for both successful and failed tasks.
+                                bar.finish(&id, TaskState::Unknown);
                                 if let Some(upload) = upload_tasks.remove(&id) {
                                     upload_waiters.remove(&upload);
                                     if let Some(worker) = upload_workers.remove(&upload) { worker.abort(); }
@@ -1083,6 +1128,7 @@ pub async fn run_single_connection(
                                 let state=if env.msg_type==MessageType::TaskPause{TaskState::Paused}else{TaskState::Running};
                                 if let Some(task)=ctx.tasks.list().into_iter().find(|t|t.task_id==id){
                                     ctx.tasks.update_state(&id,state,task.step_index);
+                                    bar.state(&id, state);
                                     let status=TaskStatus{task_id:id,state,step_index:task.step_index,heartbeat_only:false,call_id:String::new(),returning:false};
                                     let _ = send_reply(journal,&outbound,MessageType::TaskHeartbeat,&status,true).await;
                                 }
@@ -1099,6 +1145,7 @@ pub async fn run_single_connection(
                             continue
                         }
                         ctx.tasks.update_state(&id,TaskState::Running,call.display.step_index);
+                        if android { bar.step(call.display.clone()); }
                         let (handle,registration)=AbortHandle::new_pair();
                         pending.insert(id.clone(), (handle, call.call_id.clone()));
                         if welcome.task_heartbeat && welcome.active_task_heartbeat {
@@ -1371,6 +1418,9 @@ pub async fn run_single_connection(
     };
 
     // 6. 断连强制清理：停表、关闭全部终端子进程、清理 SSH 代理会话、清队列、中止写任务。
+    drop(bar);
+    if android { ctx.native_helper.online.send_replace(false); }
+    crate::platform::android::write_status(false);
     for (id, (handle, _)) in pending.drain() {
         handle.abort();
         if ctx.tasks.deadline(&id).is_some() {

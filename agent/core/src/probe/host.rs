@@ -38,7 +38,7 @@ impl HostSamplerHandle {
 pub fn default_platform_host_collector() -> Arc<dyn HostCollector> {
     if cfg!(target_os = "windows") {
         Arc::new(WindowsHostCollector)
-    } else if cfg!(target_os = "android") {
+    } else if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
         Arc::new(AndroidHostCollector)
     } else {
         Arc::new(LinuxHostCollector)

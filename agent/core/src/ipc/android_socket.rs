@@ -16,6 +16,56 @@ pub const ANDROID_LOCAL_SOCKET_NAME: &str = "ghosthand-core";
 pub const ANDROID_IPC_FILE: &str = "ghosthand-ipc.json";
 pub const ANDROID_PACKAGE: &str = "com.ghosthand.agent";
 
+/// Publish into the existing package directory. The module runs as root under
+/// umask 077, so a plain write leaves the APK unable to read its own endpoint.
+#[cfg(unix)]
+pub(super) fn publish_descriptor(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(parent)?;
+    let uid = dir.metadata()?.uid();
+    if uid < 10000 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // Pin the directory and never follow a pre-existing, app-controlled temporary file.
+    let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let tmp = base.join(format!(".ghosthand-ipc-{}", gh_protocol::new_id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| {
+        file.write_all(data)?;
+        let fd = file.as_raw_fd();
+        // SAFETY: both descriptors remain open and the xattr buffer is bounded by its size.
+        unsafe {
+            if libc::fchown(fd, uid, uid) != 0 { return Err(io::Error::last_os_error()); }
+            let key = c"security.selinux".as_ptr();
+            let mut label = [0u8; 1024];
+            let n = libc::fgetxattr(dir.as_raw_fd(), key, label.as_mut_ptr().cast(), label.len());
+            if n > 0 {
+                let mut current = [0u8; 1024];
+                let size = libc::fgetxattr(fd, key, current.as_mut_ptr().cast(), current.len());
+                if (size != n || current != label)
+                    && libc::fsetxattr(fd, key, label.as_ptr().cast(), n as usize, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+        fs::rename(&tmp, base.join(name))
+    })();
+    if result.is_err() { let _ = fs::remove_file(tmp); }
+    result
+}
+
+#[cfg(not(unix))]
+pub(super) fn publish_descriptor(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)
+}
+
 /// Compute bidirectional HMAC-SHA256 proof byte-identical to Go `androidProof(nonce, role, challenge)`:
 /// `hex(HMAC-SHA256(key=nonce, msg=role + ":" + challenge))`.
 pub fn android_proof(nonce: &str, role: &str, challenge: &str) -> String {

@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-pub const CORE_VERSION: &str = "2.0.0-alpha.1";
+pub const CORE_VERSION: &str = if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
+    "2.0.1"
+} else {
+    env!("CARGO_PKG_VERSION")
+};
 
 #[derive(Debug, Error)]
 pub enum CoreConfigError {
@@ -282,7 +286,7 @@ pub fn default_hostname() -> String {
 /// Default audio runtime directory matching Go Windows (`ProgramData/GhostHand/runtime/audio`)
 /// and Android (`/data/adb/ghosthand/audio`) paths (Stage 4 M01).
 pub fn default_audio_root() -> PathBuf {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
         PathBuf::from("/data/adb/ghosthand/audio")
     } else if cfg!(target_os = "windows") {
         let base = env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_owned());

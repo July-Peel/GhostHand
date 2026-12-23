@@ -718,7 +718,7 @@ pub(super) fn folder(platform: &Platform, raw: &str) -> Result<PathBuf> {
         home.join("Music").join("GhostHand")
     };
     // Android exposes the platform-owned shared storage root through /sdcard.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", all(target_os = "linux", feature = "android-module")))]
     let dir = if let Ok(relative) = dir.strip_prefix("/sdcard") {
         std::fs::canonicalize("/sdcard")
             .map_err(|_| FAILED)?
