@@ -74,7 +74,8 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
 
   const rotate = useMutation({
     mutationFn: () => agentAPI.rotatePairingKey(session.csrf_token),
-    onSuccess: data => {
+    onSuccess: async data => {
+      await client.cancelQueries({ queryKey: ['pairing'], exact: true })
       setConfirmRotate(false)
       client.setQueryData(['pairing'], data)
     },
@@ -378,18 +379,44 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
 
           {platform === 'Android' && (
             <section className="agent-section pairing-install">
-              <h3>Android 安装包（ARM64 Root）</h3>
-              <DynamicDropZone
-                multiple
-                disabled={androidUploadState.allBusy}
-                uploading={androidUploadState.uploading}
-                uploadPct={androidUploadState.pct}
-                idleLabel="拖拽或点击上传 APK / 模块 ZIP / Core"
-                overLabel="松开即可开始上传"
-                uploadingLabel={androidUploadState.label}
-                doneLabel="上传完成"
-                onDrop={files => void handleZoneDrop('android', files)}
-              />
+              <div className="android-setup">
+                <div className="android-upload">
+                  <h3>Android 安装包（ARM64 Root）</h3>
+                  <DynamicDropZone
+                    multiple
+                    disabled={androidUploadState.allBusy}
+                    uploading={androidUploadState.uploading}
+                    uploadPct={androidUploadState.pct}
+                    idleLabel="拖拽或点击上传 APK / 模块 ZIP / Core"
+                    overLabel="松开即可开始上传"
+                    uploadingLabel={androidUploadState.label}
+                    doneLabel="上传完成"
+                    onDrop={files => void handleZoneDrop('android', files)}
+                  />
+                </div>
+                <div className="android-scan">
+                  <h3>扫码接入</h3>
+                  {pairing.isPending || rotate.isPending ? (
+                    <p role="status">正在获取接入二维码…</p>
+                  ) : pairing.isError ? (
+                    <p role="alert">{errorText(pairing.error)} <button type="button" className="text-button" onClick={() => void pairing.refetch()}>重试</button></p>
+                  ) : details?.qr_png ? (
+                    <div className="android-scan-content">
+                      <img className="pairing-qr" alt="Android 设备接入二维码" src={'data:image/png;base64,' + details.qr_png} />
+                      <div className="android-scan-steps">
+                        <code>{details.server}</code>
+                        <p>在手机上打开 GhostHand，点击「扫描接入二维码」。</p>
+                        <p>核对控制端地址后，点击「保存配对并上线」。</p>
+                        <p className="android-scan-note">二维码含固定接入密钥，请勿分享。</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p role="status">{details?.server.startsWith('https://')
+                      ? '二维码暂不可用，请在手机上手动填写下方的控制端地址和接入密钥。'
+                      : '请将 GH_PUBLIC_URL 配置为手机可访问的 HTTPS 地址，以启用扫码接入。'}</p>
+                  )}
+                </div>
+              </div>
               <ul className="pairing-files">
                 {androidInstallerNames.map(name => renderInstallerRow({
                   kind: 'android',
@@ -411,7 +438,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
                   {copied === 'key' ? '已复制' : '复制密钥'}
                 </button>
               </div>
-              {details.qr_png && <img className="pairing-qr" alt="设备接入二维码" src={'data:image/png;base64,' + details.qr_png} />}
+              {rotate.isError && <p role="alert">{errorText(rotate.error)}</p>}
               <dl className="agent-kv">
                 <dt>控制端地址</dt><dd><code>{details.server}</code></dd>
                 {details.fingerprint && <><dt>证书指纹</dt><dd><code>{details.fingerprint}</code></dd></>}

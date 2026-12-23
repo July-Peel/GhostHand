@@ -333,6 +333,9 @@ impl MessageType {
                 | Self::RdpUnlock
                 | Self::RdpLock
                 | Self::RdpResult
+                | Self::SshConnect
+                | Self::SshDisconnect
+                | Self::SshState
                 | Self::MusicSourceSync
                 | Self::MusicSourceSyncResult
                 | Self::MusicSourceVerify

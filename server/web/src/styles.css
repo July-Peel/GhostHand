@@ -508,6 +508,19 @@ label.secondary-button { cursor: pointer; }
 .agent-code { padding: 10px; background: var(--muted); border-radius: 8px; overflow-x: auto; font-size: 12px; }
 .pairing-code { font-size: 32px; font-weight: 650; letter-spacing: .14em; font-variant-numeric: tabular-nums; }
 .pairing-qr { width: 168px; height: 168px; border: 1px solid var(--line); border-radius: 8px; }
+.android-setup { display: grid; grid-template-columns: minmax(0, 380px) minmax(0, 1fr); gap: 32px; }
+.android-upload, .android-scan { display: grid; align-content: start; gap: 10px; min-width: 0; }
+.android-scan-content { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+.android-scan .pairing-qr { width: min(196px, 100%); height: auto; aspect-ratio: 1; background: white; image-rendering: pixelated; }
+.android-scan-steps { flex: 1 1 200px; min-width: 0; display: grid; gap: 8px; overflow-wrap: anywhere; }
+.android-scan-steps code { font-size: 13px; font-weight: 600; color: var(--accent); }
+.android-scan-steps .android-scan-note { color: var(--warning); }
+.pairing-install:has(.android-setup) { container-type: inline-size; }
+@container (max-width: 840px) {
+  .android-setup { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .android-scan { grid-row: 1; }
+  .android-scan-content { gap: 12px; }
+}
 .pairing-install { border-top: 0; }
 .pairing-files { display: grid; gap: 6px; }
 .pairing-files li { position: relative; isolation: isolate; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }

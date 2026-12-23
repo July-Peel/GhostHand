@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LoaderCircle, RefreshCw } from 'lucide-react'
 import { agentAPI, androidInstallerNames, browserExtensionKey, connectionKey, linuxInstallerNames, sshKey, windowsInstallerNames } from './agent-api'
-import type { InstallerFile, OperationKind, Pairing, SSHAuthKind, WindowsInstallerFile, WindowsInstallerName } from './agent-api'
+import type { InstallerFile, OperationKind, Pairing, PendingHostKey, SSHAuthKind, WindowsInstallerFile, WindowsInstallerName } from './agent-api'
 import { devicesKey, errorText, FREE_CHAT_ID } from './api'
 import type { Device, Session } from './api'
 import { connections, Panel } from './device-ui'
@@ -491,13 +491,78 @@ export function PairingPanel({ session, devices, onSelectDevice, close }: {
   )
 }
 
-export function SSHSection({ device, devices, session }: { device: Device; devices: Device[]; session: Session }) {
+export function useSSHConnection(device: Device, session: Session) {
   const client = useQueryClient()
   const key = sshKey(device.id)
   const status = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => agentAPI.sshStatus(device.id, signal),
+    enabled: !!device.ssh_managed,
+    refetchOnMount: 'always',
   })
+  const action = useMutation({
+    mutationFn: async (operation: 'connect' | 'disconnect' | PendingHostKey) => {
+      if (operation === 'disconnect') {
+        await agentAPI.disconnectSSH(device.id, session.csrf_token)
+        return null
+      }
+      if (operation !== 'connect') await agentAPI.confirmSSHKey(device.id, operation, session.csrf_token)
+      return agentAPI.reconnectSSH(device.id, session.csrf_token)
+    },
+    onSettled: () => Promise.all([
+      client.invalidateQueries({ queryKey: devicesKey }),
+      client.invalidateQueries({ queryKey: key }),
+    ]),
+  })
+  return { status, action }
+}
+
+const sshErrors: Record<string, string> = {
+  E_SSH_HOST_KEY_UNCONFIRMED: 'SSH 主机指纹尚未确认，请重新连接以获取指纹。',
+  E_SSH_HOST_KEY_MISMATCH: 'SSH 主机指纹已变化，连接已阻止。请向管理员核实。',
+  E_SSH_AUTH_FAILED: 'SSH 认证失败，请检查用户名和凭据。',
+  E_SSH_PRIVATE_KEY_INVALID: 'SSH 私钥格式无效。',
+  E_SSH_KEEPALIVE_TIMEOUT: 'SSH 连接超时，请检查网络和端口。',
+  E_SSH_DISCONNECTED: 'SSH 连接已中断，请检查目标是否可达。',
+}
+
+export function SSHFeedback({ connection, busy }: { connection: ReturnType<typeof useSSHConnection>; busy: boolean }) {
+  const { status, action } = connection
+  const data = status.data
+  const pending = data?.pending_host_key
+  const phase = data?.phase
+  const waiting = phase === 'connecting' || phase === 'authenticating' || phase === 'reconnecting'
+  const error = action.error || status.error
+  const reason = data?.last_error
+  if (action.isPending) return null
+  return <>
+    {error && <p className="inline-error ssh-connection-error" role="alert">{errorText(error)}</p>}
+    {pending && data && !status.isError ? (
+      <div className="ssh-connection-error" role="status" key={pending.generation}>
+        <p>首次连接 <code>{data.username}@{data.host}:{data.port}</code>，请通过服务器控制台或管理员核对主机指纹。</p>
+        <code>{pending.host_key_fp}</code>
+        <div className="agent-actions">
+          <button type="button" className="secondary-button" disabled={busy || status.isFetching}
+            onClick={() => action.mutate(pending)}>指纹一致，确认并连接</button>
+          <button type="button" className="text-button" disabled={busy}
+            onClick={() => action.mutate('disconnect')}>取消</button>
+        </div>
+      </div>
+    ) : !error && waiting ? (
+      <p className="settings-hint ssh-connection-error" role="status">正在等待宿主节点完成 SSH 连接…</p>
+    ) : !error && reason ? (
+      <p className="inline-error ssh-connection-error" role="alert">{sshErrors[reason] ?? reason}</p>
+    ) : !error && !data?.enabled && !phase && action.data?.phase === 'awaiting_host_key' ? (
+      <p className="settings-hint ssh-connection-error" role="status">{action.data.message}</p>
+    ) : null}
+  </>
+}
+
+export function SSHSection({ device, devices, session }: { device: Device; devices: Device[]; session: Session }) {
+  const client = useQueryClient()
+  const key = sshKey(device.id)
+  const connection = useSSHConnection(device, session)
+  const { status, action } = connection
   const hostAgents = devices.filter(d => !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID && d.id !== device.id)
   const [host, setHost] = useState('')
   const [port, setPort] = useState(22)
@@ -518,20 +583,6 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
     setHostAgentID(data.host_agent_id)
   }, [data, editingInit])
 
-  const reconnect = useMutation({
-    mutationFn: () => agentAPI.reconnectSSH(device.id, session.csrf_token),
-    onSettled: () => {
-      void client.invalidateQueries({ queryKey: key })
-      void client.invalidateQueries({ queryKey: devicesKey })
-    },
-  })
-  const disconnect = useMutation({
-    mutationFn: () => agentAPI.disconnectSSH(device.id, session.csrf_token),
-    onSettled: () => {
-      void client.invalidateQueries({ queryKey: key })
-      void client.invalidateQueries({ queryKey: devicesKey })
-    },
-  })
   const save = useMutation({
     mutationFn: () => agentAPI.updateSSH(device.id, {
       host: host.trim(),
@@ -541,35 +592,33 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
       secret,
       host_agent_id: hostAgentID,
     }, session.csrf_token),
-    onSuccess: updated => {
+    onSuccess: () => {
       setSecret('')
-      client.setQueryData(key, updated)
+      action.reset()
+      void client.invalidateQueries({ queryKey: key })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
   })
-  const busy = reconnect.isPending || disconnect.isPending || save.isPending
+  const busy = action.isPending || save.isPending || !!device.revoked
 
   return <section className="agent-section">
     <h3>SSH 连接管理</h3>
     {status.isPending && <p role="status">正在加载 SSH 配置…</p>}
-    {status.isError && <p role="alert">{errorText(status.error)}</p>}
+    <SSHFeedback connection={connection} busy={busy} />
     {data && <>
       <dl className="agent-kv">
         <dt>目标地址</dt><dd><code>{data.username}@{data.host}:{data.port}</code></dd>
         <dt>登录发起节点</dt><dd>{data.host_agent_id ? (data.host_agent_name || data.host_agent_id) + '（宿主 Agent）' : '服务端直接登录'}</dd>
         {data.host_key_fp && <><dt>主机指纹</dt><dd><code>{data.host_key_fp}</code></dd></>}
       </dl>
-      {data.last_error && <p role="alert">{data.last_error}</p>}
       <div className="agent-actions">
-        <button type="button" className="secondary-button" disabled={busy} onClick={() => reconnect.mutate()}>
-          {reconnect.isPending ? '正在连接…' : (device.conn_state === 'online' || device.conn_state === 'unstable' ? '重新连接' : '连接')}
+        <button type="button" className="secondary-button" disabled={busy} onClick={() => action.mutate('connect')}>
+          {action.isPending && action.variables !== 'disconnect' ? '正在连接…' : (device.conn_state === 'online' || device.conn_state === 'unstable' ? '重新连接' : '连接')}
         </button>
-        <button type="button" className="text-button" disabled={busy || !data.enabled} onClick={() => disconnect.mutate()}>
-          {disconnect.isPending ? '正在断开…' : '断开连接'}
+        <button type="button" className="text-button" disabled={busy || !data.enabled} onClick={() => action.mutate('disconnect')}>
+          {action.isPending && action.variables === 'disconnect' ? '正在断开…' : '断开连接'}
         </button>
       </div>
-      {reconnect.isError && <p role="alert">{errorText(reconnect.error)}</p>}
-      {disconnect.isError && <p role="alert">{errorText(disconnect.error)}</p>}
       <details className="rdp-disclosure">
         <summary>编辑 SSH 配置与凭据</summary>
         <form className="rdp-form" onSubmit={event => {

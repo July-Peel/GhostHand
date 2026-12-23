@@ -1,6 +1,9 @@
 //! Agent enrollment (`POST /api/agent/pair`) and pairing key inspection/rotation.
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use gh_protocol::{now_unix_ms, token_hash, Enrollment, EnrollmentResult};
+use image::{codecs::png::PngEncoder, ImageEncoder, Luma};
+use qrcode::{EcLevel, QrCode};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use thiserror::Error;
@@ -35,6 +38,22 @@ pub struct PairingInfoDto {
     pub linux_install_command: String,
 }
 
+// Match the Go controller and Android Pairing.scan. Never send the node key to a QR service.
+fn android_pairing_qr(server: &str, key: &str, fingerprint: &str) -> Option<String> {
+    let payload = serde_json::json!({
+        "server": server,
+        "key": key,
+        "fingerprint": fingerprint,
+    });
+    let code = QrCode::with_error_correction_level(payload.to_string().as_bytes(), EcLevel::M).ok()?;
+    let image = code.render::<Luma<u8>>().min_dimensions(384, 384).build();
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&image, image.width(), image.height(), image::ExtendedColorType::L8)
+        .ok()?;
+    Some(STANDARD.encode(png))
+}
+
 pub fn build_pairing_info(keys: &AgentKeys, origin: &str, fingerprint: &str) -> PairingInfoDto {
     let key = keys.node_key();
     let secure = url::Url::parse(origin).is_ok_and(|url| {
@@ -43,7 +62,12 @@ pub fn build_pairing_info(keys: &AgentKeys, origin: &str, fingerprint: &str) -> 
             && (url.scheme() == "https" || (url.scheme() == "http"
                 && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))))
     }) && !origin.contains(['\'', '\r', '\n']);
-    let fp = fingerprint.trim();
+    let fp = if origin.starts_with("https://") { fingerprint.trim() } else { "" };
+    let qr_png = if secure {
+        android_pairing_qr(origin, &key, fp).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let windows_install_command = if secure {
         if fp.is_empty() {
             format!(
@@ -73,7 +97,7 @@ pub fn build_pairing_info(keys: &AgentKeys, origin: &str, fingerprint: &str) -> 
         key,
         fingerprint: fp.to_owned(),
         managed_by_env: keys.node_key_managed_by_env(),
-        qr_png: String::new(),
+        qr_png,
         windows_install_command,
         linux_install_command,
     }

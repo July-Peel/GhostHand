@@ -21,7 +21,6 @@ use gh_protocol::{
     TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SHELL_EXEC, TOOL_STATUS,
 };
 use serde_json::{json, value::to_raw_value, Value};
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -160,7 +159,8 @@ impl CoreSshRelayManager {
         }
 
         // 1. 采集真实远端 SSH 公钥并计算标准 `SHA256:<base64>` 主机指纹。
-        let (known_host_line, observed_fp) = match scan_ssh_host_key(&req.host, req.port).await {
+        let expected_fp = normalize_host_key_fingerprint(&req.host_key_fp);
+        let (known_host_line, observed_fp) = match scan_ssh_host_key(&req.host, req.port, &expected_fp).await {
             Ok(pair) => pair,
             Err(err) => {
                 return make_state(
@@ -174,7 +174,6 @@ impl CoreSshRelayManager {
             }
         };
 
-        let expected_fp = normalize_host_key_fingerprint(&req.host_key_fp);
         if !expected_fp.is_empty() && expected_fp != observed_fp {
             return make_state(
                 ConnState::Offline,
@@ -837,7 +836,7 @@ fn ssh_err_result(call: &SshMcpCallPayload, gen: u64, err: &str) -> SshMcpResult
 }
 
 /// 通过 `ssh-keyscan` 采集远端主机公钥并计算标准 `SHA256:<base64>` 规范化指纹。
-pub async fn scan_ssh_host_key(host: &str, port: u16) -> Result<(String, String), String> {
+pub async fn scan_ssh_host_key(host: &str, port: u16, expected_fp: &str) -> Result<(String, String), String> {
     let port_s = port.to_string();
     let mut cmd = Command::new("ssh-keyscan");
     cmd.args(["-T", "5", "-p", &port_s, host])
@@ -852,25 +851,8 @@ pub async fn scan_ssh_host_key(host: &str, port: u16) -> Result<(String, String)
         .await
         .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT.to_owned())?
         .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            if let Ok(key_blob) = base64::engine::general_purpose::STANDARD.decode(parts[2]) {
-                let digest = Sha256::digest(&key_blob);
-                let fp = format!(
-                    "SHA256:{}",
-                    base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
-                );
-                return Ok((trimmed.to_owned(), normalize_host_key_fingerprint(&fp)));
-            }
-        }
-    }
-    Err(E_SSH_DISCONNECTED.into())
+    gh_protocol::select_ssh_host_key(&output.stdout, expected_fp)
+        .ok_or_else(|| E_SSH_DISCONNECTED.to_owned())
 }
 
 /// 启动 `ControlMaster` 主连接进程（`ssh -N -M`），只完成一次真实认证与 keepalive。

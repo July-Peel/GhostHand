@@ -6,8 +6,8 @@ import { api, devicesKey, errorText, FREE_CHAT_ID, messagesKey } from './api'
 import type { Command, ConfirmCard, Device, MediaCard, Message, Session, StatusCard, TaskAction, TaskCard } from './api'
 import { Battery, Connection, Details, DeviceIcon, Panel, desktops, helpers } from './device-ui'
 import { detectMentionQuery, deviceMentionTokens, renderDeviceMentions } from './device-mentions'
-import { BrowserExtensionSection, DeviceOperations, SSHSection } from './agent-ui'
-import { agentAPI, connectionKey, sshKey } from './agent-api'
+import { BrowserExtensionSection, DeviceOperations, SSHFeedback, SSHSection, useSSHConnection } from './agent-ui'
+import { agentAPI, connectionKey } from './agent-api'
 import { RDPSection } from './rdp-ui'
 import { MarkdownContent } from './markdown'
 import { acceptedChatImages, maxChatImages, prepareChatImage } from './chat-images'
@@ -152,15 +152,8 @@ export function Conversation({ device, devices, commands, session, opened, back,
     },
   })
 
-  const sshConnection = useMutation({
-    mutationFn: (disconnect: boolean) => disconnect
-      ? agentAPI.disconnectSSH(device.id, session.csrf_token)
-      : agentAPI.reconnectSSH(device.id, session.csrf_token),
-    onSettled: () => Promise.all([
-      client.invalidateQueries({ queryKey: devicesKey }),
-      client.invalidateQueries({ queryKey: sshKey(device.id) }),
-    ]),
-  })
+  const ssh = useSSHConnection(device, session)
+  const sshConnection = ssh.action
 
   const clear = useMutation({
     mutationFn: () => api.clearMessages(device.id, session.csrf_token),
@@ -394,10 +387,10 @@ export function Conversation({ device, devices, commands, session, opened, back,
           {isSSHDevice && (
             <button type="button" className="terminal-launch-button" disabled={sshConnection.isPending || device.revoked}
               title={terminalOnline ? '断开 SSH 连接' : '连接 SSH 设备'}
-              onClick={() => sshConnection.mutate(terminalOnline)}>
+              onClick={() => sshConnection.mutate(terminalOnline ? 'disconnect' : 'connect')}>
               {sshConnection.isPending ? <LoaderCircle size={13} className="spin" aria-hidden="true" />
                 : terminalOnline ? <PlugZap size={13} aria-hidden="true" /> : <Plug size={13} aria-hidden="true" />}
-              <span>{sshConnection.isPending ? (sshConnection.variables ? '正在断开…' : '正在连接…') : (terminalOnline ? '断开' : '连接')}</span>
+              <span>{sshConnection.isPending ? (sshConnection.variables === 'disconnect' ? '正在断开…' : '正在连接…') : (terminalOnline ? '断开' : '连接')}</span>
             </button>
           )}
           {isWindowsDevice && (['cmd', 'powershell'] as const).map(shell => (
@@ -488,7 +481,7 @@ export function Conversation({ device, devices, commands, session, opened, back,
           </div>
         </div>
       )}
-      {isSSHDevice && sshConnection.isError && <p className="inline-error ssh-connection-error" role="alert"><CircleAlert size={15} />{errorText(sshConnection.error)}</p>}
+      {isSSHDevice && !device.revoked && <SSHFeedback connection={ssh} busy={sshConnection.isPending} />}
       <div
         className="conversation-scroll"
         ref={scroller}

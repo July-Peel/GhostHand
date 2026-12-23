@@ -106,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
         // SSH
         .route("/api/agents/ssh", post(post_create_ssh))
         .route("/api/devices/:device/ssh", get(get_device_ssh))
+        .route("/api/devices/:device/ssh/confirm-host-key", post(confirm_device_ssh_key))
         // Chat, Tasks & Confirmations
         .route(
             "/api/devices/:device/messages",
@@ -1050,13 +1051,38 @@ async fn get_device_ssh(
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let status = get_ssh_status(&state.stores.main, &device)
+    let _operation = state.ssh_sessions.lock_device(&device).await;
+    let mut status = get_ssh_status(&state.stores.main, &device)
         .await
         .map_err(|e| match e {
             SshError::NotFound => ApiError::not_found(e.to_string()),
             other => ApiError::internal(other.to_string()),
         })?;
+    if let Some(rec) = state.ssh_sessions.get(&device) {
+        status.phase = Some(rec.phase);
+        if rec.phase == gh_protocol::SshSessionPhase::AwaitingHostKey && status.host_key_fp.is_empty() {
+            status.pending_host_key = Some(crate::fleet::PendingHostKey {
+                generation: rec.generation,
+                host_key_fp: rec.host_key_fp,
+            });
+        }
+    }
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
+}
+
+async fn confirm_device_ssh_key(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+    Json(pending): Json<crate::fleet::PendingHostKey>,
+) -> Result<StatusCode, ApiError> {
+    crate::fleet::confirm_ssh_host_key(&state, &device, session.user_id, pending)
+        .await
+        .map_err(|e| match e {
+            SshError::Invalid(msg) => ApiError::bad_request(msg),
+            other => ApiError::internal(other.to_string()),
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

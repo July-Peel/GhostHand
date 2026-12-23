@@ -14,10 +14,9 @@ use gh_protocol::{
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
-use crate::fleet::ssh::{disconnect_ssh_device, SshError};
+use crate::fleet::ssh::{disconnect_ssh_device, PendingHostKey, SshError};
 use crate::fleet::ssh_session_models::{
     DirectSshLaunchContext, ServerSshTempDir, SshCredentialRow, SshReconnectOutcome,
     SshSessionManager, SshSessionRecord, SshTransportMode,
@@ -118,7 +117,9 @@ impl SshSessionManager {
             ("ready", ConnState::Online) if !rec.host_key_fp.is_empty()
                 && rec.host_key_fp == fp && payload.error.is_empty() => Phase::Ready,
             ("ready", ConnState::Online) => Phase::Failed,
-            ("awaiting_host_key", ConnState::Offline) => Phase::AwaitingHostKey,
+            ("awaiting_host_key", ConnState::Offline)
+                if rec.host_key_fp.is_empty() && valid_host_key_fp(&fp) => Phase::AwaitingHostKey,
+            ("awaiting_host_key", ConnState::Offline) => Phase::Failed,
             ("failed", ConnState::Offline) => Phase::Failed,
             ("closed", ConnState::Offline) => Phase::Closed,
             ("authenticating", ConnState::Offline) => Phase::Authenticating,
@@ -168,6 +169,10 @@ impl SshSessionManager {
         // never publish a Ready phase to readers of the in-memory registry.
         tx.commit()?;
         rec.phase = phase;
+        if phase == Phase::AwaitingHostKey {
+            // Keep the observation in memory only, just like a direct connection.
+            rec.host_key_fp = fp;
+        }
         if ready {
             rec.os_version.clone_from(&payload.os_version);
             rec.arch.clone_from(&payload.arch);
@@ -197,6 +202,70 @@ pub(crate) fn retire_host_devices(
         tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&id])?;
         crate::workbench::events::record_change_in_tx(tx, &id)?;
     }
+    Ok(())
+}
+
+fn valid_host_key_fp(fp: &str) -> bool {
+    fp.strip_prefix("SHA256:")
+        .and_then(|s| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s).ok())
+        .is_some_and(|bytes| bytes.len() == 32)
+}
+
+/// Only an explicit administrator action may pin a first-seen key.
+pub async fn confirm_ssh_host_key(
+    state: &AppState,
+    device_id: &str,
+    user_id: i64,
+    pending: PendingHostKey,
+) -> Result<(), SshError> {
+    let _operation = state.ssh_sessions.lock_device(device_id).await;
+    let stale = SshError::Invalid("SSH 连接或主机指纹已变更，请重新连接并核对指纹。");
+    let Some(rec) = state.ssh_sessions.get(device_id) else {
+        return Err(stale);
+    };
+    if rec.phase != SshSessionPhase::AwaitingHostKey
+        || rec.generation != pending.generation
+        || rec.host_key_fp != pending.host_key_fp
+        || !valid_host_key_fp(&rec.host_key_fp)
+    {
+        return Err(stale);
+    }
+    let (agent, conn_gen) = match rec.mode {
+        SshTransportMode::Direct => (None, 0),
+        SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } => {
+            (Some(host_agent_id), host_conn_gen as i64)
+        }
+    };
+    let now = now_unix_ms();
+    let saved = state.stores.main.write(move |tx| {
+        let changed = tx.execute(
+            "UPDATE device_ssh_credentials
+             SET host_key_fp=?1, last_error='', updated_at=?2
+             WHERE device_id=?3 AND host_key_fp='' AND host=?4 AND port=?5 AND username=?6
+               AND auth_kind=?7 AND host_agent_id IS ?8
+               AND EXISTS (SELECT 1 FROM device_credentials WHERE device_id=?3 AND revoked_at IS NULL)
+               AND (?8 IS NULL OR EXISTS (
+                   SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                   WHERE d.id=?8 AND d.conn_gen=?9 AND c.revoked_at IS NULL))",
+            params![rec.host_key_fp, now, rec.device_id, rec.host, rec.port, rec.username,
+                    rec.auth_kind, agent, conn_gen],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+             VALUES (?1, ?2, 'ssh.confirm_host_key', ?3, ?4)",
+            params![user_id, rec.device_id, json!({"host_key_fp": rec.host_key_fp}).to_string(), now],
+        )?;
+        crate::workbench::events::record_change_in_tx(tx, &rec.device_id)?;
+        Ok(true)
+    }).await?;
+    if !saved {
+        return Err(stale);
+    }
+    state.ssh_sessions.remove_generation(device_id, pending.generation);
+    state.events.device_changed(device_id.to_owned());
     Ok(())
 }
 
@@ -336,7 +405,7 @@ pub async fn reconnect_ssh_device(
     }
 
     // 2. 直连模式：采集真实远端公钥指纹、校验 HostKey 不漂移、真实认证并执行 `uname` 探测。
-    let (known_host_line, observed_fp) = match scan_direct_host_key(&host, port).await {
+    let (known_host_line, observed_fp) = match scan_direct_host_key(&host, port, &stored_fp).await {
         Ok(pair) => pair,
         Err(code) => {
             persist_ssh_error(state, device_id, code, user_id).await;
@@ -451,7 +520,7 @@ pub async fn disconnect_ssh_session(
 }
 
 /// 采集远端真实 SSH 主机公钥并计算规范化 `SHA256:<base64>` 指纹。
-async fn scan_direct_host_key(host: &str, port: u16) -> Result<(String, String), &'static str> {
+async fn scan_direct_host_key(host: &str, port: u16, expected_fp: &str) -> Result<(String, String), &'static str> {
     let port_s = port.to_string();
     let mut cmd = Command::new("ssh-keyscan");
     cmd.args(["-T", "5", "-p", &port_s, host])
@@ -466,25 +535,7 @@ async fn scan_direct_host_key(host: &str, port: u16) -> Result<(String, String),
         .await
         .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT)?
         .map_err(|_| E_SSH_DISCONNECTED)?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() >= 3 {
-            if let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(parts[2]) {
-                let digest = Sha256::digest(&blob);
-                let fp = format!(
-                    "SHA256:{}",
-                    base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
-                );
-                return Ok((trimmed.to_owned(), normalize_host_key_fingerprint(&fp)));
-            }
-        }
-    }
-    Err(E_SSH_DISCONNECTED)
+    gh_protocol::select_ssh_host_key(&out.stdout, expected_fp).ok_or(E_SSH_DISCONNECTED)
 }
 
 /// 使用隔离临时 `known_hosts` 与私钥/askpass 完成真实 SSH 认证与远端 `uname` 探测。

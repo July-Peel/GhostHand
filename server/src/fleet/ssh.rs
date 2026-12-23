@@ -44,6 +44,12 @@ pub struct CreateSshResultDto {
     pub arch: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingHostKey {
+    pub generation: u64,
+    pub host_key_fp: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SshStatusDto {
     pub configured: bool,
@@ -53,6 +59,8 @@ pub struct SshStatusDto {
     pub auth_kind: String,
     pub host_agent_id: String,
     pub host_key_fp: String,
+    pub phase: Option<gh_protocol::SshSessionPhase>,
+    pub pending_host_key: Option<PendingHostKey>,
     pub enabled: bool,
     pub last_error: String,
 }
@@ -178,6 +186,8 @@ pub async fn get_ssh_status(main: &SqliteStore, device_id: &str) -> Result<SshSt
                         auth_kind: r.get(3)?,
                         host_agent_id: r.get(4)?,
                         host_key_fp: r.get(5)?,
+                        phase: None,
+                        pending_host_key: None,
                         enabled: r.get::<_, i64>(6)? != 0,
                         last_error: r.get(7)?,
                     })

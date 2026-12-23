@@ -33,6 +33,8 @@ export type SSHCreateResult = {
   arch: string
   last_error?: string
 }
+export type PendingHostKey = { generation: number; host_key_fp: string }
+type SSHPhase = 'connecting' | 'awaiting_host_key' | 'authenticating' | 'ready' | 'reconnecting' | 'closed' | 'failed'
 export type SSHConfigStatus = {
   configured: boolean
   host: string
@@ -42,6 +44,8 @@ export type SSHConfigStatus = {
   host_agent_id: string
   host_agent_name?: string
   host_key_fp?: string
+  phase?: SSHPhase | null
+  pending_host_key?: PendingHostKey | null
   enabled: boolean
   last_error?: string
 }
@@ -242,9 +246,11 @@ export const agentAPI = {
   sshStatus: (id: string, signal: AbortSignal) =>
     request<SSHConfigStatus>(devicePath(id) + '/ssh', { signal }),
   updateSSH: (id: string, input: SSHUpdateInput, csrf: string) =>
-    request<SSHConfigStatus>(devicePath(id) + '/ssh/config', post(input, csrf)),
+    request<void>(devicePath(id) + '/ssh/config', post(input, csrf)),
+  confirmSSHKey: (id: string, pending: PendingHostKey, csrf: string) =>
+    request<void>(devicePath(id) + '/ssh/confirm-host-key', post(pending, csrf)),
   reconnectSSH: (id: string, csrf: string) =>
-    request<void>(devicePath(id) + '/ssh/reconnect', post({}, csrf)),
+    request<{ phase: SSHPhase; message: string }>(devicePath(id) + '/ssh/reconnect', post({}, csrf)),
   disconnectSSH: (id: string, csrf: string) =>
     request<void>(devicePath(id) + '/ssh/disconnect', post({}, csrf)),
   history: (id: string, signal: AbortSignal) =>

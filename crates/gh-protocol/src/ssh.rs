@@ -60,6 +60,37 @@ pub fn normalize_host_key_fingerprint(raw: &str) -> String {
     }
 }
 
+/// ssh-keyscan may return a host's keys in a different order on every connection.
+/// On a mismatch, return the first observation so the caller can report the change.
+pub fn select_ssh_host_key(output: &[u8], expected_fp: &str) -> Option<(String, String)> {
+    use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
+    use sha2::{Digest, Sha256};
+
+    let mut first = None;
+    for line in String::from_utf8_lossy(output).lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some(blob) = line.split_whitespace().nth(2).and_then(|s| STANDARD.decode(s).ok()) else {
+            continue;
+        };
+        let fp = format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(blob)));
+        if expected_fp.is_empty() || expected_fp == fp {
+            return Some((line.to_owned(), fp));
+        }
+        first.get_or_insert_with(|| (line.to_owned(), fp));
+    }
+    first
+}
+
+#[test]
+fn ssh_host_key_selection_is_stable_across_reordered_results() {
+    let first = select_ssh_host_key(b"host ssh-ed25519 YWJj", "").unwrap();
+    let reordered = b"# comment\nhost ssh-rsa ZGVm\nhost ssh-ed25519 YWJj";
+    assert_eq!(select_ssh_host_key(reordered, &first.1).unwrap(), first);
+    assert_ne!(select_ssh_host_key(b"host ssh-rsa ZGVm", &first.1).unwrap().1, first.1);
+}
+
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
