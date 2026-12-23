@@ -2,6 +2,7 @@
 
 use std::{io, ptr, sync::OnceLock};
 
+use ghosthand_launcher::events::ServiceEvent;
 use ghosthand_launcher::service::{read_op_intent, LauncherLayout};
 use ghosthand_launcher::supervisor::{run_supervisor, SupervisorConfig};
 use tokio::runtime::Handle;
@@ -13,8 +14,42 @@ use windows_sys::Win32::System::Services::*;
 // GhostHandSvc is the only service in this process. SCM invokes its callbacks
 // on separate threads, which must not borrow the dispatcher's stack.
 static SERVICE: OnceLock<(Handle, SupervisorConfig)> = OnceLock::new();
+static EVENTS_TX: OnceLock<mpsc::Sender<ServiceEvent>> = OnceLock::new();
 static STOP: Notify = Notify::const_new();
 const CONFIG_FILE: &str = "ghosthand-service.json";
+const WTS_CONSOLE_CONNECT: u32 = 1;
+const WTS_CONSOLE_DISCONNECT: u32 = 2;
+const WTS_REMOTE_CONNECT: u32 = 3;
+const WTS_REMOTE_DISCONNECT: u32 = 4;
+const WTS_SESSION_LOGON: u32 = 5;
+const WTS_SESSION_LOGOFF: u32 = 6;
+const WTS_SESSION_LOCK: u32 = 7;
+const WTS_SESSION_UNLOCK: u32 = 8;
+
+/// 将 SCM 会话与电源通知映射为传给 Core 的标准 `ServiceEvent`。
+fn map_scm_event(control: u32, event_type: u32) -> Option<ServiceEvent> {
+    match control {
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            let kind = match event_type {
+                WTS_CONSOLE_CONNECT => "console_connect",
+                WTS_CONSOLE_DISCONNECT => "console_disconnect",
+                WTS_REMOTE_CONNECT => "remote_connect",
+                WTS_REMOTE_DISCONNECT => "remote_disconnect",
+                WTS_SESSION_LOGON => "session_logon",
+                WTS_SESSION_LOGOFF => "session_logoff",
+                WTS_SESSION_LOCK => "session_lock",
+                WTS_SESSION_UNLOCK => "session_unlock",
+                _ => "session",
+            };
+            Some(ServiceEvent {
+                kind: kind.to_owned(),
+                code: event_type,
+            })
+        }
+        SERVICE_CONTROL_POWEREVENT => Some(ServiceEvent::power_change(event_type)),
+        _ => None,
+    }
+}
 
 pub fn remove_config(layout: &LauncherLayout) {
     if let Err(e) = std::fs::remove_file(layout.bootstrap.join(CONFIG_FILE)) {
@@ -50,10 +85,23 @@ pub fn dispatch(cfg: &SupervisorConfig) -> io::Result<bool> {
     }
 }
 
-unsafe extern "system" fn control(code: u32) {
+/// 扩展 SCM 服务控制回调函数：处理停服、关机、交互会话切换与电源事件并转发给 Core。
+unsafe extern "system" fn control_ex(
+    code: u32,
+    event_type: u32,
+    _event_data: *mut core::ffi::c_void,
+    _context: *mut core::ffi::c_void,
+) -> u32 {
     if matches!(code, SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN) {
         STOP.notify_one();
+        return 0;
     }
+    if let Some(ev) = map_scm_event(code, event_type) {
+        if let Some(tx) = EVENTS_TX.get() {
+            let _ = tx.try_send(ev);
+        }
+    }
+    0
 }
 
 unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
@@ -61,7 +109,13 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         return;
     };
     // SAFETY: the service name and callback are valid for the process lifetime.
-    let handle = unsafe { RegisterServiceCtrlHandlerW(w!("GhostHandSvc"), Some(control)) };
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(
+            w!("GhostHandSvc"),
+            Some(control_ex),
+            ptr::null_mut(),
+        )
+    };
     if handle.is_null() {
         return;
     }
@@ -84,11 +138,15 @@ unsafe extern "system" fn service_main(_: u32, _: *mut *mut u16) {
         // node key out of the service command line, including on reinstall.
         cfg.core_args = vec!["--config".into(), config.to_string_lossy().into_owned()];
     }
-    let (_events_tx, events_rx) = mpsc::channel(64);
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let _ = EVENTS_TX.set(events_tx);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     if !report(
         SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP
+            | SERVICE_ACCEPT_SHUTDOWN
+            | SERVICE_ACCEPT_SESSIONCHANGE
+            | SERVICE_ACCEPT_POWEREVENT,
         0,
     ) {
         return;

@@ -64,12 +64,77 @@ impl NativeHelperBridge {
             overlay: tokio::sync::watch::channel(None).0,
             online: tokio::sync::watch::channel(false).0,
             controls: tokio::sync::broadcast::channel(16).0,
+            helper_wake: Arc::new(Notify::new()),
+            helper_restart: Arc::new(Notify::new()),
         }
     }
 
     /// 返回状态变更通知器，供 WSS 主循环在原生连接上下线时立即上报 `state.update` 与 `caps.report`。
     pub fn state_notifier(&self) -> Arc<Notify> {
         Arc::clone(&self.state_notify)
+    }
+
+    /// 返回 Windows Helper 监管唤醒通知器（用于会话变更与 RDP 解锁后立即重检桌面状态）。
+    pub fn helper_wake_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.helper_wake)
+    }
+
+    /// 返回 Windows Helper 重启信号通知器。
+    pub fn helper_restart_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.helper_restart)
+    }
+
+    /// 触发 Windows Helper 监管协程立即重新检测桌面会话并按需拉起执行器。
+    pub fn wake_windows_helper(&self) {
+        self.helper_wake.notify_one();
+    }
+
+    /// 请求 Windows Helper 监管协程强制重启当前执行器进程。
+    pub fn request_windows_helper_restart(&self) {
+        self.helper_restart.notify_one();
+    }
+
+    /// 更新当前活跃实例的浏览器桥接就绪标记（如安装 Chrome 插件成功后立即生效）。
+    pub fn set_browser_bridge_ready(&self, ready: bool) {
+        let changed;
+        {
+            let mut st = self.state.write().expect("native helper state lock");
+            if st.helper_state != "ready" {
+                return;
+            }
+            changed = st.browser_bridge_ready != ready;
+            st.browser_bridge_ready = ready;
+        }
+        if changed {
+            self.state_notify.notify_one();
+        }
+    }
+
+    /// 由 Windows Helper 监管协程同步真实桌面状态与可选执行器健康状态（不覆盖已就绪连接，除非显式降级）。
+    pub fn update_windows_desktop_status(&self, desktop_state: &str, helper_state: Option<&str>) {
+        let changed;
+        {
+            let mut st = self.state.write().expect("native helper state lock");
+            let prev_desktop = st.desktop_state.clone();
+            let prev_helper = st.helper_state.clone();
+            if matches!(
+                desktop_state,
+                "headless" | "no_session" | "locked" | "unlocked" | "screen_off" | "unknown"
+            ) {
+                st.desktop_state = desktop_state.to_owned();
+            }
+            if let Some(hs) = helper_state {
+                if matches!(hs, "none" | "unavailable" | "restarting" | "ready")
+                    && (hs != "restarting" || st.helper_state != "ready")
+                {
+                    st.helper_state = hs.to_owned();
+                }
+            }
+            changed = prev_desktop != st.desktop_state || prev_helper != st.helper_state;
+        }
+        if changed {
+            self.state_notify.notify_one();
+        }
     }
 
     /// 记录原生 Helper/APK 推送的 `audio.state_changed` 事件并唤醒音频运行时等待者。
@@ -281,13 +346,31 @@ impl NativeHelperBridge {
         {
             let mut st = self.state.write().expect("native helper state lock");
             match ev.kind.as_str() {
+                "session" => {
+                    // 兼容 Go/Rust Launcher 的通用会话变化通知：立刻唤醒监管协程探测最新锁屏/登录态。
+                    self.helper_wake.notify_one();
+                    return;
+                }
+                "power" => {
+                    if ev.code == 4 {
+                        st.desktop_state = "screen_off".to_owned();
+                    } else if ev.code == 7 || ev.code == 18 {
+                        self.helper_wake.notify_one();
+                    }
+                }
                 "session_lock" => {
                     st.desktop_state = "locked".to_owned();
+                    self.helper_wake.notify_one();
                 }
                 "session_unlock" => {
                     if st.helper_state == "ready" {
                         st.desktop_state = "unlocked".to_owned();
                     }
+                    self.helper_wake.notify_one();
+                }
+                "session_logon" | "console_connect" | "remote_connect" => {
+                    self.helper_wake.notify_one();
+                    return;
                 }
                 "session_logoff" | "console_disconnect" | "remote_disconnect" => {
                     st.helper_state = "unavailable".to_owned();
@@ -299,6 +382,7 @@ impl NativeHelperBridge {
                     st.supported_tools.clear();
                     st.accessibility_ready = false;
                     self.release_instance(st.instance_id);
+                    self.helper_wake.notify_one();
                 }
                 "power_suspend" => {
                     st.desktop_state = "screen_off".to_owned();

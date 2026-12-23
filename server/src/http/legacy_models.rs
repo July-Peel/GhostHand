@@ -63,6 +63,8 @@ pub struct DeviceRdpStatusResponse {
     pub auth_fail_count: i64,
     pub suspended: bool,
     pub last_result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<serde_json::Value>,
 }
 
 /// 更新音源元信息或脚本内容的请求体。

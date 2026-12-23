@@ -49,4 +49,8 @@ pub struct NativeHelperBridge {
     pub(crate) overlay: tokio::sync::watch::Sender<Option<gh_protocol::TaskOverlay>>,
     pub(crate) online: tokio::sync::watch::Sender<bool>,
     pub(crate) controls: tokio::sync::broadcast::Sender<(u64, gh_protocol::OverlayControl)>,
+    /// 唤醒 Windows Helper 监管协程立即重检桌面会话（收到会话切换、电源恢复或 RDP 解锁事件时触发）。
+    pub(crate) helper_wake: Arc<Notify>,
+    /// 请求 Windows Helper 监管协程立即重启执行器进程。
+    pub(crate) helper_restart: Arc<Notify>,
 }

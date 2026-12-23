@@ -41,6 +41,24 @@ pub async fn handle_core_operation(
             if !matches!(platform, Platform::Windows | Platform::Android) {
                 return fail_decision(op.id, reply_kind, "当前平台不支持原生 Helper 重启操作");
             }
+            if matches!(platform, Platform::Windows) {
+                // 通知 Windows Helper 监管协程立即重启执行器（即使当前未连接也可重新拉起）。
+                native.request_windows_helper_restart();
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(12);
+                let prev_inst = native.snapshot().instance_id;
+                while tokio::time::Instant::now() < deadline {
+                    let snap = native.snapshot();
+                    if snap.helper_state == "ready" && snap.instance_id > prev_inst {
+                        return ok_decision(op.id, reply_kind, "Windows 执行器已重启并重新就绪".to_owned(), false);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                let snap = native.snapshot();
+                if snap.desktop_state != "unlocked" {
+                    return fail_decision(op.id, reply_kind, "当前桌面未解锁或无活跃登录会话，无法启动执行器");
+                }
+                return fail_decision(op.id, reply_kind, "等待 Windows 执行器重启就绪超时");
+            }
             match execute_native_rpc_op(native, "helper.restart", &op.id).await {
                 Ok(detail) => ok_decision(op.id, reply_kind, detail, false),
                 Err(err) => fail_decision(op.id, reply_kind, err),

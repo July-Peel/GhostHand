@@ -123,6 +123,7 @@ internal static class HelperOpsHandlers
             var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             var candidateDirs = new[]
             {
+                Path.Combine(programData, "GhostHand", isEdge ? "edge-extension" : "chrome-extension", "1.0.0"),
                 Path.Combine(programData, "GhostHand", "browser-ext", browser),
                 Path.Combine(AppContext.BaseDirectory, "browser-ext", browser),
                 Path.Combine(programData, "GhostHand", isEdge ? "edge-extension" : "chrome-extension"),

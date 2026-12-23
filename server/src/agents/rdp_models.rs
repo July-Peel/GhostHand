@@ -47,4 +47,6 @@ pub struct RedeemedRdpCredential {
 pub struct RdpOperationManager {
     /// 按 `operation_id` 索引的活跃与近期 RDP 操作表。
     pub(crate) records: RwLock<HashMap<String, RdpTicketRecord>>,
+    /// 按 `device_id` 缓存的最近一次脱敏 RDP 环境检测结果（供 Web 详情页展示）。
+    pub(crate) preflights: RwLock<HashMap<String, serde_json::Value>>,
 }

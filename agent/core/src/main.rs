@@ -23,6 +23,9 @@ use tracing_subscriber::EnvFilter;
 async fn main() -> ExitCode {
     ghosthand_core::tasks::start_runtime_clock();
     let args: Vec<String> = env::args().skip(1).collect();
+    if ghosthand_core::integrations::is_native_messaging_host_args(&args) {
+        return ExitCode::SUCCESS;
+    }
     let cmd = match parse_cli_args(&args) {
         Ok(c) => c,
         Err(err) => {
@@ -98,9 +101,10 @@ async fn main() -> ExitCode {
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-            // 启动与当前平台匹配的原生 Helper/APK 生产 IPC 服务（Windows Named Pipe / Android 回环套接字）。
-            let _native_ipc_handle = ghosthand_core::ipc::spawn_native_ipc_server(
+            // 启动与当前平台匹配的原生 Helper/APK 生产 IPC 服务（Windows 自动监管拉起 GhostHand.Helper.exe）。
+            let _native_ipc_handle = ghosthand_core::ipc::spawn_native_ipc_server_with_helper(
                 platform.clone(),
+                cfg.helper_path.clone(),
                 Arc::clone(&ctx.native_helper),
                 shutdown_rx.clone(),
             );

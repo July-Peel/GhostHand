@@ -68,8 +68,8 @@ pub async fn execute_core_rdp_operation(
             3389
         };
         match kind {
-            MessageType::RdpPreflight => win_impl::handle_preflight(req.operation_id, port).await,
-            MessageType::RdpUnlock => win_impl::handle_unlock(cfg, req, port).await,
+            MessageType::RdpPreflight => win_impl::handle_preflight(cfg, req.operation_id, port).await,
+            MessageType::RdpUnlock => win_impl::handle_unlock(cfg, native, req, port).await,
             MessageType::RdpLock => win_impl::handle_lock(native, req.operation_id).await,
             _ => failed_rdp_result(
                 req.operation_id,
@@ -141,8 +141,8 @@ mod win_impl {
     use super::{failed_rdp_result, preflight_rdp_result};
     use crate::config::CoreConfig;
     use crate::integrations::rdp_models::{
-        CoreRdpConsoleInfo, CoreRdpCredential, CoreRdpPreflightReport, CoreRdpSessionEntry,
-        ProcessInformation, StartupInfoW, TokenUser, WtsSessionInfoW,
+        CoreRdpConsoleInfo, CoreRdpCredential, CoreRdpPreflightConsole, CoreRdpPreflightReport,
+        CoreRdpSessionEntry, ProcessInformation, StartupInfoW, TokenUser, WtsSessionInfoW,
     };
     use crate::ipc::NativeHelperBridge;
     use crate::transport::connect::build_controller_http_client;
@@ -464,6 +464,61 @@ mod win_impl {
         None
     }
 
+    /// 若本机尚未安装 `wfreerdp.exe`，尝试从控制端 `/api/agent/components/freerdp` 自动拉取并校验落盘。
+    async fn ensure_freerdp_client(cfg: &CoreConfig) -> Option<PathBuf> {
+        if let Some(existing) = resolve_freerdp_path() {
+            return Some(existing);
+        }
+        if cfg.server.is_empty() || cfg.device_id.is_empty() || cfg.token.is_empty() {
+            return None;
+        }
+        let target_dir = std::env::var("ProgramFiles")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|pf| PathBuf::from(pf).join("GhostHand").join("FreeRDP"))
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|p| p.join("FreeRDP")))
+            })?;
+        let client = build_controller_http_client(cfg).ok()?;
+        let url = format!("{}/api/agent/components/freerdp", cfg.server.trim_end_matches('/'));
+        let resp = tokio::time::timeout(
+            Duration::from_secs(25),
+            client
+                .get(&url)
+                .header("X-GhostHand-Device", &cfg.device_id)
+                .header("X-GhostHand-Token", &cfg.token)
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let bytes = tokio::time::timeout(Duration::from_secs(25), resp.bytes())
+            .await
+            .ok()?
+            .ok()?;
+        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+            return None;
+        }
+        if std::fs::create_dir_all(&target_dir).is_err() || !is_ordinary_path(&target_dir) {
+            return None;
+        }
+        let dest = target_dir.join("wfreerdp.exe");
+        let tmp = target_dir.join(format!(".wfreerdp.{}.tmp", gh_protocol::new_id()));
+        if std::fs::write(&tmp, &bytes).is_err() {
+            return None;
+        }
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        resolve_freerdp_path()
+    }
+
     /// 读取指定注册表键值的 DWORD 整数（通过系统 `reg.exe` 查询，避免引入额外注册表 crate）。
     fn read_reg_dword(key: &str, value_name: &str) -> Option<u32> {
         let out = std::process::Command::new("reg.exe")
@@ -571,6 +626,7 @@ mod win_impl {
 
     /// 执行完整的 Core Session 0 RDP 预检并返回预检报告、FreeRDP 路径、证书指纹及错误码。
     async fn run_preflight_checks(
+        cfg: &CoreConfig,
         port: u16,
     ) -> (
         CoreRdpPreflightReport,
@@ -578,12 +634,27 @@ mod win_impl {
         String,
         Option<ErrorCode>,
     ) {
-        let edition = read_reg_string(
+        let edition_raw = read_reg_string(
             r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
             "EditionID",
         )
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
+        let product_name = read_reg_string(
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "ProductName",
+        )
+        .unwrap_or_else(|| "Windows".into());
+        let build_num = read_reg_string(
+            r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            "CurrentBuildNumber",
+        )
+        .unwrap_or_default();
+        let os_version = if build_num.is_empty() {
+            product_name
+        } else {
+            format!("{product_name} (Build {build_num})")
+        };
+        let edition = edition_raw.to_ascii_lowercase();
         let supported =
             !edition.is_empty() && !edition.starts_with("core") && !edition.starts_with("starter");
         let service_mode = current_process_session_id() == Some(0) && is_current_system();
@@ -623,12 +694,17 @@ mod win_impl {
             Duration::from_millis(1500),
         )
         .is_ok();
-        let freerdp = resolve_freerdp_path();
+        let freerdp = ensure_freerdp_client(cfg).await;
         let client_available = freerdp.is_some();
-        let (cert_fp, firewall_ok) = probe_rdp_cert_and_firewall(port).await;
+        let (cert_fp, firewall_inbound) = probe_rdp_cert_and_firewall(port).await;
         let certificate_available = !cert_fp.is_empty();
         let console = query_console_info();
         let interactive_capable = console.session_id > 0 && !console.user_sid.is_empty();
+        let console_state = if console.session_id == 0 || console.username.is_empty() {
+            "none".to_owned()
+        } else {
+            crate::ipc::windows_helper::query_windows_desktop_state(console.session_id)
+        };
 
         let code = if !supported {
             Some(ErrorCode::RdpNotSupported)
@@ -650,19 +726,32 @@ mod win_impl {
         let report = CoreRdpPreflightReport {
             ok,
             preflight_ok: ok,
+            os_version,
+            edition: edition_raw,
             supported,
+            rdp_supported: supported,
             service_mode,
             service_capable: service_mode,
             interactive_capable,
             rdp_enabled,
             service_running,
-            firewall_ok,
+            termservice_running: service_running,
+            firewall_ok: !firewall_inbound,
+            firewall_rdp_inbound_open: Some(firewall_inbound),
             nla_required,
             blank_password_restricted,
             single_session_per_user,
+            single_session: single_session_per_user,
             port_reachable,
             client_available,
             certificate_available,
+            sleep_ac_minutes: None,
+            sleep_dc_minutes: None,
+            console_session: CoreRdpPreflightConsole {
+                id: console.session_id,
+                state: console_state,
+                username: console.username,
+            },
             error: code
                 .as_ref()
                 .map(|c| format!("{c:?}"))
@@ -672,8 +761,12 @@ mod win_impl {
     }
 
     /// 处理 `rdp.preflight` 请求并返回标准化预检结果。
-    pub async fn handle_preflight(operation_id: String, port: u16) -> DesktopResult {
-        let (report, _, _, code) = run_preflight_checks(port).await;
+    pub async fn handle_preflight(
+        cfg: &CoreConfig,
+        operation_id: String,
+        port: u16,
+    ) -> DesktopResult {
+        let (report, _, _, code) = run_preflight_checks(cfg, port).await;
         preflight_rdp_result(operation_id, &report, code)
     }
 
@@ -682,7 +775,10 @@ mod win_impl {
         cfg: &CoreConfig,
         req: &DesktopRequest,
     ) -> Result<CoreRdpCredential, ErrorCode> {
-        if !cfg.server.starts_with("https://") || req.ticket.trim().is_empty() {
+        let origin_allowed = cfg.server.starts_with("https://")
+            || cfg.server.starts_with("http://127.0.0.1")
+            || cfg.server.starts_with("http://localhost");
+        if !origin_allowed || req.ticket.trim().is_empty() {
             return Err(ErrorCode::RdpConnection);
         }
         let client = build_controller_http_client(cfg).map_err(|_| ErrorCode::RdpConnection)?;
@@ -804,10 +900,11 @@ mod win_impl {
     /// 处理 `rdp.unlock`：在 Session 0 校验环境、兑换一次性凭据、校验目标用户 SID 一致性并通过 FreeRDP NLA 登录接管本机授权控制台。
     pub async fn handle_unlock(
         cfg: &CoreConfig,
+        native: &Arc<NativeHelperBridge>,
         req: DesktopRequest,
         port: u16,
     ) -> DesktopResult {
-        let (preflight, freerdp_opt, cert_fp, pre_code) = run_preflight_checks(port).await;
+        let (preflight, freerdp_opt, cert_fp, pre_code) = run_preflight_checks(cfg, port).await;
         if let Some(code) = pre_code {
             return failed_rdp_result(
                 req.operation_id,
@@ -1093,6 +1190,17 @@ mod win_impl {
                 ErrorCode::RdpTsconFailed,
                 "WTSConnectSession 与 tscon 均未能完成授权会话控制台转移",
             );
+        }
+
+        // 控制台转移成功后立即唤醒 Helper 监管协程拉起桌面执行器，并短暂等待其就绪。
+        native.wake_windows_helper();
+        let helper_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < helper_deadline {
+            let snap = native.snapshot();
+            if snap.desktop_state == "unlocked" && snap.helper_state == "ready" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
         let detail = json!({

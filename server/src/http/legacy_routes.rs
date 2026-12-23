@@ -1059,12 +1059,13 @@ async fn post_browser_extension(
     Ok(Json(reply))
 }
 
-/// 读取设备 RDP 配置状态（`device_rdp_credentials`）。
+/// 读取设备 RDP 配置状态（`device_rdp_credentials`）及最近一次缓存的预检报告。
 async fn get_device_rdp(
     AuthSession(_): AuthSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let preflight = state.rdp_ops.get_preflight(&device);
     let dev = device.clone();
     let row: Option<DeviceRdpStatusResponse> = state
         .stores
@@ -1087,13 +1088,14 @@ async fn get_device_rdp(
                         auth_fail_count: r.get(6)?,
                         suspended: r.get::<_, i64>(7)? != 0,
                         last_result: r.get(8)?,
+                        preflight: None,
                     })
                 },
             )
             .optional()
         })
         .await?;
-    let dto = row.unwrap_or(DeviceRdpStatusResponse {
+    let mut dto = row.unwrap_or(DeviceRdpStatusResponse {
         configured: false,
         username: String::new(),
         domain: String::new(),
@@ -1104,7 +1106,9 @@ async fn get_device_rdp(
         auth_fail_count: 0,
         suspended: false,
         last_result: String::new(),
+        preflight: None,
     });
+    dto.preflight = preflight;
     Ok(Json(serde_json::to_value(dto).unwrap_or_default()))
 }
 

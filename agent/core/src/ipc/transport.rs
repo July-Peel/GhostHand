@@ -53,6 +53,16 @@ pub fn spawn_native_ipc_server(
     bridge: Arc<NativeHelperBridge>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    spawn_native_ipc_server_with_helper(platform, None, bridge, shutdown_rx)
+}
+
+/// 启动与当前平台匹配的原生 IPC 生产服务端协程，并在 Windows 上一并启动 `GhostHand.Helper.exe` 跨会话监管协程。
+pub fn spawn_native_ipc_server_with_helper(
+    platform: Platform,
+    helper_path: Option<std::path::PathBuf>,
+    bridge: Arc<NativeHelperBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
     if matches!(platform, Platform::Linux | Platform::Unknown) {
         return None;
     }
@@ -60,28 +70,41 @@ pub fn spawn_native_ipc_server(
     Some(tokio::spawn(async move {
         #[cfg(windows)]
         if matches!(platform, Platform::Windows) {
-            run_windows_pipe_server(cfg, bridge, shutdown_rx).await;
+            run_windows_pipe_server(cfg, helper_path, bridge, shutdown_rx).await;
             return;
         }
+        let _ = helper_path;
         run_android_loopback_server(cfg, bridge, shutdown_rx).await;
     }))
 }
 
-/// Windows 生产命名管道服务端循环（`\\.\pipe\ghosthand-core`，兼容 C# `CoreConnection.cs`）。
+/// Windows 生产命名管道服务端循环（`\\.\pipe\ghosthand-core`，带安全 ACL 并自动监管拉起 `GhostHand.Helper.exe`）。
 #[cfg(windows)]
 async fn run_windows_pipe_server(
     cfg: NativeIpcServerConfig,
+    helper_path: Option<std::path::PathBuf>,
     bridge: Arc<NativeHelperBridge>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    use tokio::net::windows::named_pipe::ServerOptions;
+    use crate::ipc::windows_helper::{
+        create_windows_pipe_server, resolve_windows_helper_path, spawn_windows_helper_supervisor,
+        windows_pipe_short_name,
+    };
+    use crate::ipc::windows_helper_models::WindowsHelperSupervisorConfig;
+
     let mut first = true;
+    let mut supervisor_started = false;
+    let resolved_helper = resolve_windows_helper_path(helper_path.as_deref());
+    if resolved_helper.is_none() {
+        tracing::warn!("GhostHand.Helper.exe not found; Windows desktop helper supervisor disabled");
+    }
+
     while !*shutdown_rx.borrow() {
-        let mut opts = ServerOptions::new();
-        opts.first_pipe_instance(first);
-        first = false;
-        let server = match opts.create(&cfg.windows_pipe_name) {
-            Ok(s) => s,
+        let server = match create_windows_pipe_server(&cfg.windows_pipe_name, first) {
+            Ok(s) => {
+                first = false;
+                s
+            }
             Err(err) => {
                 tracing::debug!(error = %err, pipe = %cfg.windows_pipe_name, "named pipe create deferred");
                 tokio::select! {
@@ -90,6 +113,24 @@ async fn run_windows_pipe_server(
                 }
             }
         };
+
+        // 首个命名管道实例创建完成后立即启动 Helper 监管协程，确保 Helper 启动连接时管道已就绪。
+        if !supervisor_started {
+            supervisor_started = true;
+            if let Some(ref path) = resolved_helper {
+                let sup_cfg = WindowsHelperSupervisorConfig {
+                    helper_path: path.clone(),
+                    pipe_short_name: windows_pipe_short_name(&cfg.windows_pipe_name),
+                    nonce: cfg.nonce.clone(),
+                };
+                let _ = spawn_windows_helper_supervisor(
+                    sup_cfg,
+                    Arc::clone(&bridge),
+                    shutdown_rx.clone(),
+                );
+            }
+        }
+
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             res = server.connect() => {
@@ -269,6 +310,11 @@ pub async fn serve_native_connection<R, W>(
                                         })
                                     );
                                     let _ = out_tx.send(resp).await;
+                                    // 开启 Windows Helper 任务悬浮跑马灯通知推送并在重连时立即重放当前活跃任务。
+                                    show_overlays = reg.tasks || bridge.snapshot().supports_method("task.overlay");
+                                    if show_overlays {
+                                        overlays.mark_changed();
+                                    }
                                     true
                                 }
                                 Err(_) => false,

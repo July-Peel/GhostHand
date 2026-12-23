@@ -31,15 +31,32 @@ impl Drop for CoreRdpCredential {
     }
 }
 
-/// Core 侧 Windows RDP 预检结果报告模型（字段与控制端 `server/src/agents/rdp.rs` 白名单完全对齐）。
+/// RDP 预检报告中展示的控制台会话摘要模型（对齐 Web 前端 `RDPPreflight.console_session`）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CoreRdpPreflightConsole {
+    /// 活动控制台会话 ID。
+    pub id: u32,
+    /// 控制台当前锁屏/解锁状态（`unlocked` / `locked` / `none` / `unknown`）。
+    pub state: String,
+    /// 控制台当前登录用户名。
+    pub username: String,
+}
+
+/// Core 侧 Windows RDP 预检结果报告模型（同时兼容前端 `RDPPreflight` 与控制端白名单）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CoreRdpPreflightReport {
     /// 整体预检是否通过。
     pub ok: bool,
     /// 预检综合就绪标志。
     pub preflight_ok: bool,
+    /// Windows 版本号（如 `Windows 10.0.22631`）。
+    pub os_version: String,
+    /// Windows 版本分支（如 `Professional`）。
+    pub edition: String,
     /// 当前 Windows 版本是否支持 RDP 宿主。
     pub supported: bool,
+    /// 前端兼容字段：当前 Windows 版本是否支持 RDP 宿主。
+    pub rdp_supported: bool,
     /// 当前 Core 进程是否运行在 Session 0 且具备 SYSTEM 服务身份。
     pub service_mode: bool,
     /// 是否具备服务侧执行能力。
@@ -50,20 +67,32 @@ pub struct CoreRdpPreflightReport {
     pub rdp_enabled: bool,
     /// `TermService` 远程桌面服务是否正在运行。
     pub service_running: bool,
+    /// 前端兼容字段：`TermService` 远程桌面服务是否正在运行。
+    pub termservice_running: bool,
     /// 防火墙放行或环回策略探测状态。
     pub firewall_ok: bool,
+    /// 前端展示字段：RDP 入站规则是否对外部开放（`Some(false)` 表示仅本机安全，`None` 表示未知）。
+    pub firewall_rdp_inbound_open: Option<bool>,
     /// 是否强制要求 NLA 网络级认证。
     pub nla_required: bool,
     /// 系统是否启用空密码网络登录限制。
     pub blank_password_restricted: bool,
     /// 系统是否启用单用户单会话策略。
     pub single_session_per_user: bool,
+    /// 前端兼容字段：单用户单会话策略状态。
+    pub single_session: bool,
     /// `127.0.0.1:<port>` 环回端口是否可达。
     pub port_reachable: bool,
     /// 受信任的 `wfreerdp.exe` 是否可用。
     pub client_available: bool,
     /// 本机 RDP TLS 证书指纹是否可用。
     pub certificate_available: bool,
+    /// 交流电自动睡眠超时（分钟，`None` 表示未知）。
+    pub sleep_ac_minutes: Option<i32>,
+    /// 电池自动睡眠超时（分钟，`None` 表示未知）。
+    pub sleep_dc_minutes: Option<i32>,
+    /// 当前活动物理控制台会话摘要。
+    pub console_session: CoreRdpPreflightConsole,
     /// 失败时的错误摘要（成功为空字符串）。
     pub error: String,
 }

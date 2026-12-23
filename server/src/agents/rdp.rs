@@ -123,6 +123,23 @@ impl RdpOperationManager {
             .get(operation_id)
             .cloned()
     }
+
+    /// 缓存指定设备最近一次脱敏后的 RDP 环境检测报告。
+    pub fn set_preflight(&self, device_id: &str, report: Value) {
+        self.preflights
+            .write()
+            .expect("rdp preflights lock")
+            .insert(device_id.to_owned(), report);
+    }
+
+    /// 读取指定设备缓存的最近一次 RDP 环境检测报告。
+    pub fn get_preflight(&self, device_id: &str) -> Option<Value> {
+        self.preflights
+            .read()
+            .expect("rdp preflights lock")
+            .get(device_id)
+            .cloned()
+    }
 }
 
 /// 节点凭设备身份与一次性 Bearer 票据换取明文 RDP 凭据（严格校验单次消费、设备绑定与未锁定状态）。
@@ -245,7 +262,7 @@ pub async fn dispatch_rdp_operation(
         peer.send_zero_seq(kind.clone(),&req).await.map_err(|_|"failed")?;
         rx.await.map_err(|_|"unknown")
     }).await;
-    let (final_state, ok, detail_val, auth_failed) = match waited {
+    let (final_state, ok, detail_val, auth_failed, public_code) = match waited {
         Ok(Ok(res)) if state.hub.get_peer(device_id).is_some_and(|p|p.conn_gen==generation)
             && res.detail.as_ref().is_some_and(|v|v.get().len()<=16384) => {
             let detail_val = res
@@ -258,23 +275,54 @@ pub async fn dispatch_rdp_operation(
                 && (kind!=MessageType::RdpUnlock || state.rdp_ops.get(&op_id).is_some_and(|op|op.redeemed));
             let auth_failed=!ok && (matches!(res.code,Some(gh_protocol::ErrorCode::RdpAuthFailed|gh_protocol::ErrorCode::RdpAccountLocked))
                 || matches!(detail_val["code"].as_str(),Some("E_RDP_AUTH_FAILED"|"E_RDP_ACCOUNT_LOCKED")));
+            let code_val = res.code.as_ref().and_then(|c| serde_json::to_value(c).ok())
+                .or_else(|| detail_val.get("code").filter(|v| v.is_string()).cloned());
             // Never persist raw helper diagnostics, SIDs, credentials or command lines.
-            let mut public=json!({"ok":ok,"code":res.code});
-            for key in ["preflight_ok","rdp_enabled","supported","service_mode","service_capable",
-                "interactive_capable","service_running","firewall_ok","nla_required","blank_password_restricted",
-                "single_session_per_user","port_reachable","client_available","certificate_available"]{
+            let mut public=json!({"ok":ok,"code":code_val});
+            for key in ["preflight_ok","rdp_enabled","supported","rdp_supported","service_mode","service_capable",
+                "interactive_capable","service_running","termservice_running","firewall_ok","nla_required",
+                "blank_password_restricted","single_session_per_user","single_session","port_reachable",
+                "client_available","certificate_available"]{
                 if let Some(value)=detail_val[key].as_bool(){public[key]=json!(value);}
             }
+            for key in ["edition", "os_version"] {
+                if let Some(value) = detail_val[key].as_str() {
+                    public[key] = json!(value.chars().take(120).collect::<String>());
+                }
+            }
+            if let Some(v) = detail_val.get("firewall_rdp_inbound_open") {
+                if v.is_boolean() || v.is_null() {
+                    public["firewall_rdp_inbound_open"] = v.clone();
+                }
+            }
+            for key in ["sleep_ac_minutes", "sleep_dc_minutes"] {
+                if let Some(v) = detail_val.get(key) {
+                    if v.is_i64() || v.is_null() {
+                        public[key] = v.clone();
+                    }
+                }
+            }
+            if let Some(cs) = detail_val.get("console_session").and_then(Value::as_object) {
+                let cs_id = cs.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let cs_state = cs.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                let cs_user = cs.get("username").and_then(Value::as_str).unwrap_or("");
+                public["console_session"] = json!({
+                    "id": cs_id,
+                    "state": cs_state,
+                    "username": cs_user.chars().take(80).collect::<String>(),
+                });
+            }
             if !ok {public["error"]=json!(if auth_failed {"RDP 身份验证失败"} else {"RDP 操作未成功"});}
-            (if ok {"succeeded"} else {"failed"},ok,public,auth_failed)
+            (if ok {"succeeded"} else {"failed"},ok,public,auth_failed,code_val)
         }
-        Ok(Err("failed"))=>("failed",false,json!({"error":"指令发送失败"}),false),
-        Ok(_)=>("unknown",false,json!({"error":"连接已变更或操作回执无效"}),false),
+        Ok(Err("failed"))=>("failed",false,json!({"error":"指令发送失败"}),false,Some(json!("E_RDP_CONNECTION"))),
+        Ok(_)=>("unknown",false,json!({"error":"连接已变更或操作回执无效"}),false,Some(json!("E_RDP_CONNECTION"))),
         Err(_) => (
             "expired",
             false,
             json!({ "error": "等待设备返回 RDP 执行结果超时" }),
             false,
+            Some(json!("E_RDP_TIMEOUT")),
         ),
     };
 
@@ -324,14 +372,20 @@ pub async fn dispatch_rdp_operation(
         return Err(ApiError::conflict("连接或凭据已变更，旧操作结果已丢弃。"));
     }
     state.rdp_ops.finish_operation(&op_id,final_state,detail_val.to_string());
-    state.events.device_changed(device_id.to_owned());
-
-    Ok(json!({
+    let response = json!({
         "operation_id": op_id,
+        "kind": action_name,
         "state": final_state,
         "ok": ok,
+        "code": public_code,
         "detail": detail_val,
-    }))
+    });
+    if kind == MessageType::RdpPreflight {
+        state.rdp_ops.set_preflight(device_id, response.clone());
+    }
+    state.events.device_changed(device_id.to_owned());
+
+    Ok(response)
 }
 
 #[cfg(test)]

@@ -238,7 +238,7 @@ pub async fn run_single_connection(
         caps_hash: caps.hash.clone(),
         running_tasks,
         task_inventory: true,
-        desktop_operations: native_snap.helper_state == "ready" && native_snap.mcp_ready,
+        desktop_operations: matches!(platform, Platform::Windows),
         terminal_operations: matches!(platform, Platform::Windows | Platform::Linux)
             || (matches!(platform, Platform::Android)
                 && native_snap.supports_tool(gh_protocol::TOOL_TERMINAL_OPEN)),
@@ -438,10 +438,11 @@ pub async fn run_single_connection(
         .await;
 
     let android = platform == Platform::Android;
+    let has_overlay = matches!(platform, Platform::Android | Platform::Windows);
     crate::platform::android::write_status(true);
     if android { ctx.native_helper.online.send_replace(true); }
     let mut bar = crate::tasks::overlay::TaskBar::new(&ctx.native_helper.overlay);
-    if android { bar.restore(&hello.running_tasks); }
+    if has_overlay { bar.restore(&hello.running_tasks); }
     let mut controls = ctx.native_helper.controls.subscribe();
     let mut stable = 0u8;
     let mut hb_policy = HeartbeatPolicy {
@@ -472,7 +473,7 @@ pub async fn run_single_connection(
                 }
             }
             _ = outbound.failed() => break "outbound queue interrupted".into(),
-            Ok((instance, control)) = controls.recv(), if android => {
+            Ok((instance, control)) = controls.recv(), if has_overlay => {
                 let snap = ctx.native_helper.snapshot();
                 if instance != snap.instance_id || snap.helper_state != "ready" { continue; }
                 let Some(state) = bar.control(&control) else { continue };
@@ -965,7 +966,7 @@ pub async fn run_single_connection(
                         }
                         let task=TaskRef{task_id:a.task_id.clone()};
                         let result=session::assign(&ctx.tasks,&platform,a.clone());
-                        if android && result.is_none() && !is_screenshot {
+                        if has_overlay && result.is_none() && !(android && is_screenshot) {
                             bar.begin(&a);
                         }
                         if result.as_ref().map_or(true,|r|r.state==TaskState::Succeeded){
@@ -1091,7 +1092,7 @@ pub async fn run_single_connection(
                             upload_workers.insert(worker_key, worker);
                         }
                     }
-                    MessageType::McpTaskDisplay if android => {
+                    MessageType::McpTaskDisplay if has_overlay => {
                         if let Ok(display) = env.parse_payload::<gh_protocol::TaskDisplay>() {
                             if ctx.tasks.running(&display.task_id) { bar.step(display); }
                         }
@@ -1145,7 +1146,7 @@ pub async fn run_single_connection(
                             continue
                         }
                         ctx.tasks.update_state(&id,TaskState::Running,call.display.step_index);
-                        if android { bar.step(call.display.clone()); }
+                        if has_overlay { bar.step(call.display.clone()); }
                         let (handle,registration)=AbortHandle::new_pair();
                         pending.insert(id.clone(), (handle, call.call_id.clone()));
                         if welcome.task_heartbeat && welcome.active_task_heartbeat {

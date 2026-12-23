@@ -189,17 +189,28 @@ pub async fn execute_core_or_native_tool(
             if snap.helper_state != "ready" {
                 return Err("E_HELPER_UNAVAILABLE".into());
             }
-            if name.starts_with("browser.")
-                && name != TOOL_BROWSER_EXT_MANAGE
-                && !snap.browser_bridge_ready
-            {
-                return Err("E_BROWSER_BRIDGE_UNAVAILABLE".into());
+            let mut forward_args = args.clone();
+            let mut ext_action = String::new();
+            let mut ext_browser = String::from("chrome");
+            if name == TOOL_BROWSER_EXT_MANAGE {
+                crate::integrations::prepare_browser_ext_manage_args(&mut forward_args)?;
+                ext_action = forward_args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                ext_browser = forward_args
+                    .get("browser")
+                    .and_then(Value::as_str)
+                    .unwrap_or("chrome")
+                    .to_owned();
             }
             let payload = json!({
                 "call_id": call.call_id.clone(),
                 "task_id": call.task_id.clone(),
                 "tool_name": call.tool_name.clone(),
-                "arguments": Value::Object(args.clone()),
+                "arguments": Value::Object(forward_args),
                 "approved": call.approved,
                 "window_id": call.window_id.clone(),
             });
@@ -208,7 +219,16 @@ pub async fn execute_core_or_native_tool(
                 .await?;
             // Helper/APK 的 JSON-RPC result 与 Go `captureReply` 同形：`{data, error}`。
             // Go 的 `callHelper` 会把 `data` 解包为工具结果、把 `error` 转为错误，这里保持一致。
-            unwrap_native_tool_reply(reply)
+            let unwrapped = unwrap_native_tool_reply(reply)?;
+            if name == TOOL_BROWSER_EXT_MANAGE {
+                if ext_action == "install" {
+                    native.set_browser_bridge_ready(true);
+                } else if ext_action == "uninstall" || ext_action == "remove" {
+                    crate::integrations::cleanup_after_browser_ext_uninstall(&ext_browser);
+                    native.set_browser_bridge_ready(false);
+                }
+            }
+            Ok(unwrapped)
         }
         _ => Err("E_CAP_UNSUPPORTED".into()),
     }

@@ -1,6 +1,7 @@
 //! External Core integrations: signed binary updates, terminal sessions, SSH guard, and browser status.
 
 pub mod browser;
+pub mod browser_models;
 pub mod ops;
 pub mod ops_exec;
 pub mod ops_models;
