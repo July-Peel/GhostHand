@@ -9,6 +9,9 @@ use ghosthand_launcher::supervisor::{run_supervisor, SupervisorConfig};
 use tokio::sync::{mpsc, watch};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(windows)]
+mod windows_service;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -35,6 +38,16 @@ async fn main() -> ExitCode {
         layout,
         core_args: raw_args,
     };
+
+    #[cfg(windows)]
+    match windows_service::dispatch(&cfg) {
+        Ok(true) => return ExitCode::SUCCESS,
+        Ok(false) => {} // Started interactively.
+        Err(e) => {
+            eprintln!("GhostHandSvc dispatcher failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let (events_tx, events_rx) = mpsc::channel(64);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -81,10 +94,14 @@ fn handle_service_cli(action: &str, layout: &LauncherLayout) -> ExitCode {
                     "GhostHand Agent Service",
                 ])
                 .status();
+            if !create.is_ok_and(|s| s.success()) {
+                eprintln!("failed to create GhostHandSvc");
+                return ExitCode::FAILURE;
+            }
             let start = Command::new("sc.exe")
                 .args(["start", "GhostHandSvc"])
                 .status();
-            if create.is_ok_and(|s| s.success()) && start.is_ok_and(|s| s.success()) {
+            if start.is_ok_and(|s| s.success()) {
                 println!("GhostHandSvc installed and started.");
                 return ExitCode::SUCCESS;
             }
@@ -98,6 +115,7 @@ fn handle_service_cli(action: &str, layout: &LauncherLayout) -> ExitCode {
             .args(["delete", "GhostHandSvc"])
             .status();
         if del.is_ok_and(|s| s.success()) {
+            windows_service::remove_config(layout);
             println!("GhostHandSvc uninstalled.");
             ExitCode::SUCCESS
         } else {
