@@ -1,6 +1,7 @@
 /**
  * Pin-UI 风格左侧悬浮感快捷导航栏：以弹簧共享激活胶囊实现总览、设备与设置之间的平滑切换。
  */
+import { useMemo } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
 import { LayoutGrid, Settings } from 'lucide-react'
 import type { Device } from '../../api'
@@ -13,6 +14,22 @@ function deviceAbbrev(name: string): string {
   const clean = name.trim()
   if (!clean) return '?'
   return Array.from(clean).slice(0, 2).join('')
+}
+
+/**
+ * 计算左侧设备轨道的排序权重：在线设备优先排在上方，其余状态按休眠、离线依次排列。
+ */
+function deviceRailPriority(device: Device): number {
+  switch (device.conn_state) {
+    case 'online':
+      return 0
+    case 'unstable':
+      return 1
+    case 'sleeping':
+      return 2
+    default:
+      return 3
+  }
 }
 
 /**
@@ -37,6 +54,10 @@ export function DeviceRail({
   const spring = reduced
     ? { duration: 0.01 }
     : { type: 'spring' as const, stiffness: 460, damping: 32, mass: 0.72 }
+  const sortedDevices = useMemo(
+    () => [...devices].sort((a, b) => deviceRailPriority(a) - deviceRailPriority(b)),
+    [devices],
+  )
 
   return (
     <nav className="device-rail" aria-label="快捷导航栏">
@@ -58,7 +79,7 @@ export function DeviceRail({
       </div>
 
       <div className="device-rail-list" role="list" aria-label="设备切换">
-        {devices.map(device => {
+        {sortedDevices.map(device => {
           const active = activeDeviceId === device.id
           return (
             <motion.button

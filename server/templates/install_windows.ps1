@@ -110,7 +110,7 @@ function Install-GhostHand {
         [IO.File]::WriteAllText($configPath, $config, [Text.UTF8Encoding]::new($false))
         $names += $configName
 
-        $lock = [IO.FileStream]::new("$installDir.install.lock", 'CreateNew', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose)
+        $lock = [IO.FileStream]::new("$installDir.install.lock", [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
         if (Test-Path -LiteralPath $installDir) {
             $dir = Get-Item -LiteralPath $installDir -Force
             if (-not $dir.PSIsContainer -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

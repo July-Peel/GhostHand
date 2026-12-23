@@ -267,6 +267,9 @@ export const agentAPI = {
     request<RDPResult>(devicePath(id) + '/rdp/' + action, post({ confirm_suspended: confirm }, csrf)),
   operate: (id: string, kind: OperationKind, hours: number | undefined, csrf: string) =>
     request<{ id: string }>(devicePath(id) + '/operations', post({ kind, hours }, csrf)),
+  /** 清除指定设备已结束的远程运维操作记录。 */
+  clearOperations: (id: string, csrf: string) =>
+    request<void>(devicePath(id) + '/operations/clear', post({}, csrf)),
   revoke: (id: string, csrf: string) =>
     request<void>(devicePath(id) + '/revoke', post({}, csrf)),
   restore: (id: string, csrf: string) =>

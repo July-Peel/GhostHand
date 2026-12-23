@@ -21,8 +21,9 @@ use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::agents::{
-    build_pairing_info, delete_device, get_connection_history, queue_operation, redeem_pairing,
-    rename_device, restore_device, revoke_device, DeviceOpError, PairError,
+    build_pairing_info, clear_device_operations, delete_device, get_connection_history,
+    queue_operation, redeem_pairing, rename_device, restore_device, revoke_device, DeviceOpError,
+    PairError,
 };
 use crate::auth::{build_set_cookie, derive_csrf, is_https_request, SESSION_TTL_SECS};
 use crate::db::health::{check_ready, inspect_health};
@@ -99,6 +100,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/devices/:device/operations",
             post(post_device_operation),
+        )
+        .route(
+            "/api/devices/:device/operations/clear",
+            post(post_clear_device_operations),
         )
         .route("/api/devices/:device/revoke", post(post_revoke_device))
         .route("/api/devices/:device/restore", post(post_restore_device))
@@ -977,6 +982,24 @@ async fn post_device_operation(
     state.hub.wake_outbox(&device);
     state.events.device_changed(device);
     Ok((StatusCode::ACCEPTED, Json(json!({ "id": id }))))
+}
+
+/// 处理清除指定设备已结束远程运维记录的请求。
+async fn post_clear_device_operations(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    clear_device_operations(
+        &state.stores.main,
+        &state.agent_keys,
+        &device,
+        session.user_id,
+    )
+    .await
+    .map_err(map_device_op_err)?;
+    state.events.device_changed(device);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn post_revoke_device(

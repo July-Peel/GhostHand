@@ -311,6 +311,83 @@ pub async fn get_connection_history(
     out.ok_or(DeviceOpError::NotFound)
 }
 
+/// 清除指定设备已结束的远程运维操作记录，并删除对应的本地诊断日志文件（保留进行中的操作）。
+pub async fn clear_device_operations(
+    main: &SqliteStore,
+    keys: &AgentKeys,
+    device_id: &str,
+    user_id: i64,
+) -> Result<usize, DeviceOpError> {
+    let dev = device_id.to_owned();
+    let now = now_unix_ms();
+
+    let (deleted, log_ids) = main
+        .write_result(move |tx| -> Result<(usize, Vec<String>), DeviceOpError> {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1 AND is_demo = 0)",
+                    params![dev],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(DbError::Sqlite)?
+                != 0;
+            if !exists {
+                return Err(DeviceOpError::NotFound);
+            }
+
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM device_operations
+                     WHERE device_id = ?1
+                       AND state NOT IN ('queued', 'accepted', 'running')
+                       AND uploaded_at IS NOT NULL",
+                )
+                .map_err(DbError::Sqlite)?;
+            let ids = stmt
+                .query_map(params![dev], |r| r.get::<_, String>(0))
+                .map_err(DbError::Sqlite)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DbError::Sqlite)?;
+            drop(stmt);
+
+            let count = tx
+                .execute(
+                    "DELETE FROM device_operations
+                     WHERE device_id = ?1
+                       AND state NOT IN ('queued', 'accepted', 'running')",
+                    params![dev],
+                )
+                .map_err(DbError::Sqlite)?;
+
+            if count > 0 {
+                let detail = serde_json::json!({ "deleted": count }).to_string();
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
+                     VALUES (?1, ?2, 'device.operations.clear', ?3, ?4)",
+                    params![user_id, dev, detail, now],
+                )
+                .map_err(DbError::Sqlite)?;
+                crate::workbench::events::record_change_in_tx(tx, &dev)
+                    .map_err(DbError::Sqlite)?;
+            }
+            Ok((count, ids))
+        })
+        .await??;
+
+    let logs_dir = keys.logs_dir();
+    for op_id in log_ids {
+        if !op_id.is_empty()
+            && op_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            let _ = fs::remove_file(logs_dir.join(format!("{op_id}.jsonl.gz")));
+        }
+    }
+
+    Ok(deleted)
+}
+
 /// 为指定设备排队运维或热更新操作：完成安装包暂存与 Ed25519 签名、写入 `agent_releases`、`device_operations` 与 `outbox`。
 pub async fn queue_operation(
     main: &SqliteStore,
@@ -626,4 +703,69 @@ fn stage_signed_release(
     };
     sign_release(keys, &mut release);
     Ok(release)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AgentKeys;
+    use crate::db::open::open_stores;
+    use tempfile::TempDir;
+
+    /// 验证清除运维记录仅删除已结束的操作及其诊断日志，保留进行中的操作，并对不存在的设备返回 NotFound。
+    #[tokio::test]
+    async fn clear_device_operations_deletes_terminal_records_and_logs_only() {
+        let dir = TempDir::new().unwrap();
+        let stores = open_stores(dir.path()).await.unwrap();
+        let keys = AgentKeys::load_or_create(dir.path(), "").unwrap();
+
+        stores
+            .main
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO users(id, username, password_hash, created_at)
+                     VALUES (1, 'admin', 'hash', 1)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO devices(id, name, platform, arch, os_version, group_name, conn_state, helper_state, desktop_state, last_seen_at, is_demo)
+                     VALUES ('dev_ops_1', '测试节点', 'windows', 'amd64', 'Windows 11', '', 'offline', 'none', 'unlocked', 1000, 0)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO device_operations(id, device_id, kind, state, detail, created_at, finished_at, uploaded_at)
+                     VALUES
+                       ('op_done_log', 'dev_ops_1', 'log.collect', 'succeeded', '', 1001, 1002, 1002),
+                       ('op_unknown', 'dev_ops_1', 'agent.update', 'unknown', '待核实', 1003, 1004, NULL),
+                       ('op_queued', 'dev_ops_1', 'log.collect', 'queued', '', 1005, NULL, 1006)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let logs_dir = keys.logs_dir();
+        fs::create_dir_all(&logs_dir).unwrap();
+        let done_log = logs_dir.join("op_done_log.jsonl.gz");
+        let queued_log = logs_dir.join("op_queued.jsonl.gz");
+        fs::write(&done_log, b"done").unwrap();
+        fs::write(&queued_log, b"queued").unwrap();
+
+        let deleted = clear_device_operations(&stores.main, &keys, "dev_ops_1", 1)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert!(!done_log.exists(), "已结束操作的诊断日志应被删除");
+        assert!(queued_log.exists(), "进行中操作的诊断日志应被保留");
+
+        let history = get_connection_history(&stores.main, "dev_ops_1")
+            .await
+            .unwrap();
+        assert_eq!(history.operations.len(), 1);
+        assert_eq!(history.operations[0].id, "op_queued");
+
+        let missing = clear_device_operations(&stores.main, &keys, "dev_missing", 1).await;
+        assert!(matches!(missing, Err(DeviceOpError::NotFound)));
+    }
 }

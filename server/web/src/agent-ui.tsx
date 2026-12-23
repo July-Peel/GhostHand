@@ -702,17 +702,19 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const client = useQueryClient()
   const key = connectionKey(device.id)
   const [hours, setHours] = useState(4)
-  const [confirm, setConfirm] = useState<'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | null>(null)
+  const [confirm, setConfirm] = useState<'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | 'clear' | null>(null)
   const history = useQuery({
     queryKey: key, queryFn: ({ signal }) => agentAPI.history(device.id, signal),
     refetchInterval: query => query.state.data?.operations.some(operation => operationPending(operation.state)) ? 5000 : false,
   })
   const action = useMutation({
-    mutationFn: async (kind: OperationKind | 'revoke' | 'restore') => {
+    mutationFn: async (kind: OperationKind | 'revoke' | 'restore' | 'clear') => {
       if (kind === 'revoke') {
         await agentAPI.revoke(device.id, session.csrf_token)
       } else if (kind === 'restore') {
         await agentAPI.restore(device.id, session.csrf_token)
+      } else if (kind === 'clear') {
+        await agentAPI.clearOperations(device.id, session.csrf_token)
       } else {
         await agentAPI.operate(device.id, kind, kind === 'log.collect' ? hours : undefined, session.csrf_token)
       }
@@ -726,6 +728,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const outstanding = (kind: OperationKind) => data?.operations.some(op => op.kind === kind && operationPending(op.state))
   const uninstallPending = outstanding('agent.uninstall')
   const updatePending = outstanding('agent.update')
+  const hasClearableOperations = Boolean(data?.operations.some(op => !operationPending(op.state)))
   const busy = action.isPending || !data || data.revoked || uninstallPending
   const android = device.platform === 'android'
   const supportsMaintenancePlatform = device.platform === 'windows' || device.platform === 'linux' || android
@@ -779,6 +782,12 @@ export function DeviceOperations({ device, session }: { device: Device; session:
           {supportsMaintenancePlatform && <button type="button" className="secondary-button"
             disabled={busy || !data?.can_uninstall || data.operations.some(op => operationPending(op.state))}
             onClick={() => setConfirm('agent.uninstall')}>卸载节点</button>}
+          <button type="button" className="secondary-button"
+            disabled={action.isPending || !hasClearableOperations}
+            title={hasClearableOperations ? '清除已结束的远程运维记录' : '暂无可清除的历史运维记录'}
+            onClick={() => setConfirm('clear')}>
+            {action.isPending && action.variables === 'clear' ? '清除中…' : '清除记录'}
+          </button>
         </div>
         {supportsMaintenancePlatform && data && !data.revoked && !data.can_update &&
           <p>此设备需先安装支持远程升级的 Core 服务。</p>}
@@ -789,10 +798,16 @@ export function DeviceOperations({ device, session }: { device: Device; session:
             {confirm === 'agent.uninstall'
               ? <p>卸载「{device.name}」上的 GhostHand？节点收到指令后会删除服务、程序及本地配置和日志。重新接入需要安装并配对。</p>
               : confirm === 'device.reboot' ? <p>确认重启「{device.name}」？连接与当前任务将中断。</p>
+              : confirm === 'clear' ? <p>确认清除该设备已结束的远程运维记录及对应诊断日志？进行中的操作会被保留。</p>
               : <p>{confirm === 'revoke' ? '吊销会立即断开设备。再次连接需要重新配对。' : '回滚会重启 Core 并恢复上一个可用版本。'}</p>}
             <div className="agent-actions">
-              <button type="button" className="secondary-button" disabled={busy} onClick={() => action.mutate(confirm)}>
-                {confirm === 'agent.uninstall' ? '确认卸载' : '确认'}
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={confirm === 'clear' ? (action.isPending || !hasClearableOperations) : busy}
+                onClick={() => action.mutate(confirm)}
+              >
+                {confirm === 'agent.uninstall' ? '确认卸载' : confirm === 'clear' ? '确认清除' : '确认'}
               </button>
               <button type="button" className="text-button" onClick={() => setConfirm(null)}>取消</button>
             </div>

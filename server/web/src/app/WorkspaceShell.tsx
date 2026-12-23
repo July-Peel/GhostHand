@@ -19,9 +19,7 @@ import type { ThemeMode } from '../components/pin-ui/models'
 import {
   deviceChatPath,
   deviceDetailPath,
-  deviceMusicPath,
   deviceProbePath,
-  deviceTerminalPath,
   settingsPath,
   useRouter,
 } from './router'
@@ -151,43 +149,10 @@ export function WorkspaceShell({
     navigate(to)
   }
 
-  /** 从左侧设备轨道切换设备时尽量保留当前子面板，不支持则平滑回退到详情页并提示原因。 */
+  /** 从左侧设备轨道点击设备时默认进入该设备的聊天界面。 */
   function switchRailDevice(target: Device) {
     setDeviceNotice(null)
-    if (route.kind === 'device_chat') {
-      goTo(deviceChatPath(target.id))
-      return
-    }
-    if (route.kind === 'device_probe') {
-      const check = isDeviceProbeEligibleClient(target)
-      if (check.eligible) {
-        goTo(deviceProbePath(target.id))
-      } else {
-        setDeviceNotice(`已切换至「${target.name}」详情页：${check.reason ?? '该设备不支持探针'}。`)
-        goTo(deviceDetailPath(target.id))
-      }
-      return
-    }
-    if (route.kind === 'device_music') {
-      const ok = !target.is_demo && !target.revoked && (target.platform === 'windows' || target.platform === 'android')
-      if (ok) {
-        goTo(deviceMusicPath(target.id))
-      } else {
-        setDeviceNotice(`已切换至「${target.name}」详情页：当前设备暂不支持音乐播放与下载。`)
-        goTo(deviceDetailPath(target.id))
-      }
-      return
-    }
-    if (route.kind === 'device_terminal') {
-      if (!target.is_demo) {
-        goTo(deviceTerminalPath(target.id))
-      } else {
-        setDeviceNotice(`已切换至「${target.name}」详情页：模拟设备不支持远程终端。`)
-        goTo(deviceDetailPath(target.id))
-      }
-      return
-    }
-    goTo(deviceDetailPath(target.id))
+    goTo(deviceChatPath(target.id))
   }
 
   function handleToggleMock() {
