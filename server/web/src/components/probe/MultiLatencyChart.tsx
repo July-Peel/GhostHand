@@ -62,7 +62,7 @@ export function MultiLatencyChart({
   onChangeWindow: (next: ProbeWindowKey) => void
   initialFocusTargetId?: string | null
 }) {
-  const [despike, setDespike] = useState(true)
+  const [despike, setDespike] = useState(false)
   const [hiddenIds, setHiddenIds] = useState<Record<string, boolean>>({})
   const [zoom, setZoom] = useState<[number, number]>([0, 100])
 
