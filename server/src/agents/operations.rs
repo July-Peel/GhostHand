@@ -709,15 +709,15 @@ fn stage_signed_release(
 mod tests {
     use super::*;
     use crate::auth::AgentKeys;
-    use crate::db::open::open_stores;
+    use crate::db::DbStores;
     use tempfile::TempDir;
 
     /// 验证清除运维记录仅删除已结束的操作及其诊断日志，保留进行中的操作，并对不存在的设备返回 NotFound。
     #[tokio::test]
     async fn clear_device_operations_deletes_terminal_records_and_logs_only() {
         let dir = TempDir::new().unwrap();
-        let stores = open_stores(dir.path()).await.unwrap();
-        let keys = AgentKeys::load_or_create(dir.path(), "").unwrap();
+        let stores = DbStores::open(dir.path()).unwrap();
+        let keys = AgentKeys::load_or_create(dir.path(), None).unwrap();
 
         stores
             .main
