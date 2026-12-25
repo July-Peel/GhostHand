@@ -1,13 +1,13 @@
-import { LoaderCircle } from 'lucide-react'
+import { Badge, Group, Switch, Text } from '@mantine/core'
 
-const SYNC_STAGE_LABELS: Record<string, { text: string; tone: string }> = {
-  saved: { text: '已保存', tone: 'neutral' },
-  awaiting_apply: { text: '等待设备应用', tone: 'warn' },
-  awaiting_first_sample: { text: '等待首个结果', tone: 'warn' },
-  measuring: { text: '测量中', tone: 'ok' },
-  stale: { text: '数据过期', tone: 'warn' },
-  disabled: { text: '已关闭', tone: 'neutral' },
-  error: { text: '应用失败', tone: 'danger' },
+const SYNC_STAGE_LABELS: Record<string, { text: string; color: string }> = {
+  saved: { text: '已保存', color: 'gray' },
+  awaiting_apply: { text: '下发中', color: 'yellow' },
+  awaiting_first_sample: { text: '等待采样', color: 'yellow' },
+  measuring: { text: '测量中', color: 'teal' },
+  stale: { text: '过期', color: 'yellow' },
+  disabled: { text: '已关闭', color: 'gray' },
+  error: { text: '失败', color: 'red' },
 }
 
 export function ProbeSwitch({
@@ -33,41 +33,32 @@ export function ProbeSwitch({
   onToggleEnabled: (next: boolean) => void
   onToggleHost: (next: boolean) => void
 }) {
-  const stage = SYNC_STAGE_LABELS[syncStage] ?? { text: syncStage, tone: 'neutral' }
+  const stage = SYNC_STAGE_LABELS[syncStage] ?? { text: syncStage, color: 'gray' }
 
   return (
-    <div className="probe-switch-bar">
-      <div className="probe-switch-group">
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          className={'probe-toggle-btn' + (enabled ? ' is-on' : '')}
+    <Group justify="space-between" wrap="wrap" gap="sm">
+      <Group gap="sm" wrap="wrap">
+        <Switch
+          label="设备探针"
+          checked={enabled}
           disabled={pending || disabled}
-          onClick={() => onToggleEnabled(!enabled)}
-        >
-          {pending && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
-          <span>{enabled ? '设备探针已开启' : '设备探针已关闭'}</span>
-        </button>
-        <span className={`probe-stage-pill tone-${stage.tone}`} role="status">
-          {stage.text}
-        </span>
-        <span className="probe-rev-meta">
-          配置 v{revision}{appliedRevision !== null ? ` · 已应用 v${appliedRevision}` : ''}
-        </span>
-      </div>
+          onChange={e => onToggleEnabled(e.currentTarget.checked)}
+        />
+        <Badge size="xs" variant="dot" color={stage.color}>{stage.text}</Badge>
+        <Text size="xs" c="dimmed" className="tabular-nums">
+          v{revision}{appliedRevision !== null ? ` / 已应用 v${appliedRevision}` : ''}
+        </Text>
+      </Group>
 
       {hostSupported && (
-        <label className="probe-host-toggle">
-          <input
-            type="checkbox"
-            checked={hostEnabled}
-            disabled={pending || disabled}
-            onChange={e => onToggleHost(e.currentTarget.checked)}
-          />
-          <span>主机资源采样（可选）</span>
-        </label>
+        <Switch
+          size="xs"
+          label="主机资源采样"
+          checked={hostEnabled}
+          disabled={pending || disabled}
+          onChange={e => onToggleHost(e.currentTarget.checked)}
+        />
       )}
-    </div>
+    </Group>
   )
 }

@@ -1,6 +1,28 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Check, Cpu, LoaderCircle, Plus, RefreshCw, Settings2, Wifi } from 'lucide-react'
+import {
+  Alert,
+  Badge,
+  Box,
+  Button,
+  Card,
+  Center,
+  Checkbox,
+  Code,
+  Container,
+  Divider,
+  Group,
+  Loader,
+  Paper,
+  SimpleGrid,
+  Stack,
+  Tabs,
+  Text,
+  Title,
+} from '@mantine/core'
+import { modals } from '@mantine/modals'
+import { notifications } from '@mantine/notifications'
+import { Activity, Check, Cpu, Plus, RefreshCw, Settings2, Wifi } from 'lucide-react'
 import { ApiError, devicesKey, errorText } from '../api'
 import type { Device, Session } from '../api'
 import {
@@ -24,7 +46,6 @@ import { TcpSummary } from '../components/probe/TcpSummary'
 import { LossChart } from '../components/probe/LossChart'
 import { MultiLatencyChart } from '../components/probe/MultiLatencyChart'
 import { HostMetrics } from '../components/probe/HostMetrics'
-import { LiquidTabs } from '../components/pin-ui/LiquidTabs'
 import { settingsPath, useRouter } from '../app/router'
 
 const VALID_WINDOWS = new Set<ProbeWindowKey>(['5m', '1h', '6h', '24h', '7d', '30d'])
@@ -39,7 +60,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const [editorMode, setEditorMode] = useState<'closed' | 'create' | ProbeTarget>('closed')
   const [conflictBanner, setConflictBanner] = useState('')
   const [selectedPresetIds, setSelectedPresetIds] = useState<string[] | null>(null)
-  const [lossHoverIdx, setLossHoverIdx] = useState<number | null>(null)
 
   const urlParams = useMemo(() => new URLSearchParams(search), [search])
   const urlTab = urlParams.get('tab')
@@ -48,7 +68,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const rawWindow = urlParams.get('window') as ProbeWindowKey | null
   const windowKey: ProbeWindowKey = rawWindow && VALID_WINDOWS.has(rawWindow) ? rawWindow : '6h'
 
-  // Reset editor & selection state when switching devices.
   useEffect(() => {
     setEditorMode('closed')
     setConflictBanner('')
@@ -72,7 +91,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const config = configQuery.data
   const presets = presetsQuery.data ?? []
 
-  // Derive currently bound global preset IDs from device targets.
   const boundPresetIds = useMemo(() => {
     if (!config) return []
     return config.targets
@@ -129,7 +147,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     retry: false,
   })
 
-  // Throttled live refresh when SSE deltas arrive.
   const targetId = selectedTarget?.target_id
   useEffect(() => {
     if (!eligibility.eligible) return
@@ -157,7 +174,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
 
   function handleMutationError(err: unknown) {
     if (err instanceof ApiError && err.status === 409) {
-      setConflictBanner('检测到配置版本冲突（409）：已有更新的配置提交。已重新读取最新配置，请核对后再保存。')
+      setConflictBanner('配置版本冲突（409），已刷新最新配置，请核对后重试。')
       setSelectedPresetIds(null)
       void client.invalidateQueries({ queryKey: probeConfigKey(device.id) })
     }
@@ -185,6 +202,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
       setConflictBanner('')
       setSelectedPresetIds(null)
       client.setQueryData(probeConfigKey(device.id), updated)
+      notifications.show({ message: '已下发监测目标', color: 'teal' })
       void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
@@ -198,6 +216,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
       setConflictBanner('')
       setEditorMode('closed')
       client.setQueryData(probeConfigKey(device.id), updated)
+      notifications.show({ message: '已添加自定义目标', color: 'teal' })
       void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: devicesKey })
       const newestId = updated.active_target_id ?? updated.targets.at(-1)?.target_id
@@ -225,6 +244,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     onSuccess: updated => {
       setConflictBanner('')
       client.setQueryData(probeConfigKey(device.id), updated)
+      notifications.show({ message: '目标已退役', color: 'teal' })
       void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
@@ -246,229 +266,186 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     setSelectedPresetIds(Array.from(current))
   }
 
-  function changeTab(next: 'host' | 'latency') {
-    setSearchParams(p => { p.set('tab', next) }, true)
+  function confirmRetire(target: ProbeTarget) {
+    modals.openConfirmModal({
+      title: `退役目标「${target.label}」`,
+      children: <Text size="sm">设备将停止探测此目标，历史记录将保留至过期。</Text>,
+      labels: { confirm: '确认退役', cancel: '取消' },
+      confirmProps: { color: 'red' },
+      onConfirm: () => deleteTarget.mutate(target),
+    })
   }
 
   if (!eligibility.eligible) {
     return (
-      <div className="page-scroll">
-        <div className="page-container">
-          <header className="page-header-card">
-            <div>
-              <h1>网络探针 · {device.name}</h1>
-              <p className="settings-hint">{eligibility.reason}</p>
-            </div>
-          </header>
-          <section className="page-section-card">
-            <p className="probe-empty-note">
-              {device.ssh_managed
-                ? 'SSH 接入不支持探针（禁止通过 SSH Shell 或中转机代采）。'
-                : eligibility.reason}
-            </p>
-          </section>
-        </div>
-      </div>
+      <Container size="lg" py="lg">
+        <Card padding="lg"><Text size="sm" c="dimmed">{eligibility.reason}</Text></Card>
+      </Container>
     )
   }
 
   if (configQuery.error instanceof ProbeServerUnsupportedError) {
     return (
-      <div className="page-scroll">
-        <div className="page-container">
-          <header className="page-header-card">
-            <div>
-              <h1>网络探针 · {device.name}</h1>
-              <p className="settings-hint">当前服务端版本未提供探针接口。</p>
-            </div>
-          </header>
-          <section className="page-section-card">
-            <p className="probe-empty-note">升级至 GhostHand 2.0 Rust 服务端后即可在此配置设备侧 TCPing 监测目标与历史趋势。</p>
-          </section>
-        </div>
-      </div>
+      <Container size="lg" py="lg">
+        <Card padding="lg"><Text size="sm" c="dimmed">当前服务端未提供探针接口</Text></Card>
+      </Container>
     )
   }
 
   return (
-    <div className="page-scroll">
-      <div className="page-container">
-        <header className="page-header-card">
-          <div>
-            <h1>网络探针 · {device.name}</h1>
-            <p className="settings-hint">
-              可从服务端全局 TCPing 地址库一键勾选监测点，也支持为本设备单独添加自定义 TCPing 目标。
-              {streamStatus === 'reconnecting' && <span className="stat-warn"> · <Wifi size={12} /> 实时流重新连接中…</span>}
-            </p>
-          </div>
-          <div className="page-header-actions">
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => navigate(settingsPath('probe'))}
-            >
-              <Settings2 size={14} aria-hidden="true" /> 全局 TCPing 库
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
+    <Container size="xl" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
+      <Stack gap="md">
+        <Group justify="space-between" wrap="wrap" gap="xs">
+          <Group gap="xs">
+            <Title order={4}>{device.name} · 探针</Title>
+            {streamStatus === 'reconnecting' && (
+              <Badge size="xs" color="yellow" leftSection={<Wifi size={11} />}>重连中</Badge>
+            )}
+          </Group>
+          <Group gap="xs">
+            <Button size="xs" variant="default" leftSection={<Settings2 size={13} />} onClick={() => navigate(settingsPath('probe'))}>
+              全局目标库
+            </Button>
+            <Button
+              size="xs"
+              variant="default"
+              leftSection={<RefreshCw size={13} />}
+              loading={configQuery.isFetching || seriesQuery.isFetching}
               onClick={() => {
                 void configQuery.refetch()
                 void seriesQuery.refetch()
               }}
-              disabled={configQuery.isFetching || seriesQuery.isFetching}
             >
-              <RefreshCw size={14} className={configQuery.isFetching ? 'spin' : undefined} aria-hidden="true" /> 刷新
-            </button>
-            <button
-              type="button"
-              className="primary-button"
+              刷新
+            </Button>
+            <Button
+              size="xs"
+              leftSection={<Plus size={14} />}
               disabled={!config || mutationBusy}
               onClick={() => setEditorMode(editorMode === 'create' ? 'closed' : 'create')}
             >
-              <Plus size={15} aria-hidden="true" /> 自定义目标
-            </button>
-          </div>
-        </header>
+              自定义目标
+            </Button>
+          </Group>
+        </Group>
 
-        {conflictBanner && <div className="route-notice-banner is-warn" role="alert">{conflictBanner}</div>}
-        {configQuery.isPending && <p className="centered-state" role="status"><LoaderCircle size={18} className="spin" /> 正在加载探针配置…</p>}
+        {conflictBanner && <Alert color="yellow" variant="light" withCloseButton onClose={() => setConflictBanner('')}>{conflictBanner}</Alert>}
+        {configQuery.isPending && <Center py="xl"><Loader size="sm" /></Center>}
         {configQuery.isError && !(configQuery.error instanceof ProbeServerUnsupportedError) && (
-          <div className="page-section-card" role="alert">
-            <p className="inline-error">{errorText(configQuery.error)}</p>
-          </div>
+          <Alert color="red" variant="light">{errorText(configQuery.error)}</Alert>
         )}
 
         {config && (
           <>
-            <div className="page-section-card">
-              <ProbeSwitch
-                enabled={config.enabled}
-                hostEnabled={config.host_enabled}
-                hostSupported={config.host_supported}
-                syncStage={config.sync_stage}
-                revision={config.revision}
-                appliedRevision={config.applied_revision}
-                pending={updateConfig.isPending}
-                onToggleEnabled={enabled => updateConfig.mutate({
-                  enabled,
-                  // 首次开启节点探针且设备支持主机采样时，顺手联动打开资源采样，让首页卡片完整显示状态。
-                  host_enabled: enabled && config.host_supported && !config.enabled ? true : config.host_enabled,
-                })}
-                onToggleHost={host_enabled => updateConfig.mutate({ enabled: config.enabled, host_enabled })}
-              />
-
-              {/* 全局 TCPing 地址库勾选区 */}
-              <div className="preset-picker-panel">
-                <div className="preset-picker-head">
-                  <div>
-                    <strong>选择全局 TCPing 监测地址</strong>
-                    <span className="settings-hint">勾选后点击保存即下发至本节点探测（单设备最多 8 个活跃目标）</span>
-                  </div>
-                  <div className="preset-picker-actions">
-                    {bindingsDirty && (
-                      <>
-                        <button
-                          type="button"
-                          className="secondary-button"
-                          disabled={mutationBusy}
-                          onClick={() => setSelectedPresetIds(null)}
-                        >
-                          撤销
-                        </button>
-                        <button
-                          type="button"
-                          className="primary-button"
-                          disabled={mutationBusy}
-                          onClick={() => syncBindings.mutate(activePresetIds)}
-                        >
-                          <Check size={14} aria-hidden="true" /> {syncBindings.isPending ? '下发中…' : '保存勾选'}
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                {syncBindings.isError && (
-                  <p className="inline-error" role="alert">{errorText(syncBindings.error)}</p>
-                )}
-
-                {presets.length === 0 ? (
-                  <p className="preset-picker-empty">
-                    全局 TCPing 地址库暂无条目。
-                    <button type="button" className="text-button" onClick={() => navigate(settingsPath('probe'))}>
-                      前往系统设置添加
-                    </button>
-                    ，或点击右上角「自定义目标」单独添加。
-                  </p>
-                ) : (
-                  <div className="preset-picker-grid">
-                    {presets.map(preset => {
-                      const checked = activePresetIds.includes(preset.preset_id)
-                      return (
-                        <label
-                          key={preset.preset_id}
-                          className={'preset-pick-chip' + (checked ? ' is-checked' : '')}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={mutationBusy}
-                            onChange={() => togglePreset(preset.preset_id)}
-                          />
-                          <span className="preset-color-dot" style={{ backgroundColor: preset.color }} />
-                          <span className="preset-pick-text">
-                            <strong>{preset.label}</strong>
-                            <small>{formatEndpoint(preset.host, preset.port)}</small>
-                          </span>
-                        </label>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {editorMode !== 'closed' && (
-                <TargetEditor
-                  initial={editorMode === 'create' ? undefined : editorMode}
-                  expectedRevision={config.revision}
-                  pending={createTarget.isPending || updateTarget.isPending}
-                  error={
-                    createTarget.isError ? errorText(createTarget.error)
-                      : updateTarget.isError ? errorText(updateTarget.error) : null
-                  }
-                  onCancel={() => setEditorMode('closed')}
-                  onSubmit={input => {
-                    if (editorMode === 'create') {
-                      createTarget.mutate(input)
-                    } else {
-                      updateTarget.mutate({ targetId: editorMode.target_id, input })
-                    }
-                  }}
+            <Card padding="md">
+              <Stack gap="md">
+                <ProbeSwitch
+                  enabled={config.enabled}
+                  hostEnabled={config.host_enabled}
+                  hostSupported={config.host_supported}
+                  syncStage={config.sync_stage}
+                  revision={config.revision}
+                  appliedRevision={config.applied_revision}
+                  pending={updateConfig.isPending}
+                  onToggleEnabled={enabled => updateConfig.mutate({
+                    enabled,
+                    host_enabled: enabled && config.host_supported && !config.enabled ? true : config.host_enabled,
+                  })}
+                  onToggleHost={host_enabled => updateConfig.mutate({ enabled: config.enabled, host_enabled })}
                 />
-              )}
-            </div>
 
-            <LiquidTabs
-              ariaLabel="探针视图切换"
-              value={tab}
-              onChange={changeTab}
-              tabs={[
-                { value: 'host', label: '资源', icon: <Cpu size={15} aria-hidden="true" /> },
-                { value: 'latency', label: '网络延迟', icon: <Activity size={15} aria-hidden="true" /> },
-              ]}
-            >
-              {tab === 'latency' && (
-                <div className="probe-tab-stack">
-                  <section className="page-section-card">
-                    {seriesQuery.isPending && (
-                      <p className="probe-empty-note" role="status">
-                        <LoaderCircle size={15} className="spin" /> 正在加载多目标延迟曲线…
-                      </p>
+                <Divider />
+
+                <Stack gap="xs">
+                  <Group justify="space-between" wrap="wrap" gap="xs">
+                    <Text size="xs" fw={600} c="dimmed">全局 TCPing 目标（最多 8 个）</Text>
+                    {bindingsDirty && (
+                      <Group gap="xs">
+                        <Button size="compact-xs" variant="default" disabled={mutationBusy} onClick={() => setSelectedPresetIds(null)}>
+                          撤销
+                        </Button>
+                        <Button size="compact-xs" leftSection={<Check size={12} />} loading={syncBindings.isPending} disabled={mutationBusy} onClick={() => syncBindings.mutate(activePresetIds)}>
+                          保存下发
+                        </Button>
+                      </Group>
                     )}
-                    {seriesQuery.isError && (
-                      <p className="inline-error" role="alert">{errorText(seriesQuery.error)}</p>
-                    )}
+                  </Group>
+
+                  {syncBindings.isError && <Alert color="red" variant="light" py={6}>{errorText(syncBindings.error)}</Alert>}
+
+                  {presets.length === 0 ? (
+                    <Group gap="xs">
+                      <Text size="xs" c="dimmed">暂无全局目标</Text>
+                      <Button size="compact-xs" variant="subtle" onClick={() => navigate(settingsPath('probe'))}>去添加</Button>
+                    </Group>
+                  ) : (
+                    <SimpleGrid cols={{ base: 1, xs: 2, sm: 3, md: 4 }} spacing="xs">
+                      {presets.map(preset => {
+                        const checked = activePresetIds.includes(preset.preset_id)
+                        return (
+                          <Paper
+                            key={preset.preset_id}
+                            withBorder
+                            p="xs"
+                            radius="sm"
+                            style={{
+                              cursor: 'pointer',
+                              borderColor: checked ? 'var(--mantine-color-indigo-5)' : undefined,
+                              background: checked ? 'var(--mantine-color-indigo-light)' : undefined,
+                            }}
+                            onClick={() => !mutationBusy && togglePreset(preset.preset_id)}
+                          >
+                            <Group gap="xs" wrap="nowrap">
+                              <Checkbox
+                                size="xs"
+                                checked={checked}
+                                disabled={mutationBusy}
+                                onChange={() => {}}
+                                styles={{ input: { cursor: 'pointer' } }}
+                              />
+                              <Box w={8} h={8} style={{ borderRadius: '50%', background: preset.color, flexShrink: 0 }} />
+                              <Box miw={0} flex={1}>
+                                <Text size="xs" fw={600} truncate>{preset.label}</Text>
+                                <Text size="11px" c="dimmed" truncate>{formatEndpoint(preset.host, preset.port)}</Text>
+                              </Box>
+                            </Group>
+                          </Paper>
+                        )
+                      })}
+                    </SimpleGrid>
+                  )}
+                </Stack>
+
+                {editorMode !== 'closed' && (
+                  <TargetEditor
+                    initial={editorMode === 'create' ? undefined : editorMode}
+                    expectedRevision={config.revision}
+                    pending={createTarget.isPending || updateTarget.isPending}
+                    error={
+                      createTarget.isError ? errorText(createTarget.error)
+                        : updateTarget.isError ? errorText(updateTarget.error) : null
+                    }
+                    onCancel={() => setEditorMode('closed')}
+                    onSubmit={input => {
+                      if (editorMode === 'create') createTarget.mutate(input)
+                      else updateTarget.mutate({ targetId: editorMode.target_id, input })
+                    }}
+                  />
+                )}
+              </Stack>
+            </Card>
+
+            <Tabs value={tab} onChange={v => v && setSearchParams(p => { p.set('tab', v) }, true)}>
+              <Tabs.List mb="md">
+                <Tabs.Tab value="latency" leftSection={<Activity size={14} />}>网络延迟</Tabs.Tab>
+                <Tabs.Tab value="host" leftSection={<Cpu size={14} />}>主机资源</Tabs.Tab>
+              </Tabs.List>
+
+              <Tabs.Panel value="latency">
+                <Stack gap="md">
+                  <Card padding="md">
+                    {seriesQuery.isPending && <Center py="xl"><Loader size="sm" /></Center>}
+                    {seriesQuery.isError && <Alert color="red" variant="light">{errorText(seriesQuery.error)}</Alert>}
                     {seriesQuery.data && (
                       <MultiLatencyChart
                         data={seriesQuery.data}
@@ -477,64 +454,59 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                         onChangeWindow={w => setSearchParams(p => { p.set('window', w) }, true)}
                       />
                     )}
-                  </section>
+                  </Card>
 
-                  <section className="page-section-card">
-                    <h2>本设备监测目标明细</h2>
-                    <TargetTable
-                      targets={config.targets}
-                      selectedTargetId={selectedTarget?.target_id ?? null}
-                      busy={mutationBusy}
-                      onSelect={tid => setSearchParams(p => { p.set('target', tid) }, true)}
-                      onEdit={target => setEditorMode(target)}
-                      onToggleEnabled={target => updateTarget.mutate({
-                        targetId: target.target_id,
-                        input: { expected_revision: config.revision, enabled: !target.enabled },
-                      })}
-                      onRetire={target => {
-                        if (window.confirm(`确定退役监测目标「${target.label}」吗？设备将停止调度，但历史记录会保留至过期。`)) {
-                          deleteTarget.mutate(target)
-                        }
-                      }}
-                    />
-                  </section>
+                  <Card padding="md">
+                    <Stack gap="sm">
+                      <Title order={5}>监测目标</Title>
+                      <TargetTable
+                        targets={config.targets}
+                        selectedTargetId={selectedTarget?.target_id ?? null}
+                        busy={mutationBusy}
+                        onSelect={tid => setSearchParams(p => { p.set('target', tid) }, true)}
+                        onEdit={target => setEditorMode(target)}
+                        onToggleEnabled={target => updateTarget.mutate({
+                          targetId: target.target_id,
+                          input: { expected_revision: config.revision, enabled: !target.enabled },
+                        })}
+                        onRetire={confirmRetire}
+                      />
+                    </Stack>
+                  </Card>
 
                   {selectedTarget && (
-                    <section className="page-section-card" key={`${device.id}::${selectedTarget.target_id}`}>
-                      <div className="probe-selected-header">
-                        <div>
-                          <h2>{selectedTarget.label} · 详细统计</h2>
-                          <p className="settings-hint">
-                            {selectedTarget.preset_id ? '来自全局 TCPing 库' : '单设备自定义目标'}
-                            {' · '}端点 <code>{formatEndpoint(selectedTarget.host, selectedTarget.port)}</code>
-                            {' · '}周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
-                          </p>
-                        </div>
-                      </div>
+                    <Card padding="md" key={`${device.id}::${selectedTarget.target_id}`}>
+                      <Stack gap="md">
+                        <Group justify="space-between" wrap="wrap" gap="xs">
+                          <Group gap="xs">
+                            <Title order={5}>{selectedTarget.label}</Title>
+                            <Code fz="xs">{formatEndpoint(selectedTarget.host, selectedTarget.port)}</Code>
+                          </Group>
+                          <Text size="xs" c="dimmed">
+                            周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
+                          </Text>
+                        </Group>
 
-                      <TcpSummary
-                        stats={historyQuery.data?.summary ?? selectedTarget.stats_5m}
-                        fullRawWindow={historyQuery.data?.full_raw_window ?? windowKey === '5m'}
-                        stale={config.status === 'stale'}
-                      />
-
-                      {historyQuery.data && (
-                        <LossChart
-                          points={historyQuery.data.points}
-                          from={historyQuery.data.from}
-                          to={historyQuery.data.to}
-                          step={historyQuery.data.step}
-                          stepMs={historyQuery.data.step_ms}
-                          activeIndex={lossHoverIdx}
-                          onHoverIndex={setLossHoverIdx}
+                        <TcpSummary
+                          stats={historyQuery.data?.summary ?? selectedTarget.stats_5m}
+                          fullRawWindow={historyQuery.data?.full_raw_window ?? windowKey === '5m'}
+                          stale={config.status === 'stale'}
                         />
-                      )}
-                    </section>
-                  )}
-                </div>
-              )}
 
-              {tab === 'host' && (
+                        {historyQuery.data && (
+                          <LossChart
+                            points={historyQuery.data.points}
+                            from={historyQuery.data.from}
+                            to={historyQuery.data.to}
+                          />
+                        )}
+                      </Stack>
+                    </Card>
+                  )}
+                </Stack>
+              </Tabs.Panel>
+
+              <Tabs.Panel value="host">
                 <HostMetrics
                   hostEnabled={config.host_enabled}
                   hostSupported={config.host_supported}
@@ -543,11 +515,11 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                     .sort((a, b) => (b?.received_at ?? 0) - (a?.received_at ?? 0))[0] ?? null}
                   history={hostHistoryQuery.data ?? null}
                 />
-              )}
-            </LiquidTabs>
+              </Tabs.Panel>
+            </Tabs>
           </>
         )}
-      </div>
-    </div>
+      </Stack>
+    </Container>
   )
 }

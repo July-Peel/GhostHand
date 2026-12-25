@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { ActionIcon, Badge, Box, Button, Code, Collapse, Group, Paper, Stack, Text } from '@mantine/core'
 import { ChevronDown, ChevronRight, Download, Play } from 'lucide-react'
 import type { MusicCandidate, MusicQuality, RecordingGroup } from '../../services/music'
 import { formatDurationMs } from '../../services/music'
@@ -42,96 +43,106 @@ export function TrackList({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
   if (groups.length === 0) {
-    return <p className="probe-empty-note">输入歌手或歌名开始搜索；结果将按同一录音分组展示。</p>
+    return <Text size="sm" c="dimmed" ta="center" py="lg">输入歌手或歌名搜索</Text>
   }
 
   return (
-    <div className="music-track-list" role="list" aria-label="搜索结果">
+    <Stack gap="xs" role="list" aria-label="搜索结果">
       {groups.map(group => {
         const primary = group.variants[0]
         const isExpanded = Boolean(expanded[group.group_key])
         const hasMultiple = group.variants.length > 1
         const bestQuality: MusicQuality = preferredQuality(primary)
+        const isPlaying = playingTrackId === primary.track_id
 
         return (
-          <div key={group.group_key} className="music-group-card" role="listitem">
-            <div className="music-group-row">
-              <button
-                type="button"
-                className="icon-button"
-                aria-expanded={isExpanded}
-                aria-label={isExpanded ? '收起平台候选' : '展开平台候选'}
-                disabled={!hasMultiple}
-                onClick={() => setExpanded(prev => ({ ...prev, [group.group_key]: !prev[group.group_key] }))}
-              >
-                {hasMultiple ? (isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />) : <span style={{ width: 15 }} />}
-              </button>
+          <Paper key={group.group_key} withBorder p="xs" radius="sm" role="listitem">
+            <Group justify="space-between" wrap="nowrap" gap="sm" align="center">
+              <Group gap="xs" wrap="nowrap" miw={0} flex={1}>
+                <ActionIcon
+                  variant="subtle"
+                  color="gray"
+                  size="sm"
+                  disabled={!hasMultiple}
+                  aria-expanded={isExpanded}
+                  aria-label="展开多平台"
+                  onClick={() => setExpanded(prev => ({ ...prev, [group.group_key]: !prev[group.group_key] }))}
+                >
+                  {hasMultiple ? (isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />) : null}
+                </ActionIcon>
 
-              <div className="music-track-main">
-                <div className="music-track-title-line">
-                  <strong>{group.title}</strong>
-                  <span className={'version-tag tag-' + group.version_tag}>
-                    {VERSION_LABELS[group.version_tag] ?? group.version_tag}
-                  </span>
-                  {hasMultiple && <span className="target-tag">{group.variants.length} 平台</span>}
-                </div>
-                <p className="music-track-meta">
-                  {group.artist} · {group.album || '未知专辑'} · {formatDurationMs(group.duration_ms)}
-                </p>
-                <div className="music-quality-tags">
-                  {primary.qualities.map(q => (
-                    <span key={q.quality} className={'quality-pill' + (q.verified ? ' is-verified' : '')}>
-                      {q.quality.toUpperCase()}{q.verified ? '' : ' · 可请求'}
-                    </span>
-                  ))}
-                </div>
-              </div>
+                <Box miw={0} flex={1}>
+                  <Group gap={6} wrap="wrap">
+                    <Text size="sm" fw={600} truncate>{group.title}</Text>
+                    <Badge size="xs" variant="light" color={group.version_tag === 'original' ? 'teal' : 'gray'}>
+                      {VERSION_LABELS[group.version_tag] ?? group.version_tag}
+                    </Badge>
+                    {hasMultiple && <Badge size="xs" variant="default">{group.variants.length} 源</Badge>}
+                  </Group>
+                  <Text size="xs" c="dimmed" truncate className="tabular-nums">
+                    {group.artist} · {group.album || '未知专辑'} · {formatDurationMs(group.duration_ms)}
+                  </Text>
+                  {primary.qualities.length > 0 && (
+                    <Group gap={4} mt={4} wrap="wrap">
+                      {primary.qualities.map(q => (
+                        <Badge key={q.quality} size="xs" variant={q.verified ? 'light' : 'outline'} color={q.verified ? 'indigo' : 'gray'}>
+                          {q.quality.toUpperCase()}
+                        </Badge>
+                      ))}
+                    </Group>
+                  )}
+                </Box>
+              </Group>
 
-              <div className="music-track-actions">
-                <button
-                  type="button"
-                  className={playingTrackId === primary.track_id ? 'primary-button' : 'secondary-button'}
+              <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
+                <Button
+                  size="compact-xs"
+                  variant={isPlaying ? 'filled' : 'light'}
+                  leftSection={<Play size={13} />}
                   disabled={busy}
                   onClick={() => onPlay(primary, bestQuality)}
                 >
-                  <Play size={14} aria-hidden="true" />
-                  <span>{playingTrackId === primary.track_id ? '播放中' : '播放'}</span>
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button"
+                  {isPlaying ? '播放中' : '播放'}
+                </Button>
+                <ActionIcon
+                  variant="default"
+                  size="sm"
                   disabled={busy}
+                  aria-label="下载"
                   onClick={() => onOpenDownload(primary)}
                 >
-                  <Download size={14} aria-hidden="true" />
-                  <span>下载</span>
-                </button>
-              </div>
-            </div>
+                  <Download size={14} />
+                </ActionIcon>
+              </Group>
+            </Group>
 
-            {isExpanded && hasMultiple && (
-              <div className="music-variants-drawer">
-                {group.variants.map(variant => {
-                  const vq: MusicQuality = preferredQuality(variant)
-                  return (
-                    <div key={variant.track_id} className="music-variant-row">
-                      <span className="music-platform-pill">{PLATFORM_NAMES[variant.platform] ?? variant.platform}</span>
-                      <code>{variant.track_id}</code>
-                      <span className="music-variant-quals">
-                        {variant.qualities.map(q => `${q.quality}${q.verified ? '' : '(可请求)'}`).join(' / ')}
-                      </span>
-                      <div className="agent-actions">
-                        <button type="button" className="text-button" disabled={busy} onClick={() => onPlay(variant, vq)}>播放此源</button>
-                        <button type="button" className="text-button" disabled={busy} onClick={() => onOpenDownload(variant)}>下载</button>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+            {hasMultiple && (
+              <Collapse expanded={isExpanded}>
+                <Stack gap={6} mt="xs" pt="xs" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
+                  {group.variants.map(variant => {
+                    const vq = preferredQuality(variant)
+                    return (
+                      <Group key={variant.track_id} justify="space-between" wrap="wrap" gap="xs" pl="lg">
+                        <Group gap="xs" wrap="wrap">
+                          <Badge size="xs" variant="default">{PLATFORM_NAMES[variant.platform] ?? variant.platform}</Badge>
+                          <Code fz="xs">{variant.track_id}</Code>
+                          <Text size="xs" c="dimmed">
+                            {variant.qualities.map(q => q.quality.toUpperCase()).join(' / ')}
+                          </Text>
+                        </Group>
+                        <Group gap={6}>
+                          <Button size="compact-xs" variant="subtle" disabled={busy} onClick={() => onPlay(variant, vq)}>播放</Button>
+                          <Button size="compact-xs" variant="subtle" color="gray" disabled={busy} onClick={() => onOpenDownload(variant)}>下载</Button>
+                        </Group>
+                      </Group>
+                    )
+                  })}
+                </Stack>
+              </Collapse>
             )}
-          </div>
+          </Paper>
         )
       })}
-    </div>
+    </Stack>
   )
 }

@@ -1,3 +1,4 @@
+import { Paper, SimpleGrid, Stack, Text } from '@mantine/core'
 import type { HostHistoryPoint, HostSnapshot } from '../../services/probes'
 import { bpsToMBps } from '../../services/probes'
 
@@ -28,18 +29,28 @@ export function TrafficPanel({
     }, null)
   }
 
+  const items: [string, string][] = [
+    ['当前下行', formatMBps(latest?.rx_bps)],
+    ['当前上行', formatMBps(latest?.tx_bps)],
+    ['峰值下行', formatMBps(peak('rx_bps'))],
+    ['峰值上行', formatMBps(peak('tx_bps'))],
+    ['累计接收', formatGiB(latest?.rx_total_bytes)],
+    ['累计发送', formatGiB(latest?.tx_total_bytes)],
+  ]
+
   return (
-    <div className="host-traffic-panel">
-      <h4>网络吞吐（可选主机采样）</h4>
-      <dl className="host-kv-grid">
-        <div><dt>当前下行</dt><dd>{formatMBps(latest?.rx_bps)}</dd></div>
-        <div><dt>当前上行</dt><dd>{formatMBps(latest?.tx_bps)}</dd></div>
-        <div><dt>窗口峰值下行</dt><dd>{formatMBps(peak('rx_bps'))}</dd></div>
-        <div><dt>窗口峰值上行</dt><dd>{formatMBps(peak('tx_bps'))}</dd></div>
-        <div><dt>累计接收</dt><dd>{formatGiB(latest?.rx_total_bytes)}</dd></div>
-        <div><dt>累计发送</dt><dd>{formatGiB(latest?.tx_total_bytes)}</dd></div>
-      </dl>
-      <p className="probe-methodology-note">换算口径：MB/s = bps ÷ 8 ÷ 1,000,000；权限不足或未知项显示为“—”，不以 0 代替。</p>
-    </div>
+    <Paper withBorder p="md" radius="md">
+      <Stack gap="sm">
+        <Text fw={600} size="sm">网络吞吐</Text>
+        <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="xs">
+          {items.map(([k, v]) => (
+            <Stack key={k} gap={2}>
+              <Text size="xs" c="dimmed">{k}</Text>
+              <Text size="sm" fw={600} className="tabular-nums">{v}</Text>
+            </Stack>
+          ))}
+        </SimpleGrid>
+      </Stack>
+    </Paper>
   )
 }

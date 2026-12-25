@@ -1,11 +1,23 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
-import { Bot, LoaderCircle, Plus, Wifi } from 'lucide-react'
+import {
+  ActionIcon,
+  Badge,
+  Box,
+  Button,
+  Center,
+  Container,
+  Group,
+  Loader,
+  SegmentedControl,
+  SimpleGrid,
+  Stack,
+  Text,
+  TextInput,
+  Title,
+} from '@mantine/core'
+import { Bot, Plus, Search, Wifi, X } from 'lucide-react'
 import type { Device } from '../api'
 import { DeviceCard } from '../components/devices/DeviceCard'
-import { DeviceIcon, connections } from '../device-ui'
-import { PinChips } from '../components/pin-ui/Chips'
-import { SearchCard } from '../components/pin-ui/SearchCard'
-import type { SearchCardItem } from '../components/pin-ui/models'
 import { useOverviewStore } from '../state/overview'
 import { useProbeStore } from '../state/probeStore'
 import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
@@ -56,12 +68,9 @@ export function OverviewPage({
   const streamStatus = useProbeStore(s => s.streamStatus)
   const devMock = isDevMockEnabled()
 
-  // Restore scroll position & card focus when returning from sub-pages (Stage 2 B03 #5).
   useLayoutEffect(() => {
     const el = scrollerRef.current
-    if (el && savedScroll > 0) {
-      el.scrollTop = savedScroll
-    }
+    if (el && savedScroll > 0) el.scrollTop = savedScroll
   }, [savedScroll])
 
   useEffect(() => {
@@ -69,9 +78,7 @@ export function OverviewPage({
     const cardBtn = document.querySelector<HTMLButtonElement>(
       `[data-device-card="${CSS.escape(lastFocusedId)}"] .device-card-name-btn`,
     )
-    if (cardBtn) {
-      cardBtn.focus({ preventScroll: true })
-    }
+    if (cardBtn) cardBtn.focus({ preventScroll: true })
   }, [lastFocusedId])
 
   const allGroups = useMemo(() => {
@@ -80,7 +87,6 @@ export function OverviewPage({
     return ['all', ...Array.from(names)]
   }, [devices])
 
-  // 仅排序总览的副本，同一优先级保留接口返回的顺序。
   const sortedDevices = useMemo(
     () => [...devices].sort((a, b) => overviewPriority(a) - overviewPriority(b)),
     [devices],
@@ -94,27 +100,8 @@ export function OverviewPage({
       return !needle || [d.name, d.os_version, g, d.id].some(f => f.toLowerCase().includes(needle))
     })
   }, [sortedDevices, filter, group])
+
   const showGroup = group === 'all' && allGroups.length > 2
-  const sectionName = group !== 'all' ? group : allGroups.length === 2 ? allGroups[1] : '全部设备'
-
-  const searchItems = useMemo<SearchCardItem[]>(() => {
-    const toneByPlatform: Record<Device['platform'], SearchCardItem['tileTone']> = {
-      windows: 'blue',
-      android: 'emerald',
-      linux: 'indigo',
-      chat: 'amber',
-    }
-    return sortedDevices.map(device => ({
-      id: device.id,
-      title: device.name,
-      subtitle: `${device.group || '未分组'} · ${device.os_version || device.arch}`,
-      meta: connections[device.conn_state],
-      keywords: [device.id, device.group, device.os_version, device.platform],
-      icon: <DeviceIcon device={device} />,
-      tileTone: toneByPlatform[device.platform] ?? 'slate',
-    }))
-  }, [sortedDevices])
-
   const onlineCount = devices.filter(isOnline).length
   const sleepingCount = devices.filter(d => d.conn_state === 'sleeping').length
 
@@ -124,135 +111,134 @@ export function OverviewPage({
   }
 
   return (
-    <div
+    <Box
       ref={scrollerRef}
-      className="overview-page"
+      h="100%"
+      style={{ overflowY: 'auto' }}
       onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
     >
-      <div className="overview-inner">
-        <header className="overview-hero">
-          <div>
-            <h1>设备总览</h1>
-            <p className="overview-stats">
-              <span>共 {devices.length} 台设备</span>
-              <span className="status-sep">·</span>
-              <span className="stat-online">{onlineCount} 台在线</span>
+      <Container size="xl" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
+        <Stack gap="md">
+          <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+            <Group gap="xs" align="center" wrap="wrap">
+              <Title order={3}>设备</Title>
+              <Badge variant="light" color="teal" className="tabular-nums">
+                {onlineCount}/{devices.length} 在线
+              </Badge>
               {sleepingCount > 0 && (
-                <>
-                  <span className="status-sep">·</span>
-                  <span className="stat-sleeping">{sleepingCount} 台休眠</span>
-                </>
+                <Badge variant="light" color="blue" className="tabular-nums">
+                  {sleepingCount} 休眠
+                </Badge>
               )}
               {streamStatus === 'reconnecting' && (
-                <>
-                  <span className="status-sep">·</span>
-                  <span className="stat-warn"><Wifi size={12} /> 探针流重新连接中…</span>
-                </>
+                <Badge variant="light" color="yellow" leftSection={<Wifi size={11} />}>
+                  重连中
+                </Badge>
               )}
-            </p>
-          </div>
+            </Group>
 
-          <div className="overview-hero-actions">
-            {import.meta.env.DEV && (
-              <button
-                type="button"
-                className="secondary-button"
-                onClick={() => {
-                  setDevMockEnabled(!devMock)
-                  onToggleMock()
-                }}
-              >
-                {devMock ? '关闭开发夹具' : '启用 2.0 开发夹具'}
-              </button>
-            )}
-            {freeChatEnabled && (
-              <button type="button" className="secondary-button" onClick={onOpenFreeChat}>
-                <Bot size={15} aria-hidden="true" />
-                <span>随意闲聊</span>
-              </button>
-            )}
-            <button type="button" className="primary-button" onClick={onAddDevice}>
-              <Plus size={16} aria-hidden="true" />
-              <span>添加设备</span>
-            </button>
-          </div>
-        </header>
+            <Group gap="xs">
+              {import.meta.env.DEV && (
+                <Button
+                  variant="default"
+                  size="xs"
+                  onClick={() => {
+                    setDevMockEnabled(!devMock)
+                    onToggleMock()
+                  }}
+                >
+                  {devMock ? '关闭 Mock' : '启用 Mock'}
+                </Button>
+              )}
+              {freeChatEnabled && (
+                <Button variant="light" size="sm" leftSection={<Bot size={15} />} onClick={onOpenFreeChat}>
+                  随意闲聊
+                </Button>
+              )}
+              <Button size="sm" leftSection={<Plus size={15} />} onClick={onAddDevice}>
+                添加设备
+              </Button>
+            </Group>
+          </Group>
 
-        <div className="overview-toolbar">
-          <SearchCard
-            query={filter}
-            onQueryChange={setFilter}
-            items={searchItems}
-            placeholder="按名称、系统、分组或 ID 搜索设备…"
-            heading="设备快速跳转"
-            emptyText="没有符合条件的设备"
-            categories={allGroups.length > 2 ? allGroups.map(name => ({
-              value: name,
-              label: name === 'all' ? '全部' : name,
-            })) : undefined}
-            activeCategory={group}
-            onCategoryChange={setGroup}
-            onSelect={item => {
-              const matched = devices.find(d => d.id === item.id)
-              if (matched) rememberAnd(matched, () => onOpenDetail(matched))
-            }}
-          />
-          {allGroups.length > 2 && (
-            <PinChips
-              ariaLabel="设备分组筛选"
-              value={group}
-              onSelect={setGroup}
-              items={allGroups.map(name => ({
-                id: name,
-                label: name === 'all' ? '全部' : name,
-              }))}
+          <Group gap="sm" wrap="wrap" align="center">
+            <TextInput
+              placeholder="搜索设备、系统或分组…"
+              leftSection={<Search size={15} />}
+              rightSection={
+                filter ? (
+                  <ActionIcon variant="subtle" color="gray" size="sm" aria-label="清除搜索" onClick={() => setFilter('')}>
+                    <X size={14} />
+                  </ActionIcon>
+                ) : null
+              }
+              value={filter}
+              onChange={e => setFilter(e.currentTarget.value)}
+              style={{ flex: '1 1 240px', maxWidth: 380 }}
             />
+
+            {allGroups.length > 2 && (
+              <Box style={{ overflowX: 'auto', maxWidth: '100%' }}>
+                <SegmentedControl
+                  size="xs"
+                  value={group}
+                  onChange={setGroup}
+                  data={allGroups.map(name => ({
+                    value: name,
+                    label: name === 'all' ? '全部' : name,
+                  }))}
+                />
+              </Box>
+            )}
+          </Group>
+
+          {loading && (
+            <Center py="xl">
+              <Loader size="sm" />
+            </Center>
           )}
-        </div>
 
-        {loading && (
-          <p className="centered-state" role="status">
-            <LoaderCircle size={20} className="spin" /> 正在加载设备列表…
-          </p>
-        )}
-        {error && (
-          <div className="centered-state" role="alert">
-            <p>{error}</p>
-            <button type="button" className="secondary-button" onClick={onRetry}>重试</button>
-          </div>
-        )}
-        {!loading && !error && devices.length === 0 && (
-          <div className="centered-state">
-            <p>暂无已接入设备。</p>
-            <button type="button" className="primary-button" onClick={onAddDevice}>
-              <Plus size={16} aria-hidden="true" /> 立即接入设备
-            </button>
-          </div>
-        )}
-        {!loading && !error && devices.length > 0 && visibleDevices.length === 0 && (
-          <p className="probe-empty-note">没有符合筛选条件的设备。</p>
-        )}
+          {error && (
+            <Center py="xl">
+              <Stack align="center" gap="xs">
+                <Text c="red" size="sm" role="alert">{error}</Text>
+                <Button variant="default" size="xs" onClick={onRetry}>重试</Button>
+              </Stack>
+            </Center>
+          )}
 
-        {visibleDevices.length > 0 && (
-          <section className="overview-group" aria-label={sectionName}>
-            <h2 className="overview-group-title">{sectionName} <span>{visibleDevices.length}</span></h2>
-            <div className="device-card-grid">
-              {visibleDevices.map((device, idx) => (
+          {!loading && !error && devices.length === 0 && (
+            <Center py="xl">
+              <Stack align="center" gap="sm">
+                <Text c="dimmed" size="sm">暂无设备</Text>
+                <Button leftSection={<Plus size={15} />} onClick={onAddDevice}>添加设备</Button>
+              </Stack>
+            </Center>
+          )}
+
+          {!loading && !error && devices.length > 0 && visibleDevices.length === 0 && (
+            <Center py="xl">
+              <Text c="dimmed" size="sm">没有匹配的设备</Text>
+            </Center>
+          )}
+
+          {visibleDevices.length > 0 && (
+            <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} spacing="md">
+              {visibleDevices.map(device => (
                 <DeviceCard
                   key={device.id}
                   device={device}
                   showGroup={showGroup}
-                  index={idx}
                   focused={device.id === lastFocusedId}
                   onOpenDetail={d => rememberAnd(d, () => onOpenDetail(d))}
                   onOpenChat={d => rememberAnd(d, () => onOpenChat(d))}
                   onOpenProbe={(d, targetId, tab) => rememberAnd(d, () => onOpenProbe(d, targetId, tab))}
                 />
               ))}
-            </div>
-          </section>
-        )}
-      </div>
-    </div>
+            </SimpleGrid>
+          )}
+        </Stack>
+      </Container>
+    </Box>
   )
 }

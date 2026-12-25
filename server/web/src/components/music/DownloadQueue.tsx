@@ -1,3 +1,4 @@
+import { ActionIcon, Alert, Badge, Code, Group, Paper, Progress, Stack, Text, Tooltip } from '@mantine/core'
 import { Pause, Play, X } from 'lucide-react'
 import type { MusicDownloadJob } from '../../services/music'
 import { formatBytes } from '../../services/music'
@@ -6,16 +7,27 @@ const STATE_LABELS: Record<MusicDownloadJob['state'], string> = {
   queued: '排队中',
   resolving: '解析中',
   downloading: '下载中',
-  verifying: '校验完整性',
+  verifying: '校验中',
   paused: '已暂停',
   succeeded: '已完成',
   failed: '失败',
   cancelled: '已取消',
-  unknown: '结果待确认',
+  unknown: '待确认',
+}
+
+const STATE_COLORS: Record<MusicDownloadJob['state'], string> = {
+  queued: 'gray',
+  resolving: 'indigo',
+  downloading: 'indigo',
+  verifying: 'indigo',
+  paused: 'yellow',
+  succeeded: 'teal',
+  failed: 'red',
+  cancelled: 'gray',
+  unknown: 'yellow',
 }
 
 export function DownloadQueue({
-  deviceName,
   jobs,
   canManage,
   busy,
@@ -28,70 +40,79 @@ export function DownloadQueue({
   onManage: (jobId: string, action: 'download.pause' | 'download.resume' | 'download.cancel') => void
 }) {
   if (jobs.length === 0) {
-    return <p className="probe-empty-note">设备「{deviceName}」暂无下载任务。</p>
+    return <Text size="sm" c="dimmed" ta="center" py="md">暂无下载任务</Text>
   }
 
   return (
-    <div className="download-queue-list" role="list" aria-label="设备下载队列">
+    <Stack gap="xs" role="list" aria-label="设备下载队列">
       {jobs.map(job => {
         const pct = job.total_bytes && job.total_bytes > 0
           ? Math.min(100, Math.round((job.received_bytes / job.total_bytes) * 100))
           : null
         const resumable = job.state === 'paused' || job.state === 'failed'
         const active = job.state === 'queued' || job.state === 'resolving' || job.state === 'downloading'
+
         return (
-          <div key={job.job_id} className="download-job-card" role="listitem">
-            <div className="download-job-head">
-              <div>
-                <strong>{job.title}</strong>
-                <span className="download-job-artist"> · {job.artist}</span>
-              </div>
-              <span className={'player-status-pill status-' + job.state}>{STATE_LABELS[job.state]}</span>
-            </div>
-            <p className="download-job-meta">
-              目标目录：{job.save_dir || '设备默认目录'} · 请求音质：{job.requested_quality}
-              {job.actual_quality && ` → 实际：${job.actual_quality}`}
-              {job.include_lyric ? ' · 含歌词' : ''}
-            </p>
-            <p className="download-job-progress">
-              {pct !== null
-                ? `${pct}%（${formatBytes(job.received_bytes)} / ${formatBytes(job.total_bytes!)}）`
-                : `已接收 ${formatBytes(job.received_bytes)}`}
-            </p>
-            {job.state === 'succeeded' && job.saved_path && (
-              <p className="download-job-path">
-                已保存至设备路径：<code>{job.saved_path}</code>
-                {job.verified_sha256 && ` · 校验 ${job.verified_sha256}`}
-              </p>
-            )}
-            {job.lyric_warning && (
-              <p className="target-retire-notice" role="status">歌词警告：{job.lyric_warning}</p>
-            )}
-            {job.error_reason && (
-              <p className="inline-error" role="alert">{job.error_reason}</p>
-            )}
-            {canManage && (active || resumable) && (
-              <div className="agent-actions">
-                {active && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => onManage(job.job_id, 'download.pause')}>
-                    <Pause size={13} /> 暂停
-                  </button>
+          <Paper key={job.job_id} withBorder p="xs" radius="sm" role="listitem">
+            <Stack gap={6}>
+              <Group justify="space-between" wrap="wrap" gap="xs">
+                <Group gap={6} miw={0} flex={1}>
+                  <Text size="sm" fw={600} truncate>{job.title}</Text>
+                  <Text size="xs" c="dimmed" truncate>{job.artist}</Text>
+                  <Badge size="xs" color={STATE_COLORS[job.state]}>{STATE_LABELS[job.state]}</Badge>
+                </Group>
+
+                {canManage && (active || resumable) && (
+                  <Group gap={4}>
+                    {active && (
+                      <Tooltip label="暂停">
+                        <ActionIcon size="sm" variant="subtle" disabled={busy} onClick={() => onManage(job.job_id, 'download.pause')}>
+                          <Pause size={14} />
+                        </ActionIcon>
+                      </Tooltip>
+                    )}
+                    {resumable && (
+                      <Tooltip label="恢复">
+                        <ActionIcon size="sm" variant="subtle" disabled={busy} onClick={() => onManage(job.job_id, 'download.resume')}>
+                          <Play size={14} />
+                        </ActionIcon>
+                      </Tooltip>
+                    )}
+                    {job.state !== 'failed' && (
+                      <Tooltip label="取消">
+                        <ActionIcon size="sm" variant="subtle" color="red" disabled={busy} onClick={() => onManage(job.job_id, 'download.cancel')}>
+                          <X size={14} />
+                        </ActionIcon>
+                      </Tooltip>
+                    )}
+                  </Group>
                 )}
-                {resumable && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => onManage(job.job_id, 'download.resume')}>
-                    <Play size={13} /> 恢复
-                  </button>
-                )}
-                {job.state !== 'failed' && (
-                  <button type="button" className="text-button" disabled={busy} onClick={() => onManage(job.job_id, 'download.cancel')}>
-                    <X size={13} /> 取消
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+              </Group>
+
+              <Group justify="space-between" gap="xs" wrap="wrap">
+                <Text size="xs" c="dimmed">
+                  {job.save_dir || '默认目录'} · {job.requested_quality.toUpperCase()}
+                  {job.actual_quality && ` → ${job.actual_quality.toUpperCase()}`}
+                  {job.include_lyric ? ' · 歌词' : ''}
+                </Text>
+                <Text size="xs" c="dimmed" className="tabular-nums">
+                  {pct !== null
+                    ? `${pct}% (${formatBytes(job.received_bytes)} / ${formatBytes(job.total_bytes!)})`
+                    : formatBytes(job.received_bytes)}
+                </Text>
+              </Group>
+
+              {pct !== null && active && <Progress value={pct} size="xs" animated />}
+
+              {job.state === 'succeeded' && job.saved_path && (
+                <Code fz="xs" style={{ wordBreak: 'break-all' }}>{job.saved_path}</Code>
+              )}
+              {job.lyric_warning && <Text size="xs" c="yellow">{job.lyric_warning}</Text>}
+              {job.error_reason && <Alert color="red" variant="light" py={4}>{job.error_reason}</Alert>}
+            </Stack>
+          </Paper>
         )
       })}
-    </div>
+    </Stack>
   )
 }

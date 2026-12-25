@@ -1,6 +1,22 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { LoaderCircle } from 'lucide-react'
+import {
+  Accordion,
+  Alert,
+  Badge,
+  Button,
+  Checkbox,
+  Group,
+  NumberInput,
+  PasswordInput,
+  SimpleGrid,
+  Stack,
+  Text,
+  TextInput,
+} from '@mantine/core'
+import { modals } from '@mantine/modals'
+import { notifications } from '@mantine/notifications'
+import { AlertCircle } from 'lucide-react'
 import { agentAPI, rdpKey } from './agent-api'
 import type { RDPAction, RDPStatus } from './agent-api'
 import { devicesKey, errorText } from './api'
@@ -10,144 +26,216 @@ import { desktops } from './device-ui'
 const rdpErrors: Record<string, string> = {
   E_RDP_NOT_SUPPORTED: '当前 Windows 版本不支持远程桌面服务端。',
   E_RDP_DISABLED: '请启用 Windows 远程桌面并确认 TermService 正在运行。',
-  E_RDP_PORT_CLOSED: '本机回环端口无法连接，请核对 RDP 监听端口。',
+  E_RDP_PORT_CLOSED: '本机回环端口无法连接，请核对 RDP 端口。',
   E_RDP_NOT_SERVICE_MODE: '请以 Windows SYSTEM 服务方式运行 Core。',
-  E_RDP_USER_MISMATCH: '配置的账号与当前 Windows 控制台用户不一致，或无法解析该账号。',
-  E_RDP_AUTH_FAILED: 'Windows 账号或密码错误。请更新解锁凭据。',
-  E_RDP_BLANK_PASSWORD_RESTRICTED: '当前账号或 Windows 安全策略不允许空密码远程登录。请改用 Windows 账户密码。',
-  E_RDP_ACCOUNT_LOCKED: 'Windows 账号已锁定、禁用或密码已过期。',
-  E_RDP_ACCESS_DENIED: 'Windows 拒绝了远程桌面访问，或无法复用现有会话。请检查账号权限和单会话策略。',
-  E_RDP_TSCON_FAILED: 'Windows 未能将远程会话交还物理控制台。',
+  E_RDP_USER_MISMATCH: '配置账号与控制台用户不一致。',
+  E_RDP_AUTH_FAILED: 'Windows 账号或密码错误。',
+  E_RDP_BLANK_PASSWORD_RESTRICTED: '系统策略不允许空密码远程登录。',
+  E_RDP_ACCOUNT_LOCKED: 'Windows 账号已锁定或密码过期。',
+  E_RDP_ACCESS_DENIED: 'Windows 拒绝远程桌面访问。',
+  E_RDP_TSCON_FAILED: '未能将远程会话交还物理控制台。',
   E_RDP_TICKET_EXPIRED: '解锁票据已过期，请重试。',
-  E_RDP_TIMEOUT: '等待远程桌面登录或执行器就绪超时。',
-  E_RDP_CLIENT_UNAVAILABLE: '未找到兼容的 FreeRDP Windows 客户端。',
-  E_RDP_CERTIFICATE: '无法验证本机远程桌面证书，请检查监听器的证书绑定。',
-  E_RDP_FIREWALL: '检测到入站 RDP 规则或无法确认防火墙状态，请检查远程桌面的入站规则。',
-  E_RDP_CONNECTION: '远程桌面连接失败。请确认节点使用 HTTPS 接入并检查环境检测结果。',
-  E_HELPER_UNAVAILABLE: '当前控制台的 Windows 执行器不可用，请确认 Helper 已更新。',
+  E_RDP_TIMEOUT: '解锁或执行器就绪超时。',
+  E_RDP_CLIENT_UNAVAILABLE: '未找到 FreeRDP 客户端。',
+  E_RDP_CERTIFICATE: '无法验证本机 RDP 证书。',
+  E_RDP_FIREWALL: '检测到入站 RDP 规则或防火墙异常。',
+  E_RDP_CONNECTION: '远程桌面连接失败。',
+  E_HELPER_UNAVAILABLE: 'Windows 执行器不可用。',
   E_BUSY: '设备正在执行其他桌面操作。',
 }
-const resultText = (code?: string) => rdpErrors[code ?? ''] ?? '远程桌面操作失败，请检查设备状态。'
+
+const resultText = (code?: string) => rdpErrors[code ?? ''] ?? '远程桌面操作失败。'
+
 const stages: Record<string, string> = {
-  preflight: '正在检测本机环境…',
+  preflight: '检测本机环境…',
   login: '正在登录 Windows…',
-  transfer: '正在交还物理屏…',
-  helper: '正在等待 Windows 执行器就绪…',
+  transfer: '交还物理屏…',
+  helper: '等待执行器就绪…',
 }
 
 export function RDPSection({ device, session }: { device: Device; session: Session }) {
   const client = useQueryClient()
   const queryKey = rdpKey(device.id)
   const online = device.conn_state === 'online' || device.conn_state === 'unstable'
-  const [confirm, setConfirm] = useState(false)
   const status = useQuery({
-    queryKey, queryFn: ({ signal }) => agentAPI.rdpStatus(device.id, signal), retry: false,
+    queryKey,
+    queryFn: ({ signal }) => agentAPI.rdpStatus(device.id, signal),
+    retry: false,
   })
   const action = useMutation({
     mutationFn: ({ kind, confirmed = false }: { kind: RDPAction; confirmed?: boolean }) =>
       agentAPI.rdpOperate(device.id, kind, confirmed, session.csrf_token),
+    onSuccess: res => {
+      if (res.ok && res.kind !== 'rdp.preflight') {
+        notifications.show({ message: res.kind === 'rdp.lock' ? '桌面已锁定' : '桌面已解锁', color: 'teal' })
+      }
+    },
     onSettled: () => {
-      setConfirm(false)
       void client.invalidateQueries({ queryKey: devicesKey })
       return client.invalidateQueries({ queryKey })
     },
   })
+
   const data = status.data
   const preflight = data?.preflight?.detail
   const busy = action.isPending || !!data?.operation
   const unlocking = data?.operation === 'rdp.unlock' || (action.isPending && action.variables.kind === 'unlock')
-  const actionSuccess = action.isSuccess && action.data.ok && action.data.kind !== 'rdp.preflight'
 
-  return <section className="agent-section">
-    <h3>远程解锁（RDP）</h3>
-    <p>设备平时可以正常锁屏。启用自动解锁后，AI 或 MCP 需要操作桌面时才会解锁。请确保设备不会进入睡眠。</p>
-    <div className="agent-actions">
-      <span>{desktops[device.desktop_state]}</span>
-      {data?.preflight && <span className={'connection ' + (data.preflight.ok ? 'online' : 'unstable')}>
-        <span aria-hidden="true" />{data.preflight.ok ? '环境检测通过' : '环境需要调整'}
-      </span>}
-    </div>
-    {preflight && preflight.firewall_rdp_inbound_open !== false && <p>
-      {preflight.firewall_rdp_inbound_open
-        ? '检测到 RDP 端口可能允许外部入站。请将入站规则限制为本机回环。'
-        : '无法确认活动网络的 RDP 入站规则，请检查 Windows 防火墙。'}
-    </p>}
-    {data?.blank_password && preflight?.blank_password_restricted && <p>
-      Windows 安全策略限制本机账号使用空密码远程登录。请为该账号设置密码，再更新解锁凭据。
-    </p>}
-    {!!data?.last_unlock_at && <p>
-      最近一次解锁 · {new Date(data.last_unlock_at).toLocaleString('zh-CN')} · {data.last_result === 'ok' ? '成功' : resultText(data.last_result)}
-    </p>}
-    {data?.suspended && <p role="alert">自动解锁已暂停。Windows 连续两次拒绝凭据，请更新密码。</p>}
-    {!online && <p>设备上线后可检测环境、解锁或锁屏。</p>}
-    <div className="agent-actions">
-      <button type="button" className="secondary-button" disabled={!online || !data?.configured || busy}
-        onClick={() => data?.suspended ? setConfirm(true) : action.mutate({ kind: 'unlock' })}>
-        {unlocking && <LoaderCircle size={14} className="spin" />}远程解锁桌面
-      </button>
-      {device.desktop_state === 'unlocked' && <button type="button" className="secondary-button" disabled={!online || busy}
-        onClick={() => action.mutate({ kind: 'lock' })}>立即锁屏</button>}
-      <button type="button" className="secondary-button" disabled={!online || !data || busy}
-        onClick={() => action.mutate({ kind: 'preflight' })}>环境检测</button>
-    </div>
-    {unlocking && <p role="status">{stages[data?.stage ?? 'preflight'] ?? stages.preflight}</p>}
-    {action.isPending && action.variables.kind !== 'unlock' && <p role="status">
-      {action.variables.kind === 'preflight' ? '正在检测远程桌面环境…' : '正在锁屏…'}
-    </p>}
-    {confirm && <div className="agent-confirm">
-      <p>自动解锁已暂停。确认使用当前凭据进行一次手动解锁？</p>
-      <div className="agent-actions">
-        <button className="secondary-button" type="button" disabled={busy}
-          onClick={() => action.mutate({ kind: 'unlock', confirmed: true })}>确认解锁</button>
-        <button className="text-button" type="button" onClick={() => setConfirm(false)}>取消</button>
-      </div>
-    </div>}
-    {action.isError && <p role="alert">{errorText(action.error)}</p>}
-    {action.isSuccess && !action.data.ok && <p role="alert">{resultText(action.data.code)}</p>}
-    {actionSuccess && <p role="status">{action.data.kind === 'rdp.lock' ? '桌面已锁定。' : '桌面已解锁，Windows 执行器已就绪。'}</p>}
-    {status.isError && <p role="alert">{errorText(status.error)} <button className="text-button" type="button"
-      onClick={() => void status.refetch()}>重试</button></p>}
-    {preflight && <RDPPreflightReport preflight={preflight} />}
-    {data && <RDPCredentials key={device.id} device={device.id} csrf={session.csrf_token} data={data} busy={busy} />}
-  </section>
+  function handleUnlockClick() {
+    if (data?.suspended) {
+      modals.openConfirmModal({
+        title: '确认手动解锁',
+        children: <Text size="sm">自动解锁已暂停，是否仍使用当前凭据尝试一次解锁？</Text>,
+        labels: { confirm: '确认解锁', cancel: '取消' },
+        onConfirm: () => action.mutate({ kind: 'unlock', confirmed: true }),
+      })
+    } else {
+      action.mutate({ kind: 'unlock' })
+    }
+  }
+
+  return (
+    <Stack gap="sm">
+      <Group justify="space-between" wrap="wrap" gap="xs">
+        <Group gap="xs">
+          <Text fw={600} size="sm">远程解锁 (RDP)</Text>
+          <Badge size="xs" variant="default">{desktops[device.desktop_state]}</Badge>
+          {data?.preflight && (
+            <Badge size="xs" variant="dot" color={data.preflight.ok ? 'teal' : 'yellow'}>
+              {data.preflight.ok ? '环境正常' : '需调整'}
+            </Badge>
+          )}
+        </Group>
+        <Group gap="xs">
+          <Button
+            size="xs"
+            variant="default"
+            loading={unlocking}
+            disabled={!online || !data?.configured || busy}
+            onClick={handleUnlockClick}
+          >
+            解锁桌面
+          </Button>
+          {device.desktop_state === 'unlocked' && (
+            <Button
+              size="xs"
+              variant="default"
+              loading={action.isPending && action.variables.kind === 'lock'}
+              disabled={!online || busy}
+              onClick={() => action.mutate({ kind: 'lock' })}
+            >
+              锁屏
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="subtle"
+            color="gray"
+            loading={action.isPending && action.variables.kind === 'preflight'}
+            disabled={!online || !data || busy}
+            onClick={() => action.mutate({ kind: 'preflight' })}
+          >
+            环境检测
+          </Button>
+        </Group>
+      </Group>
+
+      {unlocking && <Text size="xs" c="dimmed">{stages[data?.stage ?? 'preflight'] ?? stages.preflight}</Text>}
+      {data?.suspended && (
+        <Alert color="red" variant="light" icon={<AlertCircle size={15} />}>
+          自动解锁已暂停，凭据连续被拒，请更新密码。
+        </Alert>
+      )}
+      {preflight && preflight.firewall_rdp_inbound_open !== false && (
+        <Alert color="yellow" variant="light">
+          {preflight.firewall_rdp_inbound_open
+            ? '检测到 RDP 端口可能允许外部入站，建议限制为本机回环。'
+            : '无法确认 RDP 防火墙入站规则。'}
+        </Alert>
+      )}
+      {data?.blank_password && preflight?.blank_password_restricted && (
+        <Alert color="yellow" variant="light">
+          Windows 安全策略限制空密码远程登录，请设置密码后更新凭据。
+        </Alert>
+      )}
+      {!!data?.last_unlock_at && (
+        <Text size="xs" c="dimmed">
+          最近解锁：{new Date(data.last_unlock_at).toLocaleString('zh-CN')} · {data.last_result === 'ok' ? '成功' : resultText(data.last_result)}
+        </Text>
+      )}
+      {action.isError && <Alert color="red" variant="light">{errorText(action.error)}</Alert>}
+      {action.isSuccess && !action.data.ok && <Alert color="red" variant="light">{resultText(action.data.code)}</Alert>}
+      {status.isError && (
+        <Alert color="red" variant="light">
+          <Group justify="space-between">
+            <Text size="xs">{errorText(status.error)}</Text>
+            <Button size="compact-xs" variant="subtle" onClick={() => void status.refetch()}>重试</Button>
+          </Group>
+        </Alert>
+      )}
+
+      {(preflight || data) && (
+        <Accordion variant="separated" radius="sm">
+          {preflight && (
+            <Accordion.Item value="preflight">
+              <Accordion.Control><Text size="xs" fw={500}>环境检测报告</Text></Accordion.Control>
+              <Accordion.Panel><RDPPreflightReport preflight={preflight} /></Accordion.Panel>
+            </Accordion.Item>
+          )}
+          {data && (
+            <Accordion.Item value="credentials">
+              <Accordion.Control><Text size="xs" fw={500}>解锁凭据与策略</Text></Accordion.Control>
+              <Accordion.Panel>
+                <RDPCredentials key={device.id} device={device.id} csrf={session.csrf_token} data={data} busy={busy} />
+              </Accordion.Panel>
+            </Accordion.Item>
+          )}
+        </Accordion>
+      )}
+    </Stack>
+  )
 }
 
 function RDPPreflightReport({ preflight: p }: { preflight: NonNullable<NonNullable<RDPStatus['preflight']>['detail']> }) {
   const time = (minutes: number | null) => minutes === null ? '未知' : minutes === 0 ? '从不' : `${minutes} 分钟`
-  return <details className="rdp-disclosure">
-    <summary>环境检测结果</summary>
-    <dl className="agent-kv">
-      <dt>Windows</dt><dd>{p.os_version} {p.edition} · {p.rdp_supported ? '支持 RDP' : '不支持 RDP'}</dd>
-      <dt>远程桌面</dt><dd>{p.rdp_enabled ? '已启用' : '未启用'} · {p.termservice_running ? '服务运行中' : '服务未运行'}</dd>
-      <dt>回环端口</dt><dd>{p.port_reachable ? '可连接' : '无法连接'}</dd>
-      <dt>网络级别身份验证</dt><dd>{p.nla_required ? '要求 NLA' : '未强制 NLA'}</dd>
-      {p.blank_password_restricted !== undefined && <>
-        <dt>本机账号空密码</dt><dd>{p.blank_password_restricted ? '系统策略限制远程登录' : '登录时由 Windows 校验'}</dd>
-      </>}
-      <dt>监听器证书</dt><dd>{p.certificate_available ? '已找到用于校验的证书' : '未找到可用于校验的证书'}</dd>
-      <dt>Core</dt><dd>{p.service_mode ? 'SYSTEM 服务' : '请以 SYSTEM 服务运行'}</dd>
-      <dt>RDP 客户端</dt><dd>{p.client_available ? '已找到 FreeRDP' : '未找到 FreeRDP'}</dd>
-      <dt>物理控制台</dt><dd>{p.console_session.state === 'none' ? '未登录' :
-        p.console_session.state === 'unknown' ? '无法读取' : `${p.console_session.username} · ${desktops[p.console_session.state]}`}</dd>
-      <dt>睡眠超时</dt><dd>电源 {time(p.sleep_ac_minutes)} · 电池 {time(p.sleep_dc_minutes)}</dd>
-      <dt>入站防火墙</dt><dd>{p.firewall_rdp_inbound_open === null ? '无法确认' : p.firewall_rdp_inbound_open ? '允许外部入站' : '检测未发现非回环允许规则'}</dd>
-    </dl>
-    {(!!p.sleep_ac_minutes || !!p.sleep_dc_minutes) && <p>系统可能在空闲时进入睡眠。可在配置中启用「保持系统不睡眠」。</p>}
-    {!p.single_session && <p>Windows Server 请检查「将每个远程桌面服务用户限制到单独的远程桌面服务会话」策略。</p>}
-  </details>
+  const rows: [string, string][] = [
+    ['Windows', `${p.os_version} ${p.edition} · ${p.rdp_supported ? '支持' : '不支持'}`],
+    ['远程桌面', `${p.rdp_enabled ? '已启用' : '未启用'} · ${p.termservice_running ? '运行中' : '未运行'}`],
+    ['回环端口', p.port_reachable ? '可连接' : '无法连接'],
+    ['NLA', p.nla_required ? '要求' : '未强制'],
+    ['监听器证书', p.certificate_available ? '可用' : '未找到'],
+    ['Core', p.service_mode ? 'SYSTEM 服务' : '非服务模式'],
+    ['RDP 客户端', p.client_available ? 'FreeRDP 就绪' : '未找到'],
+    ['控制台', p.console_session.state === 'none' ? '未登录' : p.console_session.state === 'unknown' ? '未知' : `${p.console_session.username} · ${desktops[p.console_session.state]}`],
+    ['睡眠超时', `电源 ${time(p.sleep_ac_minutes)} · 电池 ${time(p.sleep_dc_minutes)}`],
+    ['入站防火墙', p.firewall_rdp_inbound_open === null ? '无法确认' : p.firewall_rdp_inbound_open ? '允许外部入站' : '仅回环'],
+  ]
+
+  return (
+    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+      {rows.map(([k, v]) => (
+        <Group key={k} gap={6} wrap="nowrap">
+          <Text size="xs" c="dimmed" w={82} style={{ flexShrink: 0 }}>{k}</Text>
+          <Text size="xs">{v}</Text>
+        </Group>
+      ))}
+    </SimpleGrid>
+  )
 }
 
 function RDPCredentials({ device, csrf, data, busy }: { device: string; csrf: string; data: RDPStatus; busy: boolean }) {
   const client = useQueryClient()
   const form = useRef<HTMLFormElement>(null)
   const password = useRef<HTMLInputElement>(null)
-  const [clear, setClear] = useState(false)
   const [blankEdit, setBlankEdit] = useState<{ version: string; checked: boolean } | null>(null)
-  const version = JSON.stringify([data.configured, data.username, data.domain, data.blank_password, data.rdp_port,
-    data.auto_unlock, data.auto_relock, data.keep_system_awake])
+  const [port, setPort] = useState<number | string>(data.rdp_port)
+  const version = JSON.stringify([
+    data.configured, data.username, data.domain, data.blank_password, data.rdp_port,
+    data.auto_unlock, data.auto_relock, data.keep_system_awake,
+  ])
   const blankPassword = blankEdit?.version === version ? blankEdit.checked : data.blank_password
-  const passwordHint = !data.configured ? '无密码账号可留空'
-    : data.blank_password ? '当前已配置为无密码账号' : '已加密保存，留空则保留'
+  const passwordHint = !data.configured ? '无密码可留空' : data.blank_password ? '当前为无密码账号' : '留空保留原密码'
+
   const save = useMutation({
     mutationFn: (remove: boolean) => {
       if (remove) return agentAPI.rdpConfig(device, { clear: true }, csrf)
@@ -156,49 +244,79 @@ function RDPCredentials({ device, csrf, data, busy }: { device: string; csrf: st
       const secret = explicitBlank ? '' : (password.current?.value ?? '')
       if (password.current) password.current.value = ''
       return agentAPI.rdpConfig(device, {
-        username: String(fields.get('username') ?? ''), domain: String(fields.get('domain') ?? ''),
-        rdp_port: Number(fields.get('port')), password: secret, blank_password: explicitBlank || (!data.configured && secret === ''),
-        auto_unlock: fields.has('auto_unlock'), auto_relock: fields.has('auto_relock'),
+        username: String(fields.get('username') ?? ''),
+        domain: String(fields.get('domain') ?? ''),
+        rdp_port: Number(port) || 3389,
+        password: secret,
+        blank_password: explicitBlank || (!data.configured && secret === ''),
+        auto_unlock: fields.has('auto_unlock'),
+        auto_relock: fields.has('auto_relock'),
         keep_system_awake: fields.has('keep_system_awake'),
       }, csrf)
     },
-    onSuccess: () => {
-      setClear(false)
+    onSuccess: (_, removed) => {
       setBlankEdit(null)
+      notifications.show({ message: removed ? '已清除解锁凭据' : '已保存解锁配置', color: 'teal' })
       return client.invalidateQueries({ queryKey: rdpKey(device) })
     },
   })
-  return <details className="rdp-disclosure">
-    <summary>配置解锁凭据</summary>
-    <form key={version} ref={form} className="rdp-form" onSubmit={event => { event.preventDefault(); save.mutate(false) }}>
-      <label>Windows 用户名<input required name="username" maxLength={200} defaultValue={data.username} autoComplete="off" /></label>
-      <label>域或计算机名<input name="domain" maxLength={200} defaultValue={data.domain} autoComplete="off" placeholder="本机账号可留空" /></label>
-      <label className="rdp-option"><input name="blank_password" type="checkbox" checked={blankPassword} onChange={event => {
-        const checked = event.currentTarget.checked
-        if (checked && password.current) password.current.value = ''
-        setBlankEdit({ version, checked })
-      }} /> 该 Windows 本机账号无密码</label>
-      <label>Windows 密码<input ref={password} type="password" autoComplete="new-password" disabled={blankPassword}
-        placeholder={blankPassword ? (data.blank_password ? passwordHint : '将保存为空密码') : passwordHint} /></label>
-      <p>空密码远程登录取决于 Windows 安全策略。切换为有密码时，请取消勾选并输入 Windows 账户密码。</p>
-      <label>RDP 端口<input name="port" type="number" required min={1} max={65535} defaultValue={data.rdp_port} /></label>
-      <label className="rdp-option"><input name="auto_unlock" type="checkbox" defaultChecked={data.auto_unlock} /> AI / MCP 遇到锁屏时自动解锁</label>
-      <label className="rdp-option"><input name="auto_relock" type="checkbox" defaultChecked={data.auto_relock} /> 自动解锁的任务结束后自动锁屏</label>
-      <label className="rdp-option"><input name="keep_system_awake" type="checkbox" defaultChecked={data.keep_system_awake} /> 保持系统不睡眠（不影响锁屏）</label>
-      <div className="agent-actions">
-        <button className="secondary-button" disabled={busy || save.isPending}>保存配置</button>
-        {data.configured && <button className="danger-outline-button" type="button" disabled={busy || save.isPending}
-          onClick={() => setClear(true)}>清除凭据</button>}
-      </div>
+
+  function confirmClear() {
+    modals.openConfirmModal({
+      title: '清除解锁凭据',
+      children: <Text size="sm">确定清除该设备保存的 Windows 解锁凭据？</Text>,
+      labels: { confirm: '确认清除', cancel: '取消' },
+      confirmProps: { color: 'red' },
+      onConfirm: () => save.mutate(true),
+    })
+  }
+
+  return (
+    <form key={version} ref={form} onSubmit={e => { e.preventDefault(); save.mutate(false) }}>
+      <Stack gap="xs">
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+          <TextInput size="xs" label="Windows 用户名" name="username" required maxLength={200} defaultValue={data.username} autoComplete="off" />
+          <TextInput size="xs" label="域 / 计算机名" name="domain" maxLength={200} defaultValue={data.domain} placeholder="选填" autoComplete="off" />
+        </SimpleGrid>
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+          <PasswordInput
+            size="xs"
+            label="Windows 密码"
+            ref={password}
+            autoComplete="new-password"
+            disabled={blankPassword}
+            placeholder={blankPassword ? '无密码' : passwordHint}
+          />
+          <NumberInput size="xs" label="RDP 端口" min={1} max={65535} value={port} onChange={setPort} required />
+        </SimpleGrid>
+        <Checkbox
+          size="xs"
+          name="blank_password"
+          label="无密码账号"
+          checked={blankPassword}
+          onChange={e => {
+            const checked = e.currentTarget.checked
+            if (checked && password.current) password.current.value = ''
+            setBlankEdit({ version, checked })
+          }}
+        />
+        <Checkbox size="xs" name="auto_unlock" label="遇到锁屏时自动解锁" defaultChecked={data.auto_unlock} />
+        <Checkbox size="xs" name="auto_relock" label="任务结束后自动锁屏" defaultChecked={data.auto_relock} />
+        <Checkbox size="xs" name="keep_system_awake" label="保持系统不睡眠" defaultChecked={data.keep_system_awake} />
+
+        {save.isError && <Alert color="red" variant="light">{errorText(save.error)}</Alert>}
+
+        <Group justify="flex-end" gap="xs">
+          {data.configured && (
+            <Button size="xs" variant="light" color="red" disabled={busy || save.isPending} onClick={confirmClear}>
+              清除凭据
+            </Button>
+          )}
+          <Button size="xs" type="submit" loading={save.isPending} disabled={busy}>
+            保存配置
+          </Button>
+        </Group>
+      </Stack>
     </form>
-    {clear && <div className="agent-confirm">
-      <p>清除这台设备保存的 Windows 解锁凭据？</p>
-      <div className="agent-actions">
-        <button className="danger-button" type="button" disabled={busy || save.isPending} onClick={() => save.mutate(true)}>确认清除</button>
-        <button className="text-button" type="button" onClick={() => setClear(false)}>取消</button>
-      </div>
-    </div>}
-    {save.isError && <p role="alert">{errorText(save.error)}</p>}
-    {save.isSuccess && <p role="status">{save.variables ? '已清除解锁凭据。' : '已保存解锁配置。'}</p>}
-  </details>
+  )
 }

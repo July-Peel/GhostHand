@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
+import { Alert, Button, Checkbox, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Text, TextInput } from '@mantine/core'
 import type { ProbeFamily, ProbeTarget, ProbeTargetMutationInput } from '../../services/probes'
 
-/** Inline target editor rendered directly inside `/devices/:id/probe` (never a modal, B02.1 #2). */
 export function TargetEditor({
   initial,
   expectedRevision,
@@ -20,10 +20,10 @@ export function TargetEditor({
 }) {
   const [label, setLabel] = useState(initial?.label ?? '')
   const [host, setHost] = useState(initial?.host ?? '')
-  const [port, setPort] = useState(String(initial?.port ?? 443))
+  const [port, setPort] = useState<number | string>(initial?.port ?? 443)
   const [family, setFamily] = useState<ProbeFamily>(initial?.family ?? 'auto')
-  const [intervalSec, setIntervalSec] = useState(String(Math.round((initial?.interval_ms ?? 15000) / 1000)))
-  const [timeoutMs, setTimeoutMs] = useState(String(initial?.timeout_ms ?? 2000))
+  const [intervalSec, setIntervalSec] = useState<number | string>(Math.round((initial?.interval_ms ?? 15000) / 1000))
+  const [timeoutMs, setTimeoutMs] = useState<number | string>(initial?.timeout_ms ?? 2000)
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [fieldError, setFieldError] = useState('')
 
@@ -46,11 +46,11 @@ export function TargetEditor({
     const timeoutNum = Number(timeoutMs)
 
     if (!trimmedLabel || Array.from(trimmedLabel).length > 80) {
-      setFieldError('目标别名须为 1–80 个字符。')
+      setFieldError('名称须为 1–80 个字符。')
       return
     }
     if (!trimmedHost || trimmedHost.includes('://') || trimmedHost.includes('/') || /\s/.test(trimmedHost)) {
-      setFieldError('请输入单个域名或 IP 地址，不要携带协议头、端口或路径。')
+      setFieldError('请输入域名或 IP，不含协议或路径。')
       return
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
@@ -58,11 +58,11 @@ export function TargetEditor({
       return
     }
     if (!Number.isFinite(intervalMs) || intervalMs < 5000 || intervalMs > 3600000) {
-      setFieldError('检测周期须为 5–3600 秒。')
+      setFieldError('周期须为 5–3600 秒。')
       return
     }
     if (!Number.isInteger(timeoutNum) || timeoutNum < 250 || timeoutNum > 10000 || timeoutNum >= intervalMs) {
-      setFieldError('连接超时须为 250–10000 ms 且小于检测周期。')
+      setFieldError('超时须为 250–10000 ms 且小于周期。')
       return
     }
 
@@ -79,92 +79,43 @@ export function TargetEditor({
   }
 
   return (
-    <form className="target-editor-panel" onSubmit={handleSubmit}>
-      <div className="target-editor-header">
-        <h3>{initial ? `编辑监测目标：${initial.label}` : '添加监测目标'}</h3>
-        <button type="button" className="text-button" disabled={pending} onClick={onCancel}>收起</button>
-      </div>
-      <div className="target-editor-grid">
-        <label>
-          目标别名
-          <input
-            value={label}
-            onChange={e => setLabel(e.target.value)}
-            placeholder="例如：业务服务"
-            maxLength={80}
-            required
-          />
-        </label>
-        <label>
-          域名或单个 IP
-          <input
-            value={host}
-            onChange={e => setHost(e.target.value)}
-            placeholder="service.example"
-            spellCheck={false}
-            maxLength={253}
-            required
-          />
-        </label>
-        <label>
-          TCP 端口
-          <input
-            type="number"
-            min={1}
-            max={65535}
-            value={port}
-            onChange={e => setPort(e.target.value)}
-            placeholder="443"
-            required
-          />
-        </label>
-        <label>
-          地址族
-          <select value={family} onChange={e => setFamily(e.target.value as ProbeFamily)}>
-            <option value="auto">自动（auto）</option>
-            <option value="ipv4">仅 IPv4</option>
-            <option value="ipv6">仅 IPv6</option>
-          </select>
-        </label>
-        <label>
-          检测周期（秒）
-          <input
-            type="number"
-            min={5}
-            max={3600}
-            value={intervalSec}
-            onChange={e => setIntervalSec(e.target.value)}
-            required
-          />
-        </label>
-        <label>
-          连接超时（ms）
-          <input
-            type="number"
-            min={250}
-            max={10000}
-            value={timeoutMs}
-            onChange={e => setTimeoutMs(e.target.value)}
-            required
-          />
-        </label>
-      </div>
-      <label className="target-editor-checkbox">
-        <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
-        <span>保存后立即启用此监测目标</span>
-      </label>
-      {willRetire && (
-        <p className="target-retire-notice" role="status">
-          提示：更改地址、端口、地址族或连接超时会退役旧目标 ID 并创建新目标，新旧历史曲线将分开保留，不会混线。
-        </p>
-      )}
-      {(fieldError || error) && <p className="inline-error" role="alert">{fieldError || error}</p>}
-      <div className="agent-actions">
-        <button type="submit" className="primary-button" disabled={pending}>
-          {pending ? '保存中…' : initial ? '保存修改' : '保存目标'}
-        </button>
-        <button type="button" className="secondary-button" disabled={pending} onClick={onCancel}>取消</button>
-      </div>
-    </form>
+    <Paper withBorder p="md" radius="md">
+      <form onSubmit={handleSubmit}>
+        <Stack gap="sm">
+          <Group justify="space-between">
+            <Text fw={600} size="sm">{initial ? `编辑目标：${initial.label}` : '自定义 TCPing 目标'}</Text>
+            <Button variant="subtle" size="compact-xs" color="gray" disabled={pending} onClick={onCancel}>收起</Button>
+          </Group>
+
+          <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
+            <TextInput size="xs" label="别名" placeholder="广州联通" maxLength={80} required value={label} onChange={e => setLabel(e.currentTarget.value)} />
+            <TextInput size="xs" label="域名 / IP" placeholder="223.5.5.5" maxLength={253} required value={host} onChange={e => setHost(e.currentTarget.value)} />
+            <NumberInput size="xs" label="TCP 端口" min={1} max={65535} required value={port} onChange={setPort} />
+            <Select
+              size="xs"
+              label="地址族"
+              value={family}
+              onChange={v => v && setFamily(v as ProbeFamily)}
+              data={[
+                { value: 'auto', label: '自动' },
+                { value: 'ipv4', label: 'IPv4' },
+                { value: 'ipv6', label: 'IPv6' },
+              ]}
+            />
+            <NumberInput size="xs" label="周期 (秒)" min={5} max={3600} required value={intervalSec} onChange={setIntervalSec} />
+            <NumberInput size="xs" label="超时 (ms)" min={250} max={10000} required value={timeoutMs} onChange={setTimeoutMs} />
+          </SimpleGrid>
+
+          <Checkbox size="xs" label="保存后立即启用" checked={enabled} onChange={e => setEnabled(e.currentTarget.checked)} />
+          {willRetire && <Alert color="yellow" variant="light" py={6}><Text size="xs">修改地址/端口/地址族/超时将创建新目标，保留原历史曲线。</Text></Alert>}
+          {(fieldError || error) && <Alert color="red" variant="light" py={6}><Text size="xs">{fieldError || error}</Text></Alert>}
+
+          <Group justify="flex-end" gap="xs">
+            <Button size="xs" variant="default" disabled={pending} onClick={onCancel}>取消</Button>
+            <Button size="xs" type="submit" loading={pending}>{initial ? '保存修改' : '添加目标'}</Button>
+          </Group>
+        </Stack>
+      </form>
+    </Paper>
   )
 }

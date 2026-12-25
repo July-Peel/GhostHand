@@ -1,7 +1,29 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { LoaderCircle, Pencil, Plus, Trash2 } from 'lucide-react'
+import {
+  ActionIcon,
+  Alert,
+  Badge,
+  Box,
+  Button,
+  Checkbox,
+  Code,
+  ColorInput,
+  Group,
+  Loader,
+  NumberInput,
+  Paper,
+  Select,
+  SimpleGrid,
+  Stack,
+  Text,
+  TextInput,
+  Tooltip,
+} from '@mantine/core'
+import { modals } from '@mantine/modals'
+import { notifications } from '@mantine/notifications'
+import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { devicesKey, errorText } from '../../api'
 import {
   formatEndpoint,
@@ -35,14 +57,14 @@ export function ProbePresetSettings({
   const client = useQueryClient()
   const [mockOn, setMockOn] = useState(isDevMockEnabled)
   const [editing, setEditing] = useState<'closed' | 'create' | ProbeTargetPreset>('closed')
-  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const [formError, setFormError] = useState('')
 
   const [label, setLabel] = useState('')
   const [host, setHost] = useState('')
-  const [port, setPort] = useState('443')
+  const [port, setPort] = useState<number | string>(443)
   const [family, setFamily] = useState<ProbeFamily>('auto')
-  const [intervalSec, setIntervalSec] = useState('15')
-  const [timeoutMs, setTimeoutMs] = useState('2000')
+  const [intervalSec, setIntervalSec] = useState<number | string>(15)
+  const [timeoutMs, setTimeoutMs] = useState<number | string>(2000)
   const [color, setColor] = useState(PRESET_COLORS[0])
 
   const query = useQuery({
@@ -54,26 +76,26 @@ export function ProbePresetSettings({
   const presets = query.data ?? []
 
   function openCreate() {
-    setFeedback(null)
+    setFormError('')
     setLabel('')
     setHost('')
-    setPort('443')
+    setPort(443)
     setFamily('auto')
-    setIntervalSec('15')
-    setTimeoutMs('2000')
+    setIntervalSec(15)
+    setTimeoutMs(2000)
     setColor(PRESET_COLORS[presets.length % PRESET_COLORS.length])
     setEditing('create')
     onDirty(true)
   }
 
   function openEdit(preset: ProbeTargetPreset) {
-    setFeedback(null)
+    setFormError('')
     setLabel(preset.label)
     setHost(preset.host)
-    setPort(String(preset.port))
+    setPort(preset.port)
     setFamily(preset.family)
-    setIntervalSec(String(Math.max(5, Math.round(preset.interval_ms / 1000))))
-    setTimeoutMs(String(preset.timeout_ms))
+    setIntervalSec(Math.max(5, Math.round(preset.interval_ms / 1000)))
+    setTimeoutMs(preset.timeout_ms)
     setColor(preset.color || PRESET_COLORS[0])
     setEditing(preset)
     onDirty(true)
@@ -81,6 +103,7 @@ export function ProbePresetSettings({
 
   function closeEditor() {
     setEditing('closed')
+    setFormError('')
     onDirty(false)
   }
 
@@ -88,10 +111,10 @@ export function ProbePresetSettings({
     mutationFn: (input: ProbeTargetPresetInput) => probeService.createPreset(input, csrf),
     onSuccess: () => {
       closeEditor()
-      setFeedback({ ok: true, text: '已添加到全局 TCPing 目标库。前往任意设备探针页即可勾选启用。' })
+      notifications.show({ message: '已添加到全局 TCPing 库', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
     },
-    onError: err => setFeedback({ ok: false, text: errorText(err) }),
+    onError: err => setFormError(errorText(err)),
   })
 
   const updateMut = useMutation({
@@ -99,28 +122,28 @@ export function ProbePresetSettings({
       probeService.updatePreset(id, input, csrf),
     onSuccess: () => {
       closeEditor()
-      setFeedback({ ok: true, text: '全局 TCPing 目标已更新，并已自动同步至所有已绑定设备。' })
+      notifications.show({ message: '已更新并同步至绑定设备', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
-    onError: err => setFeedback({ ok: false, text: errorText(err) }),
+    onError: err => setFormError(errorText(err)),
   })
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => probeService.deletePreset(id, csrf),
     onSuccess: () => {
-      setFeedback({ ok: true, text: '已删除全局 TCPing 目标，并从绑定设备退役该目标。' })
+      notifications.show({ message: '已删除全局目标', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
-    onError: err => setFeedback({ ok: false, text: errorText(err) }),
+    onError: err => notifications.show({ message: errorText(err), color: 'red' }),
   })
 
   const busy = createMut.isPending || updateMut.isPending || deleteMut.isPending
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault()
-    setFeedback(null)
+    setFormError('')
     const trimmedLabel = label.trim()
     const trimmedHost = host.trim()
     const portNum = Number(port)
@@ -128,23 +151,23 @@ export function ProbePresetSettings({
     const timeoutNum = Math.round(Number(timeoutMs))
 
     if (!trimmedLabel) {
-      setFeedback({ ok: false, text: '请输入目标名称（例如：广州联通、Google）。' })
+      setFormError('请输入目标名称。')
       return
     }
     if (!trimmedHost) {
-      setFeedback({ ok: false, text: '请输入主机域名或 IP 地址。' })
+      setFormError('请输入主机或 IP。')
       return
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      setFeedback({ ok: false, text: '端口必须为 1–65535 之间的整数。' })
+      setFormError('端口须为 1–65535。')
       return
     }
     if (!Number.isFinite(intervalNum) || intervalNum < 5000 || intervalNum > 3600000) {
-      setFeedback({ ok: false, text: '检测周期必须在 5–3600 秒之间。' })
+      setFormError('检测周期须为 5–3600 秒。')
       return
     }
     if (!Number.isFinite(timeoutNum) || timeoutNum < 250 || timeoutNum > 10000 || timeoutNum >= intervalNum) {
-      setFeedback({ ok: false, text: '超时时间需在 250–10000 ms 且小于检测周期。' })
+      setFormError('超时须为 250–10000 ms 且小于检测周期。')
       return
     }
 
@@ -164,209 +187,126 @@ export function ProbePresetSettings({
     }
   }
 
-  return (
-    <div className="settings-form probe-preset-settings">
-      <div className="probe-preset-header">
-        <div>
-          <h3>全局 TCPing 监测目标库</h3>
-          <p className="settings-hint">
-            在此集中维护常用的 TCPing 目标地址（仅 TCPing 协议）。各节点设备可在探针页直接勾选使用，也支持在单台设备上额外自定义目标。
-          </p>
-        </div>
-        <button
-          type="button"
-          className="primary-button"
-          disabled={busy || editing === 'create'}
-          onClick={openCreate}
-        >
-          <Plus size={15} aria-hidden="true" /> 添加 TCPing 目标
-        </button>
-      </div>
+  function confirmDelete(preset: ProbeTargetPreset) {
+    modals.openConfirmModal({
+      title: `删除「${preset.label}」`,
+      children: <Text size="sm">已绑定的 {preset.bound_devices} 台设备将停止探测此目标。</Text>,
+      labels: { confirm: '确认删除', cancel: '取消' },
+      confirmProps: { color: 'red' },
+      onConfirm: () => deleteMut.mutate(preset.preset_id),
+    })
+  }
 
-      {feedback && (
-        <p className={feedback.ok ? 'inline-success' : 'inline-error'} role="status">
-          {feedback.text}
-        </p>
-      )}
+  return (
+    <Stack gap="md">
+      <Group justify="space-between" wrap="wrap" gap="xs">
+        <Text fw={600} size="sm">全局 TCPing 目标库</Text>
+        <Button size="xs" leftSection={<Plus size={14} />} disabled={busy || editing === 'create'} onClick={openCreate}>
+          添加目标
+        </Button>
+      </Group>
 
       {editing !== 'closed' && (
-        <form className="target-editor-form" onSubmit={handleSubmit}>
-          <div className="target-editor-head">
-            <h4>{editing === 'create' ? '新增全局 TCPing 目标' : `编辑「${editing.label}」`}</h4>
-            {editing !== 'create' && (
-              <span className="settings-hint">修改地址/端口/超时后将自动同步到所有已绑定设备并保留旧历史曲线。</span>
-            )}
-          </div>
-          <div className="target-editor-grid">
-            <label>
-              <span>名称</span>
-              <input
-                type="text"
-                value={label}
-                maxLength={80}
-                placeholder="例如：广州联通 / Google"
-                onChange={e => setLabel(e.target.value)}
-                required
-              />
-            </label>
-            <label>
-              <span>主机 / IP</span>
-              <input
-                type="text"
-                value={host}
-                maxLength={253}
-                placeholder="例如：223.5.5.5 或 example.com"
-                onChange={e => setHost(e.target.value)}
-                required
-              />
-            </label>
-            <label>
-              <span>TCP 端口</span>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={port}
-                onChange={e => setPort(e.target.value)}
-                required
-              />
-            </label>
-            <label>
-              <span>地址族</span>
-              <select value={family} onChange={e => setFamily(e.target.value as ProbeFamily)}>
-                <option value="auto">自动（IPv4/IPv6）</option>
-                <option value="ipv4">仅 IPv4</option>
-                <option value="ipv6">仅 IPv6</option>
-              </select>
-            </label>
-            <label>
-              <span>检测周期（秒）</span>
-              <input
-                type="number"
-                min={5}
-                max={3600}
-                value={intervalSec}
-                onChange={e => setIntervalSec(e.target.value)}
-              />
-            </label>
-            <label>
-              <span>超时（ms）</span>
-              <input
-                type="number"
-                min={250}
-                max={10000}
-                value={timeoutMs}
-                onChange={e => setTimeoutMs(e.target.value)}
-              />
-            </label>
-          </div>
-          <div className="preset-color-row">
-            <span>曲线颜色</span>
-            <div className="preset-color-swatches">
-              {PRESET_COLORS.map(swatch => (
-                <button
-                  key={swatch}
-                  type="button"
-                  className={'preset-color-swatch' + (color.toLowerCase() === swatch ? ' is-active' : '')}
-                  style={{ backgroundColor: swatch }}
-                  aria-label={`选择颜色 ${swatch}`}
-                  onClick={() => setColor(swatch)}
+        <Paper withBorder p="md" radius="md">
+          <form onSubmit={handleSubmit}>
+            <Stack gap="sm">
+              <Text fw={600} size="sm">{editing === 'create' ? '新增全局目标' : `编辑：${editing.label}`}</Text>
+              <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
+                <TextInput size="xs" label="名称" placeholder="广州联通" maxLength={80} required value={label} onChange={e => setLabel(e.currentTarget.value)} />
+                <TextInput size="xs" label="主机 / IP" placeholder="223.5.5.5" maxLength={253} required value={host} onChange={e => setHost(e.currentTarget.value)} />
+                <NumberInput size="xs" label="TCP 端口" min={1} max={65535} required value={port} onChange={setPort} />
+                <Select
+                  size="xs"
+                  label="地址族"
+                  value={family}
+                  onChange={v => v && setFamily(v as ProbeFamily)}
+                  data={[
+                    { value: 'auto', label: '自动' },
+                    { value: 'ipv4', label: 'IPv4' },
+                    { value: 'ipv6', label: 'IPv6' },
+                  ]}
                 />
-              ))}
-              <input
-                type="color"
-                className="preset-color-input"
+                <NumberInput size="xs" label="周期 (秒)" min={5} max={3600} value={intervalSec} onChange={setIntervalSec} />
+                <NumberInput size="xs" label="超时 (ms)" min={250} max={10000} value={timeoutMs} onChange={setTimeoutMs} />
+              </SimpleGrid>
+
+              <ColorInput
+                size="xs"
+                label="曲线颜色"
+                swatches={PRESET_COLORS}
                 value={color}
-                onChange={e => setColor(e.target.value)}
-                aria-label="自定义曲线颜色"
+                onChange={setColor}
+                maw={220}
               />
-            </div>
-          </div>
-          <div className="target-editor-actions">
-            <button type="button" className="secondary-button" onClick={closeEditor} disabled={busy}>
-              取消
-            </button>
-            <button type="submit" className="primary-button" disabled={busy}>
-              {busy ? '保存中…' : editing === 'create' ? '保存到全局库' : '保存并同步设备'}
-            </button>
-          </div>
-        </form>
+
+              {formError && <Alert color="red" variant="light" py={6}>{formError}</Alert>}
+
+              <Group justify="flex-end" gap="xs">
+                <Button size="xs" variant="default" onClick={closeEditor} disabled={busy}>取消</Button>
+                <Button size="xs" type="submit" loading={busy}>保存</Button>
+              </Group>
+            </Stack>
+          </form>
+        </Paper>
       )}
 
-      {query.isPending && (
-        <p className="settings-hint" role="status">
-          <LoaderCircle size={15} className="spin" /> 正在加载全局 TCPing 目标库…
-        </p>
-      )}
+      {query.isPending && <Loader size="xs" />}
       {query.error instanceof ProbeServerUnsupportedError && (
-        <p className="inline-error">当前服务端版本暂未提供全局 TCPing 目标库接口。</p>
+        <Alert color="yellow" variant="light">当前服务端暂不支持全局 TCPing 目标库</Alert>
       )}
       {query.isError && !(query.error instanceof ProbeServerUnsupportedError) && (
-        <p className="inline-error">{errorText(query.error)}</p>
+        <Alert color="red" variant="light">{errorText(query.error)}</Alert>
       )}
 
       {!query.isPending && !query.isError && presets.length === 0 && (
-        <p className="probe-empty-note">
-          尚未添加任何全局 TCPing 地址。点击上方「添加 TCPing 目标」创建常用探测点（如广州联通、广州移动、Cloudflare、Google 等）。
-        </p>
+        <Text size="sm" c="dimmed" ta="center" py="md">暂无全局目标</Text>
       )}
 
       {presets.length > 0 && (
-        <div className="probe-preset-list">
+        <Stack gap="xs">
           {presets.map(preset => (
-            <div key={preset.preset_id} className="probe-preset-item">
-              <span className="preset-color-dot" style={{ backgroundColor: preset.color }} />
-              <div className="probe-preset-meta">
-                <strong>{preset.label}</strong>
-                <span>
-                  <code>{formatEndpoint(preset.host, preset.port)}</code>
-                  {' · '}{preset.family.toUpperCase()}
-                  {' · '}{Math.round(preset.interval_ms / 1000)}s / {preset.timeout_ms}ms
-                  {' · '}已绑定 {preset.bound_devices} 台设备
-                </span>
-              </div>
-              <div className="probe-preset-actions">
-                <button
-                  type="button"
-                  className="secondary-button icon-text-btn"
-                  disabled={busy}
-                  onClick={() => openEdit(preset)}
-                >
-                  <Pencil size={13} aria-hidden="true" /> 编辑
-                </button>
-                <button
-                  type="button"
-                  className="secondary-button icon-text-btn is-danger-text"
-                  disabled={busy}
-                  onClick={() => {
-                    if (window.confirm(`确定删除全局 TCPing 目标「${preset.label}」吗？已绑定的 ${preset.bound_devices} 台设备将停止探测此目标。`)) {
-                      deleteMut.mutate(preset.preset_id)
-                    }
-                  }}
-                >
-                  <Trash2 size={13} aria-hidden="true" /> 删除
-                </button>
-              </div>
-            </div>
+            <Paper key={preset.preset_id} withBorder p="xs" radius="sm">
+              <Group justify="space-between" wrap="wrap" gap="xs">
+                <Group gap="xs" miw={0} flex={1}>
+                  <Box w={10} h={10} style={{ borderRadius: '50%', background: preset.color, flexShrink: 0 }} />
+                  <Text size="sm" fw={600}>{preset.label}</Text>
+                  <Code fz="xs">{formatEndpoint(preset.host, preset.port)}</Code>
+                  <Badge size="xs" variant="default">{preset.family.toUpperCase()}</Badge>
+                  <Text size="xs" c="dimmed" className="tabular-nums">
+                    {Math.round(preset.interval_ms / 1000)}s · {preset.bound_devices} 台设备
+                  </Text>
+                </Group>
+                <Group gap={4}>
+                  <Tooltip label="编辑">
+                    <ActionIcon size="sm" variant="subtle" color="gray" disabled={busy} onClick={() => openEdit(preset)}>
+                      <Pencil size={14} />
+                    </ActionIcon>
+                  </Tooltip>
+                  <Tooltip label="删除">
+                    <ActionIcon size="sm" variant="subtle" color="red" disabled={busy} onClick={() => confirmDelete(preset)}>
+                      <Trash2 size={14} />
+                    </ActionIcon>
+                  </Tooltip>
+                </Group>
+              </Group>
+            </Paper>
           ))}
-        </div>
+        </Stack>
       )}
 
       {import.meta.env.DEV && (
-        <label className="target-editor-checkbox">
-          <input
-            type="checkbox"
-            checked={mockOn}
-            onChange={e => {
-              const next = e.target.checked
-              setMockOn(next)
-              setDevMockEnabled(next)
-              onToggleMock()
-            }}
-          />
-          <span>开发模式：启用 2.0 同构 Mock 夹具（生产构建自动禁用）</span>
-        </label>
+        <Checkbox
+          size="xs"
+          label="开发模式 Mock 夹具"
+          checked={mockOn}
+          onChange={e => {
+            const next = e.currentTarget.checked
+            setMockOn(next)
+            setDevMockEnabled(next)
+            onToggleMock()
+          }}
+        />
       )}
-    </div>
+    </Stack>
   )
 }

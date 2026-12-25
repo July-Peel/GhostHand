@@ -1,10 +1,11 @@
+import { Button, Center, Paper, Stack, Text, ThemeIcon, Title } from '@mantine/core'
 import { AlertTriangle, ArrowLeft } from 'lucide-react'
 import { useRouter } from './router'
 
 export function RouteError({
   title,
   message,
-  actionLabel = '返回设备总览',
+  actionLabel = '返回总览',
   actionPath = '/',
 }: {
   title: string
@@ -14,14 +15,19 @@ export function RouteError({
 }) {
   const { navigate } = useRouter()
   return (
-    <section className="route-error-panel" role="alert">
-      <div className="route-error-icon"><AlertTriangle size={24} aria-hidden="true" /></div>
-      <h1>{title}</h1>
-      <p>{message}</p>
-      <button type="button" className="primary-button" onClick={() => navigate(actionPath)}>
-        <ArrowLeft size={16} aria-hidden="true" />
-        <span>{actionLabel}</span>
-      </button>
-    </section>
+    <Center h="100%" p="md">
+      <Paper withBorder p="xl" radius="md" maw={420} w="100%">
+        <Stack align="center" gap="sm" ta="center">
+          <ThemeIcon size={44} radius="xl" variant="light" color="yellow">
+            <AlertTriangle size={22} />
+          </ThemeIcon>
+          <Title order={4}>{title}</Title>
+          <Text size="sm" c="dimmed">{message}</Text>
+          <Button mt="xs" leftSection={<ArrowLeft size={15} />} onClick={() => navigate(actionPath)}>
+            {actionLabel}
+          </Button>
+        </Stack>
+      </Paper>
+    </Center>
   )
 }

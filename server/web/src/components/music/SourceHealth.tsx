@@ -1,3 +1,4 @@
+import { Button, Group, Text } from '@mantine/core'
 import { useQuery } from '@tanstack/react-query'
 import { request } from '../../api'
 import { isDevMockEnabled } from '../../mocks/probes'
@@ -18,10 +19,10 @@ export function SourceHealth({ deviceId, onOpenAudioSettings }: { deviceId: stri
 
   if (isDevMockEnabled()) {
     return (
-      <div className="music-source-health">
-        <span>音源状态（开发夹具）：已加载 2 个源 · 默认无损源、备用源 B</span>
-        <button type="button" className="text-button" onClick={onOpenAudioSettings}>音源管理</button>
-      </div>
+      <Group justify="space-between" gap="xs">
+        <Text size="xs" c="dimmed">音源：2 个已加载（Mock）</Text>
+        <Button variant="subtle" size="compact-xs" onClick={onOpenAudioSettings}>管理音源</Button>
+      </Group>
     )
   }
 
@@ -29,15 +30,15 @@ export function SourceHealth({ deviceId, onOpenAudioSettings }: { deviceId: stri
   const loaded = node?.loaded_sources?.length ?? 0
 
   return (
-    <div className="music-source-health">
-      <span>
+    <Group justify="space-between" gap="xs" wrap="wrap">
+      <Text size="xs" c="dimmed">
         {query.isPending
-          ? '正在读取设备音源状态…'
+          ? '读取音源状态…'
           : node
-            ? `已加载音源 ${loaded} 个 · 同步状态：${node.sync_state}${node.detail ? ' · ' + node.detail : ''}`
-            : '当前节点尚未同步自定义音源，可在「系统设置 → 音频」推送。'}
-      </span>
-      <button type="button" className="text-button" onClick={onOpenAudioSettings}>管理音源</button>
-    </div>
+            ? `已加载 ${loaded} 个音源 · ${node.sync_state}${node.detail ? ' · ' + node.detail : ''}`
+            : '尚未同步音源'}
+      </Text>
+      <Button variant="subtle" size="compact-xs" onClick={onOpenAudioSettings}>管理音源</Button>
+    </Group>
   )
 }

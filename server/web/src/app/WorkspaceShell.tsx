@@ -1,21 +1,46 @@
-/**
- * GhostHand 2.0 主工作台外壳：整合 Pin-UI 玻璃顶栏、弹簧左侧 Dock、轻量路由过渡与玻璃态 Ctrl+K 命令面板。
- */
-import { useEffect, useState } from 'react'
+import { useMemo } from 'react'
 import type { ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Command } from 'cmdk'
-import { Bot, LoaderCircle, LogOut, Plus, Search, Settings } from 'lucide-react'
+import {
+  ActionIcon,
+  Alert,
+  AppShell,
+  Badge,
+  Box,
+  Burger,
+  Button,
+  Center,
+  Group,
+  Kbd,
+  Loader,
+  Menu,
+  Text,
+  Tooltip,
+  UnstyledButton,
+} from '@mantine/core'
+import { useDisclosure } from '@mantine/hooks'
+import { Spotlight, spotlight } from '@mantine/spotlight'
+import type { SpotlightActionData } from '@mantine/spotlight'
+import {
+  AlertCircle,
+  Bot,
+  LayoutGrid,
+  LogOut,
+  Plus,
+  Search,
+  Settings,
+  User,
+} from 'lucide-react'
 import { api, devicesKey, errorText, FREE_CHAT_ID, sessionKey } from '../api'
 import type { Device, Session } from '../api'
 import { fetchDevices } from '../services/devices'
 import { useCoreEvents, useProbeLiveStream } from '../services/events'
 import { isDeviceProbeEligibleClient } from '../services/probes'
+import { Brand, ColorSchemeToggle } from '../main'
 import { Connection, DeviceIcon } from '../device-ui'
 import { DeviceRail } from '../components/devices/DeviceRail'
-import { PinCommandDialog } from '../components/pin-ui/PinCommandDialog'
-import { PinPageTransition } from '../components/pin-ui/PinPageTransition'
-import type { ThemeMode } from '../components/pin-ui/models'
+import { DeviceSubNav } from '../components/devices/DeviceSubNav'
+import type { DeviceSection } from '../components/devices/DeviceSubNav'
 import {
   deviceChatPath,
   deviceDetailPath,
@@ -37,28 +62,16 @@ import { useOverviewStore } from '../state/overview'
 import { usePlayerStore } from '../state/player'
 import { useProbeStore } from '../state/probeStore'
 
-/**
- * 渲染登录后主工作台框架（顶栏、侧栏导航、主视口与全局命令面板）。
- */
 export function WorkspaceShell({
   session,
-  brand,
-  theme,
-  onThemeChange,
-  themeButton,
   onPasswordChanged,
 }: {
   session: Session
-  brand: ReactNode
-  theme?: ThemeMode
-  onThemeChange?: (next: ThemeMode) => void
-  themeButton: ReactNode
   onPasswordChanged: () => void
 }) {
   const client = useQueryClient()
   const { route, navigate } = useRouter()
-  const [palette, setPalette] = useState(false)
-  const [deviceNotice, setDeviceNotice] = useState<string | null>(null)
+  const [mobileNavOpened, { toggle: toggleMobileNav, close: closeMobileNav }] = useDisclosure(false)
 
   const query = useQuery({
     queryKey: devicesKey,
@@ -115,18 +128,6 @@ export function WorkspaceShell({
     devices,
   })
 
-  // 全局快捷命令面板热键（Ctrl+K / Cmd+K）。
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault()
-        setPalette(v => !v)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
-
   function clearUserStores() {
     useDraftsStore.getState().clearAll()
     useOverviewStore.getState().reset()
@@ -145,14 +146,8 @@ export function WorkspaceShell({
   })
 
   function goTo(to: string) {
-    setDeviceNotice(null)
+    closeMobileNav()
     navigate(to)
-  }
-
-  /** 从左侧设备轨道点击设备时默认进入该设备的聊天界面。 */
-  function switchRailDevice(target: Device) {
-    setDeviceNotice(null)
-    goTo(deviceChatPath(target.id))
   }
 
   function handleToggleMock() {
@@ -161,12 +156,57 @@ export function WorkspaceShell({
   }
 
   const onlineCount = devices.filter(d => d.conn_state === 'online' || d.conn_state === 'unstable').length
-  const routeTransitionKey =
-    route.kind === 'settings'
-      ? 'settings'
-      : activeDeviceId
-        ? `${route.kind}:${activeDeviceId}`
-        : route.kind
+
+  const spotlightActions = useMemo<SpotlightActionData[]>(() => {
+    const base: SpotlightActionData[] = [
+      {
+        id: 'nav-overview',
+        label: '设备总览',
+        description: '查看所有在线设备与状态',
+        leftSection: <LayoutGrid size={16} />,
+        onClick: () => goTo('/'),
+      },
+      {
+        id: 'nav-add',
+        label: '添加设备',
+        description: '接入 Windows / Linux / Android / SSH',
+        leftSection: <Plus size={16} />,
+        onClick: () => goTo('/devices/new'),
+      },
+      {
+        id: 'nav-settings',
+        label: '系统设置',
+        description: '模型、存储、账号、MCP、音频与探针',
+        leftSection: <Settings size={16} />,
+        onClick: () => goTo(settingsPath('model')),
+      },
+    ]
+    if (freeChatDevice) {
+      base.splice(1, 0, {
+        id: 'nav-free-chat',
+        label: '随意闲聊',
+        description: freeChatDevice.os_version || '直连大模型',
+        leftSection: <Bot size={16} />,
+        onClick: () => goTo('/chat'),
+      })
+    }
+    for (const d of devices) {
+      base.push({
+        id: `dev-${d.id}`,
+        label: d.name,
+        description: [d.group || '未分组', d.os_version || d.arch].filter(Boolean).join(' · '),
+        leftSection: <DeviceIcon device={d} size="sm" />,
+        rightSection: <Connection state={d.conn_state} />,
+        onClick: () => goTo(deviceChatPath(d.id)),
+      })
+    }
+    return base
+  }, [devices, freeChatDevice])
+
+  const isFullHeightView =
+    route.kind === 'device_chat' ||
+    route.kind === 'free_chat' ||
+    route.kind === 'device_terminal'
 
   function renderMainContent(): ReactNode {
     if (route.kind === 'overview') {
@@ -201,8 +241,6 @@ export function WorkspaceShell({
         <SettingsPage
           section={route.section}
           session={session}
-          theme={theme}
-          onThemeChange={onThemeChange}
           onPasswordChanged={onPasswordChanged}
           onToggleMock={handleToggleMock}
         />
@@ -211,13 +249,13 @@ export function WorkspaceShell({
 
     if (route.kind === 'free_chat') {
       if (query.isPending) {
-        return <div className="centered-state" role="status"><LoaderCircle size={20} className="spin" /> 正在加载对话…</div>
+        return <Center h="100%"><Loader size="sm" /></Center>
       }
       if (!freeChatDevice) {
         return (
           <RouteError
             title="未开启随意闲聊"
-            message="请先在「系统设置 → 模型接口」配置大模型后再使用随意闲聊。"
+            message="请先在系统设置中配置模型接口。"
             actionLabel="前往模型设置"
             actionPath={settingsPath('model')}
           />
@@ -235,27 +273,33 @@ export function WorkspaceShell({
     }
 
     if (route.kind === 'not_found') {
-      return <RouteError title="页面不存在" message={`未找到匹配路径：${route.path}`} />
+      return <RouteError title="页面不存在" message={route.path} />
     }
 
     if (query.isPending) {
-      return <div className="centered-state" role="status"><LoaderCircle size={20} className="spin" /> 正在核验设备…</div>
+      return <Center h="100%"><Loader size="sm" /></Center>
     }
     const targetDevice = devices.find(d => d.id === route.deviceId)
     if (!targetDevice) {
-      return (
-        <RouteError
-          title="设备不存在或已删除"
-          message={`未在当前账号下找到设备（ID: ${route.deviceId}）。该设备可能已被删除或链接有误。`}
-        />
-      )
+      return <RouteError title="设备不存在" message={`ID: ${route.deviceId}`} />
     }
 
+    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_music', DeviceSection> = {
+      device: 'detail',
+      device_chat: 'chat',
+      device_probe: 'probe',
+      device_terminal: 'terminal',
+      device_music: 'music',
+    }
+    const activeSection = sectionMap[route.kind]
+
+    let body: ReactNode
     switch (route.kind) {
       case 'device':
-        return <DevicePage device={targetDevice} devices={devices} session={session} notice={deviceNotice} />
+        body = <DevicePage device={targetDevice} devices={devices} session={session} />
+        break
       case 'device_chat':
-        return (
+        body = (
           <ChatPage
             device={targetDevice}
             devices={devices}
@@ -264,145 +308,219 @@ export function WorkspaceShell({
             onBack={() => goTo('/')}
           />
         )
+        break
       case 'device_probe':
-        return <ProbePage key={targetDevice.id} device={targetDevice} session={session} />
+        body = <ProbePage key={targetDevice.id} device={targetDevice} session={session} />
+        break
       case 'device_terminal':
-        return <TerminalPage device={targetDevice} />
+        body = <TerminalPage device={targetDevice} />
+        break
       case 'device_music':
-        return <MusicPage key={targetDevice.id} device={targetDevice} session={session} />
+        body = <MusicPage key={targetDevice.id} device={targetDevice} session={session} />
+        break
     }
+
+    return (
+      <Box style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+        <DeviceSubNav device={targetDevice} active={activeSection} />
+        <Box style={{ flex: 1, minHeight: 0, overflow: isFullHeightView ? 'hidden' : 'auto' }}>
+          {body}
+        </Box>
+      </Box>
+    )
   }
 
   return (
-    <div className="workspace workspace-v2">
-      <header className="topbar">
-        <div className="topbar-brand">
-          <button
-            type="button"
-            className="brand-home-button"
-            onClick={() => goTo('/')}
-            aria-label="返回 GhostHand 设备总览"
-          >
-            {brand}
-          </button>
-          <span className="pin-live-pill">
-            <span className={'pin-live-dot' + (onlineCount === 0 ? ' is-idle' : '')} aria-hidden="true" />
-            <span>{onlineCount}/{devices.length} 在线</span>
-          </span>
-        </div>
+    <>
+      <AppShell
+        header={{ height: 56 }}
+        navbar={{
+          width: 248,
+          breakpoint: 'sm',
+          collapsed: { desktop: isOverview, mobile: !mobileNavOpened },
+        }}
+        padding={0}
+      >
+        <AppShell.Header>
+          <Group h="100%" px="md" justify="space-between" wrap="nowrap">
+            <Group gap="sm" wrap="nowrap">
+              <Burger
+                opened={mobileNavOpened}
+                onClick={toggleMobileNav}
+                hiddenFrom="sm"
+                size="sm"
+                aria-label="导航菜单"
+              />
+              <UnstyledButton onClick={() => goTo('/')} aria-label="返回设备总览">
+                <Brand />
+              </UnstyledButton>
+              <Badge
+                size="sm"
+                variant="dot"
+                color={onlineCount > 0 ? 'teal' : 'gray'}
+                visibleFrom="xs"
+                className="tabular-nums"
+              >
+                {onlineCount}/{devices.length} 在线
+              </Badge>
+            </Group>
 
-        <div className="topbar-actions">
-          <button
-            type="button"
-            className="secondary-button topbar-palette-btn"
-            onClick={() => setPalette(true)}
-            title="快速切换设备与页面"
-          >
-            <Search size={14} aria-hidden="true" />
-            <span>快速切换</span>
-            <kbd className="pin-kbd">Ctrl K</kbd>
-          </button>
-          {freeChatDevice && (
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="随意闲聊"
-              title="随意闲聊"
-              onClick={() => goTo('/chat')}
-            >
-              <Bot size={17} />
-            </button>
-          )}
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="添加设备"
-            title="添加设备"
-            onClick={() => goTo('/devices/new')}
-          >
-            <Plus size={17} />
-          </button>
-          {isOverview && (
-            <button
-              type="button"
-              className="icon-button"
-              aria-label="系统设置"
-              title="系统设置"
-              onClick={() => goTo(settingsPath('model'))}
-            >
-              <Settings size={17} />
-            </button>
-          )}
-          {themeButton}
-          <span className="user-name" title={session.username}>{session.username}</span>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="退出登录"
-            title="退出登录"
-            onClick={() => logout.mutate()}
-            disabled={logout.isPending}
-          >
-            <LogOut size={16} />
-          </button>
-        </div>
-      </header>
+            <Group gap="xs" wrap="nowrap">
+              <Button
+                variant="default"
+                size="xs"
+                radius="md"
+                visibleFrom="sm"
+                leftSection={<Search size={14} />}
+                rightSection={<Kbd size="xs">Ctrl K</Kbd>}
+                onClick={() => spotlight.open()}
+                fw={400}
+                c="dimmed"
+              >
+                快速跳转
+              </Button>
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                size="lg"
+                hiddenFrom="sm"
+                aria-label="搜索"
+                onClick={() => spotlight.open()}
+              >
+                <Search size={18} />
+              </ActionIcon>
 
-      {logout.isError && <div className="global-error" role="alert">{errorText(logout.error)}</div>}
+              {freeChatDevice && (
+                <Tooltip label="随意闲聊">
+                  <ActionIcon
+                    variant={route.kind === 'free_chat' ? 'light' : 'subtle'}
+                    color={route.kind === 'free_chat' ? 'indigo' : 'gray'}
+                    size="lg"
+                    visibleFrom="sm"
+                    aria-label="随意闲聊"
+                    onClick={() => goTo('/chat')}
+                  >
+                    <Bot size={18} />
+                  </ActionIcon>
+                </Tooltip>
+              )}
 
-      <div className={'workspace-v2-body' + (isOverview ? ' is-overview' : ' is-panel')}>
-        {!isOverview && (
+              <Tooltip label="添加设备">
+                <ActionIcon
+                  variant={route.kind === 'pairing' ? 'light' : 'subtle'}
+                  color={route.kind === 'pairing' ? 'indigo' : 'gray'}
+                  size="lg"
+                  visibleFrom="sm"
+                  aria-label="添加设备"
+                  onClick={() => goTo('/devices/new')}
+                >
+                  <Plus size={18} />
+                </ActionIcon>
+              </Tooltip>
+
+              {isOverview && (
+                <Tooltip label="系统设置">
+                  <ActionIcon
+                    variant="subtle"
+                    color="gray"
+                    size="lg"
+                    visibleFrom="sm"
+                    aria-label="系统设置"
+                    onClick={() => goTo(settingsPath('model'))}
+                  >
+                    <Settings size={18} />
+                  </ActionIcon>
+                </Tooltip>
+              )}
+
+              <ColorSchemeToggle />
+
+              <Menu position="bottom-end" width={180}>
+                <Menu.Target>
+                  <Button
+                    variant="subtle"
+                    color="gray"
+                    size="xs"
+                    px="xs"
+                    leftSection={<User size={15} />}
+                  >
+                    <Text size="xs" fw={500} truncate maw={88} visibleFrom="xs">
+                      {session.username}
+                    </Text>
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Label>{session.username}</Menu.Label>
+                  <Menu.Item leftSection={<Settings size={14} />} onClick={() => goTo(settingsPath('model'))}>
+                    系统设置
+                  </Menu.Item>
+                  <Menu.Divider />
+                  <Menu.Item
+                    color="red"
+                    leftSection={<LogOut size={14} />}
+                    disabled={logout.isPending}
+                    onClick={() => logout.mutate()}
+                  >
+                    退出登录
+                  </Menu.Item>
+                </Menu.Dropdown>
+              </Menu>
+            </Group>
+          </Group>
+        </AppShell.Header>
+
+        <AppShell.Navbar>
           <DeviceRail
             devices={devices}
             activeDeviceId={activeDeviceId}
+            isOverview={isOverview}
+            isFreeChat={route.kind === 'free_chat'}
+            isPairing={route.kind === 'pairing'}
             settingsActive={route.kind === 'settings'}
+            freeChatEnabled={Boolean(freeChatDevice)}
             onSelectOverview={() => goTo('/')}
-            onSelectDevice={switchRailDevice}
+            onSelectFreeChat={() => goTo('/chat')}
+            onSelectDevice={d => goTo(deviceChatPath(d.id))}
+            onSelectPairing={() => goTo('/devices/new')}
             onSelectSettings={() => goTo(settingsPath('model'))}
           />
-        )}
-        <main className="workspace-v2-main">
-          <PinPageTransition routeKey={routeTransitionKey}>
-            {renderMainContent()}
-          </PinPageTransition>
-        </main>
-      </div>
+        </AppShell.Navbar>
 
-      <PinCommandDialog open={palette} onClose={() => setPalette(false)} title="快速跳转">
-        <Command label="搜索设备或页面">
-          <div className="command-search">
-            <Search size={16} />
-            <Command.Input placeholder="输入设备名称、分组或页面…" autoFocus />
-          </div>
-          <Command.List>
-            <Command.Empty>没有匹配项。</Command.Empty>
-            <Command.Item value="overview" keywords={['总览', '首页']} onSelect={() => { setPalette(false); goTo('/') }}>
-              <span>返回设备总览</span>
-            </Command.Item>
-            <Command.Item value="add-device" keywords={['添加', '配对', 'ssh']} onSelect={() => { setPalette(false); goTo('/devices/new') }}>
-              <span>接入新设备</span>
-            </Command.Item>
-            <Command.Item value="settings" keywords={['设置', '模型', '音频']} onSelect={() => { setPalette(false); goTo(settingsPath('model')) }}>
-              <span>系统设置</span>
-            </Command.Item>
-            {devices.map(device => (
-              <Command.Item
-                key={device.id}
-                value={device.id}
-                keywords={[device.name, device.group, device.os_version]}
-                onSelect={() => {
-                  setPalette(false)
-                  goTo(deviceDetailPath(device.id))
-                }}
-              >
-                <DeviceIcon device={device} />
-                <span>{device.name}</span>
-                <Connection state={device.conn_state} />
-              </Command.Item>
-            ))}
-          </Command.List>
-        </Command>
-      </PinCommandDialog>
-    </div>
+        <AppShell.Main
+          style={{
+            height: '100dvh',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          }}
+        >
+          {logout.isError && (
+            <Alert color="red" icon={<AlertCircle size={16} />} radius={0}>
+              {errorText(logout.error)}
+            </Alert>
+          )}
+          <Box
+            style={{
+              flex: 1,
+              minHeight: 0,
+              overflow: isFullHeightView || activeDeviceId ? 'hidden' : 'auto',
+            }}
+          >
+            {renderMainContent()}
+          </Box>
+        </AppShell.Main>
+      </AppShell>
+
+      <Spotlight
+        actions={spotlightActions}
+        nothingFound="没有匹配项"
+        highlightQuery
+        shortcut={['mod + K']}
+        searchProps={{
+          leftSection: <Search size={16} />,
+          placeholder: '搜索设备、分组或页面…',
+        }}
+      />
+    </>
   )
 }

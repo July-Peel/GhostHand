@@ -1,41 +1,56 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Bot, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  Center,
+  Container,
+  CopyButton,
+  Divider,
+  Group,
+  Loader,
+  NumberInput,
+  PasswordInput,
+  SegmentedControl,
+  Select,
+  SimpleGrid,
+  Stack,
+  Tabs,
+  Text,
+  Textarea,
+  TextInput,
+  Title,
+  useMantineColorScheme,
+} from '@mantine/core'
+import { notifications } from '@mantine/notifications'
+import { Activity, Bot, Check, Copy, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from '../api'
 import type { Session, SystemSettings } from '../api'
 import { AudioSettings } from '../audio-settings'
 import { ProbePresetSettings } from '../components/probe/ProbePresetSettings'
-import { SelectionList } from '../components/pin-ui/SelectionList'
-import { ThemeSwitch } from '../components/pin-ui/ThemeSwitch'
-import type { SelectionListItem, ThemeMode } from '../components/pin-ui/models'
 import { settingsPath, useRouter } from '../app/router'
 import type { SettingsSection } from '../app/router'
 
-const SECTIONS: SelectionListItem<SettingsSection>[] = [
-  { value: 'model', label: '模型接口', accent: '#6366f1', dark: '#312e81', activeText: '#ffffff', icon: <Bot size={14} aria-hidden="true" /> },
-  { value: 'storage', label: 'WebDAV 存储', accent: '#0ea5e9', dark: '#0c4a6e', activeText: '#ffffff', icon: <HardDrive size={14} aria-hidden="true" /> },
-  { value: 'account', label: '账号与主题', accent: '#f59e0b', dark: '#78350f', activeText: '#1f1300', icon: <KeyRound size={14} aria-hidden="true" /> },
-  { value: 'mcp', label: 'MCP 令牌', accent: '#10b981', dark: '#064e3b', activeText: '#ffffff', icon: <Plug size={14} aria-hidden="true" /> },
-  { value: 'audio', label: '音频与语音', accent: '#ec4899', dark: '#831843', activeText: '#ffffff', icon: <Music2 size={14} aria-hidden="true" /> },
-  { value: 'probe', label: '网络探针', accent: '#8b5cf6', dark: '#4c1d95', activeText: '#ffffff', icon: <Activity size={14} aria-hidden="true" /> },
+const SECTIONS: { value: SettingsSection; label: string; icon: React.ReactNode }[] = [
+  { value: 'model', label: '模型', icon: <Bot size={14} /> },
+  { value: 'storage', label: 'WebDAV', icon: <HardDrive size={14} /> },
+  { value: 'account', label: '账号与外观', icon: <KeyRound size={14} /> },
+  { value: 'mcp', label: 'MCP', icon: <Plug size={14} /> },
+  { value: 'audio', label: '音频', icon: <Music2 size={14} /> },
+  { value: 'probe', label: '探针库', icon: <Activity size={14} /> },
 ]
 
-type Feedback = { ok: boolean; text: string }
-
-/** Standalone routed Settings page (`/settings/:section`, zero `showModal`, dirty-form guard). */
 export function SettingsPage({
   section,
   session,
-  theme,
-  onThemeChange,
   onPasswordChanged,
   onToggleMock,
 }: {
   section: SettingsSection
   session: Session
-  theme?: ThemeMode
-  onThemeChange?: (next: ThemeMode) => void
   onPasswordChanged: () => void
   onToggleMock: () => void
 }) {
@@ -48,7 +63,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!dirty) return
-    return registerGuard(() => window.confirm('当前设置表单有未保存的更改，确定离开此页面吗？'))
+    return registerGuard(() => window.confirm('有未保存的修改，确定离开？'))
   }, [dirty, registerGuard])
 
   const query = useQuery({
@@ -60,38 +75,28 @@ export function SettingsPage({
   })
 
   return (
-    <div className="page-scroll">
-      <div className="page-container">
-        <header className="page-header-card">
-          <div>
-            <h1>系统设置</h1>
-            <p className="settings-hint">独立配置页面；所有表单按分类独立保存，不回填或持久化敏感凭据至浏览器本地。</p>
-          </div>
-        </header>
+    <Container size="md" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
+      <Stack gap="md">
+        <Title order={3}>系统设置</Title>
 
-        <div className="settings-page-layout">
-          <aside className="settings-side-nav" aria-label="设置分类">
-            <SelectionList
-              compact
-              label="设置分类"
-              value={section}
-              onChange={next => navigate(settingsPath(next))}
-              items={SECTIONS}
-            />
-          </aside>
+        <Tabs value={section} onChange={v => v && navigate(settingsPath(v as SettingsSection))}>
+          <Box style={{ overflowX: 'auto' }} mb="md">
+            <Tabs.List style={{ flexWrap: 'nowrap' }}>
+              {SECTIONS.map(item => (
+                <Tabs.Tab key={item.value} value={item.value} leftSection={item.icon}>
+                  {item.label}
+                </Tabs.Tab>
+              ))}
+            </Tabs.List>
+          </Box>
 
-          <div className="page-section-card settings-page-body">
+          <Card padding="md">
             {section === 'account' && (
-              <>
-                {onThemeChange && (
-                  <div className="settings-form">
-                    <h3>界面主题与物理切换动效（Pin-UI ThemeSwitch）</h3>
-                    <p className="settings-hint">支持水滴、细雨与烟花三种原生 Pin-UI 主题过渡动效，点击中间图标即可切换全局浅色/深色模式。</p>
-                    <ThemeSwitch theme={theme} onThemeChange={onThemeChange} />
-                  </div>
-                )}
+              <Stack gap="lg">
+                <AppearanceSection />
+                <Divider />
                 <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
-              </>
+              </Stack>
             )}
             {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
             {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}
@@ -103,9 +108,16 @@ export function SettingsPage({
               />
             )}
             {(section === 'storage' || section === 'model') && !query.data && (
-              query.isPending
-                ? <p className="settings-hint" role="status">正在读取设置…</p>
-                : <p className="inline-error" role="alert">{errorText(query.error)} <button type="button" className="text-button" onClick={() => void query.refetch()}>重试</button></p>
+              query.isPending ? (
+                <Center py="xl"><Loader size="sm" /></Center>
+              ) : (
+                <Alert color="red" variant="light">
+                  <Group justify="space-between">
+                    <Text size="sm">{errorText(query.error)}</Text>
+                    <Button size="compact-xs" variant="subtle" onClick={() => void query.refetch()}>重试</Button>
+                  </Group>
+                </Alert>
+              )
             )}
             {section === 'storage' && query.data && (
               <WebDAVForm initial={query.data.webdav} token={session.csrf_token} onDirty={setDirty} />
@@ -113,10 +125,29 @@ export function SettingsPage({
             {section === 'model' && query.data && (
               <ModelForm initial={query.data.llm} token={session.csrf_token} onDirty={setDirty} />
             )}
-          </div>
-        </div>
-      </div>
-    </div>
+          </Card>
+        </Tabs>
+      </Stack>
+    </Container>
+  )
+}
+
+function AppearanceSection() {
+  const { colorScheme, setColorScheme } = useMantineColorScheme()
+  return (
+    <Stack gap="xs">
+      <Text fw={600} size="sm">界面主题</Text>
+      <SegmentedControl
+        w="fit-content"
+        value={colorScheme}
+        onChange={v => setColorScheme(v as 'light' | 'dark' | 'auto')}
+        data={[
+          { value: 'light', label: '浅色' },
+          { value: 'dark', label: '深色' },
+          { value: 'auto', label: '跟随系统' },
+        ]}
+      />
+    </Stack>
   )
 }
 
@@ -131,53 +162,80 @@ function MCPForm({ csrf }: { csrf: string }) {
     onSuccess: ({ created_at, token }) => {
       setIssued(token ?? '')
       client.setQueryData(key, { created_at })
+      notifications.show({ message: token ? '已生成新令牌' : '令牌已撤销', color: 'teal' })
     },
     gcTime: 0,
   })
   const active = Boolean(status.data?.created_at)
+  const endpoint = new URL('/api/mcp', window.location.origin).href
 
   return (
-    <div className="settings-form">
-      <h3>MCP 访问令牌</h3>
-      <p className="settings-hint">外部 MCP 客户端可通过此令牌调用设备工具。</p>
-      <label>Streamable HTTP 地址<input readOnly value={new URL('/api/mcp', window.location.origin).href} /></label>
-      {status.isPending && <p className="settings-hint" role="status">正在读取令牌状态…</p>}
-      {status.isError && <p className="inline-error" role="alert">{errorText(status.error)}</p>}
-      {status.isSuccess && <p className="settings-hint" role="status">{active ? '令牌已启用。重新生成会使旧令牌失效。' : '尚未生成令牌。'}</p>}
-      {issued && (
-        <label>新令牌（仅显示一次）
-          <input value={issued} readOnly autoComplete="off" spellCheck={false} onFocus={e => e.currentTarget.select()} />
-        </label>
+    <Stack gap="sm">
+      <Text fw={600} size="sm">MCP 访问令牌</Text>
+      <Group gap="xs" align="flex-end" wrap="nowrap">
+        <TextInput label="Endpoint" readOnly value={endpoint} flex={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }} />
+        <CopyButton value={endpoint}>
+          {({ copied, copy }) => (
+            <Button variant="default" leftSection={copied ? <Check size={14} /> : <Copy size={14} />} onClick={copy}>
+              {copied ? '已复制' : '复制'}
+            </Button>
+          )}
+        </CopyButton>
+      </Group>
+
+      {status.isPending && <Loader size="xs" />}
+      {status.isError && <Alert color="red" variant="light">{errorText(status.error)}</Alert>}
+      {status.isSuccess && (
+        <Text size="xs" c="dimmed">{active ? '令牌已启用' : '尚未生成令牌'}</Text>
       )}
-      {change.isError && <p className="inline-error" role="alert">{errorText(change.error)}</p>}
-      <div className="settings-model-row">
-        <button className="primary-button" type="button" disabled={change.isPending || !status.isSuccess} onClick={() => change.mutate('issue')}>
-          {active ? '重新生成令牌' : '生成令牌'}
-        </button>
-        {active && <button className="secondary-button" type="button" disabled={change.isPending} onClick={() => change.mutate('revoke')}>撤销令牌</button>}
-      </div>
-    </div>
+
+      {issued && (
+        <Group gap="xs" align="flex-end" wrap="nowrap">
+          <TextInput label="新令牌（仅显示一次）" readOnly value={issued} flex={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }} />
+          <CopyButton value={issued}>
+            {({ copied, copy }) => (
+              <Button variant="light" leftSection={copied ? <Check size={14} /> : <Copy size={14} />} onClick={copy}>
+                {copied ? '已复制' : '复制'}
+              </Button>
+            )}
+          </CopyButton>
+        </Group>
+      )}
+
+      {change.isError && <Alert color="red" variant="light">{errorText(change.error)}</Alert>}
+
+      <Group gap="xs">
+        <Button size="sm" loading={change.isPending && change.variables === 'issue'} disabled={!status.isSuccess} onClick={() => change.mutate('issue')}>
+          {active ? '重新生成' : '生成令牌'}
+        </Button>
+        {active && (
+          <Button size="sm" variant="light" color="red" loading={change.isPending && change.variables === 'revoke'} onClick={() => change.mutate('revoke')}>
+            撤销
+          </Button>
+        )}
+      </Group>
+    </Stack>
   )
 }
 
 function PasswordForm({ token, onChanged, onDirty }: { token: string; onChanged: () => void; onDirty: (d: boolean) => void }) {
+  const [current, setCurrent] = useState('')
+  const [nextPw, setNextPw] = useState('')
+  const [confirmPw, setConfirmPw] = useState('')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
-    const fields = new FormData(event.currentTarget)
-    const current = String(fields.get('current_password'))
-    const password = String(fields.get('new_password'))
-    if (password !== fields.get('confirm_password')) {
+    if (nextPw !== confirmPw) {
       setError('两次输入的新密码不一致。')
       return
     }
     setPending(true)
     setError('')
     try {
-      await api.changePassword(current, password, token)
+      await api.changePassword(current, nextPw, token)
       onDirty(false)
       onChanged()
     } catch (failure) {
@@ -188,16 +246,17 @@ function PasswordForm({ token, onChanged, onDirty }: { token: string; onChanged:
   }
 
   return (
-    <form className="settings-form" onSubmit={submit} onChange={() => onDirty(true)}>
-      <h3>修改管理员密码</h3>
-      <p className="settings-hint">至少 12 个字符。修改后，所有会话都需要重新登录。</p>
-      <fieldset disabled={pending}>
-        <label>当前密码<input name="current_password" type="password" autoComplete="current-password" maxLength={256} required /></label>
-        <label>新密码<input name="new_password" type="password" autoComplete="new-password" minLength={12} maxLength={256} required /></label>
-        <label>确认新密码<input name="confirm_password" type="password" autoComplete="new-password" minLength={12} maxLength={256} required /></label>
-      </fieldset>
-      {error && <p className="inline-error" role="alert">{error}</p>}
-      <button className="primary-button" type="submit" disabled={pending}>{pending ? '正在修改…' : '修改密码'}</button>
+    <form onSubmit={submit}>
+      <Stack gap="sm" maw={420}>
+        <Text fw={600} size="sm">修改密码</Text>
+        <PasswordInput label="当前密码" autoComplete="current-password" maxLength={256} required disabled={pending} value={current} onChange={e => { setCurrent(e.currentTarget.value); onDirty(true) }} />
+        <PasswordInput label="新密码（至少 12 位）" autoComplete="new-password" minLength={12} maxLength={256} required disabled={pending} value={nextPw} onChange={e => { setNextPw(e.currentTarget.value); onDirty(true) }} />
+        <PasswordInput label="确认新密码" autoComplete="new-password" minLength={12} maxLength={256} required disabled={pending} value={confirmPw} onChange={e => { setConfirmPw(e.currentTarget.value); onDirty(true) }} />
+        {error && <Alert color="red" variant="light">{error}</Alert>}
+        <Group justify="flex-start">
+          <Button type="submit" loading={pending}>修改密码</Button>
+        </Group>
+      </Stack>
     </form>
   )
 }
@@ -207,38 +266,40 @@ function WebDAVForm({ initial, token, onDirty }: { initial: SystemSettings['webd
   const [username, setUsername] = useState(initial.username)
   const [password, setPassword] = useState(initial.password)
   const [pending, setPending] = useState(false)
-  const [feedback, setFeedback] = useState<Feedback | null>(null)
+  const [error, setError] = useState('')
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
     const endpoint = url.trim()
     setPending(true)
-    setFeedback(null)
+    setError('')
     try {
       await api.saveWebDAV(endpoint, endpoint ? username.trim() : '', endpoint ? password : '', token)
       setURL(endpoint)
       setUsername(endpoint ? username.trim() : '')
       if (!endpoint) setPassword('')
       onDirty(false)
-      setFeedback({ ok: true, text: '设置已保存。' })
+      notifications.show({ message: 'WebDAV 设置已保存', color: 'teal' })
     } catch (failure) {
-      setFeedback({ ok: false, text: errorText(failure) })
+      setError(errorText(failure))
     } finally {
       setPending(false)
     }
   }
 
   return (
-    <form className="settings-form" onSubmit={submit}>
-      <h3>WebDAV 存储</h3>
-      <fieldset disabled={pending}>
-        <label>WebDAV 地址<input type="url" value={url} onChange={e => { setURL(e.target.value); onDirty(true) }} placeholder="https://nas.example.com/remote.php/dav/files/user/" spellCheck={false} maxLength={2048} /></label>
-        <label>用户名<input value={username} onChange={e => { setUsername(e.target.value); onDirty(true) }} autoComplete="off" maxLength={256} /></label>
-        <label>密码<input type="text" value={password} onChange={e => { setPassword(e.target.value); onDirty(true) }} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096} /></label>
-      </fieldset>
-      {feedback && <p className={feedback.ok ? 'settings-saved' : 'inline-error'} role={feedback.ok ? 'status' : 'alert'}>{feedback.text}</p>}
-      <button className="primary-button" type="submit" disabled={pending}>{pending ? '保存中…' : '保存设置'}</button>
+    <form onSubmit={submit}>
+      <Stack gap="sm" maw={520}>
+        <Text fw={600} size="sm">WebDAV 存储</Text>
+        <TextInput label="WebDAV 地址" type="url" value={url} disabled={pending} placeholder="https://nas.example.com/dav/" maxLength={2048} onChange={e => { setURL(e.currentTarget.value); onDirty(true) }} />
+        <TextInput label="用户名" value={username} disabled={pending} autoComplete="off" maxLength={256} onChange={e => { setUsername(e.currentTarget.value); onDirty(true) }} />
+        <TextInput label="密码" value={password} disabled={pending} autoComplete="off" maxLength={4096} onChange={e => { setPassword(e.currentTarget.value); onDirty(true) }} />
+        {error && <Alert color="red" variant="light">{error}</Alert>}
+        <Group justify="flex-start">
+          <Button type="submit" loading={pending}>保存</Button>
+        </Group>
+      </Stack>
     </form>
   )
 }
@@ -249,24 +310,25 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
   const [key, setKey] = useState(initial.api_key)
   const [model, setModel] = useState(initial.model)
   const [instructions, setInstructions] = useState(initial.instructions)
-  const [compactThreshold, setCompactThreshold] = useState(String(initial.compact_threshold))
-  const [maxBrainSteps, setMaxBrainSteps] = useState(String(initial.max_brain_steps ?? 188))
+  const [compactThreshold, setCompactThreshold] = useState<number | string>(initial.compact_threshold)
+  const [maxBrainSteps, setMaxBrainSteps] = useState<number | string>(initial.max_brain_steps ?? 188)
   const [models, setModels] = useState<string[] | null>(null)
   const [pending, setPending] = useState<'list' | 'save' | null>(null)
-  const [feedback, setFeedback] = useState<Feedback | null>(null)
+  const [error, setError] = useState('')
 
   async function fetchModels() {
     const endpoint = url.trim()
     if (!endpoint || pending) return
     setPending('list')
-    setFeedback(null)
+    setError('')
     try {
       const { models: available } = await api.listModels(endpoint, key, token)
       setModels(available)
       setModel(previous => available.includes(previous) ? previous : '')
-      setFeedback(available.length === 0 ? { ok: false, text: '模型接口未返回可选模型。' } : { ok: true, text: `已获取 ${available.length} 个模型。` })
+      if (available.length === 0) setError('接口未返回可选模型。')
+      else notifications.show({ message: `已获取 ${available.length} 个模型`, color: 'teal' })
     } catch (failure) {
-      setFeedback({ ok: false, text: errorText(failure) })
+      setError(errorText(failure))
     } finally {
       setPending(null)
     }
@@ -277,17 +339,17 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
     if (pending) return
     const endpoint = url.trim()
     const threshold = Number(compactThreshold)
-    if (!compactThreshold || !Number.isInteger(threshold) || (threshold !== 0 && (threshold < 20000 || threshold > 200000))) {
-      setFeedback({ ok: false, text: '自动压缩阈值须为 20000 至 200000 Tokens，填 0 可关闭。' })
+    if (!Number.isInteger(threshold) || (threshold !== 0 && (threshold < 20000 || threshold > 200000))) {
+      setError('自动压缩阈值须为 20000–200000（或 0 关闭）。')
       return
     }
     const maxSteps = Number(maxBrainSteps)
-    if (!maxBrainSteps.trim() || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 999) {
-      setFeedback({ ok: false, text: '最大推理步数须为 1 至 999 的整数。' })
+    if (!Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 999) {
+      setError('最大推理步数须为 1–999。')
       return
     }
     setPending('save')
-    setFeedback(null)
+    setError('')
     try {
       const custom = instructions.trim()
       await api.saveLLM(endpoint, endpoint ? model : '', endpoint ? key : '', custom === initial.default_instructions ? '' : custom, threshold, maxSteps, token)
@@ -297,41 +359,61 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
       onDirty(false)
       void client.invalidateQueries({ queryKey: settingsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
-      setFeedback({ ok: true, text: '设置已保存。' })
+      notifications.show({ message: '模型设置已保存', color: 'teal' })
     } catch (failure) {
-      setFeedback({ ok: false, text: errorText(failure) })
+      setError(errorText(failure))
     } finally {
       setPending(null)
     }
   }
 
+  const modelOptions = models
+    ? models.map(id => ({ value: id, label: id }))
+    : model ? [{ value: model, label: model }] : []
+
   return (
-    <form className="settings-form" onSubmit={submit}>
-      <h3>OpenAI Responses 模型接口</h3>
-      <fieldset disabled={pending !== null}>
-        <label>API Base URL<input type="url" value={url} placeholder="https://api.openai.com/v1" onChange={e => { setURL(e.target.value); setModels(null); onDirty(true) }} spellCheck={false} maxLength={2048} /></label>
-        <label>API Key<input type="text" value={key} onChange={e => { setKey(e.target.value); setModels(null); onDirty(true) }} autoComplete="off" autoCapitalize="none" spellCheck={false} maxLength={4096} /></label>
-        <div className="settings-model-row">
-          <label>
-            模型
-            <select value={model} required={url.trim() !== ''} onChange={e => { setModel(e.target.value); onDirty(true) }}>
-              <option value="">{models ? '请选择模型' : '先获取模型列表'}</option>
-              {models === null && model && <option value={model}>{model}</option>}
-              {models?.map(id => <option key={id} value={id}>{id}</option>)}
-            </select>
-          </label>
-          <button type="button" className="secondary-button" disabled={!url.trim() || pending !== null} onClick={() => void fetchModels()}>
-            {pending === 'list' ? '获取中…' : '获取模型'}
-          </button>
-        </div>
-        <label>系统提示词（Instructions）<textarea rows={8} maxLength={16000} value={instructions} spellCheck={false} onChange={e => { setInstructions(e.target.value); onDirty(true) }} /></label>
-        <button type="button" className="secondary-button settings-reset-prompt" onClick={() => { setInstructions(initial.default_instructions); onDirty(true) }}>恢复默认提示词</button>
-        <label>自动压缩阈值（Tokens）<input type="number" min={0} max={200000} step={1} required value={compactThreshold} onChange={e => { setCompactThreshold(e.target.value); onDirty(true) }} /></label>
-        <label>最大推理步数（轮）<input type="number" min={1} max={999} step={1} required value={maxBrainSteps} onChange={e => { setMaxBrainSteps(e.target.value); onDirty(true) }} /></label>
-        <p className="settings-hint">单次 AI 任务最多执行的模型推理轮数，范围 1 至 999，默认 188。同一轮内的多个工具调用共用一个推理步。</p>
-      </fieldset>
-      {feedback && <p className={feedback.ok ? 'settings-saved' : 'inline-error'} role={feedback.ok ? 'status' : 'alert'}>{feedback.text}</p>}
-      <button className="primary-button" type="submit" disabled={pending !== null}>{pending === 'save' ? '保存中…' : '保存设置'}</button>
+    <form onSubmit={submit}>
+      <Stack gap="sm">
+        <Text fw={600} size="sm">OpenAI Responses 接口</Text>
+        <TextInput label="API Base URL" type="url" placeholder="https://api.openai.com/v1" disabled={pending !== null} maxLength={2048} value={url} onChange={e => { setURL(e.currentTarget.value); setModels(null); onDirty(true) }} />
+        <TextInput label="API Key" autoComplete="off" disabled={pending !== null} maxLength={4096} value={key} onChange={e => { setKey(e.currentTarget.value); setModels(null); onDirty(true) }} />
+        <Group align="flex-end" gap="xs" wrap="nowrap">
+          <Select
+            flex={1}
+            label="模型"
+            searchable
+            placeholder={models ? '选择模型' : '先获取模型列表'}
+            data={modelOptions}
+            value={model || null}
+            disabled={pending !== null}
+            onChange={v => { setModel(v ?? ''); onDirty(true) }}
+          />
+          <Button variant="default" loading={pending === 'list'} disabled={!url.trim() || pending !== null} onClick={() => void fetchModels()}>
+            获取模型
+          </Button>
+        </Group>
+
+        <Stack gap={4}>
+          <Group justify="space-between">
+            <Text size="sm" fw={500}>系统提示词</Text>
+            <Button size="compact-xs" variant="subtle" onClick={() => { setInstructions(initial.default_instructions); onDirty(true) }}>
+              恢复默认
+            </Button>
+          </Group>
+          <Textarea minRows={6} maxRows={14} autosize maxLength={16000} disabled={pending !== null} value={instructions} onChange={e => { setInstructions(e.currentTarget.value); onDirty(true) }} />
+        </Stack>
+
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+          <NumberInput label="自动压缩阈值 (Tokens)" min={0} max={200000} disabled={pending !== null} value={compactThreshold} onChange={v => { setCompactThreshold(v); onDirty(true) }} />
+          <NumberInput label="最大推理步数" min={1} max={999} disabled={pending !== null} value={maxBrainSteps} onChange={v => { setMaxBrainSteps(v); onDirty(true) }} />
+        </SimpleGrid>
+
+        {error && <Alert color="red" variant="light">{error}</Alert>}
+
+        <Group justify="flex-start">
+          <Button type="submit" loading={pending === 'save'} disabled={pending !== null}>保存</Button>
+        </Group>
+      </Stack>
     </form>
   )
 }

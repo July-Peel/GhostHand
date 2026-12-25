@@ -1,8 +1,9 @@
-import { isValidElement, useState } from 'react'
+import { isValidElement } from 'react'
 import type { ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
+import { ActionIcon, Anchor, Box, CopyButton, Group, Paper, Table, Text, Tooltip } from '@mantine/core'
 import { Check, Copy } from 'lucide-react'
 
 function safeUrl(value: string): string {
@@ -28,7 +29,6 @@ function extractText(node: ReactNode): string {
 }
 
 function CodeBlock({ children }: { children: ReactNode }) {
-  const [copied, setCopied] = useState(false)
   let lang = ''
   if (isValidElement<{ className?: string }>(children) && typeof children.props.className === 'string') {
     const match = /language-([A-Za-z0-9_+-]+)/.exec(children.props.className)
@@ -36,56 +36,59 @@ function CodeBlock({ children }: { children: ReactNode }) {
   }
   const code = extractText(children).replace(/\n$/, '')
 
-  async function copyCode() {
-    try {
-      await navigator.clipboard.writeText(code)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1600)
-    } catch {
-      // Ignore clipboard permission errors in restricted contexts.
-    }
-  }
-
   return (
-    <div className="md-code-block">
-      <div className="md-code-header">
-        <span>{lang || 'text'}</span>
-        <button type="button" className="md-copy-button" onClick={() => void copyCode()} aria-label="复制代码">
-          {copied ? <><Check size={12} /> 已复制</> : <><Copy size={12} /> 复制</>}
-        </button>
-      </div>
+    <Paper withBorder radius="sm" my="xs" style={{ overflow: 'hidden' }}>
+      <Group
+        justify="space-between"
+        px="xs"
+        py={4}
+        style={{ borderBottom: '1px solid var(--mantine-color-default-border)', background: 'var(--mantine-color-default-hover)' }}
+      >
+        <Text size="xs" c="dimmed" ff="monospace">{lang || 'text'}</Text>
+        <CopyButton value={code} timeout={1500}>
+          {({ copied, copy }) => (
+            <Tooltip label={copied ? '已复制' : '复制'}>
+              <ActionIcon variant="subtle" color={copied ? 'teal' : 'gray'} size="xs" onClick={copy} aria-label="复制代码">
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+              </ActionIcon>
+            </Tooltip>
+          )}
+        </CopyButton>
+      </Group>
       <pre>{children}</pre>
-    </div>
+    </Paper>
   )
 }
 
 export function MarkdownContent({ text }: { text: string }) {
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkBreaks]}
-      urlTransform={safeUrl}
-      components={{
-        pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-        table: ({ children }) => (
-          <div className="md-table-wrap">
-            <table>{children}</table>
-          </div>
-        ),
-        a: ({ href, children }) => (
-          href
-            ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
-            : <span>{children}</span>
-        ),
-        img: ({ src, alt }) => (
-          src && src.startsWith('/api/attachments/')
-            ? <img src={src} alt={alt ?? ''} loading="lazy" />
-            : src
-              ? <a href={src} target="_blank" rel="noopener noreferrer">{alt || src}</a>
-              : null
-        ),
-      }}
-    >
-      {text}
-    </ReactMarkdown>
+    <Box className="gh-markdown">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkBreaks]}
+        urlTransform={safeUrl}
+        components={{
+          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+          table: ({ children }) => (
+            <Table.ScrollContainer minWidth={320} my="xs">
+              <Table withTableBorder withColumnBorders striped fz="xs">{children}</Table>
+            </Table.ScrollContainer>
+          ),
+          a: ({ href, children }) => (
+            href
+              ? <Anchor href={href} target="_blank" rel="noopener noreferrer" size="sm">{children}</Anchor>
+              : <span>{children}</span>
+          ),
+          img: ({ src, alt }) => (
+            src && src.startsWith('/api/attachments/')
+              ? <img src={src} alt={alt ?? ''} loading="lazy" />
+              : src
+                ? <Anchor href={src} target="_blank" rel="noopener noreferrer" size="sm">{alt || src}</Anchor>
+                : null
+          ),
+        }}
+      >
+        {text}
+      </ReactMarkdown>
+    </Box>
   )
 }

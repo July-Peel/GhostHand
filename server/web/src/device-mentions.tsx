@@ -41,7 +41,7 @@ export function renderDeviceMentions(text: string, tokens: ReadonlyMap<string, D
       if (!text.startsWith(token, start + 1) || (next !== undefined && !mentionBoundary(String.fromCodePoint(next)))) continue
       if (device && device.id !== selfID) {
         if (start > offset) parts.push(text.slice(offset, start))
-        parts.push(<span key={start} className="mention-tag" title={device.id}>@{device.name || device.id}</span>)
+        parts.push(<span key={start} className="gh-mention-tag" title={device.id}>@{device.name || device.id}</span>)
         offset = end
       }
       start = end - 1

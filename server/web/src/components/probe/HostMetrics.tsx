@@ -1,20 +1,24 @@
+import { Card, Paper, Progress, SimpleGrid, Stack, Text } from '@mantine/core'
 import type { HostMetricsHistory, HostSnapshot } from '../../services/probes'
 import { TrafficPanel } from './TrafficPanel'
 
-function formatGiBPair(usedStr: string | null | undefined, totalStr: string | null | undefined): string {
-  if (!usedStr || !totalStr) return '—'
+function formatGiBPair(usedStr: string | null | undefined, totalStr: string | null | undefined): { pct: number | null; text: string } {
+  if (!usedStr || !totalStr) return { pct: null, text: '—' }
   const used = Number(usedStr)
   const total = Number(totalStr)
-  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return '—'
-  const pct = ((used / total) * 100).toFixed(1)
-  return `${(used / (1024 ** 3)).toFixed(1)} / ${(total / (1024 ** 3)).toFixed(1)} GiB（${pct}%）`
+  if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return { pct: null, text: '—' }
+  const pct = (used / total) * 100
+  return {
+    pct,
+    text: `${(used / (1024 ** 3)).toFixed(1)} / ${(total / (1024 ** 3)).toFixed(1)} GiB`,
+  }
 }
 
 function formatUptime(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec)) return '—'
   const h = Math.floor(sec / 3600)
   const m = Math.floor((sec % 3600) / 60)
-  return `${h} 小时 ${m} 分钟`
+  return `${h} 小时 ${m} 分`
 }
 
 export function HostMetrics({
@@ -29,40 +33,55 @@ export function HostMetrics({
   history: HostMetricsHistory | null
 }) {
   if (!hostSupported) {
-    return <p className="probe-empty-note">当前设备未声明主机资源采样能力（不影响 TCPing 监测）。</p>
+    return <Card padding="md"><Text size="sm" c="dimmed">设备不支持主机资源采样</Text></Card>
   }
   if (!hostEnabled) {
-    return <p className="probe-empty-note">主机资源采样默认关闭，可在上方勾选「主机资源采样（可选）」开启。</p>
+    return <Card padding="md"><Text size="sm" c="dimmed">请在上方开启「主机资源采样」</Text></Card>
   }
 
+  const cpuPct = latest?.cpu_pct !== null && latest?.cpu_pct !== undefined ? latest.cpu_pct : null
+  const mem = formatGiBPair(latest?.mem_used_bytes, latest?.mem_total_bytes)
+  const disk = formatGiBPair(latest?.disk_used_bytes, latest?.disk_total_bytes)
+
   return (
-    <section className="host-metrics-section" aria-label="主机资源概览">
-      <div className="tcp-kpi-grid">
-        <div className="tcp-kpi-card">
-          <span className="tcp-kpi-label">CPU 利用率</span>
-          <strong className="tcp-kpi-value">
-            {latest?.cpu_pct !== null && latest?.cpu_pct !== undefined ? `${latest.cpu_pct.toFixed(1)}%` : '—'}
-          </strong>
-          <span className="tcp-kpi-sub">计数纪元 {latest?.counter_epoch ?? '—'}</span>
-        </div>
-        <div className="tcp-kpi-card">
-          <span className="tcp-kpi-label">物理内存</span>
-          <strong className="tcp-kpi-value">{formatGiBPair(latest?.mem_used_bytes, latest?.mem_total_bytes)}</strong>
-          <span className="tcp-kpi-sub">采样周期 {latest ? `${Math.round(latest.period_ms / 1000)}s` : '—'}</span>
-        </div>
-        <div className="tcp-kpi-card">
-          <span className="tcp-kpi-label">磁盘占用</span>
-          <strong className="tcp-kpi-value">{formatGiBPair(latest?.disk_used_bytes, latest?.disk_total_bytes)}</strong>
-          <span className="tcp-kpi-sub">在线固定卷</span>
-        </div>
-        <div className="tcp-kpi-card">
-          <span className="tcp-kpi-label">运行时长</span>
-          <strong className="tcp-kpi-value">{formatUptime(latest?.uptime_s)}</strong>
-          <span className="tcp-kpi-sub">主机采样与 TCPing 独立编号</span>
-        </div>
-      </div>
+    <Stack gap="md">
+      <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="sm">
+        <Paper withBorder p="sm" radius="md">
+          <Stack gap={6}>
+            <Text size="xs" c="dimmed">CPU</Text>
+            <Text size="lg" fw={700} className="tabular-nums">{cpuPct !== null ? `${cpuPct.toFixed(1)}%` : '—'}</Text>
+            <Progress value={cpuPct ?? 0} size="xs" color={(cpuPct ?? 0) > 85 ? 'red' : 'indigo'} />
+          </Stack>
+        </Paper>
+
+        <Paper withBorder p="sm" radius="md">
+          <Stack gap={6}>
+            <Text size="xs" c="dimmed">内存</Text>
+            <Text size="lg" fw={700} className="tabular-nums">{mem.pct !== null ? `${mem.pct.toFixed(0)}%` : '—'}</Text>
+            <Progress value={mem.pct ?? 0} size="xs" color="teal" />
+            <Text size="11px" c="dimmed" className="tabular-nums">{mem.text}</Text>
+          </Stack>
+        </Paper>
+
+        <Paper withBorder p="sm" radius="md">
+          <Stack gap={6}>
+            <Text size="xs" c="dimmed">磁盘</Text>
+            <Text size="lg" fw={700} className="tabular-nums">{disk.pct !== null ? `${disk.pct.toFixed(0)}%` : '—'}</Text>
+            <Progress value={disk.pct ?? 0} size="xs" color="blue" />
+            <Text size="11px" c="dimmed" className="tabular-nums">{disk.text}</Text>
+          </Stack>
+        </Paper>
+
+        <Paper withBorder p="sm" radius="md">
+          <Stack gap={6}>
+            <Text size="xs" c="dimmed">运行时长</Text>
+            <Text size="lg" fw={700} className="tabular-nums">{formatUptime(latest?.uptime_s)}</Text>
+            <Text size="11px" c="dimmed">周期 {latest ? `${Math.round(latest.period_ms / 1000)}s` : '—'}</Text>
+          </Stack>
+        </Paper>
+      </SimpleGrid>
 
       <TrafficPanel latest={latest} points={history?.points ?? []} />
-    </section>
+    </Stack>
   )
 }

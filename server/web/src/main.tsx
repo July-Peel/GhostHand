@@ -1,21 +1,38 @@
-/**
- * GhostHand 2.0 Web 工作台入口：挂载双主题状态管理、Pin-UI 登录视图与主工作台外壳。
- */
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Hand, LoaderCircle } from 'lucide-react'
+import {
+  ActionIcon,
+  Button,
+  Center,
+  Group,
+  Loader,
+  MantineProvider,
+  Stack,
+  Text,
+  ThemeIcon,
+  Tooltip,
+  useComputedColorScheme,
+  useMantineColorScheme,
+} from '@mantine/core'
+import { ModalsProvider } from '@mantine/modals'
+import { Notifications } from '@mantine/notifications'
+import { Hand, Moon, Sun } from 'lucide-react'
+import '@mantine/core/styles.css'
+import '@mantine/notifications/styles.css'
+import '@mantine/spotlight/styles.css'
+import '@mantine/charts/styles.css'
+import '@mantine/dropzone/styles.css'
+import './styles.css'
 import { api, errorText, sessionKey } from './api'
 import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
 import { WorkspaceShell } from './app/WorkspaceShell'
-import { HaloSignIn } from './components/pin-ui/HaloSignIn'
-import { CompactThemeToggle } from './components/pin-ui/ThemeSwitch'
-import type { ThemeMode } from './components/pin-ui/models'
+import { LoginPage } from './pages/Login'
 import { useDraftsStore } from './state/drafts'
 import { useOverviewStore } from './state/overview'
 import { usePlayerStore } from './state/player'
 import { useProbeStore } from './state/probeStore'
-import './styles.css'
+import { colorSchemeManager, theme } from './theme'
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   void navigator.serviceWorker.register('/sw.js').catch(error => console.warn('GhostHand PWA', error))
@@ -23,43 +40,46 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
-/**
- * 渲染工作台顶栏品牌标识组件。
- */
 export function Brand() {
   return (
-    <div className="brand">
-      <span className="brand-mark"><Hand size={18} aria-hidden="true" /></span>
-      <span>GhostHand</span>
-    </div>
+    <Group gap={8} wrap="nowrap">
+      <ThemeIcon size={30} radius="md" variant="gradient" gradient={{ from: 'indigo', to: 'violet', deg: 135 }}>
+        <Hand size={16} aria-hidden="true" />
+      </ThemeIcon>
+      <Text fw={700} size="md" style={{ letterSpacing: '-0.02em' }}>
+        GhostHand
+      </Text>
+    </Group>
   )
 }
 
-/**
- * 读取本地持久化或系统首选的双主题初始值。
- */
-function initialTheme(): ThemeMode {
-  const saved = localStorage.getItem('ghosthand-theme')
-  if (saved === 'light' || saved === 'dark') return saved
-  return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+export function ColorSchemeToggle() {
+  const { setColorScheme } = useMantineColorScheme()
+  const computed = useComputedColorScheme('light', { getInitialValueInEffect: true })
+  const isDark = computed === 'dark'
+
+  return (
+    <Tooltip label={isDark ? '浅色模式' : '深色模式'}>
+      <ActionIcon
+        variant="subtle"
+        color="gray"
+        size="lg"
+        radius="md"
+        aria-label={isDark ? '切换浅色模式' : '切换深色模式'}
+        onClick={() => setColorScheme(isDark ? 'light' : 'dark')}
+      >
+        {isDark ? <Sun size={18} /> : <Moon size={18} />}
+      </ActionIcon>
+    </Tooltip>
+  )
 }
 
-/**
- * 应用根组件：同步双主题 DOM 属性、维护登录会话与工作台路由入口。
- */
 function App() {
   const client = useQueryClient()
   const { pathname, search, navigate } = useRouter()
-  const [theme, setTheme] = useState<ThemeMode>(initialTheme)
   const [loginNotice, setLoginNotice] = useState('')
   const [deepLinkTarget] = useState(() => sanitizeRedirectTarget(pathname + search))
   const session = useQuery({ queryKey: sessionKey, queryFn: ({ signal }) => api.session(signal) })
-
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme
-    document.documentElement.classList.toggle('dark', theme === 'dark')
-    localStorage.setItem('ghosthand-theme', theme)
-  }, [theme])
 
   useEffect(() => {
     function clearSession() {
@@ -76,39 +96,45 @@ function App() {
   }, [client])
 
   if (session.isPending) {
-    return <main className="centered-state" role="status"><LoaderCircle size={20} className="spin" /> 正在加载工作台</main>
-  }
-  if (session.isError && session.data === undefined) {
     return (
-      <main className="centered-state">
-        <p role="alert">{errorText(session.error)}</p>
-        <button className="secondary-button" onClick={() => void session.refetch()}>重试</button>
-      </main>
+      <Center h="100dvh">
+        <Group gap="sm">
+          <Loader size="sm" />
+          <Text size="sm" c="dimmed">正在加载工作台</Text>
+        </Group>
+      </Center>
     )
   }
+
+  if (session.isError && session.data === undefined) {
+    return (
+      <Center h="100dvh" p="md">
+        <Stack align="center" gap="sm">
+          <Text c="red" size="sm" role="alert">{errorText(session.error)}</Text>
+          <Button variant="default" size="sm" onClick={() => void session.refetch()}>重试</Button>
+        </Stack>
+      </Center>
+    )
+  }
+
   if (!session.data) {
     return (
-      <HaloSignIn
+      <LoginPage
+        notice={loginNotice}
         onLogin={value => {
           setLoginNotice('')
           client.setQueryData(sessionKey, value)
           navigate(deepLinkTarget, { replace: true })
         }}
-        theme={theme}
-        onThemeChange={setTheme}
-        notice={loginNotice}
       />
     )
   }
+
   return (
     <WorkspaceShell
       session={session.data}
-      brand={<Brand />}
-      theme={theme}
-      onThemeChange={setTheme}
-      themeButton={<CompactThemeToggle theme={theme} onChange={setTheme} />}
       onPasswordChanged={() => {
-        setLoginNotice('管理员密码已更新，请使用新密码登录。')
+        setLoginNotice('密码已更新，请重新登录。')
         window.dispatchEvent(new Event('ghosthand:unauthorized'))
       }}
     />
@@ -117,10 +143,15 @@ function App() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider>
-        <App />
-      </RouterProvider>
-    </QueryClientProvider>
+    <MantineProvider theme={theme} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
+      <ModalsProvider labels={{ confirm: '确认', cancel: '取消' }}>
+        <Notifications position="top-right" autoClose={3200} />
+        <QueryClientProvider client={queryClient}>
+          <RouterProvider>
+            <App />
+          </RouterProvider>
+        </QueryClientProvider>
+      </ModalsProvider>
+    </MantineProvider>
   </StrictMode>,
 )

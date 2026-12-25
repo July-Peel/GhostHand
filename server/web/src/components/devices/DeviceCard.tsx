@@ -1,3 +1,16 @@
+import {
+  Badge,
+  Box,
+  Button,
+  Card,
+  Divider,
+  Group,
+  Progress,
+  SimpleGrid,
+  Stack,
+  Text,
+  UnstyledButton,
+} from '@mantine/core'
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, Info, MessageSquare } from 'lucide-react'
 import type {
   Device,
@@ -6,14 +19,13 @@ import type {
   DeviceProbeHostSnapshot,
   DeviceProbeSummary,
 } from '../../api'
-import { PinSpotlightCard } from '../pin-ui/PinSpotlightCard'
 import { DeviceIdentity } from './DeviceIdentity'
 import { StatusLine } from './StatusLine'
 import { formatLatencyMs, formatRatePct, TCP_OUTCOME_LABELS } from '../../services/probes'
 import { useProbeStore } from '../../state/probeStore'
 
 const shortTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
-const BAR_SLOT_COUNT = 26
+const BAR_SLOT_COUNT = 22
 
 function formatBytesAuto(raw: string | number | null | undefined): string {
   if (raw === null || raw === undefined) return '—'
@@ -36,7 +48,7 @@ function formatBytesPair(usedRaw: string | null | undefined, totalRaw: string | 
   const div = unit === 'GB' ? 1024 ** 3 : 1024 ** 2
   return {
     pct,
-    text: `${(used / div).toFixed(2)} / ${(total / div).toFixed(2)} ${unit}`,
+    text: `${(used / div).toFixed(1)} / ${(total / div).toFixed(1)} ${unit}`,
   }
 }
 
@@ -52,18 +64,17 @@ function formatRateBps(bps: number | null | undefined): string {
 function formatUptimeBadge(sec: number | null | undefined): string | null {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec < 0) return null
   const days = Math.floor(sec / 86400)
-  if (days >= 1) return `${days} 天`
+  if (days >= 1) return `${days}天`
   const hours = Math.floor(sec / 3600)
-  if (hours >= 1) return `${hours} 小时`
-  const mins = Math.max(1, Math.floor(sec / 60))
-  return `${mins} 分钟`
+  if (hours >= 1) return `${hours}小时`
+  return `${Math.max(1, Math.floor(sec / 60))}分`
 }
 
-function barToneClass(bar: DeviceCardBarPoint | null): string {
-  if (!bar) return 'is-empty'
-  if (bar.outcome !== 'ok') return 'is-err'
-  if (bar.latency_ms !== null && bar.latency_ms >= 180) return 'is-warn'
-  return 'is-ok'
+function barTone(bar: DeviceCardBarPoint | null): string {
+  if (!bar) return 'empty'
+  if (bar.outcome !== 'ok') return 'err'
+  if (bar.latency_ms !== null && bar.latency_ms >= 180) return 'warn'
+  return 'ok'
 }
 
 function HeartbeatBars({ bars }: { bars: DeviceCardBarPoint[] }) {
@@ -74,9 +85,9 @@ function HeartbeatBars({ bars }: { bars: DeviceCardBarPoint[] }) {
     ...trimmed,
   ]
   return (
-    <span className="card-hb-strip" aria-hidden="true">
+    <span className="gh-hb-strip" aria-hidden="true">
       {slots.map((slot, i) => (
-        <i key={i} className={`card-hb-bar ${barToneClass(slot)}`} />
+        <i key={i} className="gh-hb-bar" data-tone={barTone(slot)} />
       ))}
     </span>
   )
@@ -90,64 +101,54 @@ function HostMiniPanel({ host }: { host: DeviceProbeHostSnapshot }) {
   const disk = formatBytesPair(host.disk_used_bytes, host.disk_total_bytes)
 
   return (
-    <div className="card-host-panel">
-      <div className="card-host-bars-grid">
-        <div className="card-host-metric">
-          <div className="card-host-metric-head">
-            <span>CPU</span>
-            <strong>{cpuPct !== null ? `${cpuPct.toFixed(cpuPct < 10 ? 1 : 0)} %` : '—'}</strong>
-          </div>
-          <div className="card-host-track">
-            <i className="card-host-fill" style={{ width: `${cpuPct ?? 0}%` }} />
-          </div>
-        </div>
+    <Stack gap={6}>
+      <SimpleGrid cols={3} spacing="xs">
+        <Stack gap={2}>
+          <Group justify="space-between" gap={4}>
+            <Text size="xs" c="dimmed">CPU</Text>
+            <Text size="xs" fw={600} className="tabular-nums">
+              {cpuPct !== null ? `${cpuPct.toFixed(cpuPct < 10 ? 1 : 0)}%` : '—'}
+            </Text>
+          </Group>
+          <Progress size="xs" value={cpuPct ?? 0} color={(cpuPct ?? 0) > 85 ? 'red' : 'indigo'} />
+        </Stack>
 
-        <div className="card-host-metric">
-          <div className="card-host-metric-head">
-            <span>内存</span>
-            <strong>{mem.pct !== null ? `${Math.round(mem.pct)} %` : '—'}</strong>
-          </div>
-          <div className="card-host-track">
-            <i className="card-host-fill" style={{ width: `${mem.pct ?? 0}%` }} />
-          </div>
-          <span className="card-host-sub">{mem.text}</span>
-        </div>
+        <Stack gap={2}>
+          <Group justify="space-between" gap={4}>
+            <Text size="xs" c="dimmed">内存</Text>
+            <Text size="xs" fw={600} className="tabular-nums">
+              {mem.pct !== null ? `${Math.round(mem.pct)}%` : '—'}
+            </Text>
+          </Group>
+          <Progress size="xs" value={mem.pct ?? 0} color={(mem.pct ?? 0) > 85 ? 'orange' : 'teal'} />
+          <Text size="10px" c="dimmed" truncate className="tabular-nums">{mem.text}</Text>
+        </Stack>
 
-        <div className="card-host-metric is-wide">
-          <div className="card-host-metric-head">
-            <span>硬盘</span>
-            <strong>{disk.pct !== null ? `${Math.round(disk.pct)} %` : '—'}</strong>
-          </div>
-          <div className="card-host-track">
-            <i className="card-host-fill" style={{ width: `${disk.pct ?? 0}%` }} />
-          </div>
-          <span className="card-host-sub">{disk.text}</span>
-        </div>
-      </div>
+        <Stack gap={2}>
+          <Group justify="space-between" gap={4}>
+            <Text size="xs" c="dimmed">磁盘</Text>
+            <Text size="xs" fw={600} className="tabular-nums">
+              {disk.pct !== null ? `${Math.round(disk.pct)}%` : '—'}
+            </Text>
+          </Group>
+          <Progress size="xs" value={disk.pct ?? 0} color={(disk.pct ?? 0) > 90 ? 'red' : 'blue'} />
+          <Text size="10px" c="dimmed" truncate className="tabular-nums">{disk.text}</Text>
+        </Stack>
+      </SimpleGrid>
 
-      <div className="card-host-traffic">
-        <div className="card-host-traffic-col">
-          <span className="card-traffic-speed">
-            <ArrowDown size={11} aria-hidden="true" />
-            <strong>{formatRateBps(host.rx_bps)}</strong>
-          </span>
-          <span className="card-traffic-total">
-            <ArrowDown size={10} aria-hidden="true" />
-            累计 {formatBytesAuto(host.rx_total_bytes)}
-          </span>
-        </div>
-        <div className="card-host-traffic-col">
-          <span className="card-traffic-speed">
-            <ArrowUp size={11} aria-hidden="true" />
-            <strong>{formatRateBps(host.tx_bps)}</strong>
-          </span>
-          <span className="card-traffic-total">
-            <ArrowUp size={10} aria-hidden="true" />
-            累计 {formatBytesAuto(host.tx_total_bytes)}
-          </span>
-        </div>
-      </div>
-    </div>
+      <Group justify="space-between" gap="xs" className="tabular-nums">
+        <Group gap={4} wrap="nowrap">
+          <ArrowDown size={12} color="var(--mantine-color-teal-6)" />
+          <Text size="xs" fw={500}>{formatRateBps(host.rx_bps)}</Text>
+          <Text size="xs" c="dimmed">({formatBytesAuto(host.rx_total_bytes)})</Text>
+        </Group>
+        <Group gap={4} wrap="nowrap">
+          <ArrowUp size={12} color="var(--mantine-color-blue-6)" />
+          <Text size="xs" fw={500}>{formatRateBps(host.tx_bps)}</Text>
+          <Text size="xs" c="dimmed">({formatBytesAuto(host.tx_total_bytes)})</Text>
+        </Group>
+      </Group>
+    </Stack>
   )
 }
 
@@ -155,7 +156,6 @@ export function DeviceCard({
   device,
   showGroup = false,
   focused,
-  index = 0,
   onOpenDetail,
   onOpenChat,
   onOpenProbe,
@@ -163,7 +163,6 @@ export function DeviceCard({
   device: Device
   showGroup?: boolean
   focused?: boolean
-  index?: number
   onOpenDetail: (device: Device) => void
   onOpenChat: (device: Device) => void
   onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
@@ -211,85 +210,76 @@ export function DeviceCard({
   const isLegacyServer = probe === undefined
   const isLegacyAgent = !isSSH && !isLegacyServer && !probe.supported
   const canOpenProbe = !isSSH && !device.is_demo && !device.revoked && !isLegacyAgent
-
   const isStale = probe?.status === 'stale'
   const uptimeLabel = formatUptimeBadge(effectiveHost?.uptime_s)
   const hasAnyProbeContent = Boolean(effectiveHost) || cardTargets.length > 0
 
   return (
-    <PinSpotlightCard
-      className={'device-card' + (device.revoked ? ' is-revoked' : '') + (probe?.enabled ? ' is-probe-active' : '')}
-      dataDeviceCard={device.id}
-      focused={focused}
-      index={index}
+    <Card
+      padding="md"
+      radius="md"
+      withBorder
+      data-device-card={device.id}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        opacity: device.revoked ? 0.72 : 1,
+        borderColor: focused ? 'var(--mantine-color-indigo-5)' : undefined,
+      }}
     >
-      <header className="device-card-head">
-        <DeviceIdentity device={device} />
-        <div className="device-card-title">
-          <button
-            type="button"
-            className="device-card-name-btn"
-            onClick={() => onOpenDetail(device)}
-          >
-            {device.name}
-          </button>
-          <p className="device-card-os" title={subtitle}>{subtitle}</p>
-        </div>
-        {uptimeLabel && (
-          <span className="card-uptime-pill" title="节点连续运行时长">
-            <i className="card-uptime-dot" aria-hidden="true" />
-            {uptimeLabel}
-          </span>
-        )}
-        {device.is_demo && <span className="demo-label">模拟</span>}
-      </header>
+      <Group justify="space-between" align="flex-start" wrap="nowrap" gap="sm">
+        <Group wrap="nowrap" gap="sm" miw={0} flex={1}>
+          <DeviceIdentity device={device} />
+          <Box miw={0} flex={1}>
+            <UnstyledButton
+              className="device-card-name-btn"
+              onClick={() => onOpenDetail(device)}
+              style={{ maxWidth: '100%' }}
+            >
+              <Text fw={600} size="sm" truncate>{device.name}</Text>
+            </UnstyledButton>
+            <Text size="xs" c="dimmed" truncate title={subtitle}>{subtitle || '—'}</Text>
+          </Box>
+        </Group>
+
+        <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
+          {uptimeLabel && <Badge size="xs" variant="light" color="teal">{uptimeLabel}</Badge>}
+          {device.is_demo && <Badge size="xs" variant="outline" color="gray">模拟</Badge>}
+        </Group>
+      </Group>
 
       <StatusLine device={device} />
 
-      <div className="device-card-body">
+      <Box flex={1} style={{ opacity: isStale ? 0.7 : 1 }}>
         {isSSH ? (
-          <p className="card-probe-muted">SSH 接入不支持探针</p>
-        ) : isLegacyServer ? (
-          <p className="card-probe-muted">当前版本未提供探针</p>
-        ) : isLegacyAgent ? (
-          <p className="card-probe-muted">
-            {probe.reason === 'capability_unknown' ? '探针能力待确认，请升级 Core' : '旧版 Core 暂不支持探针，请升级'}
-          </p>
+          <Text size="xs" c="dimmed">SSH 节点</Text>
+        ) : isLegacyServer || isLegacyAgent ? (
+          <Text size="xs" c="dimmed">暂不支持探针</Text>
         ) : !probe.enabled ? (
-          <div className="card-probe-disabled">
-            <span>网络探针未开启</span>
-            <button type="button" className="text-button" onClick={() => onOpenProbe(device, null, 'latency')}>
-              配置目标
-            </button>
-          </div>
+          <Group justify="space-between" gap="xs">
+            <Text size="xs" c="dimmed">探针未开启</Text>
+            <Button variant="subtle" size="compact-xs" onClick={() => onOpenProbe(device, null, 'latency')}>
+              配置
+            </Button>
+          </Group>
         ) : probe.status === 'pending' && probe.reason === 'no_targets' && !effectiveHost ? (
-          <div className="card-probe-disabled">
-            <span>尚未选择 TCPing 目标</span>
-            <button type="button" className="text-button" onClick={() => onOpenProbe(device, null, 'latency')}>
-              勾选目标
-            </button>
-          </div>
+          <Group justify="space-between" gap="xs">
+            <Text size="xs" c="dimmed">未选监测目标</Text>
+            <Button variant="subtle" size="compact-xs" onClick={() => onOpenProbe(device, null, 'latency')}>
+              选择
+            </Button>
+          </Group>
         ) : hasAnyProbeContent ? (
-          <div className={'card-monitor-box' + (isStale ? ' is-stale' : '')}>
+          <Stack gap="xs">
             {effectiveHost && (
-              <div
-                className="card-host-clickable"
-                role="button"
-                tabIndex={0}
-                onClick={() => onOpenProbe(device, null, 'host')}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    onOpenProbe(device, null, 'host')
-                  }
-                }}
-              >
+              <UnstyledButton onClick={() => onOpenProbe(device, null, 'host')} style={{ width: '100%' }}>
                 <HostMiniPanel host={effectiveHost} />
-              </div>
+              </UnstyledButton>
             )}
 
             {cardTargets.length > 0 && (
-              <div className="card-net-rows">
+              <Stack gap={4}>
                 {cardTargets.map(target => {
                   const abnormal = target.latest_outcome !== null && target.latest_outcome !== 'ok'
                   const lossPct = target.failure_rate_pct ?? target.timeout_rate_pct
@@ -303,63 +293,66 @@ export function DeviceCard({
                           ? formatLatencyMs(target.last_ok_latency_us)
                           : '—'
                   return (
-                    <button
+                    <UnstyledButton
                       key={target.target_id}
-                      type="button"
-                      className={'card-net-row' + (abnormal ? ' is-abnormal' : '')}
                       onClick={() => onOpenProbe(device, target.target_id, 'latency')}
-                      title={`${target.label} (${target.endpoint}) · 点击查看延迟折线图`}
+                      title={`${target.label} (${target.endpoint})`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '3px 6px',
+                        borderRadius: 'var(--mantine-radius-sm)',
+                        background: 'var(--mantine-color-default-hover)',
+                      }}
                     >
-                      <span className="card-net-label">{target.label}</span>
+                      <Text size="xs" truncate maw={84} fw={500}>{target.label}</Text>
                       <HeartbeatBars bars={target.recent_bars} />
-                      <span className="card-net-val">
-                        <strong className={abnormal ? 'is-danger' : undefined}>{rttText}</strong>
+                      <Group gap={4} wrap="nowrap" className="tabular-nums" style={{ flexShrink: 0 }}>
+                        <Text size="xs" fw={600} c={abnormal ? 'red' : undefined}>{rttText}</Text>
                         {lossPct !== null && lossPct !== undefined && lossPct > 0 && (
-                          <em className="card-net-loss">{Math.round(lossPct)}%</em>
+                          <Text size="10px" c="orange">{Math.round(lossPct)}%</Text>
                         )}
-                      </span>
-                    </button>
+                      </Group>
+                    </UnstyledButton>
                   )
                 })}
-              </div>
+              </Stack>
             )}
 
             {isStale && probe.last_sample_at && (
-              <p className="card-probe-stale-time">
-                <AlertTriangle size={11} aria-hidden="true" /> 数据已过期 · 最后采样 {shortTime.format(probe.last_sample_at)}
-              </p>
+              <Group gap={4} c="yellow">
+                <AlertTriangle size={12} />
+                <Text size="xs">数据过期 · {shortTime.format(probe.last_sample_at)}</Text>
+              </Group>
             )}
             {!isStale && tcp && tcp.abnormal_target_count > 0 && cardTargets.length === 0 && (
-              <p className="card-probe-stale-time">
+              <Text size="xs" c="orange">
                 5分超时率 {formatRatePct(tcp.timeout_rate_pct, tcp.timeout_n, tcp.connection_n)}
-              </p>
+              </Text>
             )}
-          </div>
+          </Stack>
         ) : (
-          <p className="card-probe-muted">探针已开启，等待首个采样结果…</p>
+          <Text size="xs" c="dimmed">等待采样…</Text>
         )}
-      </div>
+      </Box>
 
-      <footer className="device-card-actions">
-        <button type="button" className="secondary-button card-action-btn" onClick={() => onOpenChat(device)}>
-          <MessageSquare size={14} aria-hidden="true" />
-          <span>对话</span>
-        </button>
+      <Divider />
+
+      <Group grow gap="xs">
+        <Button variant="light" size="xs" leftSection={<MessageSquare size={14} />} onClick={() => onOpenChat(device)}>
+          对话
+        </Button>
         {canOpenProbe && (
-          <button
-            type="button"
-            className="secondary-button card-action-btn"
-            onClick={() => onOpenProbe(device, null, 'latency')}
-          >
-            <Activity size={14} aria-hidden="true" />
-            <span>{probe?.enabled ? '探针' : '开启探针'}</span>
-          </button>
+          <Button variant="default" size="xs" leftSection={<Activity size={14} />} onClick={() => onOpenProbe(device, null, 'latency')}>
+            探针
+          </Button>
         )}
-        <button type="button" className="secondary-button card-action-btn" onClick={() => onOpenDetail(device)}>
-          <Info size={14} aria-hidden="true" />
-          <span>详情</span>
-        </button>
-      </footer>
-    </PinSpotlightCard>
+        <Button variant="subtle" color="gray" size="xs" leftSection={<Info size={14} />} onClick={() => onOpenDetail(device)}>
+          详情
+        </Button>
+      </Group>
+    </Card>
   )
 }

@@ -1,6 +1,23 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { LoaderCircle, Music2, Search } from 'lucide-react'
+import {
+  Alert,
+  Box,
+  Button,
+  Card,
+  Checkbox,
+  Container,
+  Group,
+  Loader,
+  Modal,
+  SegmentedControl,
+  Select,
+  Stack,
+  Text,
+  TextInput,
+  Title,
+} from '@mantine/core'
+import { Search } from 'lucide-react'
 import { errorText } from '../api'
 import type { Device, Session } from '../api'
 import {
@@ -16,17 +33,16 @@ import { TrackList } from '../components/music/TrackList'
 import { PlayerBar } from '../components/music/PlayerBar'
 import { DownloadQueue } from '../components/music/DownloadQueue'
 import { SourceHealth } from '../components/music/SourceHealth'
-import { PinChips } from '../components/pin-ui/Chips'
-import { deviceChatPath, settingsPath, useRouter } from '../app/router'
+import { settingsPath, useRouter } from '../app/router'
 
 const PLATFORMS = [
-  { id: 'all', label: '全部平台' },
-  { id: 'wy', label: '网易云' },
-  { id: 'tx', label: 'QQ音乐' },
-  { id: 'kg', label: '酷狗' },
-  { id: 'kw', label: '酷我' },
-  { id: 'mg', label: '咪咕' },
-] as const
+  { value: 'all', label: '全部' },
+  { value: 'wy', label: '网易云' },
+  { value: 'tx', label: 'QQ' },
+  { value: 'kg', label: '酷狗' },
+  { value: 'kw', label: '酷我' },
+  { value: 'mg', label: '咪咕' },
+]
 
 const QUALITIES: MusicQuality[] = ['flac', 'hires', '320k', '192k', '128k', 'atmos', 'atmos_plus', 'master']
 
@@ -73,7 +89,6 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
     if (downloadsQuery.data) setDownloads(device.id, downloadsQuery.data)
   }, [device.id, downloadsQuery.data, setDownloads])
 
-  // Debounced search (300ms) with IME composition guard & generation deduplication (Stage 2 B05 #2).
   useEffect(() => {
     if (!supported || device.conn_state !== 'online') return
     const trimmed = keyword.trim()
@@ -114,7 +129,6 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
   }, [device.id, device.conn_state, composing, keyword, page, platform, supported, session.csrf_token, beginSearch, completeSearch, failSearch])
 
   const groups = useMemo(() => groupCandidatesByRecording(candidates), [candidates])
-
   useEffect(() => () => { playbackRevision.current++ }, [])
 
   const playMutation = useMutation({
@@ -155,7 +169,6 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
     let disposed = false
     const currentPlayback = () => usePlayerStore.getState().getDeviceState(device.id).playback
 
-    // Only display device measurements. Schedule the next request after this one settles.
     async function refresh() {
       if (disposed || document.hidden || pending || revision !== playbackRevision.current) return
       const controller = new AbortController()
@@ -226,48 +239,25 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
 
   if (!supported) {
     return (
-      <div className="page-scroll">
-        <div className="page-container">
-          <header className="page-header-card">
-            <div>
-              <h1>设备音乐 · {device.name}</h1>
-              <p className="settings-hint">首版音乐搜索、播放与下载仅面向声明支持的 Windows 与 Android 节点。</p>
-            </div>
-          </header>
-        </div>
-      </div>
+      <Container size="md" py="lg">
+        <Card padding="lg"><Text size="sm" c="dimmed">当前设备不支持音乐功能</Text></Card>
+      </Container>
     )
   }
 
   return (
-    <div className="page-scroll">
-      <div className="page-container">
-        <header className="page-header-card">
-          <div>
-            <div className="agent-actions">
-              <Music2 size={18} aria-hidden="true" />
-              <h1>设备音乐 · {device.name}</h1>
-            </div>
-            <p className="settings-hint">
-              当前播放与下载目标设备：<strong>{device.name}</strong>（{device.platform} · {device.conn_state === 'online' ? '在线' : '离线'}）。切换设备不会误发停止指令给其他设备。
-            </p>
-          </div>
-          <div className="page-header-actions">
-            <button type="button" className="secondary-button" onClick={() => navigate(deviceChatPath(device.id))}>
-              返回对话
-            </button>
-          </div>
-        </header>
+    <Container size="md" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
+      <Stack gap="md">
+        <Card padding="md">
+          <Stack gap="sm">
+            <SourceHealth deviceId={device.id} onOpenAudioSettings={() => navigate(settingsPath('audio'))} />
 
-        <div className="page-section-card">
-          <SourceHealth deviceId={device.id} onOpenAudioSettings={() => navigate(settingsPath('audio'))} />
-
-          <div className="music-search-bar">
-            <div className="overview-search">
-              <Search size={16} aria-hidden="true" />
-              <input
-                aria-label="搜索歌曲或歌手"
-                placeholder="输入歌手与歌名，如：司南 春三月…"
+            <Group gap="sm" wrap="wrap" align="center">
+              <TextInput
+                flex="1 1 220px"
+                placeholder="搜索歌曲或歌手…"
+                leftSection={<Search size={15} />}
+                rightSection={deviceMusic?.searching ? <Loader size="xs" /> : null}
                 maxLength={200}
                 value={keyword}
                 onCompositionStart={() => setComposing(true)}
@@ -275,123 +265,144 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
                   setComposing(false)
                   setQuery(device.id, e.currentTarget.value)
                 }}
-                onChange={e => setQuery(device.id, e.target.value)}
+                onChange={e => setQuery(device.id, e.currentTarget.value)}
               />
-              {deviceMusic?.searching && <LoaderCircle size={15} className="spin" aria-label="搜索中" />}
-            </div>
+              <Box style={{ overflowX: 'auto', maxWidth: '100%' }}>
+                <SegmentedControl
+                  size="xs"
+                  value={platform}
+                  onChange={next => setQuery(device.id, keyword, next)}
+                  data={PLATFORMS}
+                />
+              </Box>
+            </Group>
 
-            <PinChips
-              compact
-              ariaLabel="筛选音乐平台"
-              value={platform}
-              onSelect={next => setQuery(device.id, keyword, next)}
-              items={PLATFORMS.map(p => ({ id: p.id, label: p.label }))}
-            />
-          </div>
+            {deviceMusic?.searchError && <Alert color="red" variant="light">{deviceMusic.searchError}</Alert>}
+            {actionError && <Alert color="red" variant="light">{actionError}</Alert>}
 
-          {deviceMusic?.searchError && <p className="inline-error" role="alert">{deviceMusic.searchError}</p>}
-          {actionError && <p className="inline-error" role="alert">{actionError}</p>}
-
-          {playMutation.isPending && (
-            <div className="agent-actions" role="status">
-              <span>正在准备播放 {playMutation.variables?.candidate.title}</span>
-              <button type="button" className="secondary-button"
-                disabled={controlMutation.isPending || device.conn_state !== 'online'}
-                onClick={() => controlMutation.mutate({ action: 'stop' })}>
-                停止播放
-              </button>
-            </div>
-          )}
-
-          <PlayerBar
-            deviceName={device.name}
-            playback={playback}
-            busy={playbackBusy || device.conn_state !== 'online'}
-            onControl={(action, extra) => controlMutation.mutate({ action, extra })}
-          />
-
-          {downloadTarget && (
-            <form
-              className="target-editor-panel"
-              onSubmit={e => { e.preventDefault(); downloadMutation.mutate(downloadTarget) }}
-            >
-              <div className="target-editor-header">
-                <h3>下载到「{device.name}」：{downloadTarget.title} — {downloadTarget.artist}</h3>
-                <button type="button" className="text-button" onClick={() => setDownloadTarget(null)}>取消</button>
-              </div>
-              <div className="target-editor-grid">
-                <label>
-                  保存目录
-                  <input placeholder="留空使用设备默认目录" value={saveDir} onChange={e => setSaveDir(e.target.value)} maxLength={512} />
-                </label>
-                <label>
-                  期望音质
-                  <select value={dlQuality} onChange={e => setDlQuality(e.target.value as MusicQuality)}>
-                    {QUALITIES.map(q => <option key={q} value={q}>{q.toUpperCase()}</option>)}
-                  </select>
-                </label>
-              </div>
-              <div className="agent-actions">
-                <label className="target-editor-checkbox">
-                  <input type="checkbox" checked={includeLyric} onChange={e => setIncludeLyric(e.target.checked)} />
-                  <span>同时下载歌词</span>
-                </label>
-                <label className="target-editor-checkbox">
-                  <input type="checkbox" checked={overwrite} onChange={e => setOverwrite(e.target.checked)} />
-                  <span>覆盖同名文件</span>
-                </label>
-              </div>
-              <div className="agent-actions">
-                <button type="submit" className="primary-button" disabled={downloadMutation.isPending || device.conn_state !== 'online'}>
-                  {downloadMutation.isPending ? '正在提交…' : '确认下载到设备'}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-
-        <section className="page-section-card">
-          <div className="target-editor-header">
-            <h2>候选曲目</h2>
-            {(page > 1 || total > 20 || candidates.length === 20) && (
-              <nav className="agent-actions" aria-label="曲目分页">
-                <button type="button" className="text-button"
-                  disabled={page === 1 || deviceMusic?.searching || device.conn_state !== 'online'}
-                  onClick={() => setPage(device.id, page - 1)}>上一页</button>
-                <span aria-live="polite">第 {page} 页</span>
-                <button type="button" className="text-button"
-                  disabled={page >= 20 || !candidates.length || (total <= page * 20 && candidates.length < 20) ||
-                    deviceMusic?.searching || device.conn_state !== 'online'}
-                  onClick={() => setPage(device.id, page + 1)}>下一页</button>
-              </nav>
+            {playMutation.isPending && (
+              <Group justify="space-between" gap="xs">
+                <Group gap="xs">
+                  <Loader size="xs" />
+                  <Text size="xs">准备播放 {playMutation.variables?.candidate.title}</Text>
+                </Group>
+                <Button
+                  size="compact-xs"
+                  variant="default"
+                  disabled={controlMutation.isPending || device.conn_state !== 'online'}
+                  onClick={() => controlMutation.mutate({ action: 'stop' })}
+                >
+                  停止
+                </Button>
+              </Group>
             )}
-          </div>
-          {deviceMusic?.partialErrors.map(({ platform: source, error }) => (
-            <p className="settings-hint" key={source + error}>{PLATFORMS.find(p => p.id === source)?.label ?? source} · {error}</p>
-          ))}
-          <TrackList
-            groups={groups}
-            playingTrackId={playback?.status === 'playing' ? playback.track_id : null}
-            busy={controlMutation.isPending || device.conn_state !== 'online'}
-            onPlay={(candidate, quality) => playMutation.mutate({ candidate, quality })}
-            onOpenDownload={candidate => {
-              setOverwrite(false)
-              setDownloadTarget(candidate)
-            }}
-          />
-        </section>
 
-        <section className="page-section-card">
-          <h2>设备下载队列</h2>
-          <DownloadQueue
-            deviceName={device.name}
-            jobs={downloads}
-            canManage={Boolean(device.music_download_manage)}
-            busy={manageDlMutation.isPending || device.conn_state !== 'online'}
-            onManage={(jobId, action) => manageDlMutation.mutate({ jobId, action })}
-          />
-        </section>
-      </div>
-    </div>
+            <PlayerBar
+              deviceName={device.name}
+              playback={playback}
+              busy={playbackBusy || device.conn_state !== 'online'}
+              onControl={(action, extra) => controlMutation.mutate({ action, extra })}
+            />
+          </Stack>
+        </Card>
+
+        <Card padding="md">
+          <Stack gap="sm">
+            <Group justify="space-between" align="center">
+              <Title order={5}>曲目</Title>
+              {(page > 1 || total > 20 || candidates.length === 20) && (
+                <Group gap="xs">
+                  <Button
+                    size="compact-xs"
+                    variant="default"
+                    disabled={page === 1 || deviceMusic?.searching || device.conn_state !== 'online'}
+                    onClick={() => setPage(device.id, page - 1)}
+                  >
+                    上一页
+                  </Button>
+                  <Text size="xs" c="dimmed">第 {page} 页</Text>
+                  <Button
+                    size="compact-xs"
+                    variant="default"
+                    disabled={page >= 20 || !candidates.length || (total <= page * 20 && candidates.length < 20) ||
+                      deviceMusic?.searching || device.conn_state !== 'online'}
+                    onClick={() => setPage(device.id, page + 1)}
+                  >
+                    下一页
+                  </Button>
+                </Group>
+              )}
+            </Group>
+
+            {deviceMusic?.partialErrors.map(({ platform: source, error }) => (
+              <Text size="xs" c="dimmed" key={source + error}>
+                {PLATFORMS.find(p => p.value === source)?.label ?? source}：{error}
+              </Text>
+            ))}
+
+            <TrackList
+              groups={groups}
+              playingTrackId={playback?.status === 'playing' ? playback.track_id : null}
+              busy={controlMutation.isPending || device.conn_state !== 'online'}
+              onPlay={(candidate, quality) => playMutation.mutate({ candidate, quality })}
+              onOpenDownload={candidate => {
+                setOverwrite(false)
+                setDownloadTarget(candidate)
+              }}
+            />
+          </Stack>
+        </Card>
+
+        <Card padding="md">
+          <Stack gap="sm">
+            <Title order={5}>下载队列</Title>
+            <DownloadQueue
+              deviceName={device.name}
+              jobs={downloads}
+              canManage={Boolean(device.music_download_manage)}
+              busy={manageDlMutation.isPending || device.conn_state !== 'online'}
+              onManage={(jobId, action) => manageDlMutation.mutate({ jobId, action })}
+            />
+          </Stack>
+        </Card>
+      </Stack>
+
+      <Modal
+        opened={Boolean(downloadTarget)}
+        onClose={() => setDownloadTarget(null)}
+        title={downloadTarget ? `下载：${downloadTarget.title}` : '下载'}
+      >
+        {downloadTarget && (
+          <form onSubmit={e => { e.preventDefault(); downloadMutation.mutate(downloadTarget) }}>
+            <Stack gap="sm">
+              <Text size="xs" c="dimmed">{downloadTarget.artist} → {device.name}</Text>
+              <TextInput
+                label="保存目录"
+                placeholder="留空使用默认目录"
+                value={saveDir}
+                onChange={e => setSaveDir(e.currentTarget.value)}
+                maxLength={512}
+              />
+              <Select
+                label="音质"
+                value={dlQuality}
+                onChange={v => v && setDlQuality(v as MusicQuality)}
+                data={QUALITIES.map(q => ({ value: q, label: q.toUpperCase() }))}
+              />
+              <Group gap="md">
+                <Checkbox label="下载歌词" checked={includeLyric} onChange={e => setIncludeLyric(e.currentTarget.checked)} />
+                <Checkbox label="覆盖同名文件" checked={overwrite} onChange={e => setOverwrite(e.currentTarget.checked)} />
+              </Group>
+              <Group justify="flex-end" mt="xs">
+                <Button variant="default" onClick={() => setDownloadTarget(null)}>取消</Button>
+                <Button type="submit" loading={downloadMutation.isPending} disabled={device.conn_state !== 'online'}>
+                  开始下载
+                </Button>
+              </Group>
+            </Stack>
+          </form>
+        )}
+      </Modal>
+    </Container>
   )
 }

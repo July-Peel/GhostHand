@@ -1,4 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { ActionIcon, Group, Text } from '@mantine/core'
 import { Terminal, X } from 'lucide-react'
 import { CellAttribute, clamp, CURSOR_COLOR, DEFAULT_BACKGROUND, SELECTION_COLOR, TerminalBuffer } from './terminal-buffer'
 import type { TerminalCell, TerminalFrame, TerminalPosition } from './terminal-buffer'
@@ -513,77 +514,39 @@ export function TerminalSurface({
   return (
     <div
       ref={container}
-      className="terminal-standalone-box"
+      className="gh-terminal-box"
       aria-labelledby={headingID}
       onClick={event => { if (event.target === event.currentTarget) input.current?.focus({ preventScroll: true }) }}
     >
-      <header className="terminal-header">
-        <Terminal size={17} aria-hidden="true" />
-        <h2 id={headingID} title={title || deviceName}>{terminalShellNames[shell]} · {deviceName}</h2>
+      <Group justify="space-between" px="sm" py={6} wrap="nowrap" style={{ borderBottom: '1px solid #262a34' }}>
+        <Group gap={6} wrap="nowrap" miw={0}>
+          <Terminal size={14} aria-hidden="true" />
+          <Text id={headingID} size="xs" fw={600} truncate title={title || deviceName} c="#e4e7ec">
+            {terminalShellNames[shell]} · {deviceName}
+          </Text>
+        </Group>
         {onClose && (
-          <button type="button" className="icon-button terminal-close" title="断开并关闭终端" aria-label="断开并关闭终端" onClick={onClose}>
-            <X size={19} />
-          </button>
+          <ActionIcon variant="subtle" color="gray" size="xs" title="关闭终端" aria-label="关闭终端" onClick={onClose}>
+            <X size={15} />
+          </ActionIcon>
         )}
-      </header>
-      <div className="terminal-viewport">
-        <div ref={surface} className="terminal-surface">
+      </Group>
+      <div className="gh-terminal-viewport">
+        <div ref={surface} className="gh-terminal-surface">
           <canvas ref={canvas} aria-hidden="true" />
-          <textarea ref={input} className="terminal-input" aria-label={`${terminalShellNames[shell]} 终端输入`} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" />
+          <textarea ref={input} className="gh-terminal-input" aria-label={`${terminalShellNames[shell]} 终端输入`} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" />
         </div>
-        <div ref={scrollbar} className="terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
+        <div ref={scrollbar} className="gh-terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
       </div>
-      <div role="status" className={`terminal-status ${status.state}`}>{notice || status.text}</div>
+      <Group px="sm" py={4} style={{ borderTop: '1px solid #262a34' }}>
+        <Text
+          role="status"
+          size="xs"
+          c={status.state === 'connected' ? 'teal.4' : status.state === 'connecting' ? 'yellow.4' : 'dimmed'}
+        >
+          {notice || status.text}
+        </Text>
+      </Group>
     </div>
-  )
-}
-
-export function TerminalModal({ deviceID, deviceName, shell, onClose }: { deviceID: string; deviceName: string; shell: TerminalShell; onClose: () => void }) {
-  const headingID = useId()
-  const dialog = useRef<HTMLDialogElement>(null)
-  const surface = useRef<HTMLDivElement>(null)
-  const canvas = useRef<HTMLCanvasElement>(null)
-  const input = useRef<HTMLTextAreaElement>(null)
-  const scrollbar = useRef<HTMLDivElement>(null)
-  const scrollTrack = useRef<HTMLDivElement>(null)
-  const [status, updateStatus] = useState<Status>({ state: 'connecting', text: '正在连接…' })
-  const [title, updateTitle] = useState('')
-  const [notice, setNotice] = useState('')
-
-  useLayoutEffect(() => {
-    const dialogElement = dialog.current!
-    const inputElement = input.current!
-    dialogElement.showModal()
-    const cleanup = attachTerminal({
-      dialog: dialogElement, input: inputElement, surface: surface.current!, canvas: canvas.current!,
-      scrollbar: scrollbar.current!, scrollTrack: scrollTrack.current!,
-    }, deviceID, shell, updateStatus, updateTitle, setNotice)
-    inputElement.focus({ preventScroll: true })
-    return () => {
-      cleanup?.()
-      dialogElement.close()
-    }
-  }, [deviceID, shell])
-
-  return (
-    <dialog
-      ref={dialog} className="terminal-dialog" aria-labelledby={headingID}
-      onCancel={event => event.preventDefault()}
-      onClick={event => { if (event.target === event.currentTarget) input.current?.focus({ preventScroll: true }) }}
-    >
-      <header className="terminal-header">
-        <Terminal size={17} aria-hidden="true" />
-        <h2 id={headingID} title={title || deviceName}>{terminalShellNames[shell]} · {deviceName}</h2>
-        <button type="button" className="icon-button terminal-close" title="关闭终端" aria-label="关闭终端" onClick={onClose}><X size={19} /></button>
-      </header>
-      <div className="terminal-viewport">
-        <div ref={surface} className="terminal-surface">
-          <canvas ref={canvas} aria-hidden="true" />
-          <textarea ref={input} className="terminal-input" aria-label={`${terminalShellNames[shell]} 终端输入`} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" />
-        </div>
-        <div ref={scrollbar} className="terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
-      </div>
-      <div role="status" className={`terminal-status ${status.state}`}>{notice || status.text}</div>
-    </dialog>
   )
 }
