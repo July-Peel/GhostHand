@@ -1329,10 +1329,16 @@ pub async fn run_single_connection(
                         tokio::spawn(async move {
                             let budget=req.expires_at.saturating_sub(now_unix_ms()).clamp(0,10000);
                             if budget==0{return;}
-                            let status=native.call_method("browser.ext_status",serde_json::json!({"browser":browser}),
+                            let mut status=native.call_method("browser.ext_status",serde_json::json!({"browser":browser}),
                                 std::time::Duration::from_millis(budget as u64)).await.ok()
                                 .and_then(|v|serde_json::from_value::<gh_protocol::BrowserExtensionStatus>(v).ok())
                                 .filter(|s|s.valid_for(browser) && now_unix_ms()<req.expires_at);
+                            if let Some(ref mut st) = status {
+                                if crate::integrations::windows_browser_bridge().is_connected(browser) {
+                                    st.connected = true;
+                                    st.installed = true;
+                                }
+                            }
                             let ok=status.is_some();
                             let result = gh_protocol::DesktopResult {
                                 operation_id: req.operation_id,

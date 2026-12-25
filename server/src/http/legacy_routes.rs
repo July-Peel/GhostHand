@@ -1263,13 +1263,30 @@ async fn post_agent_rdp_credential(
 }
 
 /// 分发 FreeRDP 可选组件二进制（强制校验设备身份，且仅从 `windows-install` 隔离目录读取）。
+/// 内嵌的 Windows FreeRDP 完整依赖归档（含 `wfreerdp.exe` 及全部运行时 DLL，对齐 Go `backend/internal/agents/FreeRDP.zip`）。
+const EMBEDDED_FREERDP_ZIP: &[u8] = include_bytes!("../../assets/FreeRDP.zip");
+
 async fn get_agent_freerdp_component(
     _agent: AgentAuth,
     State(state): State<AppState>,
 ) -> Result<Response, ApiError> {
-    let p = state.agent_keys.windows_install_dir().join("wfreerdp.exe");
-    let bytes = fs::read(p).map_err(|_| ApiError::not_found("未上传 FreeRDP 组件。"))?;
-    build_binary_response(bytes, "application/octet-stream", true)
+    let custom_zip = state.agent_keys.windows_install_dir().join("FreeRDP.zip");
+    let bytes = if custom_zip.is_file() {
+        fs::read(&custom_zip).map_err(|_| ApiError::not_found("无法读取 FreeRDP.zip 组件。"))?
+    } else {
+        EMBEDDED_FREERDP_ZIP.to_vec()
+    };
+    let digest = gh_protocol::sha256_hex(&bytes);
+    let mut resp = build_binary_response(bytes, "application/zip", true)?;
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"FreeRDP.zip\""),
+    );
+    if let Ok(val) = HeaderValue::from_str(&digest) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-ghosthand-sha256"), val);
+    }
+    Ok(resp)
 }
 
 /// 下载指定运维操作收集的诊断日志包（强制校验操作归属当前设备且已上传，防止跨设备越权读取）。

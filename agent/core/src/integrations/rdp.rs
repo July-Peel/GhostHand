@@ -442,6 +442,173 @@ mod win_impl {
         attr != u32::MAX && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0
     }
 
+    /// 校验字节流为合法的 Windows x64 PE32+ 可执行文件（拒绝 DLL 或非 AMD64 二进制）。
+    fn is_amd64_pe_exe(bytes: &[u8]) -> bool {
+        if bytes.len() < 0x100 || &bytes[0..2] != b"MZ" {
+            return false;
+        }
+        let pe_off = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+        if pe_off + 26 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+            return false;
+        }
+        let machine = u16::from_le_bytes(bytes[pe_off + 4..pe_off + 6].try_into().unwrap());
+        let characteristics =
+            u16::from_le_bytes(bytes[pe_off + 22..pe_off + 24].try_into().unwrap());
+        let opt_magic = u16::from_le_bytes(bytes[pe_off + 24..pe_off + 26].try_into().unwrap());
+        machine == 0x8664
+            && opt_magic == 0x020b
+            && (characteristics & 0x0002) != 0
+            && (characteristics & 0x2000) == 0
+    }
+
+    /// 判断本机 `wfreerdp.exe` 是否为 SDL 版本（需要附加 `-sdl-connection-dialog` 参数，对齐 Go `isSDLFreeRDP`）。
+    fn is_sdl_freerdp(client: &Path) -> bool {
+        const NEEDLE: &[u8] = b"sdl-connection-dialog";
+        std::fs::read(client)
+            .map(|data| data.windows(NEEDLE.len()).any(|w| w == NEEDLE))
+            .unwrap_or(false)
+    }
+
+    /// 安全解压受控 `FreeRDP.zip`（解析中央目录 + CRC32 校验 + 路径穿越与体积/文件数上限保护，零额外外部依赖）。
+    fn extract_freerdp_zip(archive: &[u8], stage_dir: &Path) -> Result<(), String> {
+        use flate2::read::DeflateDecoder;
+        use flate2::Crc;
+        use std::io::Read;
+
+        const MAX_FILES: usize = 32;
+        const MAX_TOTAL_BYTES: usize = 128 << 20;
+
+        // 定位 End of Central Directory Record (PK\x05\x06)。
+        let min_eocd = 22usize;
+        if archive.len() < min_eocd {
+            return Err("FreeRDP archive too small".into());
+        }
+        let search_start = archive.len().saturating_sub(65557);
+        let mut eocd_pos = None;
+        for pos in (search_start..=archive.len() - min_eocd).rev() {
+            if &archive[pos..pos + 4] == b"PK\x05\x06" {
+                let comment_len = u16::from_le_bytes([archive[pos + 20], archive[pos + 21]]) as usize;
+                if pos + min_eocd + comment_len == archive.len() {
+                    eocd_pos = Some(pos);
+                    break;
+                }
+            }
+        }
+        let eocd = eocd_pos.ok_or("missing ZIP EOCD record")?;
+        let entry_count = u16::from_le_bytes([archive[eocd + 10], archive[eocd + 11]]) as usize;
+        let cd_size = u32::from_le_bytes(archive[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+        let cd_offset = u32::from_le_bytes(archive[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        if entry_count == 0 || entry_count > MAX_FILES || cd_offset.saturating_add(cd_size) > archive.len() {
+            return Err("invalid FreeRDP ZIP directory metadata".into());
+        }
+
+        let mut cursor = cd_offset;
+        let mut total_bytes = 0usize;
+        let mut has_client = false;
+
+        for _ in 0..entry_count {
+            if cursor + 46 > archive.len() || &archive[cursor..cursor + 4] != b"PK\x01\x02" {
+                return Err("corrupt FreeRDP ZIP central directory entry".into());
+            }
+            let method = u16::from_le_bytes([archive[cursor + 10], archive[cursor + 11]]);
+            let expected_crc = u32::from_le_bytes(archive[cursor + 16..cursor + 20].try_into().unwrap());
+            let comp_size = u32::from_le_bytes(archive[cursor + 20..cursor + 24].try_into().unwrap()) as usize;
+            let uncomp_size = u32::from_le_bytes(archive[cursor + 24..cursor + 28].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes([archive[cursor + 28], archive[cursor + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([archive[cursor + 30], archive[cursor + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([archive[cursor + 32], archive[cursor + 33]]) as usize;
+            let local_off = u32::from_le_bytes(archive[cursor + 42..cursor + 46].try_into().unwrap()) as usize;
+            let name_start = cursor + 46;
+            let name_end = name_start + name_len;
+            if name_end + extra_len + comment_len > archive.len() {
+                return Err("truncated FreeRDP ZIP entry header".into());
+            }
+            let raw_name = std::str::from_utf8(&archive[name_start..name_end])
+                .map_err(|_| "non-UTF8 filename in FreeRDP ZIP")?;
+            cursor = name_end + extra_len + comment_len;
+
+            let is_dir = raw_name.ends_with('/');
+            let normalized = raw_name.replace('\\', "/");
+            if normalized.starts_with('/') || normalized.contains(':') || normalized.contains('\0') {
+                return Err("unsafe absolute path in FreeRDP ZIP".into());
+            }
+            let mut rel_path = PathBuf::new();
+            for part in normalized.split('/') {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part == ".." {
+                    return Err("path traversal in FreeRDP ZIP".into());
+                }
+                rel_path.push(part);
+            }
+            if rel_path.as_os_str().is_empty() {
+                continue;
+            }
+            if is_dir {
+                std::fs::create_dir_all(stage_dir.join(&rel_path))
+                    .map_err(|e| format!("mkdir {}: {e}", rel_path.display()))?;
+                continue;
+            }
+            if uncomp_size > MAX_TOTAL_BYTES || total_bytes.saturating_add(uncomp_size) > MAX_TOTAL_BYTES {
+                return Err("FreeRDP ZIP extracted size exceeds limit".into());
+            }
+            if local_off + 30 > archive.len() || &archive[local_off..local_off + 4] != b"PK\x03\x04" {
+                return Err("corrupt FreeRDP ZIP local file header".into());
+            }
+            let l_name_len = u16::from_le_bytes([archive[local_off + 26], archive[local_off + 27]]) as usize;
+            let l_extra_len = u16::from_le_bytes([archive[local_off + 28], archive[local_off + 29]]) as usize;
+            let data_start = local_off + 30 + l_name_len + l_extra_len;
+            let data_end = data_start.saturating_add(comp_size);
+            if data_end > archive.len() {
+                return Err("truncated FreeRDP ZIP entry payload".into());
+            }
+            let comp_slice = &archive[data_start..data_end];
+            let mut decoded = Vec::with_capacity(uncomp_size);
+            match method {
+                0 => decoded.extend_from_slice(comp_slice),
+                8 => {
+                    let mut dec = DeflateDecoder::new(comp_slice).take((MAX_TOTAL_BYTES - total_bytes + 1) as u64);
+                    dec.read_to_end(&mut decoded)
+                        .map_err(|e| format!("inflate {}: {e}", rel_path.display()))?;
+                }
+                _ => return Err(format!("unsupported ZIP compression method {method}")),
+            }
+            if decoded.len() != uncomp_size {
+                return Err("FreeRDP ZIP entry length mismatch".into());
+            }
+            let mut crc = Crc::new();
+            crc.update(&decoded);
+            if crc.sum() != expected_crc {
+                return Err("FreeRDP ZIP entry CRC mismatch".into());
+            }
+            total_bytes = total_bytes.saturating_add(decoded.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err("FreeRDP ZIP extracted size exceeds limit".into());
+            }
+
+            let final_rel = if rel_path.to_string_lossy().eq_ignore_ascii_case("wfreerdp.exe") {
+                if !is_amd64_pe_exe(&decoded) {
+                    return Err("wfreerdp.exe is not a valid Windows x64 executable".into());
+                }
+                has_client = true;
+                PathBuf::from("wfreerdp.exe")
+            } else {
+                rel_path
+            };
+            let dest = stage_dir.join(&final_rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            std::fs::write(&dest, &decoded).map_err(|e| format!("write {}: {e}", dest.display()))?;
+        }
+
+        if !has_client {
+            return Err("FreeRDP archive does not contain wfreerdp.exe".into());
+        }
+        Ok(())
+    }
+
     /// 在受信任的安装目录中定位 `wfreerdp.exe` 可执行文件。
     fn resolve_freerdp_path() -> Option<PathBuf> {
         let mut dirs = Vec::new();
@@ -464,7 +631,7 @@ mod win_impl {
         None
     }
 
-    /// 若本机尚未安装 `wfreerdp.exe`，尝试从控制端 `/api/agent/components/freerdp` 自动拉取并校验落盘。
+    /// 若本机尚未安装 `wfreerdp.exe`，从控制端 `/api/agent/components/freerdp` 拉取 `FreeRDP.zip`（含全部依赖 DLL）校验 SHA-256 并原子解压落盘。
     async fn ensure_freerdp_client(cfg: &CoreConfig) -> Option<PathBuf> {
         if let Some(existing) = resolve_freerdp_path() {
             return Some(existing);
@@ -472,14 +639,14 @@ mod win_impl {
         if cfg.server.is_empty() || cfg.device_id.is_empty() || cfg.token.is_empty() {
             return None;
         }
-        let target_dir = std::env::var("ProgramFiles")
+        let install_root = std::env::var("ProgramFiles")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .map(|pf| PathBuf::from(pf).join("GhostHand").join("FreeRDP"))
+            .map(|pf| PathBuf::from(pf).join("GhostHand"))
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .and_then(|exe| exe.parent().map(|p| p.join("FreeRDP")))
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf))
             })?;
         let client = build_controller_http_client(cfg).ok()?;
         let url = format!("{}/api/agent/components/freerdp", cfg.server.trim_end_matches('/'));
@@ -497,11 +664,57 @@ mod win_impl {
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = tokio::time::timeout(Duration::from_secs(25), resp.bytes())
+        let expected_sha = resp
+            .headers()
+            .get("x-ghosthand-sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let bytes = tokio::time::timeout(Duration::from_secs(60), resp.bytes())
             .await
             .ok()?
             .ok()?;
-        if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
+        if bytes.len() < 64 || bytes.len() > (64 << 20) {
+            return None;
+        }
+        if let Some(ref exp) = expected_sha {
+            if exp.len() != 64
+                || !exp.bytes().all(|b| b.is_ascii_hexdigit())
+                || gh_protocol::sha256_hex(&bytes) != *exp
+            {
+                tracing::warn!("FreeRDP download checksum mismatch");
+                return None;
+            }
+        }
+        if std::fs::create_dir_all(&install_root).is_err() || !is_ordinary_path(&install_root) {
+            return None;
+        }
+        let target_dir = install_root.join("FreeRDP");
+
+        if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+            let stage_dir = install_root.join(format!(".freerdp-stage-{}", gh_protocol::new_id()));
+            if std::fs::create_dir_all(&stage_dir).is_err() {
+                return None;
+            }
+            if let Err(err) = extract_freerdp_zip(&bytes, &stage_dir) {
+                tracing::warn!(error = %err, "extract FreeRDP.zip failed");
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return None;
+            }
+            if target_dir.exists() {
+                if !is_ordinary_path(&target_dir) || std::fs::remove_dir_all(&target_dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    return None;
+                }
+            }
+            if std::fs::rename(&stage_dir, &target_dir).is_err() {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                return None;
+            }
+            return resolve_freerdp_path();
+        }
+
+        // 兼容旧服务端直接下发裸 `wfreerdp.exe` 的回退路径。
+        if !is_amd64_pe_exe(&bytes) {
             return None;
         }
         if std::fs::create_dir_all(&target_dir).is_err() || !is_ordinary_path(&target_dir) {
@@ -578,22 +791,33 @@ mod win_impl {
             .unwrap_or(false)
     }
 
-    /// 通过本机 PowerShell 探测 RDP TLS 证书 SHA-256 指纹与入站防火墙放行状态。
-    async fn probe_rdp_cert_and_firewall(port: u16) -> (String, bool) {
-        let script = format!(
-            "$ErrorActionPreference='SilentlyContinue'; \
-             $fp=''; \
-             $store = Get-ChildItem 'Cert:\\LocalMachine\\Remote Desktop' | Sort-Object NotAfter -Descending | Select-Object -First 1; \
-             if ($store) {{ \
-                 $sha = [System.Security.Cryptography.SHA256]::Create(); \
-                 $fp = ([BitConverter]::ToString($sha.ComputeHash($store.RawData)) -replace '-','').ToLowerInvariant(); \
-             }}; \
-             $fw = $false; \
-             $rules = Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow | Get-NetFirewallPortFilter | Where-Object {{ $_.Protocol -eq 'TCP' -and ($_.LocalPort -eq '{port}' -or $_.LocalPort -eq 'Any') }}; \
-             if ($rules) {{ $fw = $true }}; \
-             Write-Output ($fp + '|' + $fw)"
-        );
-        let mut cmd = Command::new("powershell.exe");
+    /// 嵌入经生产验证的 Go 1.0 RDP 证书与防火墙探测脚本（先输出证书 JSON，再做可选防火墙探测）。
+    const RDP_PREFLIGHT_SCRIPT: &str =
+        include_str!("../../../../frontend/core/cmd/core/rdp_preflight_windows.ps1");
+
+    /// 通过本机 PowerShell 探测 RDP 监听器真实绑定证书的 SHA-256 指纹（`Win32_TSGeneralSetting` →
+    /// `LocalMachine\My` → `LocalMachine\Remote Desktop` 并校验有效期），以及可选的入站防火墙放行状态。
+    /// 即使防火墙探测耗时超限被终止，也保留先期已输出的证书指纹，避免误报 `E_RDP_CERTIFICATE`。
+    async fn probe_rdp_cert_and_firewall(
+        port: u16,
+        probe_firewall: bool,
+    ) -> (String, Option<bool>) {
+        let ps_exe = std::env::var("SystemRoot")
+            .map(|r| {
+                PathBuf::from(r)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .ok()
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        let probe_flag = if probe_firewall { "$true" } else { "$false" };
+        let script = format!("$Port = {port}\n$ProbeFirewall = {probe_flag}\n{RDP_PREFLIGHT_SCRIPT}");
+
+        let mut cmd = Command::new(&ps_exe);
         cmd.args([
             "-NoLogo",
             "-NoProfile",
@@ -606,28 +830,73 @@ mod win_impl {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .creation_flags(CREATE_NO_WINDOW);
-        let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(8), cmd.output()).await else {
-            return (String::new(), false);
+
+        let Ok(mut child) = cmd.spawn() else {
+            return (String::new(), None);
         };
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if let Some((fp, fw)) = line.split_once('|') {
-            let valid_fp = fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit());
-            return (
-                if valid_fp {
-                    fp.to_ascii_lowercase()
-                } else {
-                    String::new()
-                },
-                fw.eq_ignore_ascii_case("true"),
-            );
+        let mut stdout = child.stdout.take();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+        let reader_buf = Arc::clone(&captured);
+        let reader = tokio::spawn(async move {
+            if let Some(mut out) = stdout.take() {
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = out.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut locked = reader_buf.lock().await;
+                    let remain = (64 * 1024usize).saturating_sub(locked.len());
+                    if remain > 0 {
+                        locked.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+            }
+        });
+
+        let wait_limit = if probe_firewall {
+            Duration::from_secs(9)
+        } else {
+            Duration::from_secs(6)
+        };
+        if tokio::time::timeout(wait_limit, child.wait()).await.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
         }
-        (String::new(), false)
+        let _ = tokio::time::timeout(Duration::from_millis(300), reader).await;
+
+        let text = {
+            let locked = captured.lock().await;
+            String::from_utf8_lossy(&locked).into_owned()
+        };
+
+        let mut fingerprint = String::new();
+        let mut inbound_open: Option<bool> = None;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if fingerprint.is_empty() {
+                if let Some(fp) = val.get("fingerprint").and_then(|v| v.as_str()) {
+                    let clean = fp.trim().to_ascii_lowercase();
+                    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        fingerprint = clean;
+                    }
+                }
+            }
+            if probe_firewall {
+                if let Some(flag) = val.get("inbound_open").and_then(|v| v.as_bool()) {
+                    inbound_open = Some(flag);
+                }
+            }
+        }
+        (fingerprint, inbound_open)
     }
 
     /// 执行完整的 Core Session 0 RDP 预检并返回预检报告、FreeRDP 路径、证书指纹及错误码。
     async fn run_preflight_checks(
         cfg: &CoreConfig,
         port: u16,
+        probe_firewall: bool,
     ) -> (
         CoreRdpPreflightReport,
         Option<PathBuf>,
@@ -696,7 +965,7 @@ mod win_impl {
         .is_ok();
         let freerdp = ensure_freerdp_client(cfg).await;
         let client_available = freerdp.is_some();
-        let (cert_fp, firewall_inbound) = probe_rdp_cert_and_firewall(port).await;
+        let (cert_fp, firewall_inbound) = probe_rdp_cert_and_firewall(port, probe_firewall).await;
         let certificate_available = !cert_fp.is_empty();
         let console = query_console_info();
         let interactive_capable = console.session_id > 0 && !console.user_sid.is_empty();
@@ -736,8 +1005,8 @@ mod win_impl {
             rdp_enabled,
             service_running,
             termservice_running: service_running,
-            firewall_ok: !firewall_inbound,
-            firewall_rdp_inbound_open: Some(firewall_inbound),
+            firewall_ok: firewall_inbound != Some(true),
+            firewall_rdp_inbound_open: firewall_inbound,
             nla_required,
             blank_password_restricted,
             single_session_per_user,
@@ -766,7 +1035,7 @@ mod win_impl {
         operation_id: String,
         port: u16,
     ) -> DesktopResult {
-        let (report, _, _, code) = run_preflight_checks(cfg, port).await;
+        let (report, _, _, code) = run_preflight_checks(cfg, port, true).await;
         preflight_rdp_result(operation_id, &report, code)
     }
 
@@ -904,7 +1173,8 @@ mod win_impl {
         req: DesktopRequest,
         port: u16,
     ) -> DesktopResult {
-        let (preflight, freerdp_opt, cert_fp, pre_code) = run_preflight_checks(cfg, port).await;
+        // 解锁流程仅需校验监听器绑定证书，不做慢速入站防火墙扫描（对齐 Go `rdpNetworkPolicy(..., false)`）。
+        let (preflight, freerdp_opt, cert_fp, pre_code) = run_preflight_checks(cfg, port, false).await;
         if let Some(code) = pre_code {
             return failed_rdp_result(
                 req.operation_id,
@@ -1003,6 +1273,9 @@ mod win_impl {
             "-clipboard".into(),
             "-auto-reconnect".into(),
         ];
+        if is_sdl_freerdp(&freerdp_path) {
+            args.push("-sdl-connection-dialog".into());
+        }
         if cred.password.is_empty() {
             args.push("/p".into());
         } else {
@@ -1061,18 +1334,37 @@ mod win_impl {
             }
         }
 
+        let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
-        let err_reader = tokio::spawn(async move {
+        let out_reader = tokio::spawn(async move {
             let mut buf = Vec::new();
-            if let Some(mut r) = stderr.take() {
-                let mut chunk = [0u8; 2048];
-                while let Ok(n) = r.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
+            let mut out_chunk = [0u8; 2048];
+            let mut err_chunk = [0u8; 2048];
+            let mut out_open = stdout.is_some();
+            let mut err_open = stderr.is_some();
+            while out_open || err_open {
+                tokio::select! {
+                    res = async { stdout.as_mut().unwrap().read(&mut out_chunk).await }, if out_open => {
+                        match res {
+                            Ok(0) | Err(_) => out_open = false,
+                            Ok(n) => {
+                                let remain = 16384usize.saturating_sub(buf.len());
+                                if remain > 0 {
+                                    buf.extend_from_slice(&out_chunk[..n.min(remain)]);
+                                }
+                            }
+                        }
                     }
-                    let remain = 8192usize.saturating_sub(buf.len());
-                    if remain > 0 {
-                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    res = async { stderr.as_mut().unwrap().read(&mut err_chunk).await }, if err_open => {
+                        match res {
+                            Ok(0) | Err(_) => err_open = false,
+                            Ok(n) => {
+                                let remain = 16384usize.saturating_sub(buf.len());
+                                if remain > 0 {
+                                    buf.extend_from_slice(&err_chunk[..n.min(remain)]);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1089,7 +1381,7 @@ mod win_impl {
                 break;
             }
             if let Ok(Some(_)) = child.try_wait() {
-                let logs = err_reader.await.unwrap_or_default();
+                let logs = out_reader.await.unwrap_or_default();
                 abort_code = Some(classify_freerdp_error(&logs));
                 break;
             }

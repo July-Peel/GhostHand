@@ -189,9 +189,16 @@ pub async fn execute_core_or_native_tool(
             if snap.helper_state != "ready" {
                 return Err("E_HELPER_UNAVAILABLE".into());
             }
+            // 若 Windows Chrome/Edge Native Messaging 扩展已连接，直接走原生扩展桥接执行浏览器工具；
+            // 未连接时自动回退至 Helper 侧执行路径。
+            let bridge = crate::integrations::windows_browser_bridge();
+            if let Some(res) = bridge.try_execute_mcp_tool(name, args).await {
+                return res;
+            }
             let mut forward_args = args.clone();
             let mut ext_action = String::new();
             let mut ext_browser = String::from("chrome");
+            let mut ext_token = String::new();
             if name == TOOL_BROWSER_EXT_MANAGE {
                 crate::integrations::prepare_browser_ext_manage_args(&mut forward_args)?;
                 ext_action = forward_args
@@ -205,6 +212,24 @@ pub async fn execute_core_or_native_tool(
                     .and_then(Value::as_str)
                     .unwrap_or("chrome")
                     .to_owned();
+                ext_token = forward_args
+                    .get("install_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                // 卸载时优先通知已连接扩展自行卸载，避免多余的 UI 自动化操作。
+                if (ext_action == "uninstall" || ext_action == "remove")
+                    && bridge.uninstall_connected(&ext_browser).await
+                {
+                    crate::integrations::cleanup_after_browser_ext_uninstall(&ext_browser);
+                    native.set_browser_bridge_ready(bridge.has_any_connected());
+                    return Ok(json!({
+                        "browser": ext_browser,
+                        "action": ext_action,
+                        "uninstalled": true,
+                        "via": "native_messaging"
+                    }));
+                }
             }
             let payload = json!({
                 "call_id": call.call_id.clone(),
@@ -222,10 +247,16 @@ pub async fn execute_core_or_native_tool(
             let unwrapped = unwrap_native_tool_reply(reply)?;
             if name == TOOL_BROWSER_EXT_MANAGE {
                 if ext_action == "install" {
+                    if bridge
+                        .wait_connected(&ext_browser, Duration::from_secs(6))
+                        .await
+                    {
+                        let _ = bridge.close_extensions_tabs(&ext_browser, &ext_token).await;
+                    }
                     native.set_browser_bridge_ready(true);
                 } else if ext_action == "uninstall" || ext_action == "remove" {
                     crate::integrations::cleanup_after_browser_ext_uninstall(&ext_browser);
-                    native.set_browser_bridge_ready(false);
+                    native.set_browser_bridge_ready(bridge.has_any_connected());
                 }
             }
             Ok(unwrapped)

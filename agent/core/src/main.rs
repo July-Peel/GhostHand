@@ -24,7 +24,13 @@ async fn main() -> ExitCode {
     ghosthand_core::tasks::start_runtime_clock();
     let args: Vec<String> = env::args().skip(1).collect();
     if ghosthand_core::integrations::is_native_messaging_host_args(&args) {
-        return ExitCode::SUCCESS;
+        return match ghosthand_core::integrations::run_native_messaging_host().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let cmd = match parse_cli_args(&args) {
         Ok(c) => c,
@@ -126,6 +132,16 @@ async fn main() -> ExitCode {
                 Arc::clone(&ctx.native_helper),
                 shutdown_rx.clone(),
             );
+
+            // Windows 平台同时启动 Chrome/Edge Native Messaging 桥接管道服务端（\\.\pipe\GhostHandChromeBridge）。
+            let _browser_bridge_handle = if platform == gh_protocol::Platform::Windows {
+                ghosthand_core::integrations::spawn_windows_browser_bridge(
+                    Arc::clone(&ctx.native_helper),
+                    shutdown_rx.clone(),
+                )
+            } else {
+                None
+            };
 
             // In `--service` mode (launched by Go or Rust Launcher), closing stdin signals graceful exit
             // and JSON lines carry Windows SCM `ServiceEvent` notifications (Stage 4 C02 / F03).
