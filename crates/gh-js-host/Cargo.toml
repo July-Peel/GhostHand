@@ -5,8 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 description = "GhostHand 2.0 replaceable restricted JS runtime interface for LX music sources"
 
+[features]
+# Statically linked Linux/musl binary running in the Android root module.
+android-module = []
+
 [dependencies]
+aes = "0.8"
 base64.workspace = true
+boa_engine = { version = "0.21", features = ["annex-b"] }
 flate2 = "1"
 gh-protocol.workspace = true
 hex.workspace = true

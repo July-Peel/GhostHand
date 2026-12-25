@@ -198,6 +198,9 @@ impl ScriptNetworkPolicy {
                 .map_err(|e| ScriptNetworkError::Transport(e.without_url().to_string()))?;
             let status = resp.status();
             if status.is_redirection() {
+                if max_hops == 0 {
+                    return Ok((status.as_u16(), resp.headers().clone(), Vec::new()));
+                }
                 if hop == max_hops {
                     return Err(ScriptNetworkError::TooManyRedirects(max_hops));
                 }

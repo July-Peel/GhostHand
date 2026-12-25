@@ -113,8 +113,18 @@ impl RustMediaEngine {
         }))
     }
 
-    /// 动作 3（`load`）：批量加载并验证音源脚本包，返回每条音源的确定性加载结果与能力清单。
+    /// 动作 3（`load`）：批量加载并验证音源脚本包（使用当前平台默认 `lx.env`）。
     pub async fn load_sources(&self, sources: &[MusicSourceItem]) -> Value {
+        self.load_sources_with_env(sources, gh_js_host::default_lx_environment())
+            .await
+    }
+
+    /// 动作 3（`load`）：按指定 `lx.env`（`"mobile"` / `"desktop"`）批量加载并验证音源脚本包，返回每条音源的确定性加载结果与能力清单。
+    pub async fn load_sources_with_env(
+        &self,
+        sources: &[MusicSourceItem],
+        environment: &str,
+    ) -> Value {
         // Four at a time leaves room for all 16 sources inside the load deadline.
         // Borrow scripts so cancelling a batch drops the outstanding VM futures.
         let mut statuses = Vec::with_capacity(sources.len());
@@ -122,7 +132,15 @@ impl RustMediaEngine {
             let init = |index: usize| async move {
                 let src = group.get(index)?;
                 let limits = JsExecutionLimits::default();
-                Some(gh_js_host::init_dynamic_lx_source(&src.script, &self.policy, &limits).await)
+                Some(
+                    gh_js_host::init_dynamic_lx_source_with_env(
+                        &src.script,
+                        &self.policy,
+                        &limits,
+                        environment,
+                    )
+                    .await,
+                )
             };
             let (a, b, c, d) = tokio::join!(init(0), init(1), init(2), init(3));
             for (src, result) in group.iter().zip([a, b, c, d].into_iter().flatten()) {
@@ -168,10 +186,14 @@ impl RustMediaEngine {
                         sources: BTreeMap::new(),
                         update_alert: None,
                         error: match err {
-                            gh_js_host::JsHostError::Interrupted => "音源初始化超时或被中断",
-                            _ => "音源初始化失败",
-                        }
-                        .into(),
+                            gh_js_host::JsHostError::Interrupted => {
+                                "音源初始化超时或被中断".into()
+                            }
+                            other => {
+                                let detail: String = other.to_string().chars().take(160).collect();
+                                format!("音源初始化失败：{detail}")
+                            }
+                        },
                     }),
                 }
             }

@@ -115,7 +115,7 @@ impl SandboxJsHost {
 
 impl JsHostEngine for SandboxJsHost {
     fn engine_name(&self) -> &'static str {
-        "gh-sandbox-lx-v1"
+        "gh-boa-lx-v2"
     }
 
     fn init_source(&self, script: &str, limits: &JsExecutionLimits) -> Result<LxInitReport, JsHostError> {
@@ -142,14 +142,14 @@ impl JsHostEngine for SandboxJsHost {
         let started = Instant::now();
         let metadata = parse_lx_header_metadata(script);
 
-        // 先在受限步数/中断保护的纯 Rust JS 虚拟机中执行脚本初始化，严格拦截死循环并捕获动态 `lx.send('inited', ...)`。
+        // 先在受限步数/中断保护的 Boa JS 引擎中执行脚本初始化，严格拦截死循环并捕获动态 `lx.send('inited', ...)`。
         let mut vm = crate::vm_models::JsVmContext::new(limits, Arc::clone(&self.interrupted));
         let vm_res = vm.eval_script(script, None);
         if let Err(JsHostError::Interrupted) = vm_res {
             return Err(JsHostError::Interrupted);
         }
         let sources = if !vm.inited_sources.is_empty() || vm.update_alert.is_some() {
-            vm.inited_sources
+            vm.inited_sources.clone()
         } else {
             extract_declared_sources(script)
         };
@@ -163,9 +163,9 @@ impl JsHostEngine for SandboxJsHost {
             init_ms,
             metadata,
             sources,
-            update_alert: vm.update_alert,
-            has_handler: vm.request_handler.is_some(),
-            console: vm.console,
+            update_alert: vm.update_alert.clone(),
+            has_handler: vm.has_request_handler(),
+            console: vm.console.clone(),
         })
     }
 
@@ -198,10 +198,10 @@ impl JsHostEngine for SandboxJsHost {
             )));
         }
 
-        // 优先在沙箱 JS 虚拟机中执行动态注册的 `lx.on('request', ...)` 处理器。
+        // 优先在 Boa 沙箱虚拟机中执行动态注册的 `lx.on('request', ...)` 处理器。
         let mut vm = crate::vm_models::JsVmContext::new(limits, Arc::clone(&self.interrupted));
         vm.eval_script(&loaded.script, None)?;
-        if vm.request_handler.is_some() {
+        if vm.has_request_handler() {
             let val = vm.invoke_registered_request(req, None)?;
             if let Some(url) = val.as_str() {
                 return Ok(serde_json::json!({ "url": url }));

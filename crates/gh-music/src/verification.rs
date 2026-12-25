@@ -4,7 +4,10 @@ use crate::{
     verify_audio_integrity, MediaError, MusicPlatform, QualityEvidence, QualityTier,
     RustMediaEngine,
 };
-use gh_js_host::{init_dynamic_lx_source, run_dynamic_lx_request, JsExecutionLimits, LxUrlRequest};
+use gh_js_host::{
+    init_dynamic_lx_source_with_env, run_dynamic_lx_request_with_env, JsExecutionLimits,
+    LxUrlRequest,
+};
 use gh_protocol::{now_unix_ms, MusicPlatformCaps};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -19,11 +22,11 @@ impl RustMediaEngine {
         environment: &str,
     ) -> Result<Value, MediaError> {
         let limits = JsExecutionLimits::default();
-        let init = init_dynamic_lx_source(script, &self.policy, &limits)
+        let init = init_dynamic_lx_source_with_env(script, &self.policy, &limits, environment)
             .await
             .map_err(|_| MediaError::SourceInvalid)?;
         let mut report = json!({
-            "engine":"gh-sandbox-lx-v1","stage":2,"environment":environment,
+            "engine":"gh-boa-lx-v2","stage":2,"environment":environment,
             "init_ms":init.init_ms,"metadata":init.metadata,"sources":init.sources,
             "declared_caps":init.sources,"update_alert":init.update_alert,"checked_at":now_unix_ms(),
             "status":"failed","summary":"音源未注册请求处理器","platforms":{}
@@ -68,7 +71,7 @@ impl RustMediaEngine {
             let started = Instant::now();
             let mut result = timeout(
                 Duration::from_secs(18),
-                self.verify_platform(script, platform, caps, lossless),
+                self.verify_platform(script, platform, caps, lossless, environment),
             )
             .await
             .unwrap_or_else(
@@ -117,6 +120,7 @@ impl RustMediaEngine {
         platform: MusicPlatform,
         caps: &MusicPlatformCaps,
         lossless: bool,
+        environment: &str,
     ) -> Value {
         if !caps.actions.iter().any(|a| a == "musicUrl") {
             return json!({"ok":false,"error":"音源未提供 musicUrl","failure_kind":"script"});
@@ -202,7 +206,15 @@ impl RustMediaEngine {
                 let mut result = loop {
                     sleep(Duration::from_millis(if retried { 700 } else { 250 })).await;
                     let result = self
-                        .probe_recording(script, platform, info, *expected, tier, quality)
+                        .probe_recording(
+                            script,
+                            platform,
+                            info,
+                            *expected,
+                            tier,
+                            quality,
+                            environment,
+                        )
                         .await;
                     if result["http_status"] != 429 || retried {
                         break result;
@@ -231,8 +243,16 @@ impl RustMediaEngine {
                         let budget = Duration::from_millis(17500).saturating_sub(started.elapsed());
                         let check = timeout(budget, async {
                             sleep(Duration::from_millis(250)).await;
-                            self.probe_recording(script, platform, info, *expected, q, label)
-                                .await
+                            self.probe_recording(
+                                script,
+                                platform,
+                                info,
+                                *expected,
+                                q,
+                                label,
+                                environment,
+                            )
+                            .await
                         })
                         .await;
                         if check.is_err() {
@@ -260,6 +280,7 @@ impl RustMediaEngine {
         duration: Option<u64>,
         tier: QualityTier,
         quality: &str,
+        environment: &str,
     ) -> Value {
         let request = LxUrlRequest {
             platform: platform.as_str().into(),
@@ -268,12 +289,13 @@ impl RustMediaEngine {
             music_info: info.clone(),
         };
         let probe = async {
-            let value = run_dynamic_lx_request(
+            let value = run_dynamic_lx_request_with_env(
                 script,
                 &request,
                 &self.policy,
                 &JsExecutionLimits::default(),
                 Default::default(),
+                environment,
             )
             .await
             .map_err(|_| "script")?;

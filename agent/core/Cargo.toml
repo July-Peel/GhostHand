@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 # Statically linked Linux/musl binary running in the Android root module.
-android-module = []
+android-module = ["gh-js-host/android-module"]
 
 [dependencies]
 axum = "0.7"

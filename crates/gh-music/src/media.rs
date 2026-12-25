@@ -105,7 +105,10 @@ async fn dispatch_rust_engine(
             if sources.len() > gh_protocol::MAX_MUSIC_SOURCES {
                 return Err("E_TOOL_ARGUMENTS");
             }
-            let meta = engine.load_sources(&sources).await;
+            let env = input["environment"]
+                .as_str()
+                .unwrap_or_else(|| gh_js_host::default_lx_environment());
+            let meta = engine.load_sources_with_env(&sources, env).await;
             Ok(MediaReply {
                 metadata: meta,
                 chunks: Vec::new(),
