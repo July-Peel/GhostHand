@@ -68,15 +68,21 @@ pub async fn ensure_paired(cfg: &mut CoreConfig) -> Result<(), ConnectError> {
     }
     let token = new_token();
     let client = build_controller_http_client(cfg)?;
+    let platform = current_platform();
+    let os_version = if matches!(platform, gh_protocol::Platform::Android) {
+        crate::platform::android::android_os_version()
+    } else {
+        format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)
+    };
     let body = Enrollment {
         key: cfg.key.clone(),
         machine_id: cfg.machine_id.clone(),
         token: token.clone(),
         name: cfg.name.clone(),
         group: cfg.group.clone(),
-        platform: current_platform(),
+        platform,
         arch: current_goarch().to_owned(),
-        os_version: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+        os_version,
     };
     let url = format!("{}/api/agent/pair", cfg.server);
     let resp = client.post(url).json(&body).send().await?;

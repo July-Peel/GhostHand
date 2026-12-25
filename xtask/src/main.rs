@@ -133,7 +133,160 @@ fn verify_arm64_elf(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 收集并编译纯 Rust Android Core + 原生 Kotlin APK，生成带 SHA-256 摘要的发布清单。
+/// 将文本字节规范化为 Unix LF（`\n`），防止 Windows CRLF 导致 Android `/system/bin/sh` 执行失败。
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// 使用标准 DEFLATE（`flate2`）与 Unix 权限位构建确定性 Magisk/KernelSU/APatch 模块 ZIP 归档。
+fn write_module_zip(
+    output: &Path,
+    module_dir: &Path,
+    core_bytes: &[u8],
+    apk_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    use flate2::write::DeflateEncoder;
+    use flate2::{Compression, Crc};
+    use std::io::Write;
+
+    let mut entries: Vec<(String, Vec<u8>, u32)> = Vec::new();
+    let static_files: &[(&str, u32)] = &[
+        ("module.prop", 0o100644),
+        ("sepolicy.rule", 0o100644),
+        ("customize.sh", 0o100755),
+        ("service.sh", 0o100755),
+        ("action.sh", 0o100755),
+        ("uninstall.sh", 0o100755),
+        ("module_common.sh", 0o100755),
+    ];
+    for &(name, mode) in static_files {
+        let path = module_dir.join(name);
+        let raw = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        entries.push((name.to_owned(), normalize_lf(&raw), mode));
+    }
+    entries.push(("bin/ghosthand-core".to_owned(), core_bytes.to_vec(), 0o100755));
+    if let Some(apk) = apk_bytes {
+        entries.push(("apk/GhostHand.apk".to_owned(), apk.to_vec(), 0o100644));
+    }
+
+    struct CentralRecord {
+        name: Vec<u8>,
+        crc: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        method: u16,
+        ext_attr: u32,
+        offset: u32,
+    }
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut buf = Vec::<u8>::new();
+    let mut records = Vec::<CentralRecord>::with_capacity(entries.len());
+
+    for (name, data, unix_mode) in entries {
+        let offset = u32::try_from(buf.len()).map_err(|_| "module zip exceeds 4 GiB limit")?;
+        let uncomp_size = u32::try_from(data.len()).map_err(|_| "entry exceeds 4 GiB limit")?;
+        let mut crc = Crc::new();
+        crc.update(&data);
+        let crc32 = crc.sum();
+
+        // APK 本身已是压缩归档，按 STORED 存放避免重复压缩膨胀；其余文件按 DEFLATE 压缩。
+        let (method, payload) = if name.ends_with(".apk") {
+            (0u16, data)
+        } else {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(&data)
+                .map_err(|e| format!("deflate {name}: {e}"))?;
+            let compressed = enc.finish().map_err(|e| format!("finish deflate {name}: {e}"))?;
+            if compressed.len() < data.len() {
+                (8u16, compressed)
+            } else {
+                (0u16, data)
+            }
+        };
+        let comp_size = u32::try_from(payload.len()).map_err(|_| "compressed entry exceeds 4 GiB")?;
+        let name_bytes = name.into_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| "entry name too long")?;
+
+        // Local file header (PK\x03\x04), deterministic timestamp 1980-01-01 00:00:00.
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        buf.extend_from_slice(&method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        buf.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date: 1980-01-01
+        buf.extend_from_slice(&crc32.to_le_bytes());
+        buf.extend_from_slice(&comp_size.to_le_bytes());
+        buf.extend_from_slice(&uncomp_size.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(&name_bytes);
+        buf.extend_from_slice(&payload);
+
+        records.push(CentralRecord {
+            name: name_bytes,
+            crc: crc32,
+            comp_size,
+            uncomp_size,
+            method,
+            ext_attr: unix_mode << 16,
+            offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(buf.len()).map_err(|_| "central directory offset overflow")?;
+    for rec in &records {
+        let name_len = rec.name.len() as u16;
+        // Central directory header (PK\x01\x02), version made by: Unix (3) + 2.0 (20).
+        buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0x0800u16.to_le_bytes());
+        buf.extend_from_slice(&rec.method.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0x0021u16.to_le_bytes());
+        buf.extend_from_slice(&rec.crc.to_le_bytes());
+        buf.extend_from_slice(&rec.comp_size.to_le_bytes());
+        buf.extend_from_slice(&rec.uncomp_size.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        buf.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        buf.extend_from_slice(&rec.ext_attr.to_le_bytes());
+        buf.extend_from_slice(&rec.offset.to_le_bytes());
+        buf.extend_from_slice(&rec.name);
+    }
+    let cd_size = u32::try_from(buf.len() - cd_offset as usize).map_err(|_| "CD size overflow")?;
+    let total = u16::try_from(records.len()).map_err(|_| "too many zip entries")?;
+
+    // End of central directory record (PK\x05\x06).
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&total.to_le_bytes());
+    buf.extend_from_slice(&total.to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    fs::write(output, &buf).map_err(|e| format!("write {}: {e}", output.display()))
+}
+
+/// 收集并编译纯 Rust Android Core + 内嵌精简模块的原版 Kotlin APK + 完整 Root 模块 ZIP，
+/// 生成带 SHA-256 摘要的发布清单（对齐旧版 `scripts/build-android.go` 两步构建）。
 fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactSummary>, String> {
     let module_dir = opts.repo_root.join("frontend").join("android-module");
     let apk_dir = opts.repo_root.join("frontend").join("android-app");
@@ -145,9 +298,14 @@ fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactS
             "DRY-RUN: cargo build --release --package ghosthand-core --features android-module --target {}",
             opts.rust_target
         );
+        println!("DRY-RUN: package lite ghosthand-module.zip (LF normalized) for APK assets");
         if !opts.skip_gradle {
-            println!("DRY-RUN: gradle assembleRelease in {}", apk_dir.display());
+            println!(
+                "DRY-RUN: gradle assembleRelease -PghosthandModuleAssets=<staging> in {}",
+                apk_dir.display()
+            );
         }
+        println!("DRY-RUN: package full dist/android/ghosthand-module.zip");
         return Ok(Vec::new());
     }
 
@@ -189,21 +347,29 @@ fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactS
         arch: "arm64".into(),
     }];
 
+    // 第一步：打不含 APK 的精简模块 ZIP 到临时资产目录，供 Gradle 打入 APK 的 `assets/ghosthand-module.zip`。
+    let asset_stage = opts.output_dir.join(".apk-module-assets");
+    let lite_zip = asset_stage.join("ghosthand-module.zip");
+    write_module_zip(&lite_zip, &module_dir, &core_bytes, None)?;
+
     if !opts.skip_gradle {
         let gradle = if cfg!(windows) {
             apk_dir.join("gradlew.bat")
         } else {
             apk_dir.join("gradlew")
         };
+        let asset_prop = format!("-PghosthandModuleAssets={}", asset_stage.display());
         let g_status = Command::new(&gradle)
             .current_dir(&apk_dir)
-            .arg("assembleRelease")
+            .args(["assembleRelease", &asset_prop])
             .status()
             .map_err(|e| format!("spawn gradle: {e}"))?;
         if !g_status.success() {
+            let _ = fs::remove_dir_all(&asset_stage);
             return Err("gradle assembleRelease failed".into());
         }
     }
+    let _ = fs::remove_dir_all(&asset_stage);
 
     let apk_src = apk_dir
         .join("app")
@@ -212,17 +378,31 @@ fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactS
         .join("apk")
         .join("release")
         .join("app-release.apk");
-    if apk_src.is_file() {
+    let apk_bytes = if apk_src.is_file() {
         let out_apk = opts.output_dir.join("GhostHand.apk");
         fs::copy(&apk_src, &out_apk).map_err(|e| e.to_string())?;
-        let apk_bytes = fs::read(&out_apk).map_err(|e| e.to_string())?;
+        let bytes = fs::read(&out_apk).map_err(|e| e.to_string())?;
         summaries.push(PackagedArtifactSummary {
             name: "GhostHand.apk".into(),
-            size: apk_bytes.len() as u64,
-            sha256: sha256_hex(&apk_bytes),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
             arch: "arm64".into(),
         });
-    }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    // 第二步：生成完整的 Root 管理器刷入包 `ghosthand-module.zip`（含最新 Core、LF 脚本与可选 APK）。
+    let out_module_zip = opts.output_dir.join("ghosthand-module.zip");
+    write_module_zip(&out_module_zip, &module_dir, &core_bytes, apk_bytes.as_deref())?;
+    let mod_bytes = fs::read(&out_module_zip).map_err(|e| e.to_string())?;
+    summaries.push(PackagedArtifactSummary {
+        name: "ghosthand-module.zip".into(),
+        size: mod_bytes.len() as u64,
+        sha256: sha256_hex(&mod_bytes),
+        arch: "arm64".into(),
+    });
 
     Ok(summaries)
 }

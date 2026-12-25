@@ -137,6 +137,34 @@ impl NativeHelperBridge {
         }
     }
 
+    /// 由 Android Helper 监管协程在无 APK IPC 连接时同步真实亮/息屏状态与重启态，不覆盖已就绪的 IPC 连接。
+    pub fn update_android_desktop_status(&self, desktop_state: &str, helper_state: Option<&str>) {
+        let changed;
+        {
+            let mut st = self.state.write().expect("native helper state lock");
+            if st.helper_state == "ready" {
+                return;
+            }
+            let prev_desktop = st.desktop_state.clone();
+            let prev_helper = st.helper_state.clone();
+            if matches!(
+                desktop_state,
+                "headless" | "no_session" | "locked" | "unlocked" | "screen_off" | "unknown"
+            ) {
+                st.desktop_state = desktop_state.to_owned();
+            }
+            if let Some(hs) = helper_state {
+                if matches!(hs, "none" | "unavailable" | "restarting" | "ready") {
+                    st.helper_state = hs.to_owned();
+                }
+            }
+            changed = prev_desktop != st.desktop_state || prev_helper != st.helper_state;
+        }
+        if changed {
+            self.state_notify.notify_one();
+        }
+    }
+
     /// 记录原生 Helper/APK 推送的 `audio.state_changed` 事件并唤醒音频运行时等待者。
     pub fn publish_audio_event(&self, instance_id: u64, event: gh_protocol::AudioState) {
         let st = self.state.read().expect("native helper state lock");
@@ -247,6 +275,7 @@ impl NativeHelperBridge {
             st.last_heartbeat_ms = now_unix_ms();
         }
         self.state_notify.notify_one();
+        self.helper_wake.notify_one();
         next_instance
     }
 
@@ -278,6 +307,9 @@ impl NativeHelperBridge {
             }
             st.last_heartbeat_ms = now_unix_ms();
             changed = prev_ds != st.desktop_state || prev_acc != st.accessibility_ready;
+            if prev_acc != st.accessibility_ready {
+                self.helper_wake.notify_one();
+            }
         }
         if changed {
             self.state_notify.notify_one();
@@ -339,6 +371,7 @@ impl NativeHelperBridge {
             self.release_instance(instance_id);
         }
         self.state_notify.notify_one();
+        self.helper_wake.notify_one();
     }
 
     /// 响应 Windows Launcher 通过 stdin 转发的系统会话/电源事件并同步刷新桌面状态。

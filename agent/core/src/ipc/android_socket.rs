@@ -16,54 +16,250 @@ pub const ANDROID_LOCAL_SOCKET_NAME: &str = "ghosthand-core";
 pub const ANDROID_IPC_FILE: &str = "ghosthand-ipc.json";
 pub const ANDROID_PACKAGE: &str = "com.ghosthand.agent";
 
-/// Publish into the existing package directory. The module runs as root under
-/// umask 077, so a plain write leaves the APK unable to read its own endpoint.
+/// Publish into the existing package directory using directory-fd syscalls (`openat`/`renameat`)
+/// so a package-controlled path cannot redirect a root write, and ensure UID/mode/SELinux match
+/// the parent app directory (with `/system/bin/chcon` fallback matching Go `publishAndroidIPC`).
 #[cfg(unix)]
 pub(super) fn publish_descriptor(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    use std::fs::{self, OpenOptions};
+    use std::ffi::CString;
+    use std::fs::{File, OpenOptions};
     use std::io::{self, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let dir = OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(parent)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)?;
     let uid = dir.metadata()?.uid();
     if uid < 10000 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // Pin the directory and never follow a pre-existing, app-controlled temporary file.
-    let base = std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let tmp = base.join(format!(".ghosthand-ipc-{}", gh_protocol::new_id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    let result = (|| {
+    let dir_fd = dir.as_raw_fd();
+    let tmp_name = format!(".ghosthand-ipc-{}", gh_protocol::new_id());
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let c_dst = CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+
+    // SAFETY: `dir_fd` is a valid directory fd and `c_tmp` is NUL-terminated.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` was just returned by `openat` and is owned by `file`.
+    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let result = (|| -> io::Result<()> {
         file.write_all(data)?;
         let fd = file.as_raw_fd();
-        // SAFETY: both descriptors remain open and the xattr buffer is bounded by its size.
+        // SAFETY: `fd` and `dir_fd` remain open for the duration of this closure.
         unsafe {
-            if libc::fchown(fd, uid, uid) != 0 { return Err(io::Error::last_os_error()); }
-            let key = c"security.selinux".as_ptr();
-            let mut label = [0u8; 1024];
-            let n = libc::fgetxattr(dir.as_raw_fd(), key, label.as_mut_ptr().cast(), label.len());
-            if n > 0 {
-                let mut current = [0u8; 1024];
-                let size = libc::fgetxattr(fd, key, current.as_mut_ptr().cast(), current.len());
-                if (size != n || current != label)
-                    && libc::fsetxattr(fd, key, label.as_ptr().cast(), n as usize, 0) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+            if libc::fchown(fd, uid, uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fchmod(fd, 0o600) != 0 {
+                return Err(io::Error::last_os_error());
             }
         }
-        fs::rename(&tmp, base.join(name))
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        sync_selinux_label(dir_fd, fd)?;
+        file.sync_all()?;
+        // SAFETY: both `c_tmp` and `c_dst` are valid NUL-terminated names inside `dir_fd`.
+        if unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_dst.as_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     })();
-    if result.is_err() { let _ = fs::remove_file(tmp); }
+    if result.is_err() {
+        // SAFETY: best-effort cleanup of temp file in `dir_fd`.
+        unsafe {
+            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+        }
+    }
     result
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_selinux_label(fd: std::os::fd::RawFd) -> std::io::Result<Vec<u8>> {
+    let key = c"security.selinux".as_ptr();
+    let mut buf = vec![0u8; 1024];
+    // SAFETY: `fd` is open and `buf` has valid writable length.
+    let n = unsafe { libc::fgetxattr(fd, key, buf.as_mut_ptr().cast(), buf.len()) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty SELinux label",
+        ));
+    }
+    buf.truncate(n as usize);
+    Ok(buf)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sync_selinux_label(dir_fd: std::os::fd::RawFd, file_fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let is_android = cfg!(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "android-module")
+    ));
+    let expected = match read_selinux_label(dir_fd) {
+        Ok(label) => label,
+        Err(err) if !is_android => {
+            // Non-SELinux Linux hosts (e.g. desktop tests) may return ENODATA/EOPNOTSUPP.
+            let _ = err;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
+    if read_selinux_label(file_fd).ok().as_deref() == Some(expected.as_slice()) {
+        return Ok(());
+    }
+    let key = c"security.selinux".as_ptr();
+    // SAFETY: `file_fd` is open and `expected` is valid for `expected.len()` bytes.
+    let rc = unsafe { libc::fsetxattr(file_fd, key, expected.as_ptr().cast(), expected.len(), 0) };
+    if rc != 0 {
+        let first_err = std::io::Error::last_os_error();
+        let label_str = String::from_utf8_lossy(&expected)
+            .trim_end_matches('\0')
+            .to_owned();
+        let target = format!("/proc/{}/fd/{file_fd}", std::process::id());
+        if let Err(chcon_err) = crate::platform::android::android_command("chcon", &[&label_str, &target]) {
+            return Err(std::io::Error::new(
+                first_err.kind(),
+                format!("set SELinux label failed ({first_err}); chcon fallback failed: {chcon_err}"),
+            ));
+        }
+    }
+    let actual = read_selinux_label(file_fd)?;
+    if actual != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Android IPC file did not retain the app SELinux label",
+        ));
+    }
+    Ok(())
+}
+
+/// Verify an existing `ghosthand-ipc.json` has exact `0600`, app `uid:uid`, matching SELinux label,
+/// and exact expected payload bytes (matching Go `validAndroidIPC`).
+#[cfg(unix)]
+pub(super) fn valid_descriptor(path: &std::path::Path, expected_data: &[u8]) -> bool {
+    use std::ffi::CString;
+    use std::fs::{File, OpenOptions};
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    let Ok(dir) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+    else {
+        return false;
+    };
+    let Ok(dir_meta) = dir.metadata() else {
+        return false;
+    };
+    let uid = dir_meta.uid();
+    if uid < 10000 {
+        return false;
+    }
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    let dir_fd = dir.as_raw_fd();
+    // SAFETY: `dir_fd` is an open directory fd and `c_name` is NUL-terminated.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        return false;
+    }
+    // SAFETY: `raw_fd` was returned by `openat`.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || (meta.mode() & 0o7777) != 0o600 || meta.uid() != uid || meta.gid() != uid {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let is_android = cfg!(any(
+            target_os = "android",
+            all(target_os = "linux", feature = "android-module")
+        ));
+        if is_android {
+            match (read_selinux_label(dir_fd), read_selinux_label(file.as_raw_fd())) {
+                (Ok(parent_label), Ok(file_label)) if parent_label == file_label => {}
+                _ => return false,
+            }
+        }
+    }
+    let mut actual = Vec::with_capacity(expected_data.len() + 1);
+    if file
+        .take((expected_data.len() + 1) as u64)
+        .read_to_end(&mut actual)
+        .is_err()
+    {
+        return false;
+    }
+    actual == expected_data
 }
 
 #[cfg(not(unix))]
 pub(super) fn publish_descriptor(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, data)
+}
+
+#[cfg(not(unix))]
+pub(super) fn valid_descriptor(path: &std::path::Path, expected_data: &[u8]) -> bool {
+    std::fs::read(path).map(|b| b == expected_data).unwrap_or(false)
+}
+
+/// Bind Linux/Android abstract Unix domain socket `@ghosthand-core` matching Go `net.Listen("unix", "@ghosthand-core")`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn bind_android_local_socket() -> std::io::Result<tokio::net::UnixListener> {
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener as StdUnixListener};
+
+    let addr = SocketAddr::from_abstract_name(ANDROID_LOCAL_SOCKET_NAME)?;
+    let std_listener = StdUnixListener::bind_addr(&addr)?;
+    std_listener.set_nonblocking(true)?;
+    tokio::net::UnixListener::from_std(std_listener)
+}
+
+/// Verify an incoming Android abstract LocalSocket peer belongs to the expected app UID.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn verify_unix_peer_uid(stream: &tokio::net::UnixStream) -> bool {
+    let Ok(expected_uid) = crate::platform::android::android_helper_uid() else {
+        return false;
+    };
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == expected_uid,
+        Err(_) => false,
+    }
 }
 
 /// Compute bidirectional HMAC-SHA256 proof byte-identical to Go `androidProof(nonce, role, challenge)`:

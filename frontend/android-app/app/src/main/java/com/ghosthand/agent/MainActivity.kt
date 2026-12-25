@@ -107,14 +107,23 @@ class MainActivity : ComponentActivity() {
             Text("GhostHand ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.headlineMedium)
             Text("Android ${Build.VERSION.RELEASE} · ${Build.MODEL}")
             val snapshot = status?.snapshot
-            val rootLabel = when (status?.root) { true -> "已授权"; false -> "暂不可用"; null -> "检查中…" }
+            val rootLabel = when {
+                status?.root == true -> "已授权"
+                status?.capabilitiesIncomplete == true -> "权限不完整"
+                status?.root == false -> "暂不可用"
+                else -> "检查中…"
+            }
             val moduleLabel = when {
                 status?.root != true -> "待检查"
                 status?.installed == true -> "已安装"
                 else -> "待安装"
             }
             Text("Root $rootLabel · 核心模块$moduleLabel")
-            if (status?.root == false) Text("请在 Root 管理器中允许 GhostHand，然后点「刷新状态」重试。")
+            if (status?.capabilitiesIncomplete == true) {
+                Text("检测到 uid=0 但缺少 Root Capabilities（如 KernelSU 自定义配置为空权限）。请在 Root 管理器中将 GhostHand 改为「默认」超级用户配置，然后点「刷新状态」。")
+            } else if (status?.root == false) {
+                Text("请在 Root 管理器中允许 GhostHand，然后点「刷新状态」重试。")
+            }
             val coreLabel = when {
                 connected && online == true -> "在线"
                 connected && online == false -> "控制端未连接"

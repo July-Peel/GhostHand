@@ -34,6 +34,8 @@ pub enum CoreConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreCommand {
     CheckCoreUpdate(Option<String>),
+    PrepareAndroidHelper,
+    EnableAndroidAccessibility,
     InstallService(CoreConfig),
     UninstallService,
     Run(CoreConfig),
@@ -87,6 +89,12 @@ struct SavedConfigFile {
 pub fn parse_cli_args(raw_args: &[String]) -> Result<CoreCommand, CoreConfigError> {
     if !raw_args.is_empty() && raw_args[0] == "--check-core-update" {
         return Ok(CoreCommand::CheckCoreUpdate(raw_args.get(1).cloned()));
+    }
+    if raw_args.len() == 1 && raw_args[0] == "--prepare-android-helper" {
+        return Ok(CoreCommand::PrepareAndroidHelper);
+    }
+    if raw_args.len() == 1 && raw_args[0] == "--enable-android-accessibility" {
+        return Ok(CoreCommand::EnableAndroidAccessibility);
     }
 
     let mut args = raw_args;
@@ -308,6 +316,14 @@ mod tests {
     fn parses_go_compat_cli_subcommands_and_check_update() {
         let chk = parse_cli_args(&["--check-core-update".into(), "linux".into()]).unwrap();
         assert_eq!(chk, CoreCommand::CheckCoreUpdate(Some("linux".into())));
+        assert_eq!(
+            parse_cli_args(&["--prepare-android-helper".into()]).unwrap(),
+            CoreCommand::PrepareAndroidHelper
+        );
+        assert_eq!(
+            parse_cli_args(&["--enable-android-accessibility".into()]).unwrap(),
+            CoreCommand::EnableAndroidAccessibility
+        );
 
         let run = parse_cli_args(&[
             "run".into(),

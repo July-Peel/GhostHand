@@ -49,14 +49,22 @@ internal data class Pairing(
     }
 }
 
-internal data class RootStatus(val root: Boolean, val installed: Boolean = false, val snapshot: JsonObject? = null)
+internal data class RootStatus(
+    val root: Boolean,
+    val installed: Boolean = false,
+    val snapshot: JsonObject? = null,
+    val capabilitiesIncomplete: Boolean = false,
+)
 
 internal class RootSetup(private val context: Context) {
     private val base = "/data/adb/ghosthand"
 
     suspend fun status(retryDenied: Boolean = false): RootStatus = withContext(Dispatchers.IO) {
         if (!AndroidOpsHandlers.rootAvailable(forceRefresh = true, retryDenied = retryDenied)) {
-            return@withContext RootStatus(false)
+            return@withContext RootStatus(
+                root = false,
+                capabilitiesIncomplete = AndroidOpsHandlers.rootCapabilitiesIncomplete(),
+            )
         }
         val output = Shell.cmd("test -x $base/bin/ghosthand-core && echo installed; cat $base/run/status.json 2>/dev/null")
             .exec().out
@@ -118,14 +126,24 @@ internal class RootSetup(private val context: Context) {
     }
 
     private fun requireRoot() {
-        check(AndroidOpsHandlers.rootAvailable(retryDenied = true)) { "请在 Root 管理器中授权 GhostHand，然后刷新状态" }
+        val ok = AndroidOpsHandlers.rootAvailable(forceRefresh = true, retryDenied = true)
+        check(ok) {
+            if (AndroidOpsHandlers.rootCapabilitiesIncomplete()) {
+                "已获得 uid=0 但 Root Capabilities 不完整（CapEff 缺失）。请在 KernelSU / Magisk / APatch 管理器中将 GhostHand 超级用户配置改为「默认」，然后刷新状态。"
+            } else {
+                "请在 Root 管理器中授权 GhostHand，然后刷新状态"
+            }
+        }
     }
 
     private fun runRoot(command: String) {
         requireRoot()
-        val result = Shell.cmd("(set -e\n$command\n)").exec()
+        val out = mutableListOf<String>()
+        val err = mutableListOf<String>()
+        val result = Shell.cmd("(set -e\n$command\n)").to(out, err).exec()
         check(result.isSuccess) {
-            (result.err + result.out).takeLast(6).joinToString("\n").ifBlank { "Root 操作失败" }
+            (err + out).filter { it.isNotBlank() }.takeLast(8).joinToString("\n")
+                .ifBlank { "Root 操作失败（exit=${result.code}）" }
         }
     }
 

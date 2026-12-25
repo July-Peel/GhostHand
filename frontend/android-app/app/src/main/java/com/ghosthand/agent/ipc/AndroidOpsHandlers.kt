@@ -35,7 +35,12 @@ internal object AndroidOpsHandlers {
     @Volatile
     private var cachedRootAvailable: Boolean? = null
     @Volatile
+    private var cachedRootCapabilitiesIncomplete: Boolean = false
+    @Volatile
     private var cachedRootAllowedRoots: List<String>? = null
+
+    /** True when su returned uid=0 but KernelSU/root profile stripped required Linux capabilities (e.g. CapEff=0). */
+    fun rootCapabilitiesIncomplete(): Boolean = cachedRootCapabilitiesIncomplete
 
     private fun rootAllowedRoots(): List<String> {
         cachedRootAllowedRoots?.let { return it }
@@ -48,20 +53,38 @@ internal object AndroidOpsHandlers {
         return roots
     }
 
-    /** True only after libsu has a root shell; never inferred from package flags. */
+    /** True only after libsu has a root shell with real Linux capabilities; never inferred from package flags. */
     @Synchronized
     fun rootAvailable(forceRefresh: Boolean = false, retryDenied: Boolean = false): Boolean {
         val cached = cachedRootAvailable
         if (!forceRefresh && !retryDenied && cached != null) return cached
+        var incomplete = false
         val available = runCatching {
-            // libsu can keep a fallback sh alive after a denial or a timed-out prompt.
-            // Only retry from a foreground user interaction, never on every heartbeat.
-            if (retryDenied) Shell.getCachedShell()?.takeUnless { it.isRoot }?.close()
-            val shell = Shell.getShell()
-            shell.isRoot && shell.newJob().add("id -u").to(mutableListOf()).exec().let {
-                it.isSuccess && it.out.any { line -> line.trim() == "0" }
+            // libsu can keep a fallback sh or a stale CapEff=0 su alive after a denial or profile edit.
+            // Close it on foreground user refresh so the updated Root manager profile takes effect immediately.
+            if (retryDenied) {
+                Shell.getCachedShell()?.takeUnless { it.isRoot && !cachedRootCapabilitiesIncomplete }?.close()
             }
+            val shell = Shell.getShell()
+            if (!shell.isRoot) return@runCatching false
+            val lines = mutableListOf<String>()
+            val result = shell.newJob()
+                .add("id -u; grep '^CapEff:' /proc/self/status 2>/dev/null || true")
+                .to(lines)
+                .exec()
+            if (!result.isSuccess || !lines.any { it.trim() == "0" }) return@runCatching false
+            val capHex = lines.firstOrNull { it.startsWith("CapEff:") }?.substringAfter(":")?.trim()
+            val capMask = capHex?.toULongOrNull(16)
+            // Require CAP_DAC_OVERRIDE (bit 1 = 0x2) and CAP_SYS_ADMIN (bit 21 = 0x200000).
+            // KernelSU custom profiles with uid=0 and CapEff=0000000000000000 fail on app cache and ksud.
+            val requiredCaps = 0x200002UL
+            if (capMask != null && (capMask and requiredCaps) != requiredCaps) {
+                incomplete = true
+                return@runCatching false
+            }
+            true
         }.getOrDefault(false)
+        cachedRootCapabilitiesIncomplete = incomplete
         if (cached != available) cachedRootAllowedRoots = null
         cachedRootAvailable = available
         return available

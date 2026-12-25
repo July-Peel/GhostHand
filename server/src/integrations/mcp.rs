@@ -797,14 +797,24 @@ pub(crate) async fn dispatch_device_mcp_tool(
         if !current {
             return Ok(());
         }
-        let ctrl = gh_protocol::TaskControl { task_id, force: false };
-        let kind = if completed {
-            gh_protocol::MessageType::McpTaskFinish
+        let ctrl = gh_protocol::TaskControl { task_id: task_id.clone(), force: false };
+        if completed {
+            enqueue_outbox_in_tx(
+                tx,
+                &dev,
+                gh_protocol::MessageType::McpTaskFinish,
+                &gh_protocol::TaskResultPayload {
+                    task_id,
+                    state: gh_protocol::TaskState::Succeeded,
+                    result: None,
+                    error_code: None,
+                    attachment_id: String::new(),
+                },
+            )?;
         } else {
             crate::workbench::tasks::replace_pending_commands(tx, &dev, &ctrl)?;
-            gh_protocol::MessageType::TaskCancel
-        };
-        enqueue_outbox_in_tx(tx, &dev, kind, &ctrl)?;
+            enqueue_outbox_in_tx(tx, &dev, gh_protocol::MessageType::TaskCancel, &ctrl)?;
+        }
         Ok(())
     }).await;
     if let Err(err) = cleanup {

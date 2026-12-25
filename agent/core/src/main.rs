@@ -47,6 +47,24 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        CoreCommand::PrepareAndroidHelper => {
+            match ghosthand_core::platform::android::run_android_helper_setup(false) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        CoreCommand::EnableAndroidAccessibility => {
+            match ghosthand_core::platform::android::run_android_helper_setup(true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         CoreCommand::InstallService(cfg) => {
             match ghosthand_core::platform::linux::install_linux_service(&cfg) {
                 Ok(()) => {
@@ -137,6 +155,41 @@ async fn main() -> ExitCode {
                 let _ = tokio::signal::ctrl_c().await;
                 let _ = tx_ctrlc.send(true);
             });
+
+            // Handle SIGHUP (sent by Android `action.sh` to restart Core with exit 0)
+            // and SIGTERM (sent by `service.sh` / systemd / OTA updater) gracefully.
+            #[cfg(unix)]
+            {
+                let tx_sig = shutdown_tx.clone();
+                tokio::spawn(async move {
+                    let mut sighup =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .ok();
+                    tokio::select! {
+                        _ = async {
+                            if let Some(ref mut s) = sighup {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            tracing::info!("received SIGHUP; shutting down gracefully for restart");
+                        }
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            tracing::info!("received SIGTERM; shutting down gracefully");
+                        }
+                    }
+                    let _ = tx_sig.send(true);
+                });
+            }
 
             run_core_loop(cfg, ctx, shutdown_rx).await;
             ExitCode::SUCCESS

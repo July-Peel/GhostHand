@@ -188,6 +188,14 @@ pub async fn run_single_connection(
     let platform = current_platform();
     let audio_enabled = platform_supports_audio(&platform) && gh_music::media::available();
     let power = session::battery();
+    if platform == Platform::Android && ctx.native_helper.snapshot().helper_state != "ready" {
+        let fallback_desktop =
+            tokio::task::spawn_blocking(crate::platform::android::android_desktop_state)
+                .await
+                .unwrap_or("no_session");
+        ctx.native_helper
+            .update_android_desktop_status(fallback_desktop, None);
+    }
     let native_snap = ctx.native_helper.snapshot();
     let mut caps = Arc::new(session::capabilities(
         &platform,
@@ -454,10 +462,23 @@ pub async fn run_single_connection(
     probe_supervisor.update_power_state(hb_policy.screen_off, hb_policy.charging).await;
     // The first timer still uses the acknowledged interval. Advertise a longer interval
     // in the first ping before relying on it, so the server never expires an old lease.
-    let mut ping_ticker = interval(std::time::Duration::from_secs(welcome.heartbeat_sec as u64));
-    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ping_ticker.tick().await;
+    // On Android, use CLOCK_BOOTTIME_ALARM timerfd so Doze/s2idle wakes up on schedule.
+    let mut ping_ticker = crate::platform::android::HeartbeatTicker::new(
+        std::time::Duration::from_secs(welcome.heartbeat_sec as u64),
+        android,
+    );
     let mut pong_deadline: Option<tokio::time::Instant> = None;
+    let mut hb_wake_lock: Option<crate::platform::android::AndroidHeartbeatWakeGuard> = None;
+    let route_wake = Arc::new(tokio::sync::Notify::new());
+    let (route_stop_tx, route_stop_rx) = watch::channel(false);
+    let _route_monitor = if android {
+        crate::platform::android::spawn_android_route_monitor(
+            Arc::clone(&route_wake),
+            route_stop_rx,
+        )
+    } else {
+        None
+    };
 
     // 5. 主收包分发循环。
     let mut graceful_shutdown = false;
@@ -528,8 +549,7 @@ pub async fn run_single_connection(
                 if !hb_policy.screen_off || hb_policy.charging { stable = 0; }
                 let next_period = hb_policy.ping_interval_after(stable);
                 if ping_ticker.period() != next_period {
-                    ping_ticker = tokio::time::interval_at(tokio::time::Instant::now() + next_period, next_period);
-                    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ping_ticker.reset(next_period);
                 }
                 probe_supervisor.update_power_state(hb_policy.screen_off, hb_policy.charging).await;
                 let state_update = DeviceState {
@@ -757,6 +777,28 @@ pub async fn run_single_connection(
                     }
                 }
             }
+            _ = route_wake.notified(), if android => {
+                // Network link/route switched (e.g. Wi-Fi <-> cellular): send an immediate Ping
+                // to verify or fail fast on a dead socket instead of waiting for heartbeat timeout.
+                let latest_power = session::battery();
+                let eff_sec = ping_ticker.period().as_secs() as u32;
+                if let Ok(mut env) = Envelope::new(
+                    MessageType::Ping,
+                    &serde_json::json!({
+                        "ts": now_unix_ms(),
+                        "heartbeat_sec": eff_sec,
+                        "battery_pct": latest_power.map(|p| p.0),
+                        "charging": latest_power.map(|p| p.1),
+                    }),
+                ) {
+                    env.ack = journal.peer_ack;
+                    if let Ok(raw) = serde_json::to_string(&env) {
+                        hb_wake_lock = Some(crate::platform::android::AndroidHeartbeatWakeGuard::acquire(android));
+                        let _ = outbound.send_control(raw).await;
+                        pong_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
+                    }
+                }
+            }
             _ = ping_ticker.tick() => {
                 let latest_power = session::battery();
                 let snap = ctx.native_helper.snapshot();
@@ -765,8 +807,7 @@ pub async fn run_single_connection(
                 if !hb_policy.screen_off || hb_policy.charging { stable = 0; }
                 let next_period = hb_policy.ping_interval_after(stable);
                 if ping_ticker.period() != next_period {
-                    ping_ticker = tokio::time::interval_at(tokio::time::Instant::now() + next_period, next_period);
-                    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    ping_ticker.reset(next_period);
                 }
                 probe_supervisor.update_power_state(hb_policy.screen_off, hb_policy.charging).await;
                 let eff_sec = next_period.as_secs() as u32;
@@ -781,6 +822,7 @@ pub async fn run_single_connection(
                 ) {
                     env.ack = journal.peer_ack;
                     if let Ok(raw) = serde_json::to_string(&env) {
+                        hb_wake_lock = Some(crate::platform::android::AndroidHeartbeatWakeGuard::acquire(android));
                         let _ = outbound.send_control(raw).await;
                         pong_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
                     }
@@ -806,9 +848,12 @@ pub async fn run_single_connection(
                 if env.validate().is_err() {
                     continue;
                 }
-                if env.msg_type == MessageType::Pong && pong_deadline.take().is_some()
-                    && hb_policy.screen_off && !hb_policy.charging {
-                    stable = stable.saturating_add(1);
+                if env.msg_type == MessageType::Pong {
+                    hb_wake_lock = None;
+                    if pong_deadline.take().is_some()
+                        && hb_policy.screen_off && !hb_policy.charging {
+                        stable = stable.saturating_add(1);
+                    }
                 }
                 if env.ack > journal.next_out_seq {
                     break "invalid controller acknowledgement".into();
@@ -1116,8 +1161,14 @@ pub async fn run_single_connection(
                                 let _ = send_reply(journal,&outbound,MessageType::TaskResult,&result,true).await;
                             }
                             MessageType::McpTaskFinish=>{
-                                // The controller sends a TaskRef for both successful and failed tasks.
-                                bar.finish(&id, TaskState::Unknown);
+                                // Parse optional terminal state (matching Go TaskResultPayload);
+                                // fall back to Succeeded for legacy TaskRef-only finish frames so
+                                // Android overlay triggers its completion animation.
+                                let finish_state = env
+                                    .parse_payload::<gh_protocol::TaskResultPayload>()
+                                    .map(|r| r.state)
+                                    .unwrap_or(TaskState::Succeeded);
+                                bar.finish(&id, finish_state);
                                 if let Some(upload) = upload_tasks.remove(&id) {
                                     upload_waiters.remove(&upload);
                                     if let Some(worker) = upload_workers.remove(&upload) { worker.abort(); }
@@ -1419,6 +1470,8 @@ pub async fn run_single_connection(
     };
 
     // 6. 断连强制清理：停表、关闭全部终端子进程、清理 SSH 代理会话、清队列、中止写任务。
+    let _ = route_stop_tx.send(true);
+    drop(hb_wake_lock);
     drop(bar);
     if android { ctx.native_helper.online.send_replace(false); }
     crate::platform::android::write_status(false);

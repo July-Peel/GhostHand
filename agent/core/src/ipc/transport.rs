@@ -150,47 +150,260 @@ async fn run_windows_pipe_server(
     }
 }
 
-/// Android 生产回环 TCP/描述符 IPC 服务端循环（兼容 Kotlin `CoreIpcClient.kt`，320 KiB 帧上限）。
+/// Android 生产 IPC 服务端循环（同时监听抽象 LocalSocket `@ghosthand-core` 与回环 TCP `127.0.0.1:0`，
+/// 并在伴随监管协程中持续维护 `ghosthand-ipc.json`、权限、前台服务拉起与无障碍重绑，对齐 Go `superviseAndroidHelper`）。
 async fn run_android_loopback_server(
     cfg: NativeIpcServerConfig,
     bridge: Arc<NativeHelperBridge>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-        Ok(l) => l,
+    let tcp_listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => Some(l),
         Err(err) => {
             tracing::warn!(error = %err, "android loopback ipc bind failed");
-            return;
+            None
         }
     };
-    if let (Ok(addr), Some(ref desc_path)) = (listener.local_addr(), &cfg.android_descriptor_path) {
-        let payload = json!({ "port": addr.port(), "nonce": cfg.nonce }).to_string();
-        // The module can start before Android has created the APK's data directory.
-        let mut warned = false;
-        while let Err(error) = super::android_socket::publish_descriptor(desc_path, payload.as_bytes()) {
-            if !warned {
-                tracing::warn!(%error, "waiting to publish Android IPC descriptor");
-                warned = true;
-            }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let unix_listener = match super::android_socket::bind_android_local_socket() {
+        Ok(l) => Some(l),
+        Err(err) => {
+            tracing::warn!(error = %err, "android abstract unix ipc bind failed");
+            None
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let unix_listener: Option<()> = None;
+
+    let tcp_port = tcp_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(0);
+
+    if tcp_listener.is_none() && unix_listener.is_none() {
+        return;
+    }
+
+    // 启动 Android Helper 伴随监管协程，绝不因等待目录/SELinux 而阻塞 accept 循环。
+    let sup_desc = cfg.android_descriptor_path.clone();
+    let sup_nonce = cfg.nonce.clone();
+    let sup_bridge = Arc::clone(&bridge);
+    let sup_shutdown = shutdown_rx.clone();
+    let supervisor = tokio::spawn(async move {
+        run_android_helper_supervisor(sup_desc, tcp_port, sup_nonce, sup_bridge, sup_shutdown)
+            .await;
+    });
+
+    while !*shutdown_rx.borrow() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
             tokio::select! {
-                _ = shutdown_rx.changed() => return,
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = shutdown_rx.changed() => break,
+                accepted = async {
+                    if let Some(ref l) = tcp_listener {
+                        l.accept().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let (reader, writer) = stream.into_split();
+                    let b = Arc::clone(&bridge);
+                    let c = cfg.clone();
+                    let s = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        serve_native_connection(reader, writer, Platform::Android, c, b, s).await;
+                    });
+                }
+                accepted = async {
+                    if let Some(ref l) = unix_listener {
+                        l.accept().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    if !super::android_socket::verify_unix_peer_uid(&stream) {
+                        tracing::warn!("rejected Android abstract Unix IPC peer with unexpected UID");
+                        continue;
+                    }
+                    let (reader, writer) = stream.into_split();
+                    let b = Arc::clone(&bridge);
+                    let c = cfg.clone();
+                    let s = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        serve_native_connection(reader, writer, Platform::Android, c, b, s).await;
+                    });
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = &unix_listener;
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = async {
+                    if let Some(ref l) = tcp_listener {
+                        l.accept().await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let (reader, writer) = stream.into_split();
+                    let b = Arc::clone(&bridge);
+                    let c = cfg.clone();
+                    let s = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        serve_native_connection(reader, writer, Platform::Android, c, b, s).await;
+                    });
+                }
             }
         }
     }
+
+    supervisor.abort();
+}
+
+/// Android Helper 伴随监管循环（对齐 Go `superviseAndroidHelper`）：
+/// 1. 定期巡检并自愈 `ghosthand-ipc.json`（含 UID/0600/SELinux 标签及 `chcon` 回退）；
+/// 2. 无 IPC 时刷新系统兜底 `desktop_state`（防止 Web 端长期显示「未登录」）；
+/// 3. 定期下发 `appops`/白名单权限与无障碍初始配置，并自动拉起 `KeepAliveForegroundService`；
+/// 4. IPC 在线但无障碍连续 15 秒未绑定（且当前任务未暂停）时自动重绑无障碍服务。
+async fn run_android_helper_supervisor(
+    desc_path: Option<std::path::PathBuf>,
+    port: u16,
+    nonce: String,
+    bridge: Arc<NativeHelperBridge>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let payload = json!({ "port": port, "nonce": nonce }).to_string();
+    let delays = [3u64, 6, 15, 30, 60, 300];
+    let mut attempt: usize = 0;
+    let mut unavailable_since: Option<std::time::Instant> = None;
+    let mut unbound_since: Option<std::time::Instant> = None;
+    let mut next_launch = std::time::Instant::now();
+    let mut next_permission = std::time::Instant::now();
+    let mut next_rebind = std::time::Instant::now();
+    let helper_wake = bridge.helper_wake_notifier();
+
     while !*shutdown_rx.borrow() {
+        let snap = bridge.snapshot();
+        let connected = snap.helper_state == "ready";
+        let now = std::time::Instant::now();
+
+        if connected && snap.accessibility_ready {
+            unavailable_since = None;
+            unbound_since = None;
+            attempt = 0;
+        } else {
+            let has_helper = crate::platform::android::android_helper_uid().is_ok();
+            if !has_helper {
+                unbound_since = None;
+                let ds = tokio::task::spawn_blocking(crate::platform::android::android_desktop_state)
+                    .await
+                    .unwrap_or("no_session");
+                bridge.update_android_desktop_status(ds, Some("unavailable"));
+            } else {
+                if now >= next_permission {
+                    next_permission = now + Duration::from_secs(45);
+                    let _ = tokio::task::spawn_blocking(|| {
+                        crate::platform::android::ensure_android_helper_permissions();
+                        if let Err(err) = crate::platform::android::configure_accessibility(false, false) {
+                            tracing::warn!(error = %err, "enable Android accessibility failed");
+                        }
+                    })
+                    .await;
+                }
+
+                if !connected {
+                    if let Some(ref path) = desc_path {
+                        let p = path.clone();
+                        let bytes = payload.as_bytes().to_vec();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if !super::android_socket::valid_descriptor(&p, &bytes) {
+                                if let Err(error) =
+                                    super::android_socket::publish_descriptor(&p, &bytes)
+                                {
+                                    tracing::warn!(%error, "waiting to publish Android IPC descriptor");
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                    let ds = tokio::task::spawn_blocking(crate::platform::android::android_desktop_state)
+                        .await
+                        .unwrap_or("no_session");
+                    unbound_since = None;
+                    if now >= next_launch {
+                        let since = *unavailable_since.get_or_insert(now);
+                        let (hs, launch_delay) = if now.duration_since(since) >= Duration::from_secs(600) {
+                            ("unavailable", Duration::from_secs(60))
+                        } else {
+                            ("restarting", Duration::from_secs(3))
+                        };
+                        bridge.update_android_desktop_status(ds, Some(hs));
+                        if let Err(err) = tokio::task::spawn_blocking(
+                            crate::platform::android::start_android_foreground,
+                        )
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                        {
+                            tracing::warn!(error = %err, "Android foreground helper start failed");
+                        }
+                        next_launch = now + launch_delay;
+                    } else {
+                        bridge.update_android_desktop_status(ds, None);
+                    }
+                } else {
+                    // IPC connected, but accessibility not bound yet.
+                    unavailable_since = None;
+                    let since = *unbound_since.get_or_insert(now);
+                    let task_paused = bridge
+                        .overlay
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ov| ov.visible && ov.display.state == gh_protocol::TaskState::Paused);
+                    if !task_paused
+                        && now.duration_since(since) >= Duration::from_secs(15)
+                        && now >= next_rebind
+                    {
+                        next_rebind = now + Duration::from_secs(45);
+                        let _ = tokio::task::spawn_blocking(|| {
+                            if crate::platform::android::android_helper_accessibility_enabled() {
+                                if let Err(err) =
+                                    crate::platform::android::configure_accessibility(true, false)
+                                {
+                                    tracing::warn!(error = %err, "rebind Android accessibility failed");
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                }
+            }
+        }
+
+        let snap_after = bridge.snapshot();
+        if snap_after.helper_state == "ready" && snap_after.accessibility_ready {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = helper_wake.notified() => {}
+            }
+            continue;
+        }
+        let mut delay_sec = delays[attempt.min(delays.len() - 1)];
+        if snap_after.desktop_state == "screen_off" && attempt >= 4 {
+            delay_sec = delays[delays.len() - 1];
+        }
+        attempt = (attempt + 1).min(delays.len() - 1);
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { continue };
-                let (reader, writer) = stream.into_split();
-                let b = Arc::clone(&bridge);
-                let c = cfg.clone();
-                let s = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    serve_native_connection(reader, writer, Platform::Android, c, b, s).await;
-                });
+            _ = helper_wake.notified() => {
+                attempt = 0;
             }
+            _ = tokio::time::sleep(Duration::from_secs(delay_sec)) => {}
         }
     }
 }
@@ -361,7 +574,7 @@ pub async fn serve_native_connection<R, W>(
                                     let _ = out_tx.send(resp).await;
                                     bridge.attach_writer(inst, out_tx.clone());
                                     registered_instance = Some(inst);
-                                    show_overlays = bridge.snapshot().supports_method("task.overlay");
+                                    show_overlays = reg.tasks || bridge.snapshot().supports_method("task.overlay");
                                     send_status = reg.methods.iter().any(|m| m == "core.status");
                                     overlays.mark_changed();
                                     true

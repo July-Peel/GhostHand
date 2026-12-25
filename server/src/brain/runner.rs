@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 
 use gh_protocol::{
     new_id, now_unix_ms, sha256_hex, MCPCall, MCPTool, MessageType, TaskDisplay,
-    TaskRef, TaskState, TOOL_CONFIRM,
+    TaskState, TOOL_CONFIRM,
 };
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, value::RawValue};
@@ -1617,7 +1617,23 @@ async fn finish_brain(
                 params![status, step, code, now, tid, dev], |r| r.get::<_,bool>(0))?;
             tx.execute("UPDATE confirmations SET decision='cancelled',decided_at=?1 WHERE task_id=?2 AND decision='pending'",params![now,tid])?;
             if release {
-                enqueue_outbox_in_tx(tx, &dev, MessageType::McpTaskFinish, &TaskRef { task_id: tid.clone() })?;
+                let finish_state = match status {
+                    "succeeded" => gh_protocol::TaskState::Succeeded,
+                    "failed" => gh_protocol::TaskState::Failed,
+                    _ => gh_protocol::TaskState::Unknown,
+                };
+                enqueue_outbox_in_tx(
+                    tx,
+                    &dev,
+                    MessageType::McpTaskFinish,
+                    &gh_protocol::TaskResultPayload {
+                        task_id: tid.clone(),
+                        state: finish_state,
+                        result: None,
+                        error_code: None,
+                        attachment_id: String::new(),
+                    },
+                )?;
             }
             crate::workbench::reports::finish_active_step(tx,&tid,status,now)?;
             append_task_event_in_tx(tx, &tid, event, step, status, detail, 0, 0, now)?;
