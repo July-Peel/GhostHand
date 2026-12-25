@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Cpu, LoaderCircle, Plus, RefreshCw, Wifi } from 'lucide-react'
+import { Activity, Check, Cpu, LoaderCircle, Plus, RefreshCw, Settings2, Wifi } from 'lucide-react'
 import { ApiError, devicesKey, errorText } from '../api'
 import type { Device, Session } from '../api'
 import {
+  formatEndpoint,
   isDeviceProbeEligibleClient,
   probeConfigKey,
   probeHostHistoryKey,
+  probePresetsKey,
+  probeSeriesKey,
   ProbeServerUnsupportedError,
   probeService,
   probeTargetHistoryKey,
@@ -18,33 +21,38 @@ import { ProbeSwitch } from '../components/probe/ProbeSwitch'
 import { TargetEditor } from '../components/probe/TargetEditor'
 import { TargetTable } from '../components/probe/TargetTable'
 import { TcpSummary } from '../components/probe/TcpSummary'
-import { HistoryChart } from '../components/probe/HistoryChart'
+import { LossChart } from '../components/probe/LossChart'
+import { MultiLatencyChart } from '../components/probe/MultiLatencyChart'
 import { HostMetrics } from '../components/probe/HostMetrics'
 import { LiquidTabs } from '../components/pin-ui/LiquidTabs'
-import { useRouter } from '../app/router'
+import { settingsPath, useRouter } from '../app/router'
 
-const VALID_WINDOWS = new Set<ProbeWindowKey>(['5m', '1h', '24h', '7d', '30d'])
+const VALID_WINDOWS = new Set<ProbeWindowKey>(['5m', '1h', '6h', '24h', '7d', '30d'])
 
 export function ProbePage({ device, session }: { device: Device; session: Session }) {
-  const { search, setSearchParams } = useRouter()
+  const { search, navigate, setSearchParams } = useRouter()
   const client = useQueryClient()
   const streamStatus = useProbeStore(s => s.streamStatus)
   const liveHost = useProbeStore(s => s.hostSnapshots[device.id] ?? null)
 
   const eligibility = isDeviceProbeEligibleClient(device)
-  const [tab, setTab] = useState<'network' | 'host'>('network')
   const [editorMode, setEditorMode] = useState<'closed' | 'create' | ProbeTarget>('closed')
   const [conflictBanner, setConflictBanner] = useState('')
+  const [selectedPresetIds, setSelectedPresetIds] = useState<string[] | null>(null)
+  const [lossHoverIdx, setLossHoverIdx] = useState<number | null>(null)
 
   const urlParams = useMemo(() => new URLSearchParams(search), [search])
+  const urlTab = urlParams.get('tab')
+  const tab: 'host' | 'latency' = urlTab === 'host' ? 'host' : 'latency'
   const urlTarget = urlParams.get('target')
   const rawWindow = urlParams.get('window') as ProbeWindowKey | null
-  const windowKey: ProbeWindowKey = rawWindow && VALID_WINDOWS.has(rawWindow) ? rawWindow : '5m'
+  const windowKey: ProbeWindowKey = rawWindow && VALID_WINDOWS.has(rawWindow) ? rawWindow : '6h'
 
-  // Reset editor and stale device-specific target selection on device switch (Stage 2 B02.1 #4).
+  // Reset editor & selection state when switching devices.
   useEffect(() => {
     setEditorMode('closed')
     setConflictBanner('')
+    setSelectedPresetIds(null)
   }, [device.id])
 
   const configQuery = useQuery({
@@ -54,7 +62,35 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     retry: false,
   })
 
+  const presetsQuery = useQuery({
+    queryKey: probePresetsKey,
+    queryFn: ({ signal }) => probeService.listPresets(signal),
+    enabled: eligibility.eligible,
+    retry: false,
+  })
+
   const config = configQuery.data
+  const presets = presetsQuery.data ?? []
+
+  // Derive currently bound global preset IDs from device targets.
+  const boundPresetIds = useMemo(() => {
+    if (!config) return []
+    return config.targets
+      .filter(t => t.retired_at === null && t.preset_id)
+      .map(t => t.preset_id as string)
+  }, [config])
+
+  const activePresetIds = selectedPresetIds ?? boundPresetIds
+  const bindingsDirty = useMemo(() => {
+    if (selectedPresetIds === null) return false
+    const a = new Set(boundPresetIds)
+    const b = new Set(selectedPresetIds)
+    if (a.size !== b.size) return true
+    for (const id of a) {
+      if (!b.has(id)) return true
+    }
+    return false
+  }, [boundPresetIds, selectedPresetIds])
 
   const selectedTarget = useMemo(() => {
     if (!config || config.targets.length === 0) return null
@@ -65,7 +101,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     return selectRepresentativeTarget(config.targets) ?? config.targets[0]
   }, [config, urlTarget])
 
-  // Clear invalid target query param if it doesn't belong to the current device.
   useEffect(() => {
     if (!config || !urlTarget) return
     if (!config.targets.some(t => t.target_id === urlTarget)) {
@@ -73,10 +108,17 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     }
   }, [config, urlTarget, setSearchParams])
 
+  const seriesQuery = useQuery({
+    queryKey: probeSeriesKey(device.id, windowKey),
+    queryFn: ({ signal }) => probeService.getDeviceSeries(device.id, windowKey, 'auto', signal),
+    enabled: eligibility.eligible && tab === 'latency',
+    retry: false,
+  })
+
   const historyQuery = useQuery({
     queryKey: probeTargetHistoryKey(device.id, selectedTarget?.target_id ?? '', windowKey),
     queryFn: ({ signal }) => probeService.getTargetHistory(device.id, selectedTarget!.target_id, windowKey, 'auto', signal),
-    enabled: eligibility.eligible && tab === 'network' && Boolean(selectedTarget),
+    enabled: eligibility.eligible && tab === 'latency' && Boolean(selectedTarget),
     retry: false,
   })
 
@@ -87,8 +129,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     retry: false,
   })
 
-  // Throttle from the first update. A trailing debounce never fires under
-  // continuous samples, and depending on a refetched target causes a loop.
+  // Throttled live refresh when SSE deltas arrive.
   const targetId = selectedTarget?.target_id
   useEffect(() => {
     if (!eligibility.eligible) return
@@ -98,12 +139,15 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
       timer = window.setTimeout(() => {
         timer = undefined
         void client.invalidateQueries({ queryKey: probeConfigKey(device.id) }, { cancelRefetch: false })
-        if (tab === 'network' && targetId) {
-          void client.invalidateQueries({ queryKey: probeTargetHistoryKey(device.id, targetId, windowKey) }, { cancelRefetch: false })
+        if (tab === 'latency') {
+          void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) }, { cancelRefetch: false })
+          if (targetId) {
+            void client.invalidateQueries({ queryKey: probeTargetHistoryKey(device.id, targetId, windowKey) }, { cancelRefetch: false })
+          }
         } else if (tab === 'host') {
           void client.invalidateQueries({ queryKey: probeHostHistoryKey(device.id, windowKey) }, { cancelRefetch: false })
         }
-      }, 1000)
+      }, 1500)
     })
     return () => {
       unsubscribe()
@@ -114,6 +158,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   function handleMutationError(err: unknown) {
     if (err instanceof ApiError && err.status === 409) {
       setConflictBanner('检测到配置版本冲突（409）：已有更新的配置提交。已重新读取最新配置，请核对后再保存。')
+      setSelectedPresetIds(null)
       void client.invalidateQueries({ queryKey: probeConfigKey(device.id) })
     }
   }
@@ -133,12 +178,27 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     onError: handleMutationError,
   })
 
+  const syncBindings = useMutation({
+    mutationFn: (presetIds: string[]) =>
+      probeService.syncBindings(device.id, config?.revision ?? 0, presetIds, session.csrf_token),
+    onSuccess: updated => {
+      setConflictBanner('')
+      setSelectedPresetIds(null)
+      client.setQueryData(probeConfigKey(device.id), updated)
+      void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
+      void client.invalidateQueries({ queryKey: probePresetsKey })
+      void client.invalidateQueries({ queryKey: devicesKey })
+    },
+    onError: handleMutationError,
+  })
+
   const createTarget = useMutation({
     mutationFn: (input: ProbeTargetMutationInput) => probeService.createTarget(device.id, input, session.csrf_token),
     onSuccess: updated => {
       setConflictBanner('')
       setEditorMode('closed')
       client.setQueryData(probeConfigKey(device.id), updated)
+      void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: devicesKey })
       const newestId = updated.active_target_id ?? updated.targets.at(-1)?.target_id
       if (newestId) setSearchParams(p => { p.set('target', newestId) }, true)
@@ -147,12 +207,13 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   })
 
   const updateTarget = useMutation({
-    mutationFn: ({ targetId, input }: { targetId: string; input: Partial<ProbeTargetMutationInput> & { expected_revision: number } }) =>
-      probeService.updateTarget(device.id, targetId, input, session.csrf_token),
+    mutationFn: ({ targetId: tid, input }: { targetId: string; input: Partial<ProbeTargetMutationInput> & { expected_revision: number } }) =>
+      probeService.updateTarget(device.id, tid, input, session.csrf_token),
     onSuccess: updated => {
       setConflictBanner('')
       setEditorMode('closed')
       client.setQueryData(probeConfigKey(device.id), updated)
+      void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
     onError: handleMutationError,
@@ -164,14 +225,31 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     onSuccess: updated => {
       setConflictBanner('')
       client.setQueryData(probeConfigKey(device.id), updated)
+      void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
+      void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
     onError: handleMutationError,
   })
 
-  const mutationBusy = updateConfig.isPending || createTarget.isPending || updateTarget.isPending || deleteTarget.isPending
+  const mutationBusy =
+    updateConfig.isPending ||
+    syncBindings.isPending ||
+    createTarget.isPending ||
+    updateTarget.isPending ||
+    deleteTarget.isPending
 
-  // Gate 1: Ineligible device (SSH / Demo / Revoked / Legacy Core) — zero probe requests issued!
+  function togglePreset(presetId: string) {
+    const current = new Set(activePresetIds)
+    if (current.has(presetId)) current.delete(presetId)
+    else current.add(presetId)
+    setSelectedPresetIds(Array.from(current))
+  }
+
+  function changeTab(next: 'host' | 'latency') {
+    setSearchParams(p => { p.set('tab', next) }, true)
+  }
+
   if (!eligibility.eligible) {
     return (
       <div className="page-scroll">
@@ -194,7 +272,6 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     )
   }
 
-  // Gate 2: Legacy Go Server without 2.0 probe API
   if (configQuery.error instanceof ProbeServerUnsupportedError) {
     return (
       <div className="page-scroll">
@@ -220,7 +297,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
           <div>
             <h1>网络探针 · {device.name}</h1>
             <p className="settings-hint">
-              由设备所在网络发起 TCP 建连测量，每条监测目标独立统计延迟、超时率与故障分布。
+              可从服务端全局 TCPing 地址库一键勾选监测点，也支持为本设备单独添加自定义 TCPing 目标。
               {streamStatus === 'reconnecting' && <span className="stat-warn"> · <Wifi size={12} /> 实时流重新连接中…</span>}
             </p>
           </div>
@@ -228,8 +305,18 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
             <button
               type="button"
               className="secondary-button"
-              onClick={() => void configQuery.refetch()}
-              disabled={configQuery.isFetching}
+              onClick={() => navigate(settingsPath('probe'))}
+            >
+              <Settings2 size={14} aria-hidden="true" /> 全局 TCPing 库
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={() => {
+                void configQuery.refetch()
+                void seriesQuery.refetch()
+              }}
+              disabled={configQuery.isFetching || seriesQuery.isFetching}
             >
               <RefreshCw size={14} className={configQuery.isFetching ? 'spin' : undefined} aria-hidden="true" /> 刷新
             </button>
@@ -239,7 +326,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
               disabled={!config || mutationBusy}
               onClick={() => setEditorMode(editorMode === 'create' ? 'closed' : 'create')}
             >
-              <Plus size={15} aria-hidden="true" /> 添加监测目标
+              <Plus size={15} aria-hidden="true" /> 自定义目标
             </button>
           </div>
         </header>
@@ -263,9 +350,83 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                 revision={config.revision}
                 appliedRevision={config.applied_revision}
                 pending={updateConfig.isPending}
-                onToggleEnabled={enabled => updateConfig.mutate({ enabled })}
+                onToggleEnabled={enabled => updateConfig.mutate({
+                  enabled,
+                  // 首次开启节点探针且设备支持主机采样时，顺手联动打开资源采样，让首页卡片完整显示状态。
+                  host_enabled: enabled && config.host_supported && !config.enabled ? true : config.host_enabled,
+                })}
                 onToggleHost={host_enabled => updateConfig.mutate({ enabled: config.enabled, host_enabled })}
               />
+
+              {/* 全局 TCPing 地址库勾选区 */}
+              <div className="preset-picker-panel">
+                <div className="preset-picker-head">
+                  <div>
+                    <strong>选择全局 TCPing 监测地址</strong>
+                    <span className="settings-hint">勾选后点击保存即下发至本节点探测（单设备最多 8 个活跃目标）</span>
+                  </div>
+                  <div className="preset-picker-actions">
+                    {bindingsDirty && (
+                      <>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          disabled={mutationBusy}
+                          onClick={() => setSelectedPresetIds(null)}
+                        >
+                          撤销
+                        </button>
+                        <button
+                          type="button"
+                          className="primary-button"
+                          disabled={mutationBusy}
+                          onClick={() => syncBindings.mutate(activePresetIds)}
+                        >
+                          <Check size={14} aria-hidden="true" /> {syncBindings.isPending ? '下发中…' : '保存勾选'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {syncBindings.isError && (
+                  <p className="inline-error" role="alert">{errorText(syncBindings.error)}</p>
+                )}
+
+                {presets.length === 0 ? (
+                  <p className="preset-picker-empty">
+                    全局 TCPing 地址库暂无条目。
+                    <button type="button" className="text-button" onClick={() => navigate(settingsPath('probe'))}>
+                      前往系统设置添加
+                    </button>
+                    ，或点击右上角「自定义目标」单独添加。
+                  </p>
+                ) : (
+                  <div className="preset-picker-grid">
+                    {presets.map(preset => {
+                      const checked = activePresetIds.includes(preset.preset_id)
+                      return (
+                        <label
+                          key={preset.preset_id}
+                          className={'preset-pick-chip' + (checked ? ' is-checked' : '')}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={mutationBusy}
+                            onChange={() => togglePreset(preset.preset_id)}
+                          />
+                          <span className="preset-color-dot" style={{ backgroundColor: preset.color }} />
+                          <span className="preset-pick-text">
+                            <strong>{preset.label}</strong>
+                            <small>{formatEndpoint(preset.host, preset.port)}</small>
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
 
               {editorMode !== 'closed' && (
                 <TargetEditor
@@ -286,27 +447,45 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                   }}
                 />
               )}
-
             </div>
 
             <LiquidTabs
               ariaLabel="探针视图切换"
               value={tab}
-              onChange={setTab}
+              onChange={changeTab}
               tabs={[
-                { value: 'network', label: '网络质量（TCPing）', icon: <Activity size={15} aria-hidden="true" /> },
-                { value: 'host', label: '主机资源', icon: <Cpu size={15} aria-hidden="true" /> },
+                { value: 'host', label: '资源', icon: <Cpu size={15} aria-hidden="true" /> },
+                { value: 'latency', label: '网络延迟', icon: <Activity size={15} aria-hidden="true" /> },
               ]}
             >
-              {tab === 'network' && (
+              {tab === 'latency' && (
                 <div className="probe-tab-stack">
                   <section className="page-section-card">
-                    <h2>监测目标列表</h2>
+                    {seriesQuery.isPending && (
+                      <p className="probe-empty-note" role="status">
+                        <LoaderCircle size={15} className="spin" /> 正在加载多目标延迟曲线…
+                      </p>
+                    )}
+                    {seriesQuery.isError && (
+                      <p className="inline-error" role="alert">{errorText(seriesQuery.error)}</p>
+                    )}
+                    {seriesQuery.data && (
+                      <MultiLatencyChart
+                        data={seriesQuery.data}
+                        windowKey={windowKey}
+                        initialFocusTargetId={urlTarget}
+                        onChangeWindow={w => setSearchParams(p => { p.set('window', w) }, true)}
+                      />
+                    )}
+                  </section>
+
+                  <section className="page-section-card">
+                    <h2>本设备监测目标明细</h2>
                     <TargetTable
                       targets={config.targets}
                       selectedTargetId={selectedTarget?.target_id ?? null}
                       busy={mutationBusy}
-                      onSelect={targetId => setSearchParams(p => { p.set('target', targetId) }, true)}
+                      onSelect={tid => setSearchParams(p => { p.set('target', tid) }, true)}
                       onEdit={target => setEditorMode(target)}
                       onToggleEnabled={target => updateTarget.mutate({
                         targetId: target.target_id,
@@ -324,9 +503,11 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                     <section className="page-section-card" key={`${device.id}::${selectedTarget.target_id}`}>
                       <div className="probe-selected-header">
                         <div>
-                          <h2>{selectedTarget.label}</h2>
+                          <h2>{selectedTarget.label} · 详细统计</h2>
                           <p className="settings-hint">
-                            目标 ID: <code>{selectedTarget.target_id}</code> · 周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
+                            {selectedTarget.preset_id ? '来自全局 TCPing 库' : '单设备自定义目标'}
+                            {' · '}端点 <code>{formatEndpoint(selectedTarget.host, selectedTarget.port)}</code>
+                            {' · '}周期 {Math.round(selectedTarget.interval_ms / 1000)}s · 超时 {selectedTarget.timeout_ms}ms
                           </p>
                         </div>
                       </div>
@@ -337,13 +518,15 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                         stale={config.status === 'stale'}
                       />
 
-                      {historyQuery.isPending && <p className="probe-empty-note" role="status"><LoaderCircle size={15} className="spin" /> 正在加载趋势曲线…</p>}
-                      {historyQuery.isError && <p className="inline-error" role="alert">{errorText(historyQuery.error)}</p>}
                       {historyQuery.data && (
-                        <HistoryChart
-                          history={historyQuery.data}
-                          windowKey={windowKey}
-                          onChangeWindow={w => setSearchParams(p => { p.set('window', w) }, true)}
+                        <LossChart
+                          points={historyQuery.data.points}
+                          from={historyQuery.data.from}
+                          to={historyQuery.data.to}
+                          step={historyQuery.data.step}
+                          stepMs={historyQuery.data.step_ms}
+                          activeIndex={lossHoverIdx}
+                          onHoverIndex={setLossHoverIdx}
                         />
                       )}
                     </section>

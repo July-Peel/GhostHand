@@ -1,7 +1,7 @@
 //! Embedded SQL migrations for the legacy Go database, Rust controller and metrics.
 
 pub const MAIN_LEGACY_VERSION: i32 = 15;
-pub const MAIN_TARGET_VERSION: i32 = 17;
+pub const MAIN_TARGET_VERSION: i32 = 18;
 pub const METRICS_TARGET_VERSION: i32 = 1;
 
 /// Exact 15-step replay order matching `backend/internal/db/db.go`.
@@ -25,6 +25,7 @@ pub const LEGACY_MAIN_MIGRATIONS: &[(&str, i32, &str)] = &[
 
 pub const MAIN_V16_MIGRATION: &str = include_str!("../../migrations/main/016_probe_music.sql");
 pub const MAIN_V17_MIGRATION: &str = include_str!("../../migrations/main/017_llm_max_steps.sql");
+pub const MAIN_V18_MIGRATION: &str = include_str!("../../migrations/main/018_probe_presets.sql");
 pub const METRICS_V1_MIGRATION: &str = include_str!("../../migrations/metrics/001_metrics.sql");
 
 /// All 30 legacy v15 business tables.
@@ -68,6 +69,9 @@ pub const MAIN_V16_NEW_TABLES: &[&str] = &[
     "probe_purge_queue",
     "music_requests",
 ];
+
+/// Global TCPing preset pool table introduced in main DB v18.
+pub const MAIN_V18_NEW_TABLES: &[&str] = &["probe_target_presets"];
 
 /// 4 tables in `metrics.db` v1.
 pub const METRICS_V1_TABLES: &[&str] = &[

@@ -422,7 +422,7 @@ export function getMockTargetHistory(
     }
   }
 
-  const step = window === '5m' ? 'raw' : window === '1h' || window === '24h' ? '1m' : '1h'
+  const step = window === '5m' ? 'raw' : window === '1h' || window === '6h' || window === '24h' ? '1m' : '1h'
   const count = 24
   const span = Math.max(1000, to - from)
   const points: TcpHistoryPoint[] = []
@@ -483,7 +483,7 @@ export function getMockHostHistory(
   to: number,
   window: ProbeWindowKey,
 ): HostMetricsHistory {
-  const step = window === '5m' ? 'raw' : window === '1h' || window === '24h' ? '1m' : '1h'
+  const step = window === '5m' ? 'raw' : window === '1h' || window === '6h' || window === '24h' ? '1m' : '1h'
   const count = 24
   const span = Math.max(1000, to - from)
   const points = Array.from({ length: count }, (_, i) => ({

@@ -7,10 +7,50 @@ export type SystemSettings = {
 export const FREE_CHAT_ID = '__chat__'
 
 export type Command = { slash: string; title: string; capability: 'device.info' | 'device.battery' | 'screen.capture' }
+export type DeviceCardBarPoint = {
+  ts: number
+  outcome: 'ok' | 'timeout' | 'refused' | 'connect_error' | 'dns_error' | 'local_error'
+  latency_ms: number | null
+}
+
+export type DeviceCardTargetSummary = {
+  target_id: string
+  preset_id?: string | null
+  label: string
+  endpoint: string
+  color: string
+  latest_outcome: 'ok' | 'timeout' | 'refused' | 'connect_error' | 'dns_error' | 'local_error' | null
+  current_latency_us: number | null
+  last_ok_latency_us: number | null
+  timeout_rate_pct: number | null
+  failure_rate_pct?: number | null
+  recent_bars: DeviceCardBarPoint[]
+}
+
+export type DeviceProbeHostSnapshot = {
+  revision: number
+  sample_no: number
+  sampled_at: number
+  received_at: number
+  period_ms: number
+  counter_epoch: string
+  cpu_pct: number | null
+  mem_used_bytes: string | null
+  mem_total_bytes: string | null
+  disk_used_bytes: string | null
+  disk_total_bytes: string | null
+  rx_total_bytes: string | null
+  tx_total_bytes: string | null
+  rx_bps: number | null
+  tx_bps: number | null
+  uptime_s: number | null
+}
+
 export type DeviceProbeSummary = {
   supported: boolean
   host_supported?: boolean
   enabled: boolean
+  host_enabled?: boolean
   status: 'unsupported' | 'disabled' | 'pending' | 'running' | 'stale' | 'error'
   reason?: string | null
   revision: number
@@ -33,6 +73,8 @@ export type DeviceProbeSummary = {
     window_ms?: number
     sparkline_ms: (number | null)[]
   } | null
+  targets?: DeviceCardTargetSummary[]
+  latest_host?: DeviceProbeHostSnapshot | null
 }
 
 export type Device = {

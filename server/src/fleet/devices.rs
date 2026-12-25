@@ -200,11 +200,14 @@ fn unsupported_probe_summary(reason: &str) -> DeviceProbeSummaryDto {
         supported: false,
         host_supported: false,
         enabled: false,
+        host_enabled: false,
         status: ProbeStatus::Unsupported,
         reason: Some(reason.to_owned()),
         revision: 0,
         applied_revision: None,
         last_sample_at: None,
         tcp_summary: None,
+        targets: Vec::new(),
+        latest_host: None,
     }
 }

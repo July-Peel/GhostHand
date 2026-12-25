@@ -181,8 +181,11 @@ export function WorkspaceShell({
           onAddDevice={() => goTo('/devices/new')}
           onOpenDetail={d => goTo(deviceDetailPath(d.id))}
           onOpenChat={d => goTo(deviceChatPath(d.id))}
-          onOpenProbe={(d, targetId) => goTo(
-            deviceProbePath(d.id, targetId ? { target: targetId } : undefined),
+          onOpenProbe={(d, targetId, tab) => goTo(
+            deviceProbePath(d.id, {
+              ...(tab ? { tab } : {}),
+              ...(targetId ? { target: targetId } : {}),
+            }),
           )}
           onToggleMock={handleToggleMock}
         />

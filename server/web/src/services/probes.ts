@@ -5,7 +5,7 @@ import { getMockDeviceProbe, getMockHostHistory, getMockTargetHistory, isDevMock
 export type ProbeFamily = 'auto' | 'ipv4' | 'ipv6'
 export type ProbeActualFamily = 'ipv4' | 'ipv6' | 'unknown'
 export type TcpOutcome = 'ok' | 'timeout' | 'refused' | 'connect_error' | 'dns_error' | 'local_error'
-export type ProbeWindowKey = '5m' | '1h' | '24h' | '7d' | '30d'
+export type ProbeWindowKey = '5m' | '1h' | '6h' | '24h' | '7d' | '30d'
 export type HistoryStep = 'auto' | 'raw' | '1m' | '1h'
 
 export type TcpWindowStats = {
@@ -33,20 +33,76 @@ export type TcpWindowStats = {
   effective_interval_ms: number | null
 }
 
+export type CardBarPoint = {
+  ts: number
+  outcome: TcpOutcome
+  latency_ms: number | null
+}
+
 export type ProbeTarget = {
   target_id: string
+  preset_id?: string | null
   label: string
   host: string
   port: number
   family: ProbeFamily
   interval_ms: number
   timeout_ms: number
+  color?: string
   enabled: boolean
   retired_at: number | null
   effective_interval_ms: number | null
   apply_error_code: string | null
   stats_5m: TcpWindowStats
   sparkline_ms: (number | null)[]
+  recent_bars?: CardBarPoint[]
+}
+
+export type ProbeTargetPreset = {
+  preset_id: string
+  label: string
+  host: string
+  port: number
+  family: ProbeFamily
+  interval_ms: number
+  timeout_ms: number
+  color: string
+  sort_order: number
+  bound_devices: number
+  created_at: number
+  updated_at: number
+}
+
+export type ProbeTargetPresetInput = {
+  label: string
+  host: string
+  port: number
+  family: ProbeFamily
+  interval_ms: number
+  timeout_ms: number
+  color?: string
+  sort_order?: number
+}
+
+export type DeviceTcpSeriesItem = {
+  target_id: string
+  preset_id?: string | null
+  label: string
+  endpoint: string
+  color: string
+  enabled: boolean
+  retired_at: number | null
+  step: 'raw' | '1m' | '1h'
+  step_ms?: number | null
+  summary: TcpWindowStats
+  points: TcpHistoryPoint[]
+}
+
+export type DeviceTcpSeries = {
+  device_id: string
+  from: number
+  to: number
+  series: DeviceTcpSeriesItem[]
 }
 
 export type HostSnapshot = {
@@ -154,7 +210,10 @@ export class ProbeServerUnsupportedError extends Error {
   }
 }
 
+export const probePresetsKey = ['probe-presets'] as const
 export const probeConfigKey = (deviceId: string) => ['probe-config', deviceId] as const
+export const probeSeriesKey = (deviceId: string, window: ProbeWindowKey) =>
+  ['probe-series', deviceId, window] as const
 export const probeTargetHistoryKey = (
   deviceId: string,
   targetId: string,
@@ -166,6 +225,7 @@ export const probeHostHistoryKey = (deviceId: string, window: ProbeWindowKey) =>
 export const PROBE_WINDOW_MS: Record<ProbeWindowKey, number> = {
   '5m': 5 * 60 * 1000,
   '1h': 60 * 60 * 1000,
+  '6h': 6 * 60 * 60 * 1000,
   '24h': 24 * 60 * 60 * 1000,
   '7d': 7 * 24 * 60 * 60 * 1000,
   '30d': 30 * 24 * 60 * 60 * 1000,
@@ -242,6 +302,106 @@ function wrapLegacyNotFound(err: unknown): never {
 }
 
 export const probeService = {
+  async listPresets(signal?: AbortSignal): Promise<ProbeTargetPreset[]> {
+    try {
+      const res = await request<{ presets: ProbeTargetPreset[] }>('/api/settings/probe-targets', { signal })
+      return res.presets ?? []
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async createPreset(payload: ProbeTargetPresetInput, csrf: string): Promise<ProbeTargetPreset> {
+    try {
+      return await request<ProbeTargetPreset>('/api/settings/probe-targets', post(payload, csrf))
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async updatePreset(presetId: string, payload: ProbeTargetPresetInput, csrf: string): Promise<ProbeTargetPreset> {
+    try {
+      return await request<ProbeTargetPreset>(
+        `/api/settings/probe-targets/${encodeURIComponent(presetId)}/update`,
+        post(payload, csrf),
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async deletePreset(presetId: string, csrf: string): Promise<void> {
+    try {
+      await request<{ ok: boolean }>(
+        `/api/settings/probe-targets/${encodeURIComponent(presetId)}/delete`,
+        post({}, csrf),
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async syncBindings(
+    deviceId: string,
+    expectedRevision: number,
+    presetIds: string[],
+    csrf: string,
+  ): Promise<DeviceProbeDetail> {
+    try {
+      return await request<DeviceProbeDetail>(
+        `${deviceProbeBase(deviceId)}/bindings`,
+        post({ expected_revision: expectedRevision, preset_ids: presetIds }, csrf),
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async getDeviceSeries(
+    deviceId: string,
+    window: ProbeWindowKey,
+    step: HistoryStep = 'auto',
+    signal?: AbortSignal,
+  ): Promise<DeviceTcpSeries> {
+    const to = Date.now()
+    const from = to - PROBE_WINDOW_MS[window]
+    if (isDevMockEnabled()) {
+      const detail = getMockDeviceProbe(deviceId)
+      const targets = detail?.targets.filter(t => t.retired_at === null) ?? []
+      const palette = ['#38bdf8', '#fb923c', '#facc15', '#34d399', '#c084fc']
+      return {
+        device_id: deviceId,
+        from,
+        to,
+        series: targets.map((t, idx) => {
+          const hist = getMockTargetHistory(deviceId, t.target_id, from, to, window)
+          return {
+            target_id: t.target_id,
+            preset_id: t.preset_id ?? null,
+            label: t.label,
+            endpoint: formatEndpoint(t.host, t.port),
+            color: t.color || palette[idx % palette.length],
+            enabled: t.enabled,
+            retired_at: t.retired_at,
+            step: hist.step,
+            step_ms: hist.step_ms,
+            summary: hist.summary,
+            points: hist.points,
+          }
+        }),
+      }
+    }
+    const qs = new URLSearchParams({ from: String(from), to: String(to), step })
+    try {
+      return await request<DeviceTcpSeries>(
+        `${deviceProbeBase(deviceId)}/tcping/series?${qs.toString()}`,
+        { signal },
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
   async getConfig(deviceId: string, signal?: AbortSignal): Promise<DeviceProbeDetail> {
     if (isDevMockEnabled()) {
       const mock = getMockDeviceProbe(deviceId)

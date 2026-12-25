@@ -50,6 +50,10 @@ pub struct StoredProbeTarget {
     pub created_at: i64,
     pub updated_at: i64,
     pub retired_at: Option<i64>,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub color: String,
 }
 
 impl StoredProbeTarget {
@@ -161,12 +165,12 @@ pub(super) fn read_device_targets(
 ) -> rusqlite::Result<Vec<StoredProbeTarget>> {
     let sql = if include_retired {
         "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                    enabled, created_at, updated_at, retired_at
+                    enabled, created_at, updated_at, retired_at, preset_id, color
              FROM probe_targets WHERE device_id = ?1
              ORDER BY retired_at IS NOT NULL ASC, created_at ASC, target_id ASC"
     } else {
         "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                    enabled, created_at, updated_at, retired_at
+                    enabled, created_at, updated_at, retired_at, preset_id, color
              FROM probe_targets WHERE device_id = ?1 AND retired_at IS NULL
              ORDER BY created_at ASC, target_id ASC"
     };
@@ -185,6 +189,8 @@ pub(super) fn read_device_targets(
             created_at: r.get(9)?,
             updated_at: r.get(10)?,
             retired_at: r.get(11)?,
+            preset_id: r.get(12)?,
+            color: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
         })
     })?;
     let mut list = Vec::new();
@@ -311,7 +317,7 @@ pub async fn update_probe_target(
             let existing: Option<StoredProbeTarget> = tx
                 .query_row(
                     "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                            enabled, created_at, updated_at, retired_at
+                            enabled, created_at, updated_at, retired_at, preset_id, color
                      FROM probe_targets
                      WHERE device_id = ?1 AND target_id = ?2 AND retired_at IS NULL",
                     params![dev, tid],
@@ -329,6 +335,8 @@ pub async fn update_probe_target(
                             created_at: r.get(9)?,
                             updated_at: r.get(10)?,
                             retired_at: r.get(11)?,
+                            preset_id: r.get(12)?,
+                            color: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
                         })
                     },
                 )
@@ -380,8 +388,8 @@ pub async fn update_probe_target(
                 tx.execute(
                     "INSERT INTO probe_targets(
                         target_id, device_id, label, host, port, family,
-                        interval_ms, timeout_ms, enabled, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                        interval_ms, timeout_ms, enabled, created_at, updated_at, color
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                     params![
                         new_tid,
                         dev,
@@ -392,7 +400,8 @@ pub async fn update_probe_target(
                         norm.interval_ms as i64,
                         norm.timeout_ms as i64,
                         norm.enabled as i64,
-                        now
+                        now,
+                        cur.color
                     ],
                 )
                 .map_err(DbError::Sqlite)?;
@@ -461,7 +470,7 @@ pub async fn retire_probe_target(
     res
 }
 
-fn bump_config_revision(
+pub(super) fn bump_config_revision(
     tx: &rusqlite::Transaction<'_>,
     device_id: &str,
     user_id: i64,

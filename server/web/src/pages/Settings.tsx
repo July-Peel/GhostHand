@@ -5,12 +5,12 @@ import { Activity, Bot, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from '../api'
 import type { Session, SystemSettings } from '../api'
 import { AudioSettings } from '../audio-settings'
+import { ProbePresetSettings } from '../components/probe/ProbePresetSettings'
 import { SelectionList } from '../components/pin-ui/SelectionList'
 import { ThemeSwitch } from '../components/pin-ui/ThemeSwitch'
 import type { SelectionListItem, ThemeMode } from '../components/pin-ui/models'
 import { settingsPath, useRouter } from '../app/router'
 import type { SettingsSection } from '../app/router'
-import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
 
 const SECTIONS: SelectionListItem<SettingsSection>[] = [
   { value: 'model', label: '模型接口', accent: '#6366f1', dark: '#312e81', activeText: '#ffffff', icon: <Bot size={14} aria-hidden="true" /> },
@@ -95,7 +95,13 @@ export function SettingsPage({
             )}
             {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
             {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}
-            {section === 'probe' && <ProbeGlobalSettings onToggleMock={onToggleMock} />}
+            {section === 'probe' && (
+              <ProbePresetSettings
+                csrf={session.csrf_token}
+                onDirty={setDirty}
+                onToggleMock={onToggleMock}
+              />
+            )}
             {(section === 'storage' || section === 'model') && !query.data && (
               query.isPending
                 ? <p className="settings-hint" role="status">正在读取设置…</p>
@@ -110,39 +116,6 @@ export function SettingsPage({
           </div>
         </div>
       </div>
-    </div>
-  )
-}
-
-function ProbeGlobalSettings({ onToggleMock }: { onToggleMock: () => void }) {
-  const [mockOn, setMockOn] = useState(isDevMockEnabled)
-  return (
-    <div className="settings-form">
-      <h3>网络探针全局说明</h3>
-      <p className="settings-hint">
-        GhostHand 2.0 探针以单设备为边界管理监测目标，默认关闭；只有管理员明确开启并保存目标后，才由设备 Core 在其所在网络发起 TCP 建连测量。
-      </p>
-      <dl className="details-list">
-        <div><dt>默认检测周期</dt><dd>15 秒（可配置范围 5–3600 秒）</dd></div>
-        <div><dt>默认连接超时</dt><dd>2000 毫秒（可配置范围 250–10000 毫秒）</dd></div>
-        <div><dt>默认统计口径</dt><dd>仅统计 TCP 建连超时率（丢包参考）与连接失败率，DNS/本地错误单列</dd></div>
-        <div><dt>SSH 设备策略</dt><dd>直连与中转 SSH 均禁止开启探针</dd></div>
-      </dl>
-      {import.meta.env.DEV && (
-        <label className="target-editor-checkbox">
-          <input
-            type="checkbox"
-            checked={mockOn}
-            onChange={e => {
-              const next = e.target.checked
-              setMockOn(next)
-              setDevMockEnabled(next)
-              onToggleMock()
-            }}
-          />
-          <span>开发模式：启用 2.0 同构 Mock 夹具（生产构建自动禁用）</span>
-        </label>
-      )}
     </div>
   )
 }

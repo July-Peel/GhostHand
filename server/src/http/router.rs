@@ -45,10 +45,12 @@ use crate::music::{
     save_tts_config, CreateMusicRequestInput, MusicRequestError, MusicSourceError,
 };
 use crate::probe::{
-    build_device_probe_detail, check_probe_access, create_probe_target, parse_raw_cursor,
-    process_purge_queue, query_host_history, query_target_history, retire_probe_target,
-    target_belongs_to_device, update_device_probe_config, update_probe_target, ProbeAccessError,
-    ProbeConfigError, ProbeLiveEvent, TargetPatch, TargetRepoError,
+    build_device_probe_detail, check_probe_access, create_probe_preset, create_probe_target,
+    delete_probe_preset, list_probe_presets, parse_raw_cursor, process_purge_queue,
+    query_device_tcping_series, query_host_history, query_target_history, retire_probe_target,
+    sync_device_preset_bindings, target_belongs_to_device, update_device_probe_config,
+    update_probe_preset, update_probe_target, PresetRepoError, ProbeAccessError, ProbeConfigError,
+    ProbeLiveEvent, ProbeTargetPresetInput, TargetPatch, TargetRepoError,
 };
 use crate::workbench::attachments;
 use crate::workbench::{
@@ -131,10 +133,30 @@ pub fn build_router(state: AppState) -> Router {
             "/api/devices/:device/confirmations/:confirmation/decision",
             post(post_confirm_decision),
         )
-        // 2.0 TCPing & Host Probe APIs
+        // 2.0 Global TCPing Presets & Device Probe APIs
+        .route(
+            "/api/settings/probe-targets",
+            get(get_probe_presets).post(post_create_probe_preset),
+        )
+        .route(
+            "/api/settings/probe-targets/:preset/update",
+            post(post_update_probe_preset),
+        )
+        .route(
+            "/api/settings/probe-targets/:preset/delete",
+            post(post_delete_probe_preset),
+        )
         .route(
             "/api/devices/:device/probe",
             get(get_device_probe).post(post_device_probe),
+        )
+        .route(
+            "/api/devices/:device/probe/bindings",
+            post(post_sync_probe_bindings),
+        )
+        .route(
+            "/api/devices/:device/probe/tcping/series",
+            get(get_probe_tcping_series),
         )
         .route(
             "/api/devices/:device/probe/targets",
@@ -1647,6 +1669,134 @@ async fn get_probe_host_history(
     Ok(Json(serde_json::to_value(history).unwrap_or_default()))
 }
 
+async fn get_probe_presets(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let presets = list_probe_presets(&state.stores.main).await?;
+    Ok(Json(json!({ "presets": presets })))
+}
+
+async fn post_create_probe_preset(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Json(input): Json<ProbeTargetPresetInput>,
+) -> Result<Json<Value>, ApiError> {
+    let created = create_probe_preset(
+        &state.stores.main,
+        session.user_id,
+        &input,
+        state.config.probe_allow_private,
+    )
+    .await
+    .map_err(map_preset_repo_err)?;
+    Ok(Json(serde_json::to_value(created).unwrap_or_default()))
+}
+
+async fn post_update_probe_preset(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(preset): Path<String>,
+    Json(input): Json<ProbeTargetPresetInput>,
+) -> Result<Json<Value>, ApiError> {
+    let (updated, affected_devices) = update_probe_preset(
+        &state.stores.main,
+        &preset,
+        session.user_id,
+        &input,
+        state.config.probe_allow_private,
+    )
+    .await
+    .map_err(map_preset_repo_err)?;
+    for dev in affected_devices {
+        state.hub.push_probe_config(&dev).await;
+        state.events.device_changed(dev);
+    }
+    Ok(Json(serde_json::to_value(updated).unwrap_or_default()))
+}
+
+async fn post_delete_probe_preset(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(preset): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let affected_devices = delete_probe_preset(&state.stores.main, &preset, session.user_id)
+        .await
+        .map_err(map_preset_repo_err)?;
+    for dev in affected_devices {
+        state.hub.push_probe_config(&dev).await;
+        state.events.device_changed(dev);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct SyncProbeBindingsInput {
+    expected_revision: u64,
+    preset_ids: Vec<String>,
+}
+
+async fn post_sync_probe_bindings(
+    AuthSession(session): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+    Json(input): Json<SyncProbeBindingsInput>,
+) -> Result<Json<Value>, ApiError> {
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    sync_device_preset_bindings(
+        &state.stores.main,
+        &device,
+        session.user_id,
+        input.expected_revision,
+        &input.preset_ids,
+        state.config.probe_allow_private,
+    )
+    .await
+    .map_err(map_target_repo_err)?;
+
+    state.hub.push_probe_config(&device).await;
+    state.events.device_changed(device.clone());
+
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let detail = build_device_probe_detail(
+        &state.stores.main,
+        &state.probe_runtime,
+        &state.probe_windows,
+        &updated_auth,
+        state.probe_host_cache.latest_snapshot(&device),
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
+}
+
+async fn get_probe_tcping_series(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+    Query(q): Query<HistoryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if q.from < 0 || q.to <= q.from || !matches!(q.step.as_str(), "auto" | "raw" | "1m" | "1h") {
+        return Err(ApiError::bad_request(
+            "历史查询需要 0 <= from < to 和有效步长。",
+        ));
+    }
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let metrics = state.stores.metrics_store()?;
+    let series = query_device_tcping_series(
+        &state.stores.main,
+        metrics,
+        &device,
+        q.from,
+        q.to,
+        &q.step,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(series).unwrap_or_default()))
+}
+
 // =========================================================================
 // Music Sources, TTS, and 2.0 Web Music Requests (Stage 3 D07)
 // =========================================================================
@@ -2008,6 +2158,18 @@ fn map_target_repo_err(e: TargetRepoError) -> ApiError {
         }
         TargetRepoError::NotFound => ApiError::not_found(e.to_string()),
         TargetRepoError::Db(d) => ApiError::from(d),
+    }
+}
+
+fn map_preset_repo_err(e: PresetRepoError) -> ApiError {
+    match e {
+        PresetRepoError::Validation(_) | PresetRepoError::DestinationPolicyDenied => {
+            ApiError::bad_request(e.to_string())
+        }
+        PresetRepoError::TooManyPresets => ApiError::unprocessable(e.to_string()),
+        PresetRepoError::DuplicateEndpoint => ApiError::conflict(e.to_string()),
+        PresetRepoError::NotFound => ApiError::not_found(e.to_string()),
+        PresetRepoError::Db(d) => ApiError::from(d),
     }
 }
 

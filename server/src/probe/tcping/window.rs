@@ -80,6 +80,31 @@ impl TcpWindowCache {
         (stats, sparkline)
     }
 
+    /// 返回该目标最近 `limit` 个采样点的紧凑状态与延迟（供首页设备卡片竖条可视化使用）。
+    pub fn recent_bars(
+        &self,
+        device_id: &str,
+        target_id: &str,
+        limit: usize,
+    ) -> Vec<(i64, TcpOutcome, Option<f64>)> {
+        let samples = self.snapshot_samples(device_id, target_id, now_unix_ms());
+        samples
+            .iter()
+            .rev()
+            .take(limit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|s| {
+                (
+                    s.received_at,
+                    s.outcome,
+                    s.latency_us.map(|us| (us as f64) / 1000.0),
+                )
+            })
+            .collect()
+    }
+
     pub fn clear_device(&self, device_id: &str) {
         let mut map = self.windows.write().expect("tcp window lock");
         map.retain(|(dev, _), _| dev != device_id);

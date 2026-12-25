@@ -37,33 +37,88 @@ pub struct DeviceTcpSummaryDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CardBarPointDto {
+    pub ts: i64,
+    pub outcome: TcpOutcome,
+    pub latency_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceCardTargetDto {
+    pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub label: String,
+    pub endpoint: String,
+    pub color: String,
+    pub latest_outcome: Option<TcpOutcome>,
+    pub current_latency_us: Option<u64>,
+    pub last_ok_latency_us: Option<u64>,
+    pub timeout_rate_pct: Option<f64>,
+    pub failure_rate_pct: Option<f64>,
+    pub recent_bars: Vec<CardBarPointDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DeviceProbeSummaryDto {
     pub supported: bool,
     pub host_supported: bool,
     pub enabled: bool,
+    pub host_enabled: bool,
     pub status: ProbeStatus,
     pub reason: Option<String>,
     pub revision: u64,
     pub applied_revision: Option<u64>,
     pub last_sample_at: Option<i64>,
     pub tcp_summary: Option<DeviceTcpSummaryDto>,
+    pub targets: Vec<DeviceCardTargetDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_host: Option<HostSnapshotDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProbeTargetDto {
     pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
     pub label: String,
     pub host: String,
     pub port: u16,
     pub family: ProbeFamily,
     pub interval_ms: u32,
     pub timeout_ms: u32,
+    pub color: String,
     pub enabled: bool,
     pub retired_at: Option<i64>,
     pub effective_interval_ms: Option<u32>,
     pub apply_error_code: Option<String>,
     pub stats_5m: TcpWindowStats,
     pub sparkline_ms: Vec<Option<f64>>,
+    pub recent_bars: Vec<CardBarPointDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceTcpSeriesItemDto {
+    pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub label: String,
+    pub endpoint: String,
+    pub color: String,
+    pub enabled: bool,
+    pub retired_at: Option<i64>,
+    pub step: &'static str,
+    pub step_ms: Option<i64>,
+    pub summary: TcpWindowStats,
+    pub points: Vec<TcpHistoryPointDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceTcpSeriesDto {
+    pub device_id: String,
+    pub from: i64,
+    pub to: i64,
+    pub series: Vec<DeviceTcpSeriesItemDto>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,8 +197,17 @@ pub async fn build_device_probe_detail(
     let mut last_sample_at: Option<i64> = None;
     let mut any_stale = false;
 
-    for t in &targets {
+    for (idx, t) in targets.iter().enumerate() {
         let (mut stats, sparkline) = windows.stats_5m(&auth_dev.device_id, &t.target_id);
+        let recent_bars = windows
+            .recent_bars(&auth_dev.device_id, &t.target_id, 28)
+            .into_iter()
+            .map(|(ts, outcome, latency_ms)| CardBarPointDto {
+                ts,
+                outcome,
+                latency_ms,
+            })
+            .collect();
         let observed_ts = stats
             .latest_at
             .or_else(|| windows.last_observed_at(&auth_dev.device_id, &t.target_id));
@@ -175,20 +239,27 @@ pub async fn build_device_probe_detail(
         let err_code = rt
             .as_ref()
             .and_then(|r| r.target_errors.get(&t.target_id).cloned());
+        let color = crate::probe::presets::sanitize_hex_color(
+            (!t.color.is_empty()).then_some(t.color.as_str()),
+            idx,
+        );
         target_dtos.push(ProbeTargetDto {
             target_id: t.target_id.clone(),
+            preset_id: t.preset_id.clone(),
             label: t.label.clone(),
             host: t.host.clone(),
             port: t.port,
             family: t.family,
             interval_ms: t.interval_ms,
             timeout_ms: t.timeout_ms,
+            color,
             enabled: t.enabled,
             retired_at: t.retired_at,
             effective_interval_ms: Some(eff_interval),
             apply_error_code: err_code,
             stats_5m: stats,
             sparkline_ms: sparkline,
+            recent_bars,
         });
     }
 
@@ -300,16 +371,36 @@ pub fn summarize_probe_detail(detail: &DeviceProbeDetailDto) -> DeviceProbeSumma
         sparkline_ms: rep.sparkline_ms.clone(),
     });
 
+    let card_targets: Vec<DeviceCardTargetDto> = active
+        .iter()
+        .map(|t| DeviceCardTargetDto {
+            target_id: t.target_id.clone(),
+            preset_id: t.preset_id.clone(),
+            label: t.label.clone(),
+            endpoint: format_endpoint(&t.host, t.port),
+            color: t.color.clone(),
+            latest_outcome: t.stats_5m.latest_outcome,
+            current_latency_us: t.stats_5m.current_latency_us,
+            last_ok_latency_us: t.stats_5m.last_ok_latency_us,
+            timeout_rate_pct: t.stats_5m.timeout_rate_pct,
+            failure_rate_pct: t.stats_5m.failure_rate_pct,
+            recent_bars: t.recent_bars.clone(),
+        })
+        .collect();
+
     DeviceProbeSummaryDto {
         supported: detail.supported,
         host_supported: detail.host_supported,
         enabled: detail.enabled,
+        host_enabled: detail.host_enabled,
         status: detail.status,
         reason: detail.reason.clone(),
         revision: detail.revision,
         applied_revision: detail.applied_revision,
         last_sample_at: detail.last_sample_at,
         tcp_summary,
+        targets: card_targets,
+        latest_host: detail.latest_host.clone(),
     }
 }
 
@@ -619,4 +710,57 @@ pub async fn target_belongs_to_device(
 ) -> Result<Option<StoredProbeTarget>, DbError> {
     let all = list_device_targets(main, device_id, true).await?;
     Ok(all.into_iter().find(|t| t.target_id == target_id))
+}
+
+/// 批量查询设备下全部活跃 TCPing 目标在统一 `[from, to)` 区间内的延迟序列（供多曲线同图叠加渲染）。
+pub async fn query_device_tcping_series(
+    main: &SqliteStore,
+    metrics: &SqliteStore,
+    device_id: &str,
+    from: i64,
+    to: i64,
+    requested_step: &str,
+) -> Result<DeviceTcpSeriesDto, DbError> {
+    let targets = list_device_targets(main, device_id, false).await?;
+    let mut series = Vec::with_capacity(targets.len());
+    for (idx, t) in targets.into_iter().enumerate() {
+        let mut hist = query_target_history(
+            metrics,
+            device_id,
+            &t.target_id,
+            from,
+            to,
+            requested_step,
+            None,
+        )
+        .await?;
+        // 若原始采样页被截断，自动回退 1m 桶以覆盖完整区间。
+        if requested_step == "auto" && hist.next_cursor.is_some() {
+            hist = query_target_history(metrics, device_id, &t.target_id, from, to, "1m", None)
+                .await?;
+        }
+        let color = crate::probe::presets::sanitize_hex_color(
+            (!t.color.is_empty()).then_some(t.color.as_str()),
+            idx,
+        );
+        series.push(DeviceTcpSeriesItemDto {
+            target_id: t.target_id,
+            preset_id: t.preset_id,
+            label: t.label,
+            endpoint: format_endpoint(&t.host, t.port),
+            color,
+            enabled: t.enabled,
+            retired_at: t.retired_at,
+            step: hist.step,
+            step_ms: hist.step_ms,
+            summary: hist.summary,
+            points: hist.points,
+        });
+    }
+    Ok(DeviceTcpSeriesDto {
+        device_id: device_id.to_owned(),
+        from,
+        to,
+        series,
+    })
 }

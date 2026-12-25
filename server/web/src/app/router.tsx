@@ -74,10 +74,11 @@ export function sanitizeRedirectTarget(rawPath: string): string {
 
 export const deviceDetailPath = (id: string) => `/devices/${encodeURIComponent(id)}`
 export const deviceChatPath = (id: string) => `/devices/${encodeURIComponent(id)}/chat`
-export const deviceProbePath = (id: string, query?: { target?: string; window?: string }) => {
+export const deviceProbePath = (id: string, query?: { tab?: 'host' | 'latency'; target?: string; window?: string }) => {
   const base = `/devices/${encodeURIComponent(id)}/probe`
-  if (!query?.target && !query?.window) return base
+  if (!query?.tab && !query?.target && !query?.window) return base
   const params = new URLSearchParams()
+  if (query.tab) params.set('tab', query.tab)
   if (query.target) params.set('target', query.target)
   if (query.window) params.set('window', query.window)
   return `${base}?${params.toString()}`

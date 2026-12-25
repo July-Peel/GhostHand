@@ -41,7 +41,7 @@ export function OverviewPage({
   onAddDevice: () => void
   onOpenDetail: (device: Device) => void
   onOpenChat: (device: Device) => void
-  onOpenProbe: (device: Device, targetId?: string | null) => void
+  onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
   onToggleMock: () => void
 }) {
   const scrollerRef = useRef<HTMLDivElement>(null)
@@ -246,7 +246,7 @@ export function OverviewPage({
                   focused={device.id === lastFocusedId}
                   onOpenDetail={d => rememberAnd(d, () => onOpenDetail(d))}
                   onOpenChat={d => rememberAnd(d, () => onOpenChat(d))}
-                  onOpenProbe={(d, targetId) => rememberAnd(d, () => onOpenProbe(d, targetId))}
+                  onOpenProbe={(d, targetId, tab) => rememberAnd(d, () => onOpenProbe(d, targetId, tab))}
                 />
               ))}
             </div>

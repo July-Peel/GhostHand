@@ -22,7 +22,7 @@ export function TargetTable({
   onRetire: (target: ProbeTarget) => void
 }) {
   if (targets.length === 0) {
-    return <p className="probe-empty-note">尚未配置监测目标。点击上方「添加监测目标」可创建设备侧 TCPing 线路。</p>
+    return <p className="probe-empty-note">尚未配置监测目标。可在上方勾选全局 TCPing 地址，或点击右上角「自定义目标」单独添加。</p>
   }
 
   return (
@@ -59,8 +59,16 @@ export function TargetTable({
                     aria-current={selected ? 'true' : undefined}
                     onClick={e => { e.stopPropagation(); onSelect(target.target_id) }}
                   >
+                    {target.color && (
+                      <span
+                        className="preset-color-dot"
+                        style={{ backgroundColor: target.color, display: 'inline-block', marginRight: 6 }}
+                      />
+                    )}
                     <strong>{target.label}</strong>
                   </button>
+                  {target.preset_id && !retired && <span className="target-tag">全局</span>}
+                  {!target.preset_id && !retired && <span className="target-tag">自定义</span>}
                   {retired && <span className="target-tag">已退役（仅查历史）</span>}
                   {!retired && !target.enabled && <span className="target-tag">已停用</span>}
                   {target.apply_error_code && <span className="target-tag is-error">{target.apply_error_code}</span>}
