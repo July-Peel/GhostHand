@@ -50,7 +50,10 @@ pub async fn set_device_auto_approve(
                         "SELECT c.id, c.task_id, t.device_id
                          FROM confirmations c
                          JOIN tasks t ON t.id = c.task_id
-                         WHERE c.decision = 'pending'
+                         WHERE c.decision = 'pending' AND t.source<>'mcp_approval'
+                           AND NOT EXISTS(SELECT 1 FROM chat_messages m WHERE m.task_id=t.id AND m.type='confirm_card'
+                               AND json_valid(m.payload_json) AND json_extract(m.payload_json,'$.id')=c.id
+                               AND json_extract(m.payload_json,'$.manual_only')=1)
                            AND t.state = 'waiting_user' AND t.expires_at>?2 AND c.created_at>?2-300000
                            AND (t.device_id='__chat__' OR EXISTS(
                                SELECT 1 FROM device_credentials o WHERE o.device_id=t.device_id AND o.revoked_at IS NULL))
@@ -356,7 +359,7 @@ pub async fn decide_confirmation(
                 }
                 tx.execute(
                     "INSERT INTO chat_messages(device_id, sender, type, text, task_id, created_at)
-                     VALUES (?1, 'agent', 'text', '管理员已拒绝高风险操作，任务已取消。', ?2, ?3)",
+                     SELECT ?1, 'agent', 'text', '管理员已拒绝高风险操作，任务已取消。', ?2, ?3 WHERE NOT EXISTS(SELECT 1 FROM tasks WHERE id=?2 AND source='mcp_approval')",
                     params![owner_dev, task_id, now],
                 )?;
             }
@@ -441,7 +444,7 @@ pub(crate) fn sweep_in_tx(
     }
     let mut stmt=tx.prepare("SELECT id,device_id,assign_seq IS NOT NULL,state,expires_at
          FROM tasks WHERE state IN ('queued','dispatched','running','paused','waiting_user','cancelling')
-         AND (expires_at<=?1 OR (?2 AND source IN ('brain','chat')) OR (state='cancelling' AND cancel_at<=?1-30000))")?;
+         AND (expires_at<=?1 OR (?2 AND source IN ('brain','chat','mcp','mcp_approval')) OR (state='cancelling' AND cancel_at<=?1-30000))")?;
     let rows = stmt
         .query_map(params![now, startup], |r| {
             Ok((
@@ -500,6 +503,15 @@ pub(crate) fn sweep_in_tx(
     }
     tx.execute("UPDATE confirmations SET decision='cancelled',decided_at=?1 WHERE decision='pending'
          AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=confirmations.task_id AND state IN ('waiting_user','paused'))",[now])?;
+    // Separate transient MCP receipts from user chat history. Queue storage removal before cascading rows.
+    tx.execute("INSERT OR IGNORE INTO chat_attachment_deletions(id,storage_backend,storage_key,thumb_key,storage_ref)
+        SELECT a.id,a.storage_backend,a.storage_key,a.thumb_key,a.storage_ref FROM attachments a
+        JOIN tasks t ON a.task_id=t.id WHERE t.source='mcp' AND t.finished_at<?1",[now-300_000])?;
+    tx.execute(
+        "DELETE FROM tasks WHERE (source='mcp' AND finished_at<?1)
+        OR (source='mcp_approval' AND expires_at<=?2)",
+        params![now - 300_000, now],
+    )?;
     Ok(devices)
 }
 

@@ -555,6 +555,7 @@ impl CoreAudioRuntime {
             .filter(|id| !id.is_empty())
             .or(generated_job.as_deref());
         let scope = payload["scope_id"].as_str().unwrap_or("web");
+        let strict_quality = payload["options"]["strict_quality"] == true;
         match action {
             "music.search" | "music.download" | "download.resume" | "download.cancel"
             | "download.pause" | "download.status" => {
@@ -582,6 +583,7 @@ impl CoreAudioRuntime {
                         job_id.unwrap_or_default(),
                         action,
                         &args,
+                        strict_quality,
                         progress,
                     )
                     .await
@@ -685,7 +687,10 @@ impl CoreAudioRuntime {
                 }
                 if local_playback {
                     #[cfg(windows)]
-                    let play=self.play(scope,&payload["args"]).await.map_err(str::to_owned);
+                    let play = self
+                        .play(scope, &payload["args"], strict_quality)
+                        .await
+                        .map_err(str::to_owned);
                     #[cfg(not(windows))]
                     let play: Result<Value, String> = Err("E_PLAYER_UNAVAILABLE".into());
                     match play {
@@ -695,7 +700,9 @@ impl CoreAudioRuntime {
                         Err(code) => json!({"request_id":request_id,"ok":false,"error_code":code}),
                     }
                 } else {
-                    let play=self.helper_play(native,scope,&payload["args"]).await;
+                    let play = self
+                        .helper_play(native, scope, &payload["args"], strict_quality)
+                        .await;
                     match play {
                         Ok(result) => {
                             json!({"request_id":request_id,"ok":true,"session_id":result["session_id"],"result":result})

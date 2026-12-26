@@ -192,6 +192,10 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
         var toolName = internalBrowserCall ? method : tool?.GetProperty("tool_name").GetString();
         timeout.CancelAfter(TimeSpan.FromSeconds(toolName switch
         {
+            "shell.exec" when tool is JsonElement shellCall &&
+                shellCall.TryGetProperty("arguments", out var shellArgs) =>
+                10 + (shellArgs.TryGetProperty("timeout_sec", out var seconds) && seconds.TryGetInt32(out var requested)
+                    ? Math.Clamp(requested, 1, 600) : 60),
             "ui.wait_for" => 34,
             "terminal.open" or "app.launch" => 25,
             _ when toolName is not null && toolName.StartsWith("browser.", StringComparison.Ordinal) => 58,

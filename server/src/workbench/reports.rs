@@ -399,7 +399,7 @@ pub(crate) fn apply_agent_task_frame(
                      WHERE t.id=?1 AND t.device_id=?2 AND t.assign_seq IS NOT NULL
                        AND t.expires_at>?3 AND t.state IN ('running','paused')
                        AND ((t.source='quick' AND t.capability='screen.capture')
-                         OR (t.source='brain' AND EXISTS(
+                         OR (t.source IN ('brain','mcp') AND EXISTS(
                             SELECT 1 FROM brain_calls b WHERE b.task_id=t.id AND b.id=?4 AND b.tool IN (?5,?6) AND b.result_json IS NULL)))",
                     params![req.task_id,dev,now,req.upload_id,gh_protocol::TOOL_OBSERVE,gh_protocol::TOOL_BROWSER_ACT], |r| r.get(0),
                 ).optional()?;
@@ -495,7 +495,7 @@ pub(crate) fn apply_agent_task_frame(
     Ok(wrote_outbox)
 }
 
-fn tool_result_status(res: &MCPResult) -> (&'static str, String) {
+pub(crate) fn tool_result_status(res: &MCPResult) -> (&'static str, String) {
     let data = res.data.as_deref().and_then(|v| serde_json::from_str::<Value>(v.get()).ok());
     if matches!(res.error.as_str(), "E_TIMEOUT" | "E_EXTERNAL_UNKNOWN")
         || data.as_ref().is_some_and(|v| v["timed_out"] == true)
@@ -521,7 +521,7 @@ fn tool_result_status(res: &MCPResult) -> (&'static str, String) {
     if let Some(code) = data.as_ref().and_then(|v| v["exit_code"].as_i64()).filter(|c| *c != 0) {
         return ("failed", format!("命令退出码 {code}"));
     }
-    if data.is_none() && res.attachment_id.is_empty() {
+    if data.as_ref().map_or(true, Value::is_null) && res.attachment_id.is_empty() {
         return ("unknown", "未返回数据，执行结果待核实".into());
     }
     if data.as_ref().is_some_and(|v| v["truncated"] == true) {

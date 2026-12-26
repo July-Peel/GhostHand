@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod music;
 pub mod probe;
 pub mod ssh;
+pub mod ssh_mcp;
 pub mod terminal;
 pub mod tool_manifest;
 pub mod tool_manifest_models;

@@ -11,6 +11,7 @@ pub(super) fn validate(
     action: &str,
     args: &Value,
     options: Option<&Value>,
+    strict_quality_supported: bool,
 ) -> Result<(), MusicRequestError> {
     use MusicRequestError::{InvalidArguments, StrictUnsupported};
     let fields = args.as_object().ok_or(InvalidArguments)?;
@@ -23,8 +24,7 @@ pub(super) fn validate(
             if !matches!(action, "music.play" | "music.download") || !strict.is_boolean() {
                 return Err(InvalidArguments);
             }
-            // No current hello field negotiates enforcement of strict quality.
-            if strict == true {
+            if strict == true && !strict_quality_supported {
                 return Err(StrictUnsupported);
             }
         }
@@ -207,6 +207,13 @@ pub(super) fn safe_result(action: &str, value: &Value, job_id: Option<&str>) -> 
                             Some(json!({"quality":name, "verified":q["verified"] == true}))
                         })
                         .collect();
+                    if let Some(pic) = item["pic"].as_str().filter(|s| {
+                        (s.starts_with("https://") || s.starts_with("http://"))
+                            && s.len() <= 1024
+                            && !s.chars().any(char::is_control)
+                    }) {
+                        candidate["pic"] = json!(pic);
+                    }
                     candidate["qualities"] = json!(qualities);
                     Some(candidate)
                 })
@@ -258,6 +265,7 @@ pub(super) fn safe_result(action: &str, value: &Value, job_id: Option<&str>) -> 
                 "size_bytes",
                 "bitrate_kbps",
                 "quality_evidence",
+                "failover_reason",
             ];
             let mut out = project(value, fields);
             if let Some(playback) = value.get("playback").filter(|p| p.is_object()) {

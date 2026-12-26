@@ -278,8 +278,9 @@ impl WindowsBrowserBridge {
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim();
-        let has_locator = args
-            .get("xpath")
+        let has_locator = args.contains_key("gh_id")
+            || args.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+            || args.get("xpath")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
             || args

@@ -715,6 +715,9 @@ pub struct HelloPayload {
     /// 2.0 extension: web music jobs capability (`music_jobs_v1`, Stage 3 D07.2).
     #[serde(rename = "music_jobs_v1", default, skip_serializing_if = "is_false")]
     pub music_jobs_v1: bool,
+    /// 2.0 extension: Core enforces `options.strict_quality` (never silently downgrading lossless).
+    #[serde(rename = "music_strict_quality", default, skip_serializing_if = "is_false")]
+    pub music_strict_quality: bool,
 }
 
 impl HelloPayload {

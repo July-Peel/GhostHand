@@ -169,6 +169,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         probe_fields: vec!["tcping_v1".into()],
         music_download_manage: false,
         music_jobs_v1: true,
+        music_strict_quality: true,
     };
     let hello_env = Envelope::new(MessageType::Hello, &hello).unwrap();
     ws.send(WsMessage::Text(serde_json::to_string(&hello_env).unwrap()))
@@ -556,6 +557,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         probe_fields: vec![],
         music_download_manage: false,
         music_jobs_v1: false,
+        music_strict_quality: false,
     };
     ws.send(WsMessage::Text(
         serde_json::to_string(&Envelope::new(MessageType::Hello, &hello).unwrap()).unwrap(),

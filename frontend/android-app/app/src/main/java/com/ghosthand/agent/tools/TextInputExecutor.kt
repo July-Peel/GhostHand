@@ -33,7 +33,9 @@ internal class TextInputExecutor(private val inspector: UiInspector, private val
             val last = node.textSelectionEnd.takeIf { it in 0..old.length } ?: first
             val updated = if (clear) text else old.replaceRange(minOf(first, last), maxOf(first, last), text)
             val canSetText = !node.isPassword || clear || old.isEmpty()
-            if (args.string("mode") == "paste" || !canSetText || !setText(node, updated)) {
+            val mode = args.string("mode")
+            if (mode == "paste" || !canSetText || !setText(node, updated)) {
+                if (mode == "type" || node.isPassword) throw ToolError("E_CAP_UNSUPPORTED")
                 if (clear && old.isNotEmpty() &&
                     !node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
                         putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)

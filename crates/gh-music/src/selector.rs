@@ -73,14 +73,16 @@ pub fn parse_music_selector(
     if !matches!(plat, "wy" | "tx" | "kg" | "kw" | "mg") {
         return Err("E_TOOL_ARGUMENTS");
     }
+    let title = args
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or("E_TOOL_ARGUMENTS")?;
     Ok(MusicSelector::PlatformSong {
         platform: plat.to_owned(),
         song_id: song_id.unwrap().to_owned(),
-        title: args
-            .get("title")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()),
+        title: Some(title),
         artist: args
             .get("artist")
             .and_then(Value::as_str)
@@ -104,12 +106,17 @@ mod tests {
             parse_music_selector(&json!({"track_id": "trk_wy_1", "keyword": "晴天"}), true)
                 .is_err()
         );
+        assert!(parse_music_selector(&json!({"platform": "wy", "song_id": "12345"}), false).is_err());
         assert_eq!(
-            parse_music_selector(&json!({"platform": "wy", "song_id": "12345"}), false).unwrap(),
+            parse_music_selector(
+                &json!({"platform": "wy", "song_id": "12345", "title": "海岸"}),
+                false
+            )
+            .unwrap(),
             MusicSelector::PlatformSong {
                 platform: "wy".into(),
                 song_id: "12345".into(),
-                title: None,
+                title: Some("海岸".into()),
                 artist: None,
             }
         );

@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { ActionIcon, Alert, Badge, Box, Group, Paper, Slider, Stack, Text } from '@mantine/core'
+import { ActionIcon, Alert, Badge, Box, Group, Paper, Select, Slider, Stack, Text } from '@mantine/core'
 import { Pause, Play, Square, Volume2 } from 'lucide-react'
 import type { DevicePlaybackState } from '../../services/music'
 import { formatDurationMs } from '../../services/music'
+
+const MARQUEE_OPTIONS = [
+  { value: 'flash_then_banner', label: '跑马灯：提示+横幅' },
+  { value: 'full', label: '跑马灯：全屏滚动' },
+  { value: 'banner_only', label: '跑马灯：仅横幅' },
+  { value: 'silent', label: '跑马灯：关闭' },
+]
 
 const PLAYBACK_LABELS: Record<DevicePlaybackState['status'], string> = {
   idle: '空闲',
@@ -33,7 +40,7 @@ export function PlayerBar({
   deviceName: string
   playback: DevicePlaybackState | null
   busy: boolean
-  onControl: (action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek', extra?: { volume_pct?: number; position_ms?: number }) => void
+  onControl: (action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'marquee', extra?: { volume_pct?: number; position_ms?: number; marquee_mode?: string }) => void
 }) {
   const [draft, setDraft] = useState<{ action: 'volume' | 'seek'; value: number } | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -107,6 +114,15 @@ export function PlayerBar({
                 onChange={v => adjust('volume', v)}
               />
             </Group>
+            <Select
+              size="xs"
+              w={140}
+              aria-label="跑马灯模式"
+              disabled={busy}
+              value={playback.marquee_mode || 'flash_then_banner'}
+              data={MARQUEE_OPTIONS}
+              onChange={v => v && onControl('marquee', { marquee_mode: v })}
+            />
           </Group>
         </Group>
 

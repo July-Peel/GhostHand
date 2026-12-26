@@ -109,6 +109,7 @@ impl MusicRequestService {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_or_get_idempotent(
         &self,
         user_id: i64,
@@ -118,6 +119,7 @@ impl MusicRequestService {
         args: &serde_json::Value,
         options: Option<&serde_json::Value>,
         peer_generation: Option<u64>,
+        strict_quality_supported: bool,
     ) -> Result<(MusicRequestDto, bool), MusicRequestError> {
         if !Self::is_valid_action(action) {
             return Err(MusicRequestError::InvalidAction);
@@ -153,7 +155,7 @@ impl MusicRequestService {
                 .map(str::to_owned)
         };
 
-        let validation = validate(action, args, options);
+        let validation = validate(action, args, options, strict_quality_supported);
         let dev = device_id.to_owned();
         let ikey_owned = ikey.to_owned();
         let action_owned = action.to_owned();
@@ -264,6 +266,7 @@ impl MusicRequestService {
                     &args,
                     None,
                     Some(peer.conn_gen),
+                    peer.music_strict_quality,
                 )
                 .await?;
             if !new {
@@ -550,7 +553,8 @@ impl MusicRequestService {
                 "accepted" | "sent" => "queued",
                 "running" => match res["state"].as_str() {
                     Some("paused") => "paused",
-                    Some("queued" | "waiting_network") => "queued",
+                    Some("waiting_network") => "waiting_network",
+                    Some("queued") => "queued",
                     Some("resolving") => "resolving",
                     Some("verifying" | "committing") => "verifying",
                     _ => "downloading",

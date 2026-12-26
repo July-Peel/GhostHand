@@ -14,7 +14,7 @@ pub mod quality;
 pub mod registry;
 pub mod resolver;
 mod selection;
-pub use selection::{AudioChoice, AudioSelection};
+pub use selection::{AudioChoice, AudioSelection, ExcludedChoice};
 pub mod selector;
 pub mod selector_models;
 pub mod stream_models;

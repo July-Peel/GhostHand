@@ -5,7 +5,7 @@ import { mockMusicControl, mockMusicDownload, mockMusicDownloads, mockMusicPlay,
 export type MusicVersionTag = 'original' | 'live' | 'dj' | 'remix' | 'cover' | 'accompaniment'
 export type MusicQuality = '128k' | '192k' | '320k' | 'flac' | 'hires' | 'atmos' | 'atmos_plus' | 'master'
 export type PlaybackStatus = 'idle' | 'resolving' | 'buffering' | 'playing' | 'paused' | 'ended' | 'failed'
-export type DownloadState = 'queued' | 'resolving' | 'downloading' | 'verifying' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
+export type DownloadState = 'queued' | 'resolving' | 'downloading' | 'verifying' | 'paused' | 'waiting_network' | 'succeeded' | 'failed' | 'cancelled' | 'unknown'
 
 export type MusicCandidate = {
   track_id: string
@@ -19,6 +19,7 @@ export type MusicCandidate = {
   is_original: boolean
   qualities: { quality: MusicQuality; verified: boolean }[]
   source_name?: string
+  pic?: string
 }
 
 export type RecordingGroup = {
@@ -49,6 +50,7 @@ export type DevicePlaybackState = {
   quality_evidence: 'verified' | 'estimated' | 'unknown'
   failover_reason: string | null
   error_reason: string | null
+  marquee_mode?: string | null
 }
 
 export type MusicDownloadJob = {
@@ -124,8 +126,9 @@ export function readPlayback(
     format: data.format ?? prior?.format ?? null,
     bitrate_kbps: data.bitrate_kbps ?? prior?.bitrate_kbps ?? null,
     quality_evidence: data.quality_evidence ?? prior?.quality_evidence ?? 'unknown',
-    failover_reason: data.failover_reason ?? null,
+    failover_reason: data.failover_reason ?? prior?.failover_reason ?? null,
     error_reason: data.error_reason ?? null,
+    marquee_mode: data.marquee_mode ?? prior?.marquee_mode ?? null,
   }
 }
 
@@ -256,7 +259,7 @@ async function waitForMusicRequest(
     // Once Core reports the job, the queue owns progress and cancellation.
     // Accepted/sent alone does not mean the job exists on the device.
     if (transfer && current.state === 'running' && current.result?.state &&
-        ['queued', 'resolving', 'transferring', 'downloading', 'verifying', 'paused'].includes(current.result.state)) {
+        ['queued', 'resolving', 'transferring', 'downloading', 'verifying', 'paused', 'waiting_network'].includes(current.result.state)) {
       return current
     }
     const remaining = deadline - Date.now()
@@ -285,12 +288,21 @@ async function submitRequest(
   params: Record<string, unknown>,
   csrf: string,
   signal?: AbortSignal,
+  options?: { strict_quality?: boolean },
 ): Promise<MusicRequestResponse> {
   try {
+    const body: Record<string, unknown> = {
+      action,
+      idempotency_key: makeIdempotencyKey(action),
+      params,
+    }
+    if (options && options.strict_quality !== undefined) {
+      body.options = { strict_quality: options.strict_quality }
+    }
     const accepted = await request<MusicRequestResponse>(
       `/api/devices/${encodeURIComponent(deviceId)}/music/requests`,
       {
-        ...post({ action, idempotency_key: makeIdempotencyKey(action), params }, csrf),
+        ...post(body, csrf),
         signal,
       },
     )
@@ -323,11 +335,12 @@ export const musicService = {
     trackId: string,
     quality: MusicQuality,
     csrf: string,
+    options?: { strict_quality?: boolean },
   ): Promise<MusicRequestResponse> {
     if (isDevMockEnabled()) {
       return mockMusicPlay(deviceId, trackId, quality)
     }
-    return submitRequest(deviceId, 'music.play', { track_id: trackId, quality }, csrf)
+    return submitRequest(deviceId, 'music.play', { track_id: trackId, quality }, csrf, undefined, options)
   },
 
   async status(deviceId: string, csrf: string, signal?: AbortSignal): Promise<MusicRequestResponse> {
@@ -346,9 +359,9 @@ export const musicService = {
 
   async control(
     deviceId: string,
-    action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek',
+    action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'marquee',
     csrf: string,
-    extra?: { volume_pct?: number; position_ms?: number },
+    extra?: { volume_pct?: number; position_ms?: number; marquee_mode?: string },
   ): Promise<MusicRequestResponse> {
     if (isDevMockEnabled()) {
       return mockMusicControl(deviceId, action, extra)
@@ -362,16 +375,28 @@ export const musicService = {
       track_id: string
       quality: MusicQuality
       save_dir: string
+      filename?: string
       overwrite: boolean
       include_lyric: boolean
+      strict_quality?: boolean
     },
     csrf: string,
   ): Promise<MusicRequestResponse> {
     if (isDevMockEnabled()) {
       return mockMusicDownload(deviceId, input)
     }
-    const { save_dir, ...args } = input
-    return submitRequest(deviceId, 'music.download', save_dir ? input : args, csrf)
+    const { save_dir, filename, strict_quality, ...rest } = input
+    const params: Record<string, unknown> = { ...rest }
+    if (save_dir) params.save_dir = save_dir
+    if (filename) params.filename = filename
+    return submitRequest(
+      deviceId,
+      'music.download',
+      params,
+      csrf,
+      undefined,
+      strict_quality ? { strict_quality: true } : undefined,
+    )
   },
 
   async manageDownload(

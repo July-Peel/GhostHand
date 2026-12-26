@@ -30,6 +30,13 @@ pub(super) struct HelperMusicSession {
     pub helper_instance: u64,
     pub track_id: String,
     requested_quality: String,
+    strict_quality: bool,
+    source_sha: String,
+    platform: String,
+    song_id: String,
+    resolved_quality: Option<gh_music::QualityTier>,
+    excluded: Vec<gh_music::ExcludedChoice>,
+    last_position_ms: i64,
     pub volume_pct: i32,
     pub marquee_mode: String,
     pub retrying: bool,
@@ -324,7 +331,8 @@ impl CoreAudioRuntime {
         });
 
         proxy.own_cache(cache_file.clone(), Some(stream_task.abort_handle()));
-        let (token, head) = match tokio::time::timeout(Duration::from_secs(8), head_rx).await {
+        // 已知长度流在首包后即触发 `head_rx`；未知长度（chunked）流需先完整落盘并通过校验（M05 25s 保护）。
+        let (token, head) = match tokio::time::timeout(Duration::from_secs(25), head_rx).await {
             Ok(Ok(Ok(pair))) => pair,
             Ok(Ok(Err(code))) => {
                 stream_task.abort();
@@ -361,33 +369,54 @@ impl CoreAudioRuntime {
         native: &Arc<NativeHelperBridge>,
         scope: &str,
         args: &Value,
+        strict_quality: bool,
     ) -> Result<Value> {
         let ticket = self.play_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.helper_play_attempt(native, scope, args, ticket, false)
+        self.helper_play_attempt(native, scope, args, ticket, strict_quality, Vec::new(), false, None)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn helper_play_attempt(
         &self,
         native: &Arc<NativeHelperBridge>,
         scope: &str,
         args: &Value,
         ticket: u64,
+        strict_quality: bool,
+        excluded: Vec<gh_music::ExcludedChoice>,
         retry: bool,
+        resume_position_ms: Option<i64>,
     ) -> Result<Value> {
         let instance = require_audio_helper(native)?;
-        let (staged, meta) = self.stage_track(Some(native), scope, args, ticket).await?;
-        self.start_helper_music(
-            native,
-            instance,
-            ticket,
-            scope,
-            retry,
-            gh_protocol::new_id(),
-            staged,
-            meta,
-        )
-        .await
+        let (staged, meta) = self
+            .stage_track(Some(native), scope, args, ticket, strict_quality, &excluded)
+            .await?;
+        let res = self
+            .start_helper_music(
+                native,
+                instance,
+                ticket,
+                scope,
+                strict_quality,
+                excluded,
+                retry,
+                gh_protocol::new_id(),
+                staged,
+                meta,
+            )
+            .await?;
+        if let Some(pos) = resume_position_ms.filter(|p| *p > 2_000) {
+            // M05: 切源恢复后按原进度尽量 seek 续播（失败不阻断正常播放）。
+            let _ = native
+                .call_method(
+                    "audio.control",
+                    json!({"channel":"music","action":"seek","position_ms":pos}),
+                    Duration::from_secs(3),
+                )
+                .await;
+        }
+        Ok(res)
     }
 
     pub(super) async fn stage_track(
@@ -396,6 +425,8 @@ impl CoreAudioRuntime {
         scope: &str,
         args: &Value,
         ticket: u64,
+        strict_quality: bool,
+        excluded: &[gh_music::ExcludedChoice],
     ) -> Result<(ProgressiveStream, HelperMusicMeta)> {
         let volume = match args.get("volume_pct") {
             Some(v) => v
@@ -498,6 +529,10 @@ impl CoreAudioRuntime {
                     bitrate_kbps:None,
                     quality_evidence:"unknown",
                     resolved_by_source: String::new(),
+                    source_sha: String::new(),
+                    resolved_song_id: String::new(),
+                    resolved_quality: None,
+                    failover_reason: None,
                     format,
                     size_bytes,
                     local_path: Some(raw_path.to_owned()),
@@ -505,16 +540,11 @@ impl CoreAudioRuntime {
             ));
         }
 
-        // 在线曲目：解析身份 -> 音源脚本解析直链 -> 首包验证。
+        // 在线曲目：解析身份（keyword 最多保留 3 条候选） -> 音源脚本解析直链 -> 首包/整曲验证。
         if self.registry.snapshot().sources.is_empty() {
             return Err("E_MUSIC_NO_SOURCE".into());
         }
-        let rec = self.recording(scope, args).await.map_err(str::to_owned)?;
-        let track_id = rec["track_id"].as_str().unwrap_or_default().to_owned();
-        let title = rec["title"].as_str().unwrap_or_default().to_owned();
-        let artist = rec["artist"].as_str().unwrap_or_default().to_owned();
-        let platform = rec["platform"].as_str().unwrap_or("wy").to_owned();
-        let duration_ms = rec["duration_ms"].as_i64().unwrap_or(0);
+        let candidates = self.recordings(scope, args).await.map_err(str::to_owned)?;
         let quality = args
             .get("quality")
             .and_then(Value::as_str)
@@ -522,10 +552,8 @@ impl CoreAudioRuntime {
         let snapshot = self.registry.snapshot();
         let requested = gh_music::QualityTier::from_wire(quality)
             .ok_or_else(|| "E_TOOL_ARGUMENTS".to_owned())?;
-        let mut selection = gh_music::AudioSelection::new(&snapshot, &self.health, &rec, requested)
-            .map_err(|e| e.as_code().to_owned())?;
         let engine = gh_music::RustMediaEngine::from_env();
-        let archive = if args["save_local"] == true {
+        let save_folder = if args["save_local"] == true {
             let folder = if let Some(helper) = native {
                 let folder = audio_rpc(helper, "audio.folder", json!({}), 3).await?;
                 folder
@@ -535,19 +563,10 @@ impl CoreAudioRuntime {
             } else {
                 String::new()
             };
-            Some(Arc::new(Archive {
-                dir: super::catalog::folder(&self.platform, &folder).map_err(str::to_owned)?,
-                title: title.clone(),
-                artist: artist.clone(),
-                scanner: native
-                    .cloned()
-                    .filter(|_| self.platform == gh_protocol::Platform::Android),
-            }))
+            Some(super::catalog::folder(&self.platform, &folder).map_err(str::to_owned)?)
         } else {
             None
         };
-        let expected_duration_ms = (duration_ms > 0).then_some(duration_ms as u64);
-        let mut remaining = 3;
         let interrupted = async {
             loop {
                 if ticket != self.play_generation.load(Ordering::SeqCst) {
@@ -560,63 +579,132 @@ impl CoreAudioRuntime {
             }
         };
         tokio::pin!(interrupted);
-        let (staged, subtitles, choice) = loop {
-            let choice = tokio::select! {
-                biased;
-                code=&mut interrupted=>return Err(code.into()),
-                result=selection.next(&engine,&self.health)=>result.map_err(|e|e.as_code().to_owned())?,
+
+        let mut last_err = "E_MUSIC_DOWNLOAD_FAILED".to_owned();
+        let mut chosen_result = None;
+        for (cand_idx, rec) in candidates.iter().enumerate() {
+            let title = rec["title"].as_str().unwrap_or_default().to_owned();
+            let artist = rec["artist"].as_str().unwrap_or_default().to_owned();
+            let duration_ms = rec["duration_ms"].as_i64().unwrap_or(0);
+            let archive = save_folder.as_ref().map(|dir| {
+                Arc::new(Archive {
+                    dir: dir.clone(),
+                    title: title.clone(),
+                    artist: artist.clone(),
+                    scanner: native
+                        .cloned()
+                        .filter(|_| self.platform == gh_protocol::Platform::Android),
+                })
+            });
+            let mut selection = match gh_music::AudioSelection::new_with_options(
+                &snapshot,
+                &self.health,
+                rec,
+                requested,
+                strict_quality,
+                excluded,
+            ) {
+                Ok(sel) => sel,
+                Err(e) => {
+                    last_err = e.as_code().to_owned();
+                    continue;
+                }
             };
-            let prepare = async {
-                let lyrics = async {
-                    if args["show_lyric"] == false {
-                        return Vec::new();
-                    }
-                    engine
-                        .choice_lyric(&choice)
-                        .await
-                        .map(|text| gh_music::parse_lrc(&text))
-                        .unwrap_or_default()
+            let expected_duration_ms = (duration_ms > 0).then_some(duration_ms as u64);
+            let mut remaining = 3;
+            let resolved_pair = loop {
+                let choice = tokio::select! {
+                    biased;
+                    code=&mut interrupted=>return Err(code.into()),
+                    result=selection.next(&engine,&self.health)=>match result {
+                        Ok(c) => c,
+                        Err(e) => {
+                            last_err = e.as_code().to_owned();
+                            break None;
+                        }
+                    },
                 };
-                tokio::join!(
-                    self.stage_progressive_stream(
-                        choice.resolved.clone(),
-                        expected_duration_ms,
-                        ticket,
-                        archive.clone()
-                    ),
-                    tokio::time::timeout(Duration::from_secs(2), lyrics)
-                )
-            };
-            let (staged, subtitles) = tokio::select! {
-                biased;
-                code=&mut interrupted=>return Err(code.into()),
-                result=prepare=>result,
-            };
-            if ticket != self.play_generation.load(Ordering::SeqCst) {
-                return Err("E_CANCELLED".into());
-            }
-            if self.registry.snapshot().generation != snapshot.generation {
-                return Err("E_MUSIC_SOURCE_CHANGED".into());
-            }
-            match staged {
-                Ok(stream) => {
-                    choice.success(&self.health);
-                    break (stream, subtitles.unwrap_or_default(), choice);
+                let prepare = async {
+                    let lyrics = async {
+                        if args["show_lyric"] == false {
+                            return Vec::new();
+                        }
+                        engine
+                            .choice_lyric(&choice)
+                            .await
+                            .map(|text| gh_music::parse_lrc(&text))
+                            .unwrap_or_default()
+                    };
+                    tokio::join!(
+                        self.stage_progressive_stream(
+                            choice.resolved.clone(),
+                            expected_duration_ms,
+                            ticket,
+                            archive.clone()
+                        ),
+                        tokio::time::timeout(Duration::from_secs(2), lyrics)
+                    )
+                };
+                let (staged, subtitles) = tokio::select! {
+                    biased;
+                    code=&mut interrupted=>return Err(code.into()),
+                    result=prepare=>result,
+                };
+                if ticket != self.play_generation.load(Ordering::SeqCst) {
+                    return Err("E_CANCELLED".into());
                 }
-                Err("E_MUSIC_LOCAL_IO") | Err(UNAVAILABLE) => return Err(UNAVAILABLE.into()),
-                Err(code) => {
-                    choice.failure(&self.health, code);
-                    if remaining == 0 || !selection.has_more() {
-                        return Err(code.into());
+                if self.registry.snapshot().generation != snapshot.generation {
+                    return Err("E_MUSIC_SOURCE_CHANGED".into());
+                }
+                match staged {
+                    Ok(stream) => {
+                        choice.success(&self.health);
+                        break Some((stream, subtitles.unwrap_or_default(), choice));
                     }
-                    remaining -= 1;
+                    Err("E_MUSIC_LOCAL_IO") | Err(UNAVAILABLE) => return Err(UNAVAILABLE.into()),
+                    Err(code) => {
+                        choice.failure(&self.health, code);
+                        last_err = code.to_owned();
+                        if remaining == 0 || !selection.has_more() {
+                            break None;
+                        }
+                        remaining -= 1;
+                    }
                 }
+            };
+            if let Some((stream, subtitles, choice)) = resolved_pair {
+                chosen_result = Some((rec.clone(), cand_idx, stream, subtitles, choice));
+                break;
             }
+        }
+        let Some((rec, cand_idx, staged, subtitles, choice)) = chosen_result else {
+            return Err(last_err);
         };
-        let actual_quality=staged.estimate.as_ref().and_then(|v|v.actual_quality.clone()).unwrap_or_default();
-        let bitrate_kbps=staged.estimate.as_ref().and_then(|v|v.bitrate_kbps);
-        let quality_evidence=if staged.estimate.is_some(){"estimated"}else{"unknown"};
+        let track_id = rec["track_id"].as_str().unwrap_or_default().to_owned();
+        let title = rec["title"].as_str().unwrap_or_default().to_owned();
+        let artist = rec["artist"].as_str().unwrap_or_default().to_owned();
+        let platform = choice.platform.to_owned();
+        let duration_ms = rec["duration_ms"].as_i64().unwrap_or(0);
+        let actual_quality = staged
+            .estimate
+            .as_ref()
+            .and_then(|v| v.actual_quality.clone())
+            .unwrap_or_else(|| choice.resolved.quality.as_str().to_owned());
+        let bitrate_kbps = staged.estimate.as_ref().and_then(|v| v.bitrate_kbps);
+        let quality_evidence = match staged.estimate.as_ref().map(|v| v.quality_evidence) {
+            Some(gh_music::QualityEvidence::VerifiedLossless) => "verified",
+            Some(_) => "estimated",
+            None => "unknown",
+        };
         let resolved_by_source = choice.source.name.clone();
+        let source_sha = choice.source.sha256.clone();
+        let resolved_song_id = choice.song_id.clone();
+        let resolved_quality = Some(choice.resolved.quality);
+        let failover_reason = match (cand_idx > 0, choice.failover_reason) {
+            (true, Some(r)) => Some(format!("已自动切换至第 {} 候选曲目；{r}", cand_idx + 1)),
+            (true, None) => Some(format!("已自动切换至第 {} 候选曲目", cand_idx + 1)),
+            (false, r) => r,
+        };
         let format = staged.format.clone();
         let size_bytes = staged.total_bytes.unwrap_or(0);
 
@@ -633,8 +721,13 @@ impl CoreAudioRuntime {
                 subtitles,
                 requested_quality: quality.to_owned(),
                 actual_quality,
-                bitrate_kbps,quality_evidence,
+                bitrate_kbps,
+                quality_evidence,
                 resolved_by_source,
+                source_sha,
+                resolved_song_id,
+                resolved_quality,
+                failover_reason,
                 format,
                 size_bytes,
                 local_path: None,
@@ -642,12 +735,15 @@ impl CoreAudioRuntime {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_helper_music(
         &self,
         native: &Arc<NativeHelperBridge>,
         instance: u64,
         ticket: u64,
         scope: &str,
+        strict_quality: bool,
+        excluded: Vec<gh_music::ExcludedChoice>,
         retry: bool,
         session_id: String,
         staged: ProgressiveStream,
@@ -735,6 +831,13 @@ impl CoreAudioRuntime {
             helper_instance: instance,
             track_id: meta.track_id.clone(),
             requested_quality: meta.requested_quality.clone(),
+            strict_quality,
+            source_sha: meta.source_sha.clone(),
+            platform: meta.platform.clone(),
+            song_id: meta.resolved_song_id.clone(),
+            resolved_quality: meta.resolved_quality,
+            excluded,
+            last_position_ms: 0,
             volume_pct: meta.volume,
             marquee_mode: meta.marquee.clone(),
             retrying: retry,
@@ -770,6 +873,7 @@ impl CoreAudioRuntime {
             "requested_quality": meta.requested_quality,
             "actual_quality": meta.actual_quality,
             "bitrate_kbps":meta.bitrate_kbps, "quality_evidence":meta.quality_evidence,
+            "failover_reason": meta.failover_reason,
             "duration_ms": meta.duration_ms,
             "volume_pct": meta.volume,
             "has_lyric": !meta.subtitles.is_empty(),
@@ -884,6 +988,9 @@ impl CoreAudioRuntime {
         {
             return;
         }
+        if event.position_ms > 0 {
+            session.last_position_ms = event.position_ms;
+        }
         if !matches!(event.state.as_str(), "error" | "stopped" | "ended") {
             return;
         }
@@ -899,8 +1006,22 @@ impl CoreAudioRuntime {
                 .is_ok()
         {
             session.retrying = true;
+            // 标记本次失败的音源与组合，防止重试再次选中同一个坏源/坏直链（对齐 Go `musicSelection.reject`）。
+            if !session.source_sha.is_empty() && !session.platform.is_empty() {
+                self.health
+                    .record_server_error(&session.source_sha, &session.platform);
+                session.excluded.push(gh_music::ExcludedChoice {
+                    source_sha: session.source_sha.clone(),
+                    platform: session.platform.clone(),
+                    song_id: session.song_id.clone(),
+                    quality: session.resolved_quality,
+                });
+            }
             let scope = session.scope.clone();
             let id = session.session_id.clone();
+            let strict_quality = session.strict_quality;
+            let excluded = session.excluded.clone();
+            let resume_pos = (session.last_position_ms > 2_000).then_some(session.last_position_ms);
             let args = json!({"track_id": session.track_id, "quality":session.requested_quality, "volume_pct":session.volume_pct,
                               "marquee_mode":session.marquee_mode});
             let audio = Arc::clone(self);
@@ -908,7 +1029,16 @@ impl CoreAudioRuntime {
             tokio::spawn(async move {
                 if native.snapshot().instance_id == instance
                     && audio
-                        .helper_play_attempt(&native, &scope, &args, ticket + 1, true)
+                        .helper_play_attempt(
+                            &native,
+                            &scope,
+                            &args,
+                            ticket + 1,
+                            strict_quality,
+                            excluded,
+                            true,
+                            resume_pos,
+                        )
                         .await
                         .is_ok()
                 {
@@ -1569,6 +1699,10 @@ pub(super) struct HelperMusicMeta {
     pub(super) bitrate_kbps: Option<u32>,
     pub(super) quality_evidence:&'static str,
     pub(super) resolved_by_source: String,
+    pub(super) source_sha: String,
+    pub(super) resolved_song_id: String,
+    pub(super) resolved_quality: Option<gh_music::QualityTier>,
+    pub(super) failover_reason: Option<String>,
     pub(super) format: String,
     pub(super) size_bytes: u64,
     pub(super) local_path: Option<String>,

@@ -10,7 +10,7 @@ use gh_protocol::{
     TaskState, TOOL_CONFIRM,
 };
 use rusqlite::{params, OptionalExtension};
-use serde_json::{json, value::RawValue};
+use serde_json::{json, value::RawValue, Value};
 
 use crate::agents::outbox::enqueue_outbox_in_tx;
 use crate::brain::models::PersistedLlmSession;
@@ -178,6 +178,9 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         .input_items
         .push(json!({"role":"user","content":prompt}));
 
+    // Only the next model request receives tool images. Never store their bytes in the transcript.
+    let mut tool_images: Vec<(String, String)> = Vec::new();
+    let mut vision_disabled = false;
     let mut uncertain_write = false;
     let mut assignment_closed = false;
     // 每项任务使用启动时读取的上限。同一轮内的多个工具调用共用一个推理步。
@@ -224,6 +227,17 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
             if !wait_while_paused_or_check_active(&state, &task.id).await {
                 return;
             }
+            for (call_id, image) in &tool_images {
+                if let Some(item) = input[start..].iter_mut().rev().find(|v| {
+                    v["type"] == "function_call_output" && v["call_id"] == call_id.as_str()
+                }) {
+                    let text = item["output"].take();
+                    item["output"] = json!([
+                        {"type":"input_text","text":text},
+                        {"type":"input_image","image_url":format!("data:image/jpeg;base64,{image}")}
+                    ]);
+                }
+            }
             let turn_instructions = if assignment_closed {
                 format!("{instructions}\n本次设备任务已停止下发。请根据现有回执总结，说明哪些结果尚未确认，不要声称已执行成功。")
             } else if uncertain_write {
@@ -247,11 +261,16 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 return;
             }
             match result {
-                Ok(outcome) => break (outcome,allowed,risks),
-                Err(err) if err == super::provider::NO_VISION && !images.is_empty() => {
+                Ok(outcome) => break (outcome, allowed, risks),
+                Err(err)
+                    if err == super::provider::NO_VISION
+                        && (!images.is_empty() || !tool_images.is_empty()) =>
+                {
                     images.clear();
+                    tool_images.clear();
+                    vision_disabled = true;
                     session.input_items[start]["content"] = json!(format!(
-                        "{}\n[当前模型不支持视觉输入，无法读取用户图片。]",
+                        "{}\n[当前模型不支持视觉输入，无法读取图片或工具截图。]",
                         prompt
                     ));
                 }
@@ -269,6 +288,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
             }
         };
 
+        tool_images.clear();
         session.last_input_tokens = turn.input_tokens;
         session.last_cached_tokens = turn.cached_tokens;
 
@@ -303,6 +323,19 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
             if call.plan_error.is_none() && !tool_risks.contains_key(&call.tool_name) {
                 call.plan_error=Some("该工具未在本轮可用工具清单中。".into());
             }
+            if call.plan_error.is_none()
+                && !matches!(call.tool_name.as_str(), "devices_list" | TOOL_CONFIRM)
+            {
+                let raw = call.arguments.to_string();
+                let valid = if gh_protocol::is_audio_tool_name(&call.tool_name) {
+                    gh_music::validate_audio_args(&call.tool_name, raw.as_bytes()).is_ok()
+                } else {
+                    gh_protocol::validate_base_tool(&call.tool_name, raw.as_bytes()).is_ok()
+                };
+                if !valid {
+                    call.plan_error = Some("工具参数不符合声明（E_TOOL_ARGUMENTS）。".into());
+                }
+            }
         }
         let mut planned_outputs: Vec<Option<String>> = vec![None; planned.len()];
         let serialize = super::chat_plan::should_serialize_calls(&planned, &tool_risks);
@@ -310,7 +343,8 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
         // 先将全部 function_call 按原始顺序追加到会话，遇到人工拒绝/失败时整体回滚未提交对。
         for call in &planned {
             let mut args = super::chat_plan::approval_arguments(&call.arguments);
-            if !call.target_device_id.is_empty()
+            if args.is_object()
+                && !call.target_device_id.is_empty()
                 && (task.source == "chat" || call.target_device_id != task.device_id)
             {
                 args["device_id"] = json!(call.target_device_id);
@@ -351,7 +385,10 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                     serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into());
                 let is_explicit_confirm = call.tool_name == TOOL_CONFIRM;
                 let target_auto_approve =
-                    task.auto_approve && check_target_auto_approve(&state.stores.main, &call.target_device_id).await;
+                    !crate::integrations::mcp_approval::manual(&call.tool_name, &call.arguments)
+                        && task.auto_approve
+                        && check_target_auto_approve(&state.stores.main, &call.target_device_id)
+                            .await;
 
                 // Go `executeLocal`：先按设备自动审批执行；交互/系统风险工具返回
                 // `E_CONFIRM_REQUIRED`/`E_CONFIRM_EDIT_WINDOW_REQUIRED` 时向管理员确认后携 approved 重试。
@@ -368,6 +405,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         &task,
                         &call.target_device_id,
                         &call.tool_name,
+                        &call.arguments,
                         &summary,
                     )
                     .await
@@ -387,6 +425,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 }
 
                 let same_device = call.target_device_id == task.device_id && task.source != "chat";
+                let mut screenshot = None;
                 let mut out = if same_device {
                     dispatch_and_wait_mcp_call(
                         &state,
@@ -396,6 +435,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         &args_str,
                         target_auto_approve,
                         false,
+                        &mut screenshot,
                     )
                     .await
                 } else {
@@ -405,16 +445,11 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         &call.tool_name,
                         call.arguments.clone(),
                         target_auto_approve,
+                        &mut screenshot,
                     )
                     .await
                 };
-                let risk = tool_risks
-                    .get(&call.tool_name)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                if (risk == "interactive" || risk == "system") && confirmation_hint(&out).is_some()
-                {
-                    let hint = confirmation_hint(&out).unwrap_or("请审核这一次操作。");
+                if let Some(hint) = confirmation_hint(&out) {
                     let summary = format!(
                         "{hint}\n{} {}",
                         call.tool_name,
@@ -425,6 +460,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                         &task,
                         &call.target_device_id,
                         &call.tool_name,
+                        &call.arguments,
                         &summary,
                     )
                     .await
@@ -439,6 +475,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                     &args_str,
                                     true,
                                     approval == Approval::Manual,
+                                    &mut screenshot,
                                 )
                                 .await
                             } else {
@@ -448,6 +485,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                     &call.tool_name,
                                     call.arguments.clone(),
                                     true,
+                                    &mut screenshot,
                                 )
                                 .await
                             };
@@ -463,6 +501,12 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&out) {
                     assignment_closed |= value["assignment_closed"] == true;
                     uncertain_write |= !read_only && outcome_unknown(&value);
+                }
+                if let Some(image) = screenshot.filter(|_| !vision_disabled) {
+                    if tool_images.len() == 2 {
+                        tool_images.remove(0);
+                    }
+                    tool_images.push((call.call_id.clone(), image));
                 }
                 planned_outputs[call.original_index] = Some(out);
             }
@@ -511,6 +555,11 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                             return Err(None);
                         }
                         let same_device = target_dev == t.device_id && t.source != "chat";
+                        let target_auto = !crate::integrations::mcp_approval::manual(
+                            &call.tool_name,
+                            &call.arguments,
+                        ) && t.auto_approve
+                            && check_target_auto_approve(&st.stores.main, &target_dev).await;
                         let mut out = if call.tool_name == "devices_list" {
                             build_devices_list_tool_output(&st).await
                         } else if same_device {
@@ -522,23 +571,19 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                 step,
                                 &call.tool_name,
                                 &args_str,
-                                t.auto_approve
-                                    && check_target_auto_approve(&st.stores.main, &target_dev)
-                                        .await,
+                                target_auto,
                                 false,
+                                &mut None,
                             )
                             .await
                         } else {
-                            let target_auto =
-                                t.auto_approve
-                                    && check_target_auto_approve(&st.stores.main, &target_dev)
-                                        .await;
                             execute_cross_device_tool_call(
                                 &st, &t,
                                 &target_dev,
                                 &call.tool_name,
                                 call.arguments.clone(),
                                 target_auto,
+                                &mut None,
                             )
                             .await
                         };
@@ -555,6 +600,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                 &t,
                                 &target_dev,
                                 &call.tool_name,
+                                &call.arguments,
                                 &summary,
                             )
                             .await
@@ -571,6 +617,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                             &args_str,
                                             true,
                                             approval == Approval::Manual,
+                                            &mut None,
                                         )
                                         .await
                                     } else {
@@ -580,6 +627,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                                             &call.tool_name,
                                             call.arguments.clone(),
                                             true,
+                                            &mut None,
                                         )
                                         .await
                                     };
@@ -700,10 +748,14 @@ async fn turn_tools(
     let free = task.source == "chat";
     let live = crate::integrations::mcp::live_capabilities(
         state,
-        (!free).then_some(task.device_id.as_str()),
+        (!free && allowed_mentions.is_empty()).then_some(task.device_id.as_str()),
     )
     .await;
-    let mut tools: Vec<_> = live.into_iter().flat_map(|c| c.tools).collect();
+    let mut tools: Vec<_> = live
+        .into_iter()
+        .filter(|c| free || c.device == task.device_id || allowed_mentions.contains(&c.device))
+        .flat_map(|c| c.tools)
+        .collect();
     let mut base = super::chat_plan::build_free_chat_tools();
     if free {
         base.retain(|t| {
@@ -713,6 +765,17 @@ async fn turn_tools(
             )
         });
         return super::chat_plan::merge_addressed_device_tools(base, tools, true);
+    }
+    if allowed_mentions.is_empty() && !tools.iter().any(|t| t.name == gh_protocol::TOOL_STATUS) {
+        if let Some(spec) = gh_protocol::find_canonical_tool_by_external("device_get_status") {
+            tools.push(MCPTool {
+                name: spec.internal_name.into(),
+                description: spec.description.into(),
+                risk_level: spec.risk_level.into(),
+                input_schema: serde_json::value::to_raw_value(&spec.base_schema)
+                    .expect("canonical status schema"),
+            });
+        }
     }
     if let Some(confirm) = base.iter().find(|t| t.name == TOOL_CONFIRM) {
         tools.push(confirm.clone());
@@ -733,13 +796,6 @@ async fn turn_tools(
             status.input_schema =
                 serde_json::value::to_raw_value(&schema).expect("status schema");
             cross_tools.push(status);
-        }
-        for target_id in allowed_mentions {
-            let remote_live =
-                crate::integrations::mcp::live_capabilities(state, Some(target_id.as_str())).await;
-            for cap in remote_live {
-                cross_tools.extend(cap.tools);
-            }
         }
         // 将本机工具与被 `@` 引用的远端设备真实在线工具合并，均注入可选 `device_id` 寻址字段。
         return super::chat_plan::merge_addressed_device_tools(
@@ -996,36 +1052,10 @@ async fn check_target_auto_approve(main: &crate::db::SqliteStore, target_device_
 
 /// 服务端直接执行 `devices_list` 工具并返回脱敏的可见设备 JSON 摘要。
 async fn build_devices_list_tool_output(state: &AppState) -> String {
-    let devices = crate::fleet::list_devices_with_probes(
-        &state.stores.main,
-        &state.hub,
-        &state.probe_runtime,
-        &state.probe_windows,
-        &state.probe_host_cache,
-        false,
-    )
-    .await
-    .unwrap_or_default();
-    let list: Vec<serde_json::Value> = devices
-        .into_iter()
-        .filter(|d| !d.revoked && !d.is_demo)
-        .map(|d| {
-            json!({
-                "id": d.id,
-                "name": d.name,
-                "platform": d.platform,
-                "arch": d.arch,
-                "os_version": d.os_version,
-                "group": d.group,
-                "conn_state": d.conn_state,
-                "helper_state": d.helper_state,
-                "desktop_state": d.desktop_state,
-                "battery_pct": d.battery_pct,
-                "charging": d.charging,
-            })
-        })
-        .collect();
-    json!({ "devices": list }).to_string()
+    match crate::integrations::mcp::devices(state).await {
+        Ok(devices) => json!({"devices":devices}).to_string(),
+        Err(_) => json!({"error":"无法查询设备列表。"}).to_string(),
+    }
 }
 
 /// 在跨设备 `@引用` 或随意闲聊中执行真实目标设备工具调用：执行前复查吊销、`conn_gen` 与能力表，并始终标注源设备标识（H02.7）。
@@ -1036,119 +1066,65 @@ async fn execute_cross_device_tool_call(
     tool_name: &str,
     arguments: serde_json::Value,
     approved: bool,
+    screenshot: &mut Option<String>,
 ) -> String {
-    if task.source!="chat" && tool_name!=gh_protocol::TOOL_STATUS {
-        return json!({"device_id":target_device_id, "error":"引用设备只允许状态查询。"}).to_string();
+    if !wait_while_paused_or_check_active(state, &task.id).await {
+        return json!({"error":"任务已停止。"}).to_string();
     }
-    if tool_name == gh_protocol::TOOL_BROWSER_EVAL && !approved {
-        return json!({"device_id": target_device_id, "error": "E_CONFIRM_REQUIRED"}).to_string();
+    if task.source != "chat"
+        && target_device_id != task.device_id
+        && !super::mentions::resolve(state, &task.device_id, &task.prompt)
+            .await
+            .iter()
+            .any(|m| m["device_id"] == target_device_id)
+    {
+        return json!({"device_id":target_device_id,"error":"本轮设备引用已失效。"}).to_string();
+    }
+    if !approved && crate::integrations::mcp_approval::protected(tool_name, &arguments) {
+        return json!({"device_id":target_device_id,"error":"E_CONFIRM_REQUIRED"}).to_string();
+    }
+    if tool_name == gh_protocol::TOOL_STATUS {
+        let Ok(list) = crate::integrations::mcp::devices(state).await else {
+            return json!({"error":"无法读取设备。"}).to_string();
+        };
+        let Some(device) = list.iter().find(|d| d["id"] == target_device_id) else {
+            return json!({"error":"设备不可用。"}).to_string();
+        };
+        return crate::integrations::mcp::device_status(state, task.user_id, device, arguments)
+            .await
+            .unwrap_or_else(|e| json!({"device_id":target_device_id,"error":e}))
+            .to_string();
     }
 
     // 执行前重新校验目标设备存在、未吊销、非演示及其最新 `conn_gen`。
     let dev = target_device_id.to_owned();
-    let row: Option<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<i32>,
-        Option<i64>,
-        i64,
-        u64,
-    )> = state
+    let row = state
         .stores
         .main
-        .read(move |conn| {
-            conn.query_row(
-                "SELECT d.id, d.name, d.platform, d.arch, d.os_version, d.conn_state,
-                        d.helper_state, d.desktop_state, d.battery_pct, d.charging,
-                        d.last_seen_at, COALESCE(d.conn_gen, 0)
-                 FROM devices d
-                 JOIN device_credentials c ON c.device_id = d.id
-                 WHERE d.id = ?1 AND d.is_demo = 0 AND c.revoked_at IS NULL",
-                params![dev],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get::<_, i64>(11)? as u64,
-                    ))
-                },
-            )
-            .optional()
+        .read(move |db| {
+            db.query_row(
+        "SELECT d.id,d.name,d.conn_gen FROM devices d JOIN device_credentials c ON c.device_id=d.id
+         WHERE d.id=?1 AND d.is_demo=0 AND c.revoked_at IS NULL",[dev],
+         |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,u64>(2)?))
+    ).optional()
         })
         .await
         .ok()
         .flatten();
-
-    let Some((
-        id,
-        name,
-        platform,
-        arch,
-        os_ver,
-        conn_state,
-        helper_state,
-        desktop_state,
-        battery_pct,
-        charging,
-        last_seen_at,
-        db_conn_gen,
-    )) = row
-    else {
-        return json!({ "device_id": target_device_id, "error": "目标设备不存在、为演示节点或已吊销。" }).to_string();
+    let Some((id, name, db_conn_gen)) = row else {
+        return json!({"device_id":target_device_id,"error":"设备不可用。"}).to_string();
     };
-
     let peer_opt = state
         .hub
         .get_peer(&id)
         .filter(|p| p.conn_gen == db_conn_gen);
-
-    if tool_name == gh_protocol::TOOL_STATUS {
-        if let Err(e)=gh_protocol::validate_base_tool(tool_name,arguments.to_string().as_bytes()){
-            return json!({"device_id":id,"error":e}).to_string();
-        }
-        let connected = peer_opt.is_some() && matches!(conn_state.as_str(), "online" | "unstable");
-        let live_status = connected && crate::integrations::mcp::live_capabilities(state, Some(&id))
-            .await.iter().any(|caps| caps.tools.iter().any(|tool| tool.name == tool_name));
-        if !live_status {
-            return json!({
-                "device_id": id,
-                "name": name,
-                "platform": platform,
-                "arch": arch,
-                "os_version": os_ver,
-                "conn_state": conn_state,
-                "helper_state": helper_state,
-                "desktop_state": desktop_state,
-                "battery_pct": battery_pct,
-                "charging": charging.map(|v| v != 0),
-                "last_seen_at": last_seen_at,
-                "source": if connected {"connected_snapshot"} else {"last_reported_snapshot"},
-            })
-            .to_string();
-        }
-    }
-
-    let ssh_ready = state
+    let ssh_generation = state
         .ssh_sessions
         .get(&id)
-        .is_some_and(|r| r.phase == gh_protocol::SshSessionPhase::Ready && !r.host_key_fp.is_empty());
+        .filter(|r| r.phase == gh_protocol::SshSessionPhase::Ready && !r.host_key_fp.is_empty())
+        .map(|r| r.generation);
 
-    if peer_opt.is_none() && !ssh_ready {
+    if peer_opt.is_none() && ssh_generation.is_none() {
         return json!({
             "device_id": id,
             "error": "目标设备当前离线或连接代已变更，已取消跨设备工具调用。"
@@ -1162,7 +1138,9 @@ async fn execute_cross_device_tool_call(
 
     match crate::integrations::mcp::dispatch_device_mcp_tool(
         state,
+        task.user_id,
         &id,
+        ssh_generation.unwrap_or(db_conn_gen),
         tool_name,
         arguments.clone(),
         approved,
@@ -1172,17 +1150,32 @@ async fn execute_cross_device_tool_call(
     .await
     {
         Ok(res) => {
+            if crate::integrations::mcp::is_capture(tool_name, &arguments) {
+                *screenshot =
+                    crate::integrations::mcp::extract_desktop_jpeg_blob(state, &id, &res).await;
+                if screenshot.is_none() {
+                    return json!({"device_id":id,"error":"未收到有效截图。"}).to_string();
+                }
+            }
             let mut val: serde_json::Value = res
                 .data
                 .as_deref()
                 .and_then(|r| serde_json::from_str(r.get()).ok())
                 .unwrap_or_else(|| json!({ "attachment_id":res.attachment_id }));
             if let Some(obj) = val.as_object_mut() {
+                if screenshot.is_some() {
+                    for key in ["jpeg", "image_base64", "jpeg_base64", "blob", "data"] {
+                        obj.remove(key);
+                    }
+                }
                 obj.insert("device_id".into(), json!(id));
                 obj.insert("device_name".into(), json!(name));
-                if tool_name == gh_protocol::TOOL_STATUS {
-                    obj.insert("source".into(), json!("live"));
-                    obj.insert("conn_state".into(), json!(conn_state));
+                if !res.attachment_id.is_empty() {
+                    obj.insert("attachment_id".into(), json!(res.attachment_id));
+                }
+                if obj.get("timed_out") == Some(&json!(true)) {
+                    obj.insert("outcome_unknown".into(), json!(true));
+                    obj.insert("error".into(), json!("E_TIMEOUT"));
                 }
             } else {
                 val = json!({ "device_id": id, "device_name": name, "result": val });
@@ -1220,7 +1213,7 @@ async fn chat_audio(
     }).await;
     if !matches!(recorded,Ok(true)) {return json!({"device_id":device,"error":"任务或设备连接已失效。"}).to_string();}
     let result=crate::integrations::mcp::audio_request(
-        state,task.user_id,device,action,args,Some((&task.id,generation)),false
+        state,task.user_id,device,action,args,Some(&task.id),Some(generation),false
     ).await;
     let mut value=match result {
         Ok(data)=>data,
@@ -1255,7 +1248,7 @@ fn confirmation_hint(tool_output: &str) -> Option<&'static str> {
     let error = value.get("error").and_then(|v| v.as_str())?;
     if error.contains("E_CONFIRM_EDIT_WINDOW_REQUIRED") {
         Some("允许此任务在当前窗口继续填写普通文本。提交和其他需确认的操作仍会单独询问。")
-    } else if error.contains("E_CONFIRM_REQUIRED") {
+    } else if error.contains("E_CONFIRM_REQUIRED") || error.contains("E_APPROVAL_REQUIRED") {
         Some("请审核这一次操作。")
     } else {
         None
@@ -1333,6 +1326,7 @@ async fn verified_approval(
     confirmation: &str,
     target: &str,
     generation: Option<u64>,
+    manual_only: bool,
 ) -> Result<Approval, String> {
     if !wait_while_paused_or_check_active(state, &task.id).await {
         return Err("任务已停止或过期。".into());
@@ -1359,7 +1353,7 @@ async fn verified_approval(
     }).await.map_err(|_|"无法核验审批记录。".to_owned())?;
     match source.as_deref() {
         Some("manual") => Ok(Approval::Manual),
-        Some("device_policy") => Ok(Approval::Policy),
+        Some("device_policy") if !manual_only => Ok(Approval::Policy),
         _ => Err("审批来源、设备连接或授权已变更，请重新确认。".into()),
     }
 }
@@ -1370,8 +1364,11 @@ async fn wait_for_admin_confirmation(
     task: &BrainTaskRecord,
     target_device_id: &str,
     risk_action: &str,
+    arguments: &Value,
     summary: &str,
 ) -> Result<Approval, String> {
+    let manual_only = risk_action == TOOL_CONFIRM
+        || crate::integrations::mcp_approval::manual(risk_action, arguments);
     let conf_id = new_id();
     let cid_db = conf_id.clone();
     let tid = task.id.clone();
@@ -1383,6 +1380,7 @@ async fn wait_for_admin_confirmation(
     };
     let target = target_dev.clone();
     let generation = state.hub.get_peer(&target).map(|p| p.conn_gen);
+    let ssh_generation = state.ssh_sessions.get(&target).map(|s| s.generation);
     let sum = super::chat_plan::safe_approval_text(summary);
     let risk_level = super::chat_plan::controller_risk(risk_action);
     let act = risk_action.to_owned();
@@ -1418,6 +1416,7 @@ async fn wait_for_admin_confirmation(
                 "target_device_id": target_dev,
                 "summary": sum,
                 "risk_action": act,
+                "manual_only": manual_only,
                 "risk_level": risk_level,
                 "decision": "pending"
             })
@@ -1456,7 +1455,11 @@ async fn wait_for_admin_confirmation(
             .flatten();
         match dec.as_deref() {
             Some("approved") => {
-                return verified_approval(state, task, &conf_id, &target, generation).await
+                if ssh_generation != state.ssh_sessions.get(&target).map(|s| s.generation) {
+                    return Err("SSH 连接已更换，请重新确认。".into());
+                }
+                return verified_approval(state, task, &conf_id, &target, generation, manual_only)
+                    .await;
             }
             Some("denied") => return Ok(Approval::Denied),
             Some("cancelled") => return Err("确认记录已失效。".into()),
@@ -1477,7 +1480,11 @@ async fn wait_for_admin_confirmation(
         Ok(tx.query_row("SELECT decision FROM confirmations WHERE id=?1",[conf_id],|r|r.get::<_,String>(0)).optional()?)
     }).await.map_err(|e|e.to_string())?;
     match approved.as_deref() {
-        Some("approved") => verified_approval(state, task, &conf_id, &target, generation).await,
+        Some("approved")
+            if ssh_generation == state.ssh_sessions.get(&target).map(|s| s.generation) =>
+        {
+            verified_approval(state, task, &conf_id, &target, generation, manual_only).await
+        }
         Some("denied") => Ok(Approval::Denied),
         _ => Err("等待管理员确认超时。".into()),
     }
@@ -1492,9 +1499,28 @@ async fn dispatch_and_wait_mcp_call(
     args_json: &str,
     approved: bool,
     confirmed: bool,
+    screenshot: &mut Option<String>,
 ) -> String {
     if !wait_while_paused_or_check_active(state, &task.id).await {
         return json!({"error":"任务已停止。"}).to_string();
+    }
+    let Ok(args) = serde_json::from_str::<Value>(args_json) else {
+        return json!({"error":"E_TOOL_ARGUMENTS"}).to_string();
+    };
+    if !approved && crate::integrations::mcp_approval::protected(tool_name, &args) {
+        return json!({"error":"E_CONFIRM_REQUIRED"}).to_string();
+    }
+    if tool_name == gh_protocol::TOOL_STATUS || state.ssh_sessions.get(&task.device_id).is_some() {
+        return execute_cross_device_tool_call(
+            state,
+            task,
+            &task.device_id,
+            tool_name,
+            args,
+            approved,
+            screenshot,
+        )
+        .await;
     }
     let Some(generation) = state
         .hub
@@ -1570,7 +1596,30 @@ async fn dispatch_and_wait_mcp_call(
     state.events.device_changed(task.device_id.clone());
 
     let budget = gh_protocol::tool_timeout_secs(tool_name, args_json.as_bytes());
-    super::tool_wait::wait_for_call(state, task, call_id, seq, budget).await
+    let output = super::tool_wait::wait_for_call(state, task, call_id.clone(), seq, budget).await;
+    if crate::integrations::mcp::is_capture(tool_name, &args) {
+        let data = serde_json::from_str::<Value>(&output).unwrap_or_default();
+        if data.get("error").is_some() {
+            return output;
+        }
+        let receipt = gh_protocol::MCPResult {
+            call_id,
+            task_id: task.id.clone(),
+            error: String::new(),
+            data: None,
+            attachment_id: data["attachment_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        *screenshot =
+            crate::integrations::mcp::extract_desktop_jpeg_blob(state, &task.device_id, &receipt)
+                .await;
+        if screenshot.is_none() {
+            return json!({"error":"未收到有效截图。"}).to_string();
+        }
+    }
+    output
 }
 
 async fn finish_brain_failure(state: &AppState, task: &BrainTaskRecord, err_msg: &str) {

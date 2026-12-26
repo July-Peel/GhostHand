@@ -277,18 +277,47 @@ impl CoreAudioRuntime {
         )
     }
 
-    pub(super) async fn recording(&self, scope: &str, args: &Value) -> Result<Value> {
+    /// Resolve explicit selector (locked to 1 recording) or `keyword` (up to 3 ranked fallback
+    /// candidates, aligned with Stage 4 M03 #1 and Go `musicSelection.resolve`).
+    pub(super) async fn recordings(&self, scope: &str, args: &Value) -> Result<Vec<Value>> {
         if let Ok(row) = self.recording_by_id(scope, args) {
-            return Ok(row);
+            return Ok(vec![row]);
         }
         let Some(keyword) = args["keyword"].as_str().filter(|v| !v.trim().is_empty()) else {
-            return self.recording_by_id(scope, args);
+            return self.recording_by_id(scope, args).map(|r| vec![r]);
         };
-        let page = self.search(scope, &json!({
-            "keyword":keyword, "platform":args["platform"].as_str().unwrap_or("all"), "limit":3
-        })).await?;
-        let id = page["candidates"][0]["track_id"].as_str().ok_or(MISSING)?;
-        self.recording_by_id(scope, &json!({"track_id":id}))
+        let page = self
+            .search(
+                scope,
+                &json!({
+                    "keyword": keyword,
+                    "platform": args["platform"].as_str().unwrap_or("all"),
+                    "limit": 3
+                }),
+            )
+            .await?;
+        let mut out = Vec::new();
+        if let Some(items) = page["candidates"].as_array() {
+            for item in items.iter().take(3) {
+                if let Some(id) = item["track_id"].as_str() {
+                    if let Ok(rec) = self.recording_by_id(scope, &json!({"track_id": id})) {
+                        out.push(rec);
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(MISSING);
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn recording(&self, scope: &str, args: &Value) -> Result<Value> {
+        self.recordings(scope, args)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(MISSING)
     }
 
     fn recording_by_id(&self, scope: &str, args: &Value) -> Result<Value> {
@@ -331,6 +360,7 @@ impl CoreAudioRuntime {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn handle_download(
         &self,
         scope: &str,
@@ -338,6 +368,7 @@ impl CoreAudioRuntime {
         job: &str,
         action: &str,
         args: &Value,
+        strict_quality: bool,
         progress: Option<&tokio::sync::watch::Sender<Value>>,
     ) -> Result<Value> {
         let dm = self.downloads.as_ref().ok_or("E_CAP_UNSUPPORTED")?;
@@ -362,7 +393,9 @@ impl CoreAudioRuntime {
                 }
                 return Ok(snapshot(&old));
             }
-            let rec = self.recording(scope, args).await?;
+            let candidates = self.recordings(scope, args).await?;
+            let rec = candidates[0].clone();
+            let alt_recordings: Vec<Value> = candidates.into_iter().skip(1).collect();
             let quality = args["quality"].as_str().unwrap_or("flac");
             QualityTier::from_wire(quality).ok_or(INVALID)?;
             let folder = folder(
@@ -373,7 +406,14 @@ impl CoreAudioRuntime {
             if !filename.is_empty() && !gh_music::valid_audio_filename(filename) {
                 return Err(INVALID);
             }
-            let options = json!({"dir":folder,"filename":filename,"overwrite":args["overwrite"]==true,"lyric":args["include_lyric"]==true});
+            let options = json!({
+                "dir": folder,
+                "filename": filename,
+                "overwrite": args["overwrite"] == true,
+                "lyric": args["include_lyric"] == true,
+                "strict_quality": strict_quality,
+                "alt_recordings": alt_recordings,
+            });
             let now = now_unix_ms();
             let fresh = AudioJobRecord {
                 job_id: job.into(),
@@ -414,7 +454,11 @@ impl CoreAudioRuntime {
                     };
                     return changed.ok().flatten().as_ref().map(snapshot).ok_or(FAILED);
                 }
-                "download.resume" if matches!(old.state.as_str(), "paused" | "failed") => old,
+                "download.resume"
+                    if matches!(old.state.as_str(), "paused" | "failed" | "waiting_network") =>
+                {
+                    old
+                }
                 _ => return Err(INVALID),
             }
         };
@@ -435,147 +479,201 @@ impl CoreAudioRuntime {
         let run = async {
             let input: Value = serde_json::from_str(&row.recording_json).map_err(|_| FAILED)?;
             let options: Value = serde_json::from_str(&row.options_json).map_err(|_| FAILED)?;
+            let effective_strict = strict_quality || options["strict_quality"] == true;
+            let mut candidate_records = vec![input];
+            if let Some(alts) = options["alt_recordings"].as_array() {
+                candidate_records.extend(alts.iter().cloned());
+            }
             let dir = folder(&self.platform, options["dir"].as_str().ok_or(INVALID)?)?;
             let snapshot_src = self.registry.snapshot();
             if snapshot_src.sources.is_empty() {
                 return Err("E_MUSIC_NO_SOURCE");
             }
             let generation = snapshot_src.generation;
-            let title_str = input["title"].as_str().unwrap_or("track").to_owned();
-            let artist_str = input["artist"].as_str().unwrap_or_default().to_owned();
-            let expected_duration_ms = input["duration_ms"].as_u64().filter(|n| *n > 0);
             let quality = QualityTier::from_wire(&row.quality).ok_or(INVALID)?;
+            let engine = gh_music::RustMediaEngine::from_env();
 
-            if let Some(tx) = progress {
-                tx.send_replace(json!({
-                    "state": "resolving",
-                    "track_id": row.track_id,
-                    "title": title_str,
-                    "artist": artist_str,
-                    "quality": row.quality,
-                    "save_dir": dir, "overwrite": options["overwrite"], "include_lyric": options["lyric"],
-                    "offset_bytes": row.offset_bytes, "total_bytes": row.total_bytes
-                }));
+            let mut final_hit = None;
+            let mut last_err: &'static str = FAILED;
+            for cand_rec in &candidate_records {
+                let title_str = cand_rec["title"].as_str().unwrap_or("track").to_owned();
+                let artist_str = cand_rec["artist"].as_str().unwrap_or_default().to_owned();
+                let expected_duration_ms = cand_rec["duration_ms"].as_u64().filter(|n| *n > 0);
+                if let Some(tx) = progress {
+                    tx.send_replace(json!({
+                        "state": "resolving",
+                        "track_id": cand_rec["track_id"].as_str().unwrap_or(&row.track_id),
+                        "title": title_str,
+                        "artist": artist_str,
+                        "quality": row.quality,
+                        "save_dir": dir, "overwrite": options["overwrite"], "include_lyric": options["lyric"],
+                        "offset_bytes": row.offset_bytes, "total_bytes": row.total_bytes
+                    }));
+                }
+
+                let mut selection = match gh_music::AudioSelection::new_with_options(
+                    &snapshot_src,
+                    &self.health,
+                    cand_rec,
+                    quality,
+                    effective_strict,
+                    &[],
+                ) {
+                    Ok(sel) => sel,
+                    Err(e) => {
+                        last_err = e.as_code();
+                        continue;
+                    }
+                };
+                let mut retries = 3;
+                let cand_outcome = loop {
+                    if self.registry.snapshot().generation != generation {
+                        return Err("E_MUSIC_SOURCE_CHANGED");
+                    }
+                    let choice = match selection.next(&engine, &self.health).await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            last_err = e.as_code();
+                            break None;
+                        }
+                    };
+                    let source = choice.source;
+                    let resolved = &choice.resolved;
+
+                    if self.registry.snapshot().generation != generation {
+                        return Err("E_MUSIC_SOURCE_CHANGED");
+                    }
+                    if !current().is_some_and(|r| r.attempt_id.as_ref() == Some(&attempt)) {
+                        return Err(FAILED);
+                    }
+
+                    let ext = match resolved.quality {
+                        QualityTier::K128 | QualityTier::K192 | QualityTier::K320 => "mp3",
+                        _ => "flac",
+                    };
+                    let custom = options["filename"].as_str().unwrap_or_default();
+                    let filename = track_filename(custom, &title_str, &artist_str, ext)?;
+                    let path = dir.join(filename);
+                    let cand_rec_json = cand_rec.to_string();
+                    let identity = sha256_hex(
+                        &serde_json::to_vec(&(
+                            &cand_rec_json,
+                            &row.quality,
+                            resolved.quality.as_str(),
+                            &source.id,
+                            &source.sha256,
+                            choice.platform,
+                            &choice.song_id,
+                        ))
+                        .map_err(|_| FAILED)?,
+                    );
+                    let lyric = if options["lyric"] == true {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            engine.choice_lyric(&choice),
+                        )
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    if self.registry.snapshot().generation != generation {
+                        return Err("E_MUSIC_SOURCE_CHANGED");
+                    }
+                    if !store
+                        .bind_transfer(job, &attempt, &path, Some(&identity))
+                        .map_err(|_| FAILED)?
+                    {
+                        return Err(FAILED);
+                    }
+
+                    let outcome = dm
+                        .execute_streamed_download(
+                            job,
+                            &resolved.url,
+                            &resolved.headers,
+                            resolved.quality,
+                            expected_duration_ms,
+                            options["overwrite"] == true,
+                            lyric.as_deref(),
+                            Some(&attempt),
+                            |bytes, total| {
+                                if let Some(tx) = progress {
+                                    tx.send_replace(json!({
+                                        "state": "transferring",
+                                        "track_id": cand_rec["track_id"].as_str().unwrap_or(&row.track_id),
+                                        "title": title_str,
+                                        "artist": artist_str,
+                                        "quality": row.quality,
+                                        "save_dir": dir, "overwrite": options["overwrite"], "include_lyric": options["lyric"],
+                                        "received_bytes": bytes,
+                                        "total_bytes": total
+                                    }));
+                                }
+                            },
+                        )
+                        .await;
+                    match outcome {
+                        Ok(done) => {
+                            if self.registry.snapshot().generation == generation {
+                                choice.success(&self.health);
+                            }
+                            break Some((done, source, title_str.clone(), artist_str.clone(), cand_rec["track_id"].as_str().unwrap_or(&row.track_id).to_owned()));
+                        }
+                        Err(super::DownloadError::IntegrityFailed(code)) => {
+                            if self.registry.snapshot().generation != generation {
+                                return Err("E_MUSIC_SOURCE_CHANGED");
+                            }
+                            choice.failure(&self.health, &code);
+                            last_err = match code.as_str() {
+                                "E_MUSIC_TIMEOUT" => "E_MUSIC_TIMEOUT",
+                                "E_MUSIC_RATE_LIMIT" => "E_MUSIC_RATE_LIMIT",
+                                "E_MUSIC_TRIAL" => "E_MUSIC_TRIAL",
+                                _ => FAILED,
+                            };
+                            if retries == 0 || !selection.has_more() {
+                                break None;
+                            }
+                            if !store.retry_resolution(job, &attempt).map_err(|_| FAILED)? {
+                                return Err("E_CANCELLED");
+                            }
+                            retries -= 1;
+                            if let Some(tx) = progress {
+                                tx.send_replace(json!({"state":"resolving","track_id":cand_rec["track_id"].as_str().unwrap_or(&row.track_id),"title":title_str,
+                                "artist":artist_str,"quality":row.quality,"save_dir":dir,
+                                "overwrite":options["overwrite"],"include_lyric":options["lyric"],
+                                "offset_bytes":0,"received_bytes":0,"total_bytes":null}));
+                            }
+                        }
+                        Err(super::DownloadError::DiskFull) => return Err("E_DISK_FULL"),
+                        Err(super::DownloadError::StaleOrCancelled) => return Err("E_CANCELLED"),
+                        Err(_) => return Err(FAILED),
+                    }
+                };
+                if let Some(hit) = cand_outcome {
+                    final_hit = Some(hit);
+                    break;
+                }
+                if !store.retry_resolution(job, &attempt).unwrap_or(false) {
+                    // May still be in `resolving` state if selection failed before transfer started.
+                    if !current().is_some_and(|r| r.state == "resolving" && r.attempt_id.as_deref() == Some(&attempt)) {
+                        break;
+                    }
+                }
             }
 
-            let mut selection =
-                gh_music::AudioSelection::new(&snapshot_src, &self.health, &input, quality)
-                    .map_err(|e| e.as_code())?;
-            let engine = gh_music::RustMediaEngine::from_env();
-            let mut retries = 3;
-            let (outcome, source) = loop {
-                if self.registry.snapshot().generation != generation {
-                    return Err("E_MUSIC_SOURCE_CHANGED");
-                }
-                let choice = selection
-                    .next(&engine, &self.health)
-                    .await
-                    .map_err(|e| e.as_code())?;
-                let source = choice.source;
-                let resolved = &choice.resolved;
-
-                if self.registry.snapshot().generation != generation {
-                    return Err("E_MUSIC_SOURCE_CHANGED");
-                }
-                if !current().is_some_and(|r| r.attempt_id.as_ref() == Some(&attempt)) {
-                    return Err(FAILED);
-                }
-
-                let ext = match resolved.quality {
-                    QualityTier::K128 | QualityTier::K192 | QualityTier::K320 => "mp3",
-                    _ => "flac",
-                };
-                let custom = options["filename"].as_str().unwrap_or_default();
-                let filename = track_filename(custom, &title_str, &artist_str, ext)?;
-                let path = dir.join(filename);
-                let identity = sha256_hex(
-                    &serde_json::to_vec(&(
-                        &row.recording_json,
-                        &row.quality,
-                        resolved.quality.as_str(),
-                        &source.id,
-                        &source.sha256,
-                        choice.platform,
-                        &choice.song_id,
-                    ))
-                    .map_err(|_| FAILED)?,
-                );
-                let lyric = if options["lyric"] == true {
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        engine.choice_lyric(&choice),
-                    )
-                    .await
-                    .ok()
-                    .flatten()
-                } else {
-                    None
-                };
-                if self.registry.snapshot().generation != generation {
-                    return Err("E_MUSIC_SOURCE_CHANGED");
-                }
-                if !store
-                    .bind_transfer(job, &attempt, &path, Some(&identity))
-                    .map_err(|_| FAILED)?
+            let Some((outcome, source, title_str, artist_str, resolved_track_id)) = final_hit else {
+                // Transient network outage with saved partial progress -> `waiting_network` instead of losing resume state (M06).
+                if matches!(last_err, "E_MUSIC_TIMEOUT" | "E_MUSIC_RATE_LIMIT")
+                    && current().is_some_and(|r| r.offset_bytes > 0)
                 {
-                    return Err(FAILED);
-                }
-
-                let outcome = dm
-                .execute_streamed_download(
-                    job,
-                    &resolved.url,
-                    &resolved.headers,
-                    resolved.quality,
-                    expected_duration_ms,
-                    options["overwrite"] == true,
-                    lyric.as_deref(),
-                    Some(&attempt),
-                    |bytes, total| {
-                        if let Some(tx) = progress {
-                            tx.send_replace(json!({
-                                "state": "transferring",
-                                "track_id": row.track_id,
-                                "title": title_str,
-                                "artist": artist_str,
-                                "quality": row.quality,
-                                "save_dir": dir, "overwrite": options["overwrite"], "include_lyric": options["lyric"],
-                                "received_bytes": bytes,
-                                "total_bytes": total
-                            }));
-                        }
-                    },
-                )
-                .await;
-                match outcome {
-                    Ok(done) => {
-                        if self.registry.snapshot().generation == generation {
-                            choice.success(&self.health);
-                        }
-                        break (done, source);
+                    let _ = store.mark_waiting_network(job, &attempt, last_err);
+                    if let Some(waiting) = current() {
+                        return Ok(snapshot(&waiting));
                     }
-                    Err(super::DownloadError::IntegrityFailed(code)) => {
-                        if self.registry.snapshot().generation != generation {
-                            return Err("E_MUSIC_SOURCE_CHANGED");
-                        }
-                        choice.failure(&self.health, &code);
-                        if retries == 0 || !selection.has_more() {
-                            return Err(FAILED);
-                        }
-                        if !store.retry_resolution(job, &attempt).map_err(|_| FAILED)? {
-                            return Err("E_CANCELLED");
-                        }
-                        retries -= 1;
-                        if let Some(tx) = progress {
-                            tx.send_replace(json!({"state":"resolving","track_id":row.track_id,"title":title_str,
-                            "artist":artist_str,"quality":row.quality,"save_dir":dir,
-                            "overwrite":options["overwrite"],"include_lyric":options["lyric"],
-                            "offset_bytes":0,"received_bytes":0,"total_bytes":null}));
-                        }
-                    }
-                    Err(super::DownloadError::StaleOrCancelled) => return Err("E_CANCELLED"),
-                    Err(_) => return Err(FAILED),
                 }
+                return Err(last_err);
             };
 
             let mut result = json!(outcome);
@@ -585,7 +683,7 @@ impl CoreAudioRuntime {
             if options["lyric"] == true && outcome.lyric_path.is_none() {
                 result["lyric_warning"] = json!("音频已保存，未能获取或写入歌词。");
             }
-            result["track_id"] = json!(row.track_id);
+            result["track_id"] = json!(resolved_track_id);
             result["title"] = json!(title_str);
             result["artist"] = json!(artist_str);
             result["overwrite"] = options["overwrite"].clone();
@@ -766,5 +864,14 @@ fn candidate(row: &Value) -> Option<TrackCandidate> {
         version_tag: version,
         is_original: version == VersionTag::Original,
         qualities,
+        pic: row["pic"]
+            .as_str()
+            .filter(|s| {
+                (s.starts_with("https://") || s.starts_with("http://"))
+                    && s.len() <= 1024
+                    && !s.chars().any(char::is_control)
+            })
+            .unwrap_or_default()
+            .to_owned(),
     })
 }

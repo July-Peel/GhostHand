@@ -79,7 +79,10 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
     let mut music_play_schema = music_selector;
     if let Some(props) = music_play_schema["properties"].as_object_mut() {
         props.insert("path".into(), json!({ "type": "string", "maxLength": 512 }));
-        props.insert("show_lyric".into(), json!({ "type": "boolean" }));
+        props.insert(
+            "show_lyric".into(),
+            json!({ "type": "boolean", "default":true }),
+        );
         props.insert("save_local".into(), json!({ "type": "boolean" }));
         props.insert("volume_pct".into(), json!({ "type": "integer", "minimum": 0, "maximum": 100 }));
         props.insert(

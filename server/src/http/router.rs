@@ -294,6 +294,7 @@ async fn logout(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     state.auth.logout(&session).await?;
+    state.mcp_streams.close_user(session.user_id).await;
     let secure = is_https_request(&headers, state.config.secure_origin);
     let clear_cookie = build_set_cookie("", -1, secure);
     let mut resp = StatusCode::NO_CONTENT.into_response();
@@ -326,6 +327,7 @@ async fn change_password(
         .auth
         .change_password(&session, &input.current_password, &input.new_password)
         .await?;
+    state.mcp_streams.close_user(session.user_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -388,9 +390,27 @@ async fn mcp_http(
     McpAuth { user_id }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    match handle_mcp_jsonrpc(&state, user_id, body, &query.device).await {
+    let reply = if let Some(value) = headers.get("mcp-session-id") {
+        let Ok(id) = value.to_str() else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let Some((device, tx)) = state.mcp_streams.sender(user_id, id).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !query.device.is_empty() && query.device != device {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        tokio::select! {
+            _=tx.closed()=>return StatusCode::NOT_FOUND.into_response(),
+            result=crate::integrations::handle_scoped_mcp(&state,user_id,body,&device,id)=>result,
+        }
+    } else {
+        handle_mcp_jsonrpc(&state, user_id, body, &query.device).await
+    };
+    match reply {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -2002,7 +2022,7 @@ async fn post_music_status(
     Path(device): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let mut result=crate::integrations::mcp::audio_request(
-        &state,session.user_id,&device,"music.control",json!({"action":"status"}),None,true,
+        &state,session.user_id,&device,"music.control",json!({"action":"status"}),None,None,true,
     ).await.map_err(ApiError::service_unavailable)?;
     let request_id=result.as_object_mut().and_then(|v|v.remove("request_id"))
         .ok_or_else(||ApiError::service_unavailable("播放状态回执缺少请求编号。"))?;
@@ -2032,6 +2052,9 @@ async fn post_device_music_request(
                     || p.music_download_manage)
         })
         .map(|p| p.conn_gen);
+    let strict_quality_supported = peer
+        .as_ref()
+        .is_some_and(|p| p.music_strict_quality);
     let (dto, is_new) = state
         .music_requests
         .create_or_get_idempotent(
@@ -2042,6 +2065,7 @@ async fn post_device_music_request(
             &args,
             input.options.as_ref(),
             generation,
+            strict_quality_supported,
         )
         .await
         .map_err(map_music_req_err)?;

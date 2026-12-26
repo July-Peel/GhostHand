@@ -382,6 +382,7 @@ impl AgentHub {
         peer.browser_supported =
             hello.desktop_operations && hello.platform == gh_protocol::Platform::Windows && !is_ssh;
         peer.music_engine_ready = hello.music_engine_ready && !is_ssh;
+        peer.music_strict_quality = hello.music_strict_quality && !is_ssh;
         peer.tts_ready = !is_ssh
             && matches!(hello.platform, Platform::Windows | Platform::Android)
             && (peer.music_engine_ready || hello.tts_config_hash.len() == 64);
@@ -590,6 +591,11 @@ impl AgentHub {
                 } else {
                     None
                 };
+                let task_result = if env.msg_type == MessageType::TaskResult {
+                    env.parse_payload::<gh_protocol::TaskResultPayload>().ok()
+                } else {
+                    None
+                };
                 let silent = env.msg_type == MessageType::TaskHeartbeat
                     && env
                         .parse_payload::<gh_protocol::TaskStatus>()
@@ -598,9 +604,15 @@ impl AgentHub {
                     .commit_report(&device_id, conn_gen, &core_sha256, env)
                     .await
                 {
-                    Ok(wake) => {
+                    Ok((wake, caps_at)) => {
+                        if let Some(at) = caps_at {
+                            peer.mcp_updated_at
+                                .store(at, std::sync::atomic::Ordering::Release);
+                        }
                         if let Some(res) = mcp_res {
                             let _ = peer.complete_mcp_pending(conn_gen, res).await;
+                        } else if let Some(result) = task_result {
+                            peer.fail_native_task(conn_gen, result);
                         }
                         if wake {
                             peer.wake_outbox()
@@ -994,7 +1006,7 @@ impl AgentHub {
         device_id: &str,
         conn_gen: u64,
         report: &CapabilitiesReport,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<bool> {
         if report.hash.len() > 128 {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -1018,7 +1030,7 @@ impl AgentHub {
             };
         } else if report.hash != hash {
             // A replayed report cannot change the protocol negotiated in hello.
-            return Ok(());
+            return Ok(false);
         }
         let caps =
             serde_json::to_string(&report.report.capabilities).unwrap_or_else(|_| "[]".into());
@@ -1032,7 +1044,7 @@ impl AgentHub {
                      WHERE id = ?5 AND conn_gen=?6",
             params![protocol, caps, tools, resources, dev, conn_gen],
         )?;
-        Ok(())
+        Ok(true)
     }
 
     /// 持久化运维或热更新操作回执（严格校验 `core-binary` 的实际运行 SHA-256，对齐 Go `hub.go#L647-L663`）。
@@ -1424,7 +1436,11 @@ impl AgentHub {
                      FROM devices WHERE id=?1",[&dev],|r|r.get(0)).map_err(|_|())?;
                 let refresh_caps = old_caps_hash != caps_hash || fresh
                     || uses_legacy_snapshot(&agent_ver, &caps_hash);
-                let need_caps = refresh_caps || music_engine_ready || missing_caps;
+                // The protocol hash can stay constant while an APK or Helper goes offline.
+                let need_caps = refresh_caps || music_engine_ready || missing_caps || task_protocol >= 2;
+                if !refresh_caps && task_protocol >= 2 {
+                    tx.execute("UPDATE devices SET mcp_tools='[]',mcp_resources='[]' WHERE id=?1",[&dev]).map_err(|_|())?;
+                }
                 if refresh_caps {
                     tx.execute("UPDATE devices SET caps_json='[]',mcp_tools='[]',mcp_resources='[]' WHERE id=?1",[&dev]).map_err(|_|())?;
                 }
@@ -1562,7 +1578,7 @@ impl AgentHub {
         conn_gen: u64,
         sha: &str,
         frame: Envelope,
-    ) -> Result<bool, ()> {
+    ) -> Result<(bool, Option<i64>), ()> {
         let sha = sha.to_owned();
         let agent_seq = frame.seq;
         let controller_ack = frame.ack;
@@ -1590,15 +1606,16 @@ impl AgentHub {
                 match frame.msg_type{
                     MessageType::CapsReport=>{
                         let report=frame.parse_payload().map_err(|_|rusqlite::Error::InvalidQuery)?;
-                        Self::apply_caps_report(tx,&dev,conn_gen,&report)?;
+                        let applied=Self::apply_caps_report(tx,&dev,conn_gen,&report)?;
+                        return Ok((false,applied.then_some(now)));
                     }
                     MessageType::OperationResult|MessageType::AgentUpdateResult|MessageType::LogReady=>{
                         let outcome=frame.parse_payload().map_err(|_|rusqlite::Error::InvalidQuery)?;
                         Self::apply_operation_outcome(tx,&dev,&sha,&frame.msg_type,&outcome)?;
                     }
-                    _=>return apply_agent_task_frame(tx,&dev,&frame,now),
+                    _=>return apply_agent_task_frame(tx,&dev,&frame,now).map(|wake|(wake,None)),
                 }
-                Ok(false)
+                Ok((false,None))
             })
             .await
             .map_err(|_| ())

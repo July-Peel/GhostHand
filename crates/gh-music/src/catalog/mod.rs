@@ -47,6 +47,24 @@ fn field(row: &Value, names: &[&str]) -> Option<String> {
     None
 }
 
+fn url_field(row: &Value, names: &[&str]) -> Option<String> {
+    for obj in [row, &row["meta"]] {
+        for &name in names {
+            let Some(raw) = obj[name].as_str() else {
+                continue;
+            };
+            let text = raw.trim();
+            if (text.starts_with("https://") || text.starts_with("http://"))
+                && text.len() <= 1024
+                && !text.chars().any(char::is_control)
+            {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn clean(text: &str) -> String {
     let mut output = String::new();
     let mut rest = text;
@@ -199,6 +217,9 @@ fn parse_song(platform: MusicPlatform, row: &Value) -> Option<TrackCandidate> {
         .or_else(|| field(album(row), &["name", "title", "albumName"]))
         .unwrap_or_default(),
     );
+    let pic = url_field(row, &["pic", "picUrl", "cover", "img"])
+        .or_else(|| url_field(album(row), &["picUrl", "pic", "cover"]))
+        .unwrap_or_default();
     let version_tag = crate::matching::detect_version_tag(&title, &artist, &album);
     Some(TrackCandidate {
         track_id: format_track_id(platform, &id),
@@ -211,6 +232,7 @@ fn parse_song(platform: MusicPlatform, row: &Value) -> Option<TrackCandidate> {
         version_tag,
         is_original: version_tag == VersionTag::Original,
         qualities: vec!["128k".into(), "320k".into(), "flac".into()],
+        pic,
     })
 }
 

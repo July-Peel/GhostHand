@@ -11,7 +11,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::stream::{self, Stream};
+use futures_util::stream;
 use gh_protocol::{new_id, now_unix_ms, sha256_hex, token_hash, MessageType, MAX_MUSIC_SCRIPT};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -246,11 +246,30 @@ async fn post_llm_models(
 
 /// 处理 `GET /api/mcp` 流式会话订阅。
 pub async fn get_mcp_stream(
-    McpAuth { .. }: McpAuth,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let init =
-        stream::once(async { Ok::<Event, Infallible>(Event::default().event("ready").data("{}")) });
-    Sse::new(init).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+    McpAuth { user_id }: McpAuth,
+    State(state): State<AppState>,
+    Query(query): Query<crate::integrations::McpQuery>,
+) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    let (id, rx) = state
+        .mcp_streams
+        .subscribe(user_id, query.device)
+        .await
+        .ok_or_else(|| ApiError::service_unavailable("MCP 会话数量已达上限。"))?;
+    let init = stream::once(async { Ok::<_, Infallible>(Event::default().comment("ready")) });
+    let messages = tokio_stream::wrappers::ReceiverStream::new(rx)
+        .map(|data| Ok(Event::default().event("message").data(data)));
+    let mut response = Sse::new(init.chain(messages))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+        .into_response();
+    response.headers_mut().insert(
+        "mcp-session-id",
+        HeaderValue::from_str(&id).map_err(|_| ApiError::service_unavailable("会话标识无效。"))?,
+    );
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok(response)
 }
 
 /// 处理 `DELETE /api/mcp` 结束当前 MCP 会话。
@@ -260,10 +279,13 @@ pub async fn delete_mcp_session(
     Query(query): Query<crate::integrations::McpQuery>,
     headers: HeaderMap,
 ) -> StatusCode {
-    let id = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(&query.sessionid);
+    let id = match headers.get("mcp-session-id") {
+        Some(value) => match value.to_str() {
+            Ok(id) => id,
+            Err(_) => return StatusCode::BAD_REQUEST,
+        },
+        None => &query.sessionid,
+    };
     if id.is_empty() || state.mcp_streams.close(user_id, id).await {
         StatusCode::NO_CONTENT
     } else {
@@ -320,20 +342,41 @@ async fn post_mcp_message(
         .sender(user_id, &query.sessionid)
         .await
         .ok_or_else(|| ApiError::not_found("MCP 会话不存在。"))?;
-    let permit = sender
-        .try_reserve()
-        .map_err(|_| ApiError::service_unavailable("MCP 会话已断开或队列已满。"))?;
-    if let Some(result) = handle_mcp_jsonrpc(&state, user_id, body, &device).await {
-        if state
-            .mcp_streams
-            .sender(user_id, &query.sessionid)
-            .await
-            .is_none()
-        {
-            return Err(ApiError::not_found("MCP 会话已结束。"));
-        }
-        permit.send(result.to_string());
+    if !query.device.is_empty() && query.device != device {
+        return Ok(StatusCode::FORBIDDEN.into_response());
     }
+    let sid = query.sessionid;
+    let notification = body.get("id").is_none()
+        && body["jsonrpc"] == "2.0"
+        && body["method"].as_str().is_some_and(|s| !s.is_empty());
+    let request = crate::integrations::handle_scoped_mcp(&state, user_id, body, &device, &sid);
+    if notification {
+        // Cancellation must still work when all response slots are occupied.
+        let _ = request.await;
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    if sender.is_closed() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let permit = sender
+        .clone()
+        .try_reserve_owned()
+        .map_err(|_| ApiError::service_unavailable("MCP 会话已断开或队列已满。"))?;
+    // Legacy SSE clients expect 202 immediately, including while awaiting an approval.
+    tokio::spawn(async move {
+        if state.mcp_streams.sender(user_id, &sid).await.is_none() {
+            return;
+        }
+        let reply = tokio::select! {
+            _=sender.closed()=>return,
+            result=request=>result,
+        };
+        if let Some(result) = reply {
+            if state.mcp_streams.sender(user_id, &sid).await.is_some() {
+                permit.send(result.to_string());
+            }
+        }
+    });
     Ok(StatusCode::ACCEPTED.into_response())
 }
 
@@ -446,7 +489,7 @@ async fn post_agent_upload(
                        JOIN device_credentials c ON c.device_id = t.device_id
                        WHERE t.id = ?1 AND c.revoked_at IS NULL AND t.expires_at>?4 AND t.state IN ('running', 'paused')
                          AND ((t.source='quick' AND t.capability='screen.capture') OR
-                            (t.source='brain' AND EXISTS(SELECT 1 FROM brain_calls b
+                            (t.source IN ('brain','mcp') AND EXISTS(SELECT 1 FROM brain_calls b
                                WHERE b.task_id=t.id AND b.id=?2 AND b.tool IN (?5,?6) AND b.result_json IS NULL)))
                    )",
                 params![task_id, upload_id, ticket_digest, now_tx, gh_protocol::TOOL_OBSERVE,gh_protocol::TOOL_BROWSER_ACT],
@@ -1009,7 +1052,9 @@ async fn post_browser_extension(
     check_windows_peer(&state,&device,generation,true).await?;
     let res = crate::integrations::mcp::dispatch_device_mcp_tool(
         &state,
+        session.user_id,
         &device,
+        generation,
         gh_protocol::TOOL_BROWSER_EXT_MANAGE,
         json!({ "action": action, "browser": "chrome" }),
         true,

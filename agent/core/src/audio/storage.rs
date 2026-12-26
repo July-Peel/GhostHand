@@ -204,9 +204,29 @@ impl AudioJobStore {
         let db = self.conn.lock().expect("audio jobs db lock");
         Ok(db.execute(
             "UPDATE audio_jobs SET attempt_id=?1,state='resolving',updated_at=?2,error_code=NULL
-            WHERE job_id=?3 AND state=?4 AND state IN ('queued','paused','failed')",
+            WHERE job_id=?3 AND state=?4 AND state IN ('queued','paused','failed','waiting_network')",
             params![attempt, now_unix_ms(), id, previous],
         )? == 1)
+    }
+
+    /// Move an attempt interrupted by transient network outage into `waiting_network`,
+    /// preserving `.part` offset/ETag metadata so future resume continues cleanly (Stage 4 M06).
+    pub fn mark_waiting_network(
+        &self,
+        id: &str,
+        attempt: &str,
+        code: &str,
+    ) -> Result<bool, AudioStorageError> {
+        let db = self.conn.lock().expect("audio jobs db lock");
+        let changed = db.execute(
+            "UPDATE audio_jobs SET state='waiting_network', attempt_id=NULL, error_code=?1, updated_at=?2
+             WHERE job_id=?3 AND attempt_id=?4 AND state IN ('resolving','transferring','verifying')",
+            params![code, now_unix_ms(), id, attempt],
+        )?;
+        if changed > 0 {
+            self.changes.send_replace(());
+        }
+        Ok(changed == 1)
     }
 
     // A source retry owns the original attempt. Never revive a paused job or a completed publish.

@@ -331,9 +331,9 @@ impl BrowserScreenshotUploader {
             reply: reply_tx,
         };
         if self.tx.send(request).is_err() {
-            return failed(call, "浏览器截图上传失败");
+            return failed(call, "E_UPLOAD");
         }
-        reply_rx.await.unwrap_or_else(|_| failed(call, "浏览器截图上传失败"))
+        reply_rx.await.unwrap_or_else(|_| failed(call, "E_UPLOAD"))
     }
 }
 
@@ -349,21 +349,23 @@ pub fn browser_screenshot_action(args: &Value) -> bool {
 pub fn browser_screenshot_jpeg(data: &Value) -> Result<Vec<u8>, String> {
     let jpeg = data
         .get("jpeg")
+        .or_else(|| data.get("image_base64"))
+        .or_else(|| data.get("jpeg_base64"))
         .and_then(Value::as_str)
-        .ok_or("浏览器截图格式无效")?;
+        .ok_or("E_SCREEN_CAPTURE_FAILED")?;
     let encoded = jpeg
         .strip_prefix("data:image/jpeg;base64,")
-        .ok_or("浏览器截图格式无效")?;
+        .unwrap_or(jpeg);
     use base64::Engine;
     // Go `base64.StdEncoding.EncodedLen(MaxScreenshotSize)`：4*ceil(n/3)。
     if encoded.len() > (gh_protocol::MAX_SCREENSHOT_SIZE + 2) / 3 * 4 {
-        return Err("浏览器截图超出大小上限".into());
+        return Err("E_SCREEN_CAPTURE_FAILED".into());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| "浏览器截图格式无效或超出大小上限")?;
+        .map_err(|_| "E_SCREEN_CAPTURE_FAILED")?;
     if bytes.len() < 3 || bytes.len() > gh_protocol::MAX_SCREENSHOT_SIZE || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Err("浏览器截图格式无效或超出大小上限".into());
+        return Err("E_SCREEN_CAPTURE_FAILED".into());
     }
     Ok(bytes)
 }
@@ -441,6 +443,7 @@ fn network_addresses() -> Vec<String> {
 pub fn capabilities(
     platform: &Platform,
     audio: bool,
+    downloads_ready: bool,
     has_battery: bool,
     interactive: bool,
     native: &NativeHelperSnapshot,
@@ -552,10 +555,18 @@ pub fn capabilities(
     tools.retain(|tool| {
         let name = tool.name.as_str();
         if super::dispatch::is_audio_tool(name) {
-            return audio && (can_play || matches!(name, TOOL_MUSIC_SEARCH | TOOL_MUSIC_DOWNLOAD | TOOL_TTS_VOICES));
+            if name == TOOL_MUSIC_DOWNLOAD && !downloads_ready {
+                return false;
+            }
+            return audio
+                && (can_play
+                    || matches!(
+                        name,
+                        TOOL_MUSIC_SEARCH | TOOL_MUSIC_DOWNLOAD | TOOL_TTS_VOICES
+                    ));
         }
         if is_native_delegated_tool(name) {
-            if platform == &Platform::Android && !native.accessibility_ready { return false; }
+            if platform == &Platform::Android && name != TOOL_POWER_SCREEN && !native.accessibility_ready { return false; }
             if matches!(name, TOOL_BROWSER_TABS | TOOL_BROWSER_ACT
                 | gh_protocol::TOOL_BROWSER_INSPECT | gh_protocol::TOOL_BROWSER_EVAL)
                 && !native.browser_bridge_ready { return false; }
@@ -867,10 +878,11 @@ pub async fn tool_call(
         TOOL_MUSIC_CONTROL | TOOL_MUSIC_SEARCH | TOOL_MUSIC_PLAY | TOOL_MUSIC_DOWNLOAD => {
             // 全部入口统一进入 Core 音频运行时：搜索/解析/下载在 Core，播放/控制按平台
             // 路由至本地 WinRT 或 Helper `audio.*` RPC（对齐 Go D025）。
+            // 使用稳定作用域 `"mcp"`，避免跨轮对话（不同 task_id）导致上一轮搜索缓存的 `track_id` 失效。
             let value = audio
                 .handle_with_scoped_progress(&json!({
                     "request_id": call.call_id,
-                    "scope_id": format!("task_{}", call.task_id),
+                    "scope_id": "mcp",
                     "action": call.tool_name,
                     "args": Value::Object(args.clone())
                 }), native, local_playback)
@@ -897,9 +909,12 @@ pub async fn tool_call(
             };
             // Go `executeBrowserTool`：browser.act 截图动作的结果必须经控制端票据上传，
             // 回填 attachment_id 与 {tab_id,url,title}，绝不把 base64 图像直接塞进工具结果。
-            if call.tool_name == TOOL_BROWSER_ACT && browser_screenshot_action(&Value::Object(args.clone())) {
+            if call.tool_name == TOOL_OBSERVE
+                || (call.tool_name == TOOL_BROWSER_ACT
+                    && browser_screenshot_action(&Value::Object(args.clone())))
+            {
                 let Some(uploader) = browser_uploader else {
-                    return failed(call, "浏览器截图上传失败");
+                    return failed(call, "E_UPLOAD");
                 };
                 return uploader.upload(call, value).await;
             }

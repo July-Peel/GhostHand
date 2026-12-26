@@ -124,7 +124,9 @@ pub struct ConnectedPeer {
     >,
     /// 外部 MCP 与跨设备即时工具调用的待返回结果映射表（按 `(conn_gen, call_id)` 隔离，防止迟到结果污染新连接代）。
     mcp_pending: PendingMap,
+    pub(crate) mcp_updated_at: Arc<std::sync::atomic::AtomicI64>,
     pub music_download_manage: bool,
+    pub music_strict_quality: bool,
     pub terminal_operations: bool,
     /// Rust Core 2.x 用 Base64 传输 PTY 字节，旧版 Go Core 直接收发文本。
     pub(crate) terminal_base64: bool,
@@ -168,7 +170,9 @@ impl ConnectedPeer {
             desktop_queries: Default::default(),
             verify_pending: Default::default(),
             mcp_pending: Default::default(),
+            mcp_updated_at: Default::default(),
             music_download_manage,
+            music_strict_quality: false,
             terminal_operations,
             terminal_base64: false,
             tx,
@@ -241,6 +245,42 @@ impl ConnectedPeer {
             key,
             token,
         })
+    }
+
+    // A refused assignment can terminate before a tool result is ever sent.
+    pub(crate) fn fail_native_task(&self, generation: u64, result: gh_protocol::TaskResultPayload) {
+        use gh_protocol::TaskState;
+        let fallback = match result.state {
+            TaskState::Cancelled => "E_CANCELLED",
+            TaskState::Expired => "E_TIMEOUT",
+            TaskState::Unknown => "E_EXTERNAL_UNKNOWN",
+            TaskState::Failed => "E_INTERNAL",
+            _ => return,
+        };
+        let code = result
+            .error_code
+            .and_then(|e| serde_json::to_value(e).ok())
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| s.starts_with("E_"))
+            .unwrap_or_else(|| fallback.to_owned());
+        let mut pending = self.mcp_pending.lock().expect("pending calls");
+        let key = pending.iter().find_map(|(key, slot)| {
+            (key.0 == generation
+                && slot.source == ReplySource::Native
+                && slot.task_id.as_deref() == Some(result.task_id.as_str()))
+            .then(|| key.clone())
+        });
+        if let Some(key) = key {
+            if let Some(slot) = pending.remove(&key) {
+                let _ = slot.tx.send(gh_protocol::MCPResult {
+                    task_id: result.task_id,
+                    call_id: key.1,
+                    error: code,
+                    data: None,
+                    attachment_id: String::new(),
+                });
+            }
+        }
     }
 
     pub async fn complete_mcp_pending(

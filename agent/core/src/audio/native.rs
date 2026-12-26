@@ -112,26 +112,47 @@ impl ActivePlayer {
 }
 
 impl CoreAudioRuntime {
-    /// 启动真正的边缓存边播放流程：解析直链 -> 启动本机代理 -> 后台流式落盘 -> 仅首包验证通过即起播。
-    pub(super) async fn play(self: &Arc<Self>, scope: &str, args: &Value) -> Result<Value> {
+    /// 启动真正的边缓存边播放流程：解析直链 -> 启动本机代理 -> 后台流式落盘 -> 验证通过即起播。
+    pub(super) async fn play(
+        self: &Arc<Self>,
+        scope: &str,
+        args: &Value,
+        strict_quality: bool,
+    ) -> Result<Value> {
         let ticket = self.play_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (staged, meta) =
-            self.stage_track(None, scope, args, ticket)
-                .await
-                .map_err(|e| match e.as_str() {
-                    "E_TOOL_ARGUMENTS" => "E_TOOL_ARGUMENTS",
-                    "E_CANCELLED" => "E_CANCELLED",
-                    "E_MUSIC_TRACK_NOT_FOUND" => "E_MUSIC_TRACK_NOT_FOUND",
-                    "E_MUSIC_SOURCE_CHANGED" => "E_MUSIC_SOURCE_CHANGED",
-                    "E_MUSIC_DOWNLOAD_FAILED" => "E_MUSIC_DOWNLOAD_FAILED",
-                    "E_MUSIC_TIMEOUT" => "E_MUSIC_TIMEOUT",
-                    "E_MUSIC_NO_SOURCE" => "E_MUSIC_NO_SOURCE",
-                    "E_MUSIC_RATE_LIMIT" => "E_MUSIC_RATE_LIMIT",
-                    "E_MUSIC_TRIAL" => "E_MUSIC_TRIAL",
-                    "E_PLAYBACK_DECODE_FAILED" => "E_PLAYBACK_DECODE_FAILED",
-                    "E_FS_IO" => "E_FS_IO",
-                    _ => UNAVAILABLE,
-                })?;
+        self.native_play_attempt(scope, args, ticket, strict_quality, Vec::new(), false, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn native_play_attempt(
+        self: &Arc<Self>,
+        scope: &str,
+        args: &Value,
+        ticket: u64,
+        strict_quality: bool,
+        excluded: Vec<gh_music::ExcludedChoice>,
+        retry: bool,
+        resume_position_ms: Option<i64>,
+    ) -> Result<Value> {
+        let (staged, meta) = self
+            .stage_track(None, scope, args, ticket, strict_quality, &excluded)
+            .await
+            .map_err(|e| match e.as_str() {
+                "E_TOOL_ARGUMENTS" => "E_TOOL_ARGUMENTS",
+                "E_CANCELLED" => "E_CANCELLED",
+                "E_MUSIC_TRACK_NOT_FOUND" => "E_MUSIC_TRACK_NOT_FOUND",
+                "E_MUSIC_SOURCE_CHANGED" => "E_MUSIC_SOURCE_CHANGED",
+                "E_MUSIC_DOWNLOAD_FAILED" => "E_MUSIC_DOWNLOAD_FAILED",
+                "E_MUSIC_TIMEOUT" => "E_MUSIC_TIMEOUT",
+                "E_MUSIC_NO_SOURCE" => "E_MUSIC_NO_SOURCE",
+                "E_MUSIC_RATE_LIMIT" => "E_MUSIC_RATE_LIMIT",
+                "E_MUSIC_TRIAL" => "E_MUSIC_TRIAL",
+                "E_MUSIC_STRICT_UNAVAILABLE" => "E_MUSIC_STRICT_UNAVAILABLE",
+                "E_PLAYBACK_DECODE_FAILED" => "E_PLAYBACK_DECODE_FAILED",
+                "E_FS_IO" => "E_FS_IO",
+                _ => UNAVAILABLE,
+            })?;
         let mime = staged.mime_type.clone();
         let archive = staged.archive;
         let mut prepared = tokio::task::spawn_blocking(move || {
@@ -149,13 +170,14 @@ impl CoreAudioRuntime {
             .player
             .SetVolume(meta.volume as f64 / 100.0)
             .map_err(|_| UNAVAILABLE)?;
-        let (done, mut completed) = tokio::sync::watch::channel(false);
+        // 0 = active, 1 = ended, 2 = failed
+        let (done, mut completed) = tokio::sync::watch::channel(0u8);
         let ended = done.clone();
         let end = prepared
             .player
             .MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
                 move |_, _| {
-                    ended.send_replace(true);
+                    ended.send_replace(1u8);
                     Ok(())
                 },
             ))
@@ -164,7 +186,7 @@ impl CoreAudioRuntime {
             .player
             .MediaFailed(
                 &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(move |_, _| {
-                    done.send_replace(true);
+                    done.send_replace(2u8);
                     Ok(())
                 }),
             )
@@ -178,6 +200,13 @@ impl CoreAudioRuntime {
             let _ = source_player.RemoveMediaFailed(fail);
         }));
         prepared.player.Play().map_err(|_| UNAVAILABLE)?;
+        if let Some(pos) = resume_position_ms.filter(|p| *p > 2_000) {
+            if let Ok(pb) = prepared.player.PlaybackSession() {
+                let _ = pb.SetPosition(TimeSpan {
+                    Duration: pos.saturating_mul(10_000),
+                });
+            }
+        }
         *active = Some(prepared);
         let (session, _) = self.player.start_session(
             ticket,
@@ -189,39 +218,173 @@ impl CoreAudioRuntime {
             meta.duration_ms,
             meta.volume,
             meta.marquee.clone(),
-            vec![],
+            meta.subtitles.clone(),
             None,
         );
         *self.save_progress.lock().expect("music archive lock") =
             archive.map(|progress| (session.session_id.clone(), progress));
+        drop(active);
+        drop(_guard);
+
+        // 短暂等待（最多 1.5s）捕获首帧起播状态或即时解码失败，避免已失败流仍返回 buffering。
+        let mut initial_status = "buffering".to_owned();
+        let start_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while tokio::time::Instant::now() < start_deadline {
+            if self.play_generation.load(Ordering::SeqCst) != ticket {
+                return Err("E_CANCELLED");
+            }
+            if *completed.borrow() == 2u8 {
+                let mut active = self.native.lock().map_err(|_| UNAVAILABLE)?;
+                if self
+                    .player
+                    .snapshot()
+                    .is_some_and(|cur| cur.session_id == session.session_id)
+                {
+                    active.take();
+                    self.player.stop();
+                }
+                return Err("E_PLAYBACK_DECODE_FAILED");
+            }
+            if let Ok(active) = self.native.lock() {
+                if let Some(native) = active.as_ref() {
+                    if let Ok(obs) = native.observe(&session) {
+                        if obs.state == "playing" || obs.state == "paused" {
+                            self.player.apply_native_state(session.helper_instance, &obs);
+                            initial_status = obs.state;
+                            break;
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        }
+
         let weak = Arc::downgrade(self);
         let owner = session.session_id.clone();
+        let owner_inst = session.helper_instance;
+        let retry_track_id = meta.track_id.clone();
+        let retry_quality = meta.requested_quality.clone();
+        let retry_volume = meta.volume;
+        let retry_marquee = meta.marquee.clone();
+        let retry_scope = scope.to_owned();
+        let retry_source_sha = meta.source_sha.clone();
+        let retry_platform = meta.platform.clone();
+        let retry_song_id = meta.resolved_song_id.clone();
+        let retry_resolved_quality = meta.resolved_quality;
+        let mut retry_excluded = excluded;
         let work = self.work.acquire();
         tokio::spawn(async move {
             let _work = work;
-            if completed.changed().await.is_err() {
-                return;
-            }
+            let event_kind = loop {
+                let current = *completed.borrow_and_update();
+                if current != 0 {
+                    break current;
+                }
+                if completed.changed().await.is_err() {
+                    return;
+                }
+            };
             let Some(audio) = weak.upgrade() else { return };
+            let last_pos = audio
+                .native
+                .lock()
+                .ok()
+                .and_then(|active| {
+                    active.as_ref().and_then(|n| {
+                        n.player
+                            .PlaybackSession()
+                            .ok()
+                            .and_then(|pb| pb.Position().ok())
+                            .map(|ts| ts.Duration / 10_000)
+                    })
+                })
+                .unwrap_or(0);
+            if event_kind == 2
+                && !retry
+                && !retry_track_id.is_empty()
+                && audio
+                    .play_generation
+                    .compare_exchange(ticket, ticket + 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                if !retry_source_sha.is_empty() && !retry_platform.is_empty() {
+                    audio
+                        .health
+                        .record_server_error(&retry_source_sha, &retry_platform);
+                    retry_excluded.push(gh_music::ExcludedChoice {
+                        source_sha: retry_source_sha,
+                        platform: retry_platform,
+                        song_id: retry_song_id,
+                        quality: retry_resolved_quality,
+                    });
+                }
+                let retry_args = json!({
+                    "track_id": retry_track_id,
+                    "quality": retry_quality,
+                    "volume_pct": retry_volume,
+                    "marquee_mode": retry_marquee,
+                });
+                let resume_pos = (last_pos > 2_000).then_some(last_pos);
+                if audio
+                    .native_play_attempt(
+                        &retry_scope,
+                        &retry_args,
+                        ticket + 1,
+                        strict_quality,
+                        retry_excluded,
+                        true,
+                        resume_pos,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
             let Ok(mut active) = audio.native.lock() else {
                 return;
             };
-            if audio
+            if let Some(current) = audio
                 .player
                 .snapshot()
-                .is_some_and(|current| current.session_id == owner)
+                .filter(|current| current.session_id == owner)
             {
+                let final_state = if event_kind == 1 { "ended" } else { "error" };
+                audio.player.apply_native_state(
+                    owner_inst,
+                    &AudioState {
+                        channel: "music".into(),
+                        session_id: owner,
+                        chunk_index: 0,
+                        revision: current.revision + 1,
+                        state: final_state.into(),
+                        reason: if event_kind == 2 {
+                            "decode_error".into()
+                        } else {
+                            String::new()
+                        },
+                        error: if event_kind == 2 {
+                            "E_PLAYBACK_DECODE_FAILED".into()
+                        } else {
+                            String::new()
+                        },
+                        position_ms: last_pos,
+                        duration_ms: 0,
+                        volume_pct: retry_volume,
+                    },
+                );
                 active.take();
-                audio.player.stop();
             }
         });
+        let latest_session = self.player.snapshot().unwrap_or(session);
         Ok(json!({
-            "session_id": session.session_id, "status": "buffering", "playback": session,
+            "session_id": latest_session.session_id, "status": initial_status, "playback": latest_session,
             "track_id":meta.track_id, "title":meta.title, "artist":meta.artist, "platform":meta.platform,
             "volume_pct":meta.volume, "duration_ms":meta.duration_ms,
             "requested_quality":args["quality"].as_str().unwrap_or("flac"),
             "actual_quality":meta.actual_quality,"resolved_by_source":meta.resolved_by_source,
             "bitrate_kbps":meta.bitrate_kbps, "quality_evidence":meta.quality_evidence,
+            "failover_reason": meta.failover_reason,
             "format":meta.format,"size_bytes":meta.size_bytes, "progressive":args["path"].as_str().is_none(),
             "saved_path":meta.local_path.unwrap_or_default(), "has_lyric":!meta.subtitles.is_empty(),
         }))

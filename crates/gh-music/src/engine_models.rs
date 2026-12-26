@@ -45,6 +45,9 @@ pub enum MediaError {
     /// 执行超时。
     #[error("E_MUSIC_TIMEOUT")]
     Timeout,
+    /// 严格无损模式下无可用完整无损音源。
+    #[error("E_MUSIC_STRICT_UNAVAILABLE")]
+    StrictLosslessUnavailable,
     /// 目标音频超出旧版内存缓冲上限（8 MiB），必须改用流式落盘接口 `stream_audio_to_file`。
     #[error("E_REQUIRES_STREAMING")]
     RequiresStreaming,

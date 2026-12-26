@@ -408,7 +408,7 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
         .max(1) as usize;
     if args
         .get("offset_line")
-        .is_some_and(|v| v.as_u64().is_none_or(|n| n < 1))
+        .is_some_and(|v| v.as_u64().map_or(true, |n| n < 1))
     {
         return Err("E_TOOL_ARGUMENTS".into());
     }
@@ -426,6 +426,12 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
     let max_bytes = MAX_FS_READ_TEXT_BYTES;
 
     let expanded = expand_allowed_path(raw_path)?;
+    if !fs::metadata(&expanded)
+        .map_err(|e| map_io_error("E_FS_IO", &e))?
+        .is_file()
+    {
+        return Err("E_FS_IO".into());
+    }
     let file = fs::File::open(&expanded).map_err(|e| map_io_error("E_FS_IO", &e))?;
     let mut reader = BufReader::new(file);
 
@@ -435,7 +441,6 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
     let mut truncated = false;
     let mut out = String::new();
     let mut raw_buf = Vec::new();
-
     loop {
         if lines_read >= max_lines || bytes_read >= max_bytes {
             let buffered = reader.fill_buf().map_err(|e| map_io_error("E_FS_IO", &e))?;
@@ -443,9 +448,34 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
             break;
         }
         raw_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut raw_buf)
-            .map_err(|e| map_io_error("E_FS_IO", &e))?;
+        // Drain skipped lines in bounded chunks. Never allocate an unbounded line.
+        let mut n = 0usize;
+        loop {
+            let buf = reader.fill_buf().map_err(|e| map_io_error("E_FS_IO", &e))?;
+            if buf.is_empty() {
+                break;
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let count = newline.map_or(buf.len(), |i| i + 1);
+            if current_line + 1 >= offset_line {
+                if count > max_bytes - bytes_read - raw_buf.len() {
+                    if lines_read == 0 {
+                        return Err("E_FS_LINE_TOO_LONG".into());
+                    }
+                    truncated = true;
+                    break;
+                }
+                raw_buf.extend_from_slice(&buf[..count]);
+            }
+            reader.consume(count);
+            n += count;
+            if newline.is_some() {
+                break;
+            }
+        }
+        if truncated {
+            break;
+        }
         if n == 0 {
             break;
         }
@@ -453,13 +483,12 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
         if current_line < offset_line {
             continue;
         }
-        let line_str = String::from_utf8_lossy(&raw_buf);
-        if bytes_read + line_str.len() > max_bytes {
-            truncated = true;
-            break;
+        if raw_buf.contains(&0) {
+            return Err("E_FS_BINARY".into());
         }
+        let line_str = std::str::from_utf8(&raw_buf).map_err(|_| "E_FS_INVALID_UTF8")?;
         bytes_read += line_str.len();
-        out.push_str(&line_str);
+        out.push_str(line_str);
         lines_read += 1;
     }
 
@@ -473,6 +502,9 @@ pub fn exec_fs_read(args: &serde_json::Map<String, Value>) -> Result<Value, Stri
     });
     if truncated {
         result["total_lines_estimated"] = json!(true);
+        if lines_read > 0 {
+            result["next_offset"] = json!(offset_line.saturating_add(lines_read));
+        }
     }
     Ok(result)
 }
@@ -544,12 +576,9 @@ pub fn exec_fs_write(args: &serde_json::Map<String, Value>) -> Result<Value, Str
             return Err(map_io_error("E_FS_IO", &e));
         }
         if let Err(e) = fs::rename(&tmp, path) {
-            // Windows 覆盖已存在目标时先回退删除再原子替换。
-            let _ = fs::remove_file(path);
-            if let Err(e2) = fs::rename(&tmp, path) {
-                let _ = fs::remove_file(&tmp);
-                return Err(map_io_error("E_FS_IO", &e2).replace("E_FS_IO", &format!("E_FS_IO ({e})")));
-            }
+            // A failed replacement must leave the original intact, including on Windows.
+            let _ = fs::remove_file(&tmp);
+            return Err(map_io_error("E_FS_IO", &e));
         }
         "overwrite"
     };
@@ -582,17 +611,52 @@ pub async fn exec_process_list(args: &serde_json::Map<String, Value>) -> Result<
         return Err("E_TOOL_ARGUMENTS".into());
     }
 
+    let output = if cfg!(windows) {
+        run_bounded_command("tasklist", &["/FO", "CSV", "/NH"], None, 10).await?
+    } else if cfg!(any(
+        target_os = "android",
+        all(target_os = "linux", feature = "android-module")
+    )) {
+        // Android toybox accepts named columns and may emit a header.
+        run_bounded_command(
+            "ps",
+            &["-A", "-o", "PID,PPID,USER,%CPU,RSS,STAT,NAME"],
+            None,
+            10,
+        )
+        .await?
+    } else {
+        run_bounded_command(
+            "ps",
+            &["-eo", "pid=,ppid=,user=,%cpu=,rss=,stat=,comm="],
+            None,
+            10,
+        )
+        .await?
+    };
+    if output.timed_out {
+        return Err("E_TIMEOUT".into());
+    }
     let mut items = if cfg!(windows) {
-        let output = run_bounded_command("tasklist", &["/FO", "CSV", "/NH"], None, 10).await?;
+        if output.exit_code != 0 {
+            return Err("E_PROCESS_LIST_FAILED".into());
+        }
         let mut entries = parse_windows_tasklist_csv(&output.stdout);
         enrich_windows_cpu(&mut entries).await;
         entries
+    } else if output.exit_code == 0 {
+        let parsed = parse_unix_ps_table(&output.stdout);
+        if parsed.is_empty() {
+            read_proc_process_table()
+        } else {
+            parsed
+        }
     } else {
-        let output =
-            run_bounded_command("ps", &["-eo", "pid=,ppid=,user=,%cpu=,rss=,stat=,comm="], None, 10)
-                .await?;
-        parse_unix_ps_table(&output.stdout)
+        read_proc_process_table()
     };
+    if items.is_empty() {
+        return Err("E_PROCESS_LIST_FAILED".into());
+    }
 
     if let Some(ref f) = filter {
         items.retain(|p| {
@@ -648,6 +712,7 @@ pub async fn exec_process_list(args: &serde_json::Map<String, Value>) -> Result<
         .collect();
     Ok(json!({
         "total_count": total_matched,
+        "truncated": output.truncated || total_matched > limit,
         "processes": processes,
     }))
 }
@@ -719,14 +784,26 @@ pub async fn exec_process_manage(args: &serde_json::Map<String, Value>) -> Resul
                         return Err(format!("结束进程 {pid} 失败: {}", out.stderr.trim()));
                     }
                 } else if action == "kill_tree" {
+                    // A negative PID addresses a process group. Never signal an unrelated
+                    // group, or the special all-processes value, for a tree request.
+                    if *pid <= 1 || *pid > i32::MAX as u64 {
+                        return Err("E_TOOL_ARGUMENTS".into());
+                    }
+                    let group =
+                        run_bounded_command("ps", &["-o", "pgid=", "-p", &pid_s], None, 5).await?;
+                    if group.exit_code != 0 || group.stdout.trim() != pid_s {
+                        return Err("E_CAP_UNSUPPORTED".into());
+                    }
                     let neg_pid = format!("-{pid_s}");
-                    let _ = run_bounded_command("kill", &["-TERM", &neg_pid], None, 5).await;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    run_bounded_command("kill", &["-KILL", &neg_pid], None, 5).await?;
+                    let out =
+                        run_bounded_command("kill", &["-TERM", "--", &neg_pid], None, 5).await?;
+                    if out.exit_code != 0 {
+                        return Err("E_PROCESS_MANAGE_FAILED".into());
+                    }
                 } else {
                     let out = run_bounded_command("kill", &["-TERM", &pid_s], None, 10).await?;
                     if out.exit_code != 0 {
-                        run_bounded_command("kill", &["-KILL", &pid_s], None, 10).await?;
+                        return Err("E_PROCESS_MANAGE_FAILED".into());
                     }
                 }
             }
@@ -734,7 +811,7 @@ pub async fn exec_process_manage(args: &serde_json::Map<String, Value>) -> Resul
                 "status": "ok",
                 "action": action,
                 "pids": targets,
-                "detail": format!("已终止 {} 个进程", targets.len()),
+                "detail": format!("已向 {} 个目标发送终止请求", targets.len()),
             }))
         }
         "service_status" | "service_start" | "service_stop" | "service_restart" => {
@@ -749,6 +826,9 @@ pub async fn exec_process_manage(args: &serde_json::Map<String, Value>) -> Resul
                 })
                 .ok_or("E_TOOL_ARGUMENTS")?;
 
+            if name.starts_with('-') {
+                return Err("E_TOOL_ARGUMENTS".into());
+            }
             let prev = query_service_state(name).await;
             let out = match action {
                 "service_status" => {
@@ -783,11 +863,19 @@ pub async fn exec_process_manage(args: &serde_json::Map<String, Value>) -> Resul
                 }
                 _ => unreachable!(),
             };
+            if out.timed_out {
+                return Err("E_TIMEOUT".into());
+            }
             let new_state = query_service_state(name).await;
+            let inactive = action == "service_status" && out.exit_code == 3 && !cfg!(windows);
+            if out.exit_code != 0 && !inactive {
+                return Err("E_SERVICE_OPERATION_FAILED".into());
+            }
             Ok(json!({
                 "status": "ok",
                 "action": action,
                 "service": name,
+                "previous_state": prev,
                 "state": new_state,
             }))
         }
@@ -863,7 +951,17 @@ pub async fn exec_shell(args: &serde_json::Map<String, Value>) -> Result<Value, 
         let out = run_shell_process(&exe, &argv_refs, raw_cmd.as_deref(), cwd_opt, timeout_sec).await?;
         Ok(marshal_shell_result(out, shell, "", &windows_privilege_label()))
     } else {
+        if args
+            .get("run_as")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !matches!(s, "" | "current"))
+        {
+            return Err("E_CAP_UNSUPPORTED".into());
+        }
         let (exe, shell_name) = resolve_unix_shell(shell);
+        if !shell.is_empty() && shell != shell_name {
+            return Err("E_CAP_UNSUPPORTED".into());
+        }
         let out = run_shell_process(&exe, &["-c", command], None, cwd_opt, timeout_sec).await?;
         Ok(marshal_shell_result(out, &shell_name, "", &unix_run_as()))
     }
@@ -1064,7 +1162,7 @@ fn unix_run_as() -> String {
         }
         std::env::var("USER")
             .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "root".into())
+            .unwrap_or_else(|_| uid.to_string())
     }
     #[cfg(not(unix))]
     { "root".into() }
@@ -1751,6 +1849,55 @@ fn parse_unix_ps_table(stdout: &str) -> Vec<ProcessEntry> {
             memory_bytes: parts[4].parse::<u64>().ok().map(|kb| kb.saturating_mul(1024)),
             status: Some(parts[5].to_owned()),
             name: parts[6..].join(" "),
+            command: None,
+        });
+    }
+    out
+}
+
+/// Fallback for minimal/BusyBox/Alpine Linux systems where `ps -eo` is unsupported.
+fn read_proc_process_table() -> Vec<ProcessEntry> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let (mut name, mut ppid, mut user, mut state, mut rss_kb) =
+            (String::new(), None, None, None, None);
+        for line in raw.lines() {
+            if let Some(v) = line.strip_prefix("Name:") {
+                name = v.trim().to_owned();
+            } else if let Some(v) = line.strip_prefix("PPid:") {
+                ppid = v.trim().parse::<u64>().ok();
+            } else if let Some(v) = line.strip_prefix("Uid:") {
+                user = v.split_whitespace().next().map(str::to_owned);
+            } else if let Some(v) = line.strip_prefix("State:") {
+                state = v.split_whitespace().next().map(str::to_owned);
+            } else if let Some(v) = line.strip_prefix("VmRSS:") {
+                rss_kb = v.split_whitespace().next().and_then(|s| s.parse::<u64>().ok());
+            }
+        }
+        if name.is_empty() {
+            continue;
+        }
+        out.push(ProcessEntry {
+            pid,
+            ppid,
+            user,
+            cpu_pct: None,
+            memory_bytes: rss_kb.map(|kb| kb.saturating_mul(1024)),
+            status: state,
+            name,
             command: None,
         });
     }

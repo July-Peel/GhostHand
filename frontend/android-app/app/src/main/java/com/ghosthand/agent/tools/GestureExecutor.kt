@@ -87,7 +87,8 @@ internal class GestureExecutor(
     }
 
     fun press(args: JsonObject): JsonObject {
-        val key = args.array("keys").firstOrNull()?.jsonPrimitive?.content?.lowercase()
+        val key = args.array("keys").singleOrNull()?.jsonPrimitive?.content?.lowercase()
+            ?: throw ToolError("E_CAP_UNSUPPORTED")
         val action = when (key) {
             "back", "escape" -> AccessibilityService.GLOBAL_ACTION_BACK
             "home" -> AccessibilityService.GLOBAL_ACTION_HOME

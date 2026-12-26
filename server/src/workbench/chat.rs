@@ -164,6 +164,23 @@ pub async fn get_messages_page(
                 list.truncate(40);
             }
             list.reverse();
+            // External MCP confirmations are transient. Keep pagination and chat history untouched.
+            if before.is_none() {
+                let mut stmt=conn.prepare("SELECT c.rowid,c.id,c.task_id,c.summary,c.created_at,t.capability
+                    FROM confirmations c JOIN tasks t ON t.id=c.task_id
+                    WHERE t.source='mcp_approval' AND t.device_id=?1 AND t.state='waiting_user'
+                    AND t.expires_at>?2 AND c.decision='pending' ORDER BY c.created_at")?;
+                let rows=stmt.query_map(params![dev,now_unix_ms()],|row|{
+                    let name=row.get::<_,String>(5)?;
+                    Ok(ChatMessageDto{id:-row.get::<_,i64>(0)?,sender:"agent".into(),msg_type:"confirm_card".into(),
+                        text:String::new(),created_at:row.get(4)?,payload:Some(json!({
+                            "id":row.get::<_,String>(1)?,"task_id":row.get::<_,String>(2)?,
+                            "summary":row.get::<_,String>(3)?,"decision":"pending","device_name":"外部 MCP","manual_only":true,
+                            "target_device_id":dev,"risk_action":name,"risk_level":crate::brain::chat_plan::controller_risk(&name)
+                        }))})
+                })?;
+                for row in rows {list.push(row?);}
+            }
 
             let llm_session: Option<LlmSessionMetricsDto> = conn
                 .query_row(

@@ -40,6 +40,7 @@ impl MediaError {
             Self::RateLimited => "E_MUSIC_RATE_LIMIT",
             Self::Busy => "E_MUSIC_BUSY",
             Self::Timeout => "E_MUSIC_TIMEOUT",
+            Self::StrictLosslessUnavailable => "E_MUSIC_STRICT_UNAVAILABLE",
             Self::RequiresStreaming => "E_REQUIRES_STREAMING",
         }
     }
@@ -368,6 +369,7 @@ impl RustMediaEngine {
                     "duration_ms": cand.duration_ms,
                     "version_tag": cand.version_tag,
                     "available_qualities": cand.qualities,
+                    "pic": cand.pic,
                     "music_info": lx_info,
                 })
             })
@@ -381,6 +383,7 @@ impl RustMediaEngine {
     }
 
     /// 动作 5（`download`）：依次尝试已加载音源解析播放直链，有界流式下载音频并校验魔数/完整性与 ETag。
+    #[deprecated(note = "legacy bounded memory download; use stream_audio_to_file for production paths")]
     pub async fn download_track(
         &self,
         sources: &[MusicSourceItem],
@@ -494,11 +497,13 @@ impl RustMediaEngine {
             ),
             MusicPlatform::Kw => (
                 format!(
-                    "https://search.kuwo.cn/r.s?all={encoded_kw}&ft=music&rformat=json&encoding=utf8&client=kt&mobi=1&newver=1&vermerge=1&pn={}&rn={limit}",
+                    "https://search.kuwo.cn/r.s?all={encoded_kw}&pn={}&rn={limit}&ft=music&client=kt&encoding=utf8&rformat=json&mobi=1&show_copyright_off=1&newver=1&vermerge=1&vipver=1&ver=kwplayer_ar_9.2.2.1&uid=794762570&cluster=0&strategy=2012&issubtitle=1",
                     page.saturating_sub(1)
                 ),
-                vec![("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into()),
-                    ("Referer".into(),"https://www.kuwo.cn/".into())],
+                vec![
+                    ("User-Agent".into(), "Mozilla/5.0".into()),
+                    ("Referer".into(), "https://www.kuwo.cn/".into()),
+                ],
             ),
             MusicPlatform::Tx => (
                 format!(
@@ -506,22 +511,55 @@ impl RustMediaEngine {
                 ),
                 vec![
                     ("Referer".into(), "https://y.qq.com/".into()),
-                    ("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into()),
+                    ("User-Agent".into(), "Mozilla/5.0".into()),
                 ],
             ),
-            MusicPlatform::Mg => (
-                format!(
-                    "https://pd.musicapp.migu.cn/MIGUM3.0/v1.0/content/search_all.do?text={encoded_kw}&pageNo={page}&pageSize={limit}&searchSwitch=%7B%22song%22:1%7D"
-                ),
-                vec![("User-Agent".into(), "Mozilla/5.0 (compatible; GhostHand/2.0)".into())],
-            ),
+            MusicPlatform::Mg => {
+                const APP: &str = "yyapp2d16148780a1dcc7408e06336b98cfd50";
+                const DEVICE: &str = "963B7AA0D21511ED807EE5846EC87D20";
+                const SIGN_KEY: &str = "6cdc72a439cef99a3418d2a78aa28c73";
+                let stamp = gh_protocol::now_unix_ms().to_string();
+                let sign_input = format!("{keyword}{SIGN_KEY}{APP}{DEVICE}{stamp}");
+                let sign = gh_js_host::md5_hex(sign_input.as_bytes());
+                let switch_encoded = url::form_urlencoded::byte_serialize(
+                    br#"{"song":1,"album":0,"singer":0,"tagSong":1,"mvSong":0,"bestShow":1,"songlist":0,"lyricSong":0}"#,
+                )
+                .collect::<String>();
+                (
+                    format!(
+                        "https://jadeite.migu.cn/music_search/v3/search/searchAll?isCorrect=0&isCopyright=1&searchSwitch={switch_encoded}&pageSize={limit}&text={encoded_kw}&pageNo={page}&sort=0&sid=USS"
+                    ),
+                    vec![
+                        ("uiVersion".into(), "A_music_3.6.1".into()),
+                        ("deviceId".into(), DEVICE.into()),
+                        ("timestamp".into(), stamp),
+                        ("sign".into(), sign),
+                        ("channel".into(), "0146921".into()),
+                        (
+                            "User-Agent".into(),
+                            "Mozilla/5.0 (Linux; Android 11) AppleWebKit/534.30 Mobile Safari/534.30"
+                                .into(),
+                        ),
+                    ],
+                )
+            }
         };
 
-        let (status, _, body) = self
+        let fetched = match self
             .policy
             .fetch_bytes(reqwest::Method::GET, &url, &headers, None)
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(resp) => Ok(resp),
+            Err(gh_js_host::ScriptNetworkError::Transport(_)) => {
+                // Retry once on transient network/EOF errors (aligned with Go `retryCatalogRead`).
+                self.policy
+                    .fetch_bytes(reqwest::Method::GET, &url, &headers, None)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let (status, _, body) = fetched.map_err(|e| e.to_string())?;
         if !(200..300).contains(&status) {
             return Err(format!("HTTP {status}"));
         }
@@ -899,7 +937,9 @@ impl RustMediaEngine {
         }
 
         let mut hasher = Sha256::new();
-        let mut header_probe = Vec::with_capacity(64);
+        // Capture up to 16 KiB of header bytes so FLAC STREAMINFO / WAV fmt+data / MP3 frame / fast-start M4A mvhd duration can be parsed.
+        const HEADER_PROBE_CAP: usize = 16 * 1024;
+        let mut header_probe = Vec::with_capacity(1024);
         let mut written: u64 = 0;
 
         if opts
@@ -924,8 +964,8 @@ impl RustMediaEngine {
                 if n == 0 {
                     break;
                 }
-                if header_probe.len() < 64 {
-                    let take = (64 - header_probe.len()).min(n);
+                if header_probe.len() < HEADER_PROBE_CAP {
+                    let take = (HEADER_PROBE_CAP - header_probe.len()).min(n);
                     header_probe.extend_from_slice(&buf[..take]);
                 }
                 hasher.update(&buf[..n]);
@@ -1006,11 +1046,14 @@ impl RustMediaEngine {
             if written.saturating_add(chunk.len() as u64) > expected_total.unwrap_or(512 << 20) {
                 return Err(MediaError::DownloadFailed);
             }
-            if header_probe.len() < 64 {
-                let take = (64 - header_probe.len()).min(chunk.len());
+            if header_probe.len() < HEADER_PROBE_CAP {
+                let take = (HEADER_PROBE_CAP - header_probe.len()).min(chunk.len());
                 header_probe.extend_from_slice(&chunk[..take]);
             }
-            if !head_notified && header_probe.len() >= 16 {
+            // Known-length streams verify head immediately and stream progressively.
+            // Unknown-length (chunked) streams MUST buffer and pass full integrity verification
+            // before notifying `on_head`, preventing chunked preview clips from starting playback (M04/M05/M-T03).
+            if !head_notified && expected_total.is_some() && header_probe.len() >= 16 {
                 if looks_like_text_error_body(&header_probe) {
                     return Err(MediaError::DownloadFailed);
                 }
@@ -1018,7 +1061,7 @@ impl RustMediaEngine {
                 if fmt.extension() == "bin" {
                     return Err(MediaError::DownloadFailed);
                 }
-                let estimate=check_head(&header_probe)?;
+                let estimate = check_head(&header_probe)?;
                 head_notified = true;
                 on_head(VerifiedAudioHead {
                     estimate,
@@ -1028,6 +1071,12 @@ impl RustMediaEngine {
                     strong_etag: resp_etag.clone(),
                     resumed,
                 });
+            } else if !head_notified && expected_total.is_none() && header_probe.len() >= 16 {
+                if looks_like_text_error_body(&header_probe)
+                    || detect_audio_format(&header_probe).extension() == "bin"
+                {
+                    return Err(MediaError::DownloadFailed);
+                }
             }
             file.write_all(&chunk).await?;
             hasher.update(&chunk);

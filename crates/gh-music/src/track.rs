@@ -60,6 +60,8 @@ pub struct TrackCandidate {
     pub version_tag: VersionTag,
     pub is_original: bool,
     pub qualities: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pic: String,
 }
 
 /// Build canonical track identifier `trk_<platform>_<id>`, stripping duplicate `MUSIC_` prefix on `kw`.

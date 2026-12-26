@@ -215,6 +215,17 @@ internal class HelperSession(
                                 withContext(Dispatchers.IO) {
                                     AndroidOpsHandlers.deviceStatus(context, params.obj("arguments"))
                                 }
+                            } else if (params.string("tool_name") == "device.power_screen") {
+                                val args = params.obj("arguments")
+                                val operation = when (args.string("action")) {
+                                    "wake" -> "device.wake"
+                                    "keep_awake" -> "device.keep_awake"
+                                    "screen_off", "lock_workstation" -> "device.screen_off"
+                                    else -> throw ToolError("E_TOOL_ARGUMENTS")
+                                }
+                                val outcome = AndroidOpsHandlers.handleDevicePower(context, operation, args)
+                                if (!outcome.ok) throw ToolError(outcome.code)
+                                outcome.toJsonObject()
                             } else if (params.string("tool_name") == "screen.observe" && !captureHidden) {
                                 try {
                                     prepareCapture()

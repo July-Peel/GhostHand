@@ -28,6 +28,8 @@ pub enum DownloadError {
     FileExists,
     #[error("E_MUSIC_DOWNLOAD_FAILED: 路径非法或越界")]
     UnsafePath,
+    #[error("E_DISK_FULL: 目标磁盘剩余空间不足")]
+    DiskFull,
     #[error("E_MUSIC_DOWNLOAD_FAILED: 音频完整性校验失败：{0}")]
     IntegrityFailed(String),
     #[error("E_MUSIC_DOWNLOAD_FAILED: 尝试已被暂停或取消")]
@@ -506,6 +508,11 @@ impl DownloadManager {
         }
         let parent = final_path.parent().ok_or(DownloadError::UnsafePath)?;
         fs::create_dir_all(parent)?;
+        let required_space = job
+            .total_bytes
+            .map(|n| n.saturating_add(4 << 20))
+            .unwrap_or(16 << 20);
+        ensure_free_disk_space(parent, required_space)?;
 
         let _path_guard = self.store.try_lock_target_path(&final_path)?;
         let attempt_id = attempt_override.map(str::to_owned).unwrap_or_else(new_id);
@@ -765,6 +772,59 @@ impl Drop for PartialCleanup<'_> {
             }
         }
     }
+}
+
+/// 预检目标目录所在卷的可用磁盘空间（M06：开始前检查剩余空间，避免写满系统盘）。
+fn ensure_free_disk_space(dir: &Path, required_bytes: u64) -> Result<(), DownloadError> {
+    if let Some(avail) = available_disk_bytes(dir) {
+        if avail < required_bytes {
+            return Err(DownloadError::DiskFull);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    // SAFETY: wide is NUL-terminated and out pointers are valid stack locals.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    (ok != 0).then_some(avail)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: cpath is NUL-terminated and stat is a valid writable statvfs buffer.
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+fn available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
 }
 
 /// Both files live on the same volume. Never replace a target in no-overwrite mode.

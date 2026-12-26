@@ -404,7 +404,8 @@ pub(crate) fn is_read_only_call(
     tool_risks: &HashMap<String, String>,
 ) -> bool {
     let canonical = controller_risk(&call.tool_name);
-    canonical == "read_only"
+    !crate::integrations::mcp_approval::protected(&call.tool_name, &call.arguments)
+        && canonical == "read_only"
         && tool_risks.get(&call.tool_name).map(String::as_str).unwrap_or(canonical) == "read_only"
         && call.arguments["from_clipboard"] != true
         && call.arguments.get("file_path").is_none()

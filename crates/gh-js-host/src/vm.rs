@@ -1842,4 +1842,80 @@ mod tests {
         assert_eq!(res["cipherLen"], 64);
         assert!(fetched_url.contains("br=320"));
     }
+
+    #[test]
+    fn real_obfuscated_lx_sample_script_initializes_five_platforms() {
+        let sample_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../示范文件/0 优质/洛雪音乐源 1.0.0 v2-fix.js");
+        let Ok(script) = std::fs::read_to_string(&sample_path) else {
+            return;
+        };
+        let limits = JsExecutionLimits::default();
+        let mut vm = JsVmContext::new(&limits, Arc::new(AtomicBool::new(false)));
+        vm.eval_script(&script, None)
+            .expect("real obfuscated LX script must initialize cleanly");
+        assert!(vm.has_request_handler());
+        for plat in ["tx", "kg", "kw", "wy", "mg"] {
+            assert!(
+                vm.inited_sources.contains_key(plat),
+                "expected platform `{plat}` in inited sources"
+            );
+        }
+    }
+
+    #[test]
+    fn polyfill_buffer_text_codec_promise_any_and_header_extraction_work() {
+        let script = r#"
+            const { EVENT_NAMES, on, send } = globalThis.lx;
+            const b1 = Buffer.alloc(4, 0x41);
+            const b2 = Buffer.from('BC', 'utf8');
+            const joined = Buffer.concat([b1, b2]);
+            const enc = new TextEncoder().encode('音乐');
+            const dec = new TextDecoder('utf-8').decode(enc);
+            const hasOwnOk = Object.hasOwn({ a: 1 }, 'a') && !Object.hasOwn({}, 'toString');
+            const atOk = [10, 20, 30].at(-1) === 30;
+            send(EVENT_NAMES.inited, {
+                sources: { wy: { actions: ['musicUrl'], qualitys: ['flac'] } }
+            });
+            on(EVENT_NAMES.request, async () => {
+                const winner = await Promise.any([Promise.reject('fail'), Promise.resolve('https://cdn.example.com/a.flac')]);
+                return {
+                    url: winner,
+                    headers: {
+                        'Referer': 'https://music.163.com/',
+                        'Host': 'evil.example.com',
+                        'Proxy-Authorization': 'secret'
+                    },
+                    meta: {
+                        isBuf: Buffer.isBuffer(joined),
+                        str: joined.toString('utf8'),
+                        dec,
+                        hasOwnOk,
+                        atOk
+                    }
+                };
+            });
+        "#;
+        let limits = JsExecutionLimits::default();
+        let mut vm = JsVmContext::new(&limits, Arc::new(AtomicBool::new(false)));
+        vm.eval_script(script, None).expect("polyfill init ok");
+        let req = LxUrlRequest {
+            platform: "wy".into(),
+            action: "musicUrl".into(),
+            quality: "flac".into(),
+            music_info: json!({ "id": "1" }),
+        };
+        let out = vm.invoke_registered_request(&req, None).expect("invoke ok");
+        assert_eq!(out["url"], "https://cdn.example.com/a.flac");
+        assert_eq!(out["meta"]["isBuf"], true);
+        assert_eq!(out["meta"]["str"], "AAAABC");
+        assert_eq!(out["meta"]["dec"], "音乐");
+        assert_eq!(out["meta"]["hasOwnOk"], true);
+        assert_eq!(out["meta"]["atOk"], true);
+        let headers = crate::evaluator::extract_headers_from_json(&out);
+        assert_eq!(
+            headers,
+            vec![("Referer".to_owned(), "https://music.163.com/".to_owned())]
+        );
+    }
 }

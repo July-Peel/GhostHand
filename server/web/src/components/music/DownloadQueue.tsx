@@ -9,6 +9,7 @@ const STATE_LABELS: Record<MusicDownloadJob['state'], string> = {
   downloading: '下载中',
   verifying: '校验中',
   paused: '已暂停',
+  waiting_network: '等待网络',
   succeeded: '已完成',
   failed: '失败',
   cancelled: '已取消',
@@ -21,6 +22,7 @@ const STATE_COLORS: Record<MusicDownloadJob['state'], string> = {
   downloading: 'indigo',
   verifying: 'indigo',
   paused: 'yellow',
+  waiting_network: 'yellow',
   succeeded: 'teal',
   failed: 'red',
   cancelled: 'gray',
@@ -49,7 +51,7 @@ export function DownloadQueue({
         const pct = job.total_bytes && job.total_bytes > 0
           ? Math.min(100, Math.round((job.received_bytes / job.total_bytes) * 100))
           : null
-        const resumable = job.state === 'paused' || job.state === 'failed'
+        const resumable = job.state === 'paused' || job.state === 'failed' || job.state === 'waiting_network'
         const active = job.state === 'queued' || job.state === 'resolving' || job.state === 'downloading'
 
         return (

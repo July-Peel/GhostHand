@@ -21,6 +21,9 @@ internal class AppLauncher(private val context: Context) {
     private data class App(val label: String, val packageName: String)
 
     fun launch(args: JsonObject): JsonObject {
+        if (args.string("cwd").isNotBlank() || args.boolean("run_as_admin")) {
+            throw ToolError("E_CAP_UNSUPPORTED")
+        }
         val search = args.string("name_or_path").trim()
         val manager = context.packageManager
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)

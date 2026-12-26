@@ -17,10 +17,9 @@ use gh_protocol::{
     SshMcpCallPayload, SshMcpResultPayload, SshSessionPhase, SshStatePayload,
     E_SSH_AUTH_FAILED, E_SSH_DISCONNECTED, E_SSH_HOST_KEY_MISMATCH, E_SSH_HOST_KEY_UNCONFIRMED,
     E_SSH_KEEPALIVE_TIMEOUT, E_SSH_PRIVATE_KEY_INVALID, E_SSH_REMOTE_FAILED, SSH_AUTH_PASSWORD,
-    SSH_AUTH_PRIVATE_KEY, TOOL_FS_LIST, TOOL_FS_READ, TOOL_FS_WRITE, TOOL_PROCESSES,
-    TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SHELL_EXEC, TOOL_STATUS,
+    SSH_AUTH_PRIVATE_KEY,
 };
-use serde_json::{json, value::to_raw_value, Value};
+use serde_json::{value::to_raw_value, Value};
 use tokio::process::Command;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -31,8 +30,6 @@ use crate::integrations::ssh_relay_models::{
     channel_alive, CoreSshRelayManager, CoreSshTargetSession, PersistentSshChannel,
 };
 
-/// 单次远程 SSH 命令输出字节上限（64 KiB）。
-const MAX_SSH_OUTPUT_BYTES: usize = 64 << 10;
 const MAX_SSH_TERMINAL_SESSIONS: usize = 16;
 
 /// 临时凭据与 `known_hosts` 隔离目录守卫，离开作用域自动彻底擦除敏感文件。
@@ -867,6 +864,7 @@ async fn start_control_master(
     let mut cmd = build_ssh_command(session, auth_dir, &channel.control_path, true);
     let target = format!("{}@{}", session.username, session.host);
     cmd.arg("-N")
+        .arg("--")
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1004,7 +1002,7 @@ fn build_ssh_terminal_command(
         cmd.env("DISPLAY", "ghosthand:0");
     }
     let target_arg = format!("{}@{}", channel.username, channel.host);
-    cmd.arg(target_arg).arg(remote);
+    cmd.arg("--").arg(target_arg).arg(remote);
     // `TERM` must be set before the client requests the remote PTY; without it
     // OpenSSH reports "TERM environment variable not set" and interactive
     // programs lose their terminfo capabilities.
@@ -1058,7 +1056,8 @@ pub async fn run_channel_command(
     }
     // Target user/host are carried by the control socket; OpenSSH still validates them.
     let target = format!("{}@{}", channel.username, channel.host);
-    cmd.arg(target)
+    cmd.arg("--")
+        .arg(target)
         .arg(remote_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1067,16 +1066,27 @@ pub async fn run_channel_command(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let out = tokio::time::timeout(Duration::from_secs(timeout_sec.clamp(2, 300)), cmd.output())
+    async fn drain(mut pipe: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<String> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        (&mut pipe)
+            .take((gh_protocol::ssh_mcp::OUTPUT_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    let mut child = cmd.spawn().map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
+    let stdout = child.stdout.take().ok_or(E_SSH_DISCONNECTED)?;
+    let stderr = child.stderr.take().ok_or(E_SSH_DISCONNECTED)?;
+    let (status, stdout, stderr) =
+        tokio::time::timeout(Duration::from_secs(timeout_sec.clamp(1, 600)), async {
+            tokio::try_join!(child.wait(), drain(stdout), drain(stderr))
+        })
         .await
         .map_err(|_| E_SSH_KEEPALIVE_TIMEOUT.to_owned())?
         .map_err(|_| E_SSH_DISCONNECTED.to_owned())?;
-
-    let stdout = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(MAX_SSH_OUTPUT_BYTES)])
-        .into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(MAX_SSH_OUTPUT_BYTES)])
-        .into_owned();
-    Ok((out.status.code().unwrap_or(-1), stdout, stderr))
+    Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
 /// 在已认证 SSH 会话上执行远程工具调用（覆盖状态、文件、进程、命令行与脚本）。
@@ -1087,152 +1097,17 @@ pub async fn execute_remote_ssh_tool(
     args: &serde_json::Map<String, Value>,
     approved: bool,
 ) -> Result<Value, String> {
-    match tool_name {
-        TOOL_STATUS => {
-            let (code, stdout, stderr) =
-                run_channel_command(channel, "uname -a && uptime", 10).await?;
-            if code != 0 {
-                return Err(format!("{E_SSH_REMOTE_FAILED}: {stderr}"));
-            }
-            Ok(json!({
-                "platform": "linux",
-                "os_version": session.os_version,
-                "arch": session.arch,
-                "host_key_fp": session.host_key_fp,
-                "uptime": stdout.trim(),
-                "status": "ready",
-            }))
-        }
-        TOOL_FS_LIST => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
-                .ok_or("E_TOOL_ARGUMENTS")?;
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200).clamp(1, 500);
-            let cmd = format!("ls -la {} | head -n {}", shell_quote(path), limit + 1);
-            let (code, stdout, stderr) = run_channel_command(channel, &cmd, 15).await?;
-            if code != 0 {
-                return Err(format!("{E_SSH_REMOTE_FAILED}: {stderr}"));
-            }
-            Ok(json!({ "path": path, "output": stdout }))
-        }
-        TOOL_FS_READ => {
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
-                .ok_or("E_TOOL_ARGUMENTS")?;
-            let offset = args.get("offset_line").and_then(Value::as_u64).unwrap_or(1).max(1);
-            let max_lines = args.get("max_lines").and_then(Value::as_u64).unwrap_or(200).clamp(1, 1000);
-            let end_line = offset + max_lines - 1;
-            let cmd = format!("sed -n '{offset},{end_line}p' {}", shell_quote(path));
-            let (code, stdout, stderr) = run_channel_command(channel, &cmd, 15).await?;
-            if code != 0 {
-                return Err(format!("{E_SSH_REMOTE_FAILED}: {stderr}"));
-            }
-            Ok(json!({ "path": path, "offset_line": offset, "content": stdout }))
-        }
-        TOOL_FS_WRITE => {
-            if !approved {
-                return Err("E_APPROVAL_REQUIRED".into());
-            }
-            let path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
-                .ok_or("E_TOOL_ARGUMENTS")?;
-            let content = args.get("content").and_then(Value::as_str).ok_or("E_TOOL_ARGUMENTS")?;
-            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false)
-                || args.get("mode").and_then(Value::as_str) == Some("append");
-            let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
-            let redir = if append { ">>" } else { ">" };
-            let cmd = format!("printf '%s' {} | base64 -d {redir} {}", shell_quote(&b64), shell_quote(path));
-            let (code, _, stderr) = run_channel_command(channel, &cmd, 20).await?;
-            if code != 0 {
-                return Err(format!("{E_SSH_REMOTE_FAILED}: {stderr}"));
-            }
-            Ok(json!({ "path": path, "bytes_written": content.len(), "append": append }))
-        }
-        TOOL_PROCESSES => {
-            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 300);
-            let cmd = format!("ps -eo pid,ppid,user,%cpu,rss,stat,comm | head -n {}", limit + 1);
-            let (code, stdout, stderr) = run_channel_command(channel, &cmd, 15).await?;
-            if code != 0 {
-                return Err(format!("{E_SSH_REMOTE_FAILED}: {stderr}"));
-            }
-            Ok(json!({ "output": stdout }))
-        }
-        TOOL_PROCESS_MANAGE => {
-            let action = args.get("action").and_then(Value::as_str).ok_or("E_TOOL_ARGUMENTS")?;
-            if action != "service_status" && !approved {
-                return Err("E_APPROVAL_REQUIRED".into());
-            }
-            let cmd = match action {
-                "kill" | "terminate" => {
-                    let pid = args.get("pid").and_then(Value::as_u64).filter(|p| *p > 1).ok_or("E_TOOL_ARGUMENTS")?;
-                    format!("kill -TERM {pid}")
-                }
-                "kill_tree" => {
-                    let pid = args.get("pid").and_then(Value::as_u64).filter(|p| *p > 1).ok_or("E_TOOL_ARGUMENTS")?;
-                    format!("kill -TERM -{pid} || kill -KILL {pid}")
-                }
-                "service_status" | "service_start" | "service_stop" | "service_restart" | "start" | "stop" | "restart" => {
-                    let name = args.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("E_TOOL_ARGUMENTS")?;
-                    let sub = match action {
-                        "service_status" => "is-active",
-                        "service_start" | "start" => "start",
-                        "service_stop" | "stop" => "stop",
-                        _ => "restart",
-                    };
-                    format!("systemctl {sub} {}", shell_quote(name))
-                }
-                _ => return Err("E_TOOL_ARGUMENTS".into()),
-            };
-            let (code, stdout, stderr) = run_channel_command(channel, &cmd, 20).await?;
-            Ok(json!({ "action": action, "exit_code": code, "stdout": stdout, "stderr": stderr }))
-        }
-        TOOL_SHELL_EXEC => {
-            if !approved {
-                return Err("E_APPROVAL_REQUIRED".into());
-            }
-            let command = args.get("command").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("E_TOOL_ARGUMENTS")?;
-            let timeout = args.get("timeout_sec").and_then(Value::as_u64).unwrap_or(30).clamp(1, 300);
-            let cwd_prefix = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|d| format!("cd {} && ", shell_quote(d)))
-                .unwrap_or_default();
-            let full = format!("{cwd_prefix}{command}");
-            let (code, stdout, stderr) = run_channel_command(channel, &full, timeout).await?;
-            Ok(json!({ "exit_code": code, "stdout": stdout, "stderr": stderr }))
-        }
-        TOOL_SCRIPT_RUN => {
-            if !approved {
-                return Err("E_APPROVAL_REQUIRED".into());
-            }
-            let content = args
-                .get("content")
-                .or_else(|| args.get("script"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("E_TOOL_ARGUMENTS")?;
-            let timeout = args.get("timeout_sec").and_then(Value::as_u64).unwrap_or(30).clamp(1, 300);
-            let interp = match args.get("interpreter").and_then(Value::as_str).unwrap_or("sh") {
-                "sh" => "/bin/sh",
-                "bash" => "/bin/bash",
-                "ash" => "/bin/ash",
-                "python" | "python3" => "python3",
-                other => return Err(format!("interpreter_not_found: {other}")),
-            };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
-            let full = format!("printf '%s' {} | base64 -d | {interp}", shell_quote(&b64));
-            let (code, stdout, stderr) = run_channel_command(channel, &full, timeout).await?;
-            Ok(json!({ "exit_code": code, "stdout": stdout, "stderr": stderr }))
-        }
-        _ => Err("E_CAP_UNSUPPORTED".into()),
-    }
+    gh_protocol::ssh_mcp::execute(
+        tool_name,
+        args,
+        approved,
+        600,
+        &session.os_version,
+        &session.arch,
+        &session.host_key_fp,
+        |cmd, secs| async move { run_channel_command(channel, &cmd, secs).await },
+    )
+    .await
 }
 
 /// 终止并回收指定 SSH 目标名下的终端进程、PTY 与本地 `ssh` 客户端。

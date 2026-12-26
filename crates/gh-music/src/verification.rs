@@ -303,7 +303,9 @@ impl RustMediaEngine {
                 .as_str()
                 .or_else(|| value["url"].as_str())
                 .ok_or("script")?;
+            let extra_headers = gh_js_host::extract_headers_from_json(&value);
             let mut current = self.policy.validate_url(url).map_err(|_| "upstream")?;
+            let initial_origin = current.origin();
             for _ in 0..=self.policy.max_redirects.min(10) {
                 if gh_js_host::is_trial_audio_url(current.as_str()) {
                     return Err("trial");
@@ -313,13 +315,19 @@ impl RustMediaEngine {
                     .client_for_url(&current)
                     .await
                     .map_err(|_| "upstream")?;
-                let mut response = client
+                let mut req = client
                     .get(current.clone())
                     .header("Accept-Encoding", "identity")
-                    .header("Range", "bytes=0-65535")
-                    .send()
-                    .await
-                    .map_err(|_| "upstream")?;
+                    .header("Range", "bytes=0-65535");
+                for (k, v) in &extra_headers {
+                    if current.origin() != initial_origin
+                        && !matches!(k.to_ascii_lowercase().as_str(), "user-agent" | "accept")
+                    {
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                let mut response = req.send().await.map_err(|_| "upstream")?;
                 if response.status().is_redirection() {
                     let next = response
                         .headers()
@@ -360,7 +368,8 @@ impl RustMediaEngine {
                 if total.is_some_and(|n| n > 512 << 20) {
                     return Err("upstream");
                 }
-                let mut head = Vec::new();
+                const PROBE_HEAD_CAP: usize = 16 * 1024;
+                let mut head = Vec::with_capacity(1024);
                 let mut count = 0u64;
                 let limit = if total.is_some() { 65536 } else { 8 << 20 };
                 while count < limit {
@@ -368,7 +377,11 @@ impl RustMediaEngine {
                         break;
                     };
                     count += chunk.len() as u64;
-                    head.extend_from_slice(&chunk[..chunk.len().min(64 - head.len())]);
+                    if head.len() < PROBE_HEAD_CAP {
+                        head.extend_from_slice(
+                            &chunk[..chunk.len().min(PROBE_HEAD_CAP - head.len())],
+                        );
+                    }
                 }
                 if count < 1024 || total.is_some_and(|n| count < n.min(65536)) {
                     return Err("upstream");

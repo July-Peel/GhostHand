@@ -144,8 +144,8 @@ export async function mockMusicPlay(
 
 export async function mockMusicControl(
   deviceId: string,
-  action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'status',
-  extra?: { volume_pct?: number; position_ms?: number },
+  action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'status' | 'marquee',
+  extra?: { volume_pct?: number; position_ms?: number; marquee_mode?: string },
 ): Promise<MusicRequestResponse> {
   const current = playbackByDevice.get(deviceId)
   if (!current) {
@@ -157,6 +157,7 @@ export async function mockMusicControl(
   else if (action === 'stop') next.status = 'ended'
   else if (action === 'volume' && extra?.volume_pct !== undefined) next.volume_pct = extra.volume_pct
   else if (action === 'seek' && extra?.position_ms !== undefined) next.position_ms = extra.position_ms
+  else if (action === 'marquee' && extra?.marquee_mode) next.marquee_mode = extra.marquee_mode
   playbackByDevice.set(deviceId, next)
   return { request_id: `req_ctrl_${Date.now()}`, state: 'succeeded', result: { playback: next } }
 }
@@ -167,8 +168,10 @@ export async function mockMusicDownload(
     track_id: string
     quality: MusicQuality
     save_dir: string
+    filename?: string
     overwrite: boolean
     include_lyric: boolean
+    strict_quality?: boolean
   },
 ): Promise<MusicRequestResponse> {
   const track = catalog.find(item => item.track_id === input.track_id)

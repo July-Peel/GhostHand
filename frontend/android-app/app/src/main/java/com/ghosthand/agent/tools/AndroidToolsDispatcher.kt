@@ -11,6 +11,7 @@ import com.ghosthand.agent.ipc.*
 import com.ghosthand.agent.service.GhostHandAccessibilityService
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.*
 
@@ -29,6 +30,41 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
         }
     }
 
+    // Leave room for base64 expansion and the JSON envelope in the 320 KiB IPC frame.
+    private fun encodeScreenshot(original: Bitmap): JsonObject {
+        val width = original.width
+        val height = original.height
+        var image = original
+        try {
+            val stream = ByteArrayOutputStream()
+            for (quality in listOf(78, 60, 50, 45, 40, 35, 30)) {
+                if (quality <= 50) {
+                    val scaled = Bitmap.createScaledBitmap(
+                        image, (image.width * 3 / 4).coerceAtLeast(1),
+                        (image.height * 3 / 4).coerceAtLeast(1), true,
+                    )
+                    if (scaled !== image) image.recycle()
+                    image = scaled
+                }
+                stream.reset()
+                if (!image.compress(Bitmap.CompressFormat.JPEG, quality, stream)) break
+                if (stream.size() > 225 * 1024) continue
+                return buildJsonObject {
+                    put("mime_type", "image/jpeg")
+                    put("size_bytes", stream.size())
+                    put("width", image.width)
+                    put("height", image.height)
+                    put("screen_width", width)
+                    put("screen_height", height)
+                    put("image_base64", Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP))
+                }
+            }
+            throw ToolError("E_SCREEN_CAPTURE_FAILED")
+        } finally {
+            image.recycle()
+        }
+    }
+
     /** 通过 Android API 30+ AccessibilityService.takeScreenshot 截取受限大小 JPEG 画面供视觉观察。 */
     private suspend fun observeScreen(): JsonObject {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -41,33 +77,28 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                         try {
-                            val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
-                            result.hardwareBuffer.close()
-                            if (hw == null) {
-                                cont.resume(buildJsonObject { put("error", "E_SCREEN_CAPTURE_FAILED") })
-                                return
-                            }
-                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                            hw.recycle()
-                            val stream = ByteArrayOutputStream()
-                            soft.compress(Bitmap.CompressFormat.JPEG, 70, stream)
-                            soft.recycle()
-                            val bytes = stream.toByteArray()
-                            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                            cont.resume(buildJsonObject {
-                                put("mime_type", "image/jpeg")
-                                put("size_bytes", bytes.size)
-                                put("image_base64", b64)
-                            })
+                            val hw = result.hardwareBuffer.use { buffer ->
+                                if (!cont.isActive) return
+                                Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                            } ?: throw ToolError("E_SCREEN_CAPTURE_FAILED")
+                            val soft = try {
+                                hw.copy(Bitmap.Config.ARGB_8888, false)
+                            } finally {
+                                hw.recycle()
+                            } ?: throw ToolError("E_SCREEN_CAPTURE_FAILED")
+                            val encoded = encodeScreenshot(soft)
+                            if (cont.isActive) cont.resume(encoded)
+                        } catch (err: ToolError) {
+                            if (cont.isActive) cont.resumeWithException(err)
                         } catch (_: Exception) {
-                            cont.resume(buildJsonObject { put("error", "E_SCREEN_CAPTURE_FAILED") })
+                            if (cont.isActive) cont.resumeWithException(ToolError("E_SCREEN_CAPTURE_FAILED"))
                         }
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        cont.resume(buildJsonObject {
-                            put("error", "E_SCREEN_CAPTURE_FAILED:$errorCode")
-                        })
+                        if (cont.isActive) {
+                            cont.resumeWithException(ToolError("E_SCREEN_CAPTURE_FAILED:$errorCode"))
+                        }
                     }
                 },
             )
@@ -110,7 +141,12 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
         val window = call.string("window_id")
         return when (toolName) {
             "ui.inspect" -> inspector.inspect(args)
-            "screen.observe" -> observeScreen()
+            "screen.observe" -> {
+                if (args.boolean("window_only") || args.boolean("annotate") ||
+                    args.string("window_id").isNotBlank() || args.number("monitor", 0) != 0
+                ) throw ToolError("E_CAP_UNSUPPORTED")
+                observeScreen()
+            }
             "ui.click" -> gesture.click(args, window, call.boolean("approved"))
             "ui.input_text" -> textInput.input(args, window)
             "ui.scroll_swipe" -> gesture.scroll(args, window)

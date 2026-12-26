@@ -187,6 +187,21 @@ fn tool_output(raw: &str) -> String {
     }
     if let Some(data) = result.data {
         if let Ok(mut value) = serde_json::from_str::<Value>(data.get()) {
+            if !result.attachment_id.is_empty() {
+                if !value.is_object() {
+                    value = json!({});
+                }
+                if let Some(obj) = value.as_object_mut() {
+                    for key in ["jpeg", "image_base64", "jpeg_base64", "blob"] {
+                        obj.remove(key);
+                    }
+                }
+                value["attachment_id"] = json!(result.attachment_id);
+                return value.to_string();
+            }
+            if value.is_null() {
+                return json!({"error":"工具未返回有效数据。","outcome_unknown":true}).to_string();
+            }
             if value["timed_out"] == true {
                 value["error"] = json!("E_TIMEOUT");
                 value["outcome_unknown"] = json!(true);

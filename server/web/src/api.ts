@@ -128,6 +128,7 @@ export type ConfirmCard = {
   task_id: string
   summary: string
   risk_action: string
+  manual_only?: boolean
   target_device_id?: string
   attachment_id?: string
   device_name?: string

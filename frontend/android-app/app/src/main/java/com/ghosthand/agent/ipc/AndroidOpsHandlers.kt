@@ -124,7 +124,7 @@ internal object AndroidOpsHandlers {
 
     /** 按当前无障碍服务与系统版本真实返回可执行 MCP 工具列表，绝不虚报桌面/浏览器/终端能力。 */
     fun supportedMcpTools(accessibilityReady: Boolean): JsonArray {
-        val tools = mutableListOf("device.get_status")
+        val tools = mutableListOf("device.get_status", "device.power_screen")
         val rootReady = rootAvailable()
         if (rootReady) {
             tools += listOf(
@@ -141,7 +141,6 @@ internal object AndroidOpsHandlers {
             "ui.wait_for",
             "app.launch",
             "clipboard.manage",
-            "device.power_screen",
         )
         // `screen.observe` 由无障碍服务截图实现（Android 11+ takeScreenshot），
         // 与 Root 无关，因此只依赖无障碍就绪状态。

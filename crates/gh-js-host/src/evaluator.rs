@@ -8,6 +8,47 @@ use crate::evaluator_models::EvaluatedMediaUrl;
 use crate::network::{is_trial_audio_url, ScriptNetworkPolicy};
 use crate::runtime::{JsHostError, LxUrlRequest};
 
+/// 从 LX 脚本返回的对象中安全提取自定义 HTTP 请求头（过滤禁传头与控制字符）。
+pub fn extract_headers_from_json(val: &Value) -> Vec<(String, String)> {
+    let Some(map) = val.get("headers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in map.iter().take(16) {
+        let key = k.trim();
+        let Some(raw_val) = v.as_str() else {
+            continue;
+        };
+        let value = raw_val.trim();
+        if key.is_empty()
+            || key.len() > 64
+            || value.is_empty()
+            || value.len() > 1024
+            || key.chars().any(|c| c.is_control() || c == ':')
+            || value.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("proxy-")
+            || matches!(
+                lower.as_str(),
+                "host"
+                    | "range"
+                    | "if-range"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "accept-encoding"
+                    | "connection"
+            )
+        {
+            continue;
+        }
+        out.push((key.to_owned(), value.to_owned()));
+    }
+    out
+}
+
 /// 解析脚本文本中的受限 HTTP 模板与 `lx.request(...)` 端点，结合当前曲目信息求值出可播放音频直链。
 pub async fn evaluate_lx_music_url(
     script: &str,
@@ -51,9 +92,10 @@ pub async fn evaluate_lx_music_url(
                     && !is_trial_audio_url(&found_url)
                     && policy.validate_url(&found_url).is_ok()
                 {
+                    let headers = extract_headers_from_json(&val);
                     return Ok(EvaluatedMediaUrl {
                         url: found_url,
-                        headers: Vec::new(),
+                        headers,
                         resolved_via: "js_vm_dynamic".into(),
                         raw: val,
                     });

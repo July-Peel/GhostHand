@@ -73,7 +73,9 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
   const abortRef = useRef<AbortController | null>(null)
   const [downloadTarget, setDownloadTarget] = useState<MusicCandidate | null>(null)
   const [saveDir, setSaveDir] = useState('')
+  const [dlFilename, setDlFilename] = useState('')
   const [dlQuality, setDlQuality] = useState<MusicQuality>('flac')
+  const [strictQuality, setStrictQuality] = useState(false)
   const [overwrite, setOverwrite] = useState(false)
   const [includeLyric, setIncludeLyric] = useState(true)
   const [actionError, setActionError] = useState('')
@@ -133,7 +135,13 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
 
   const playMutation = useMutation({
     mutationFn: ({ candidate, quality }: { candidate: MusicCandidate; quality: MusicQuality }) =>
-      musicService.playTrack(device.id, candidate.track_id, quality, session.csrf_token),
+      musicService.playTrack(
+        device.id,
+        candidate.track_id,
+        quality,
+        session.csrf_token,
+        strictQuality ? { strict_quality: true } : undefined,
+      ),
     onMutate: () => ++playbackRevision.current,
     onSuccess: (res, _, revision) => {
       if (revision !== playbackRevision.current) return
@@ -146,7 +154,7 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
   })
 
   const controlMutation = useMutation({
-    mutationFn: ({ action, extra }: { action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek'; extra?: { volume_pct?: number; position_ms?: number } }) =>
+    mutationFn: ({ action, extra }: { action: 'pause' | 'resume' | 'stop' | 'volume' | 'seek' | 'marquee'; extra?: { volume_pct?: number; position_ms?: number; marquee_mode?: string } }) =>
       musicService.control(device.id, action, session.csrf_token, extra),
     onMutate: () => ++playbackRevision.current,
     onSuccess: (res, { action }, revision) => {
@@ -217,8 +225,10 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
         track_id: candidate.track_id,
         quality: dlQuality,
         save_dir: saveDir.trim(),
+        filename: dlFilename.trim() || undefined,
         overwrite,
         include_lyric: includeLyric,
+        strict_quality: strictQuality,
       }, session.csrf_token),
     onSuccess: (res, candidate) => {
       setActionError('')
@@ -275,6 +285,12 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
                   data={PLATFORMS}
                 />
               </Box>
+              <Checkbox
+                size="xs"
+                label="仅无损"
+                checked={strictQuality}
+                onChange={e => setStrictQuality(e.currentTarget.checked)}
+              />
             </Group>
 
             {deviceMusic?.searchError && <Alert color="red" variant="light">{deviceMusic.searchError}</Alert>}
@@ -347,6 +363,7 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
               onPlay={(candidate, quality) => playMutation.mutate({ candidate, quality })}
               onOpenDownload={candidate => {
                 setOverwrite(false)
+                setDlFilename('')
                 setDownloadTarget(candidate)
               }}
             />
@@ -383,6 +400,13 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
                 onChange={e => setSaveDir(e.currentTarget.value)}
                 maxLength={512}
               />
+              <TextInput
+                label="自定义文件名"
+                placeholder="留空默认 歌手 - 歌名"
+                value={dlFilename}
+                onChange={e => setDlFilename(e.currentTarget.value)}
+                maxLength={120}
+              />
               <Select
                 label="音质"
                 value={dlQuality}
@@ -392,6 +416,7 @@ export function MusicPage({ device, session }: { device: Device; session: Sessio
               <Group gap="md">
                 <Checkbox label="下载歌词" checked={includeLyric} onChange={e => setIncludeLyric(e.currentTarget.checked)} />
                 <Checkbox label="覆盖同名文件" checked={overwrite} onChange={e => setOverwrite(e.currentTarget.checked)} />
+                <Checkbox label="严格无损" checked={strictQuality} onChange={e => setStrictQuality(e.currentTarget.checked)} />
               </Group>
               <Group justify="flex-end" mt="xs">
                 <Button variant="default" onClick={() => setDownloadTarget(null)}>取消</Button>

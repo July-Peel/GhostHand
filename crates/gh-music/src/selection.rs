@@ -2,15 +2,29 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use gh_js_host::{is_trial_audio_url, run_dynamic_lx_request, JsExecutionLimits, LxUrlRequest};
+use gh_js_host::{
+    extract_headers_from_json, is_trial_audio_url, run_dynamic_lx_request, JsExecutionLimits,
+    LxUrlRequest,
+};
 use serde_json::Value;
 use tokio::time::{timeout, Instant};
 
 use crate::{
-    detect_version_tag, durations_compatible_strict, normalize_text, quality_attempt_order,
-    ActiveMusicSource, MediaError, MusicHealthTracker, MusicPlatform, QualityTier,
-    RegistrySnapshot, ResolvedAudioUrl, RustMediaEngine,
+    artists_compatible, core_title, detect_version_tag, durations_compatible_strict,
+    quality_attempt_order, ActiveMusicSource, MediaError, MusicHealthTracker, MusicPlatform,
+    QualityTier, RegistrySnapshot, ResolvedAudioUrl, RustMediaEngine,
 };
+
+/// Identifies a previously failed `(source, platform, song_id, optional quality)` choice so
+/// playback failover / retry never picks the exact same broken combination again (Go `musicSelection.reject`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExcludedChoice {
+    pub source_sha: String,
+    pub platform: String,
+    pub song_id: String,
+    /// `None` excludes all qualities for this `(source_sha, platform, song_id)` (e.g. preview-only).
+    pub quality: Option<QualityTier>,
+}
 
 struct Attempt<'a> {
     source: &'a ActiveMusicSource,
@@ -27,6 +41,7 @@ pub struct AudioChoice<'a> {
     pub song_id: String,
     pub music_info: Value,
     pub resolved: ResolvedAudioUrl,
+    pub failover_reason: Option<String>,
     started: Instant,
 }
 
@@ -54,10 +69,15 @@ impl AudioChoice<'_> {
 
 pub struct AudioSelection<'a> {
     record: &'a Value,
+    direct: &'a str,
+    requested: QualityTier,
+    strict_quality: bool,
+    excluded: Vec<ExcludedChoice>,
     attempts: VecDeque<Attempt<'a>>,
     remaining: HashMap<(&'a str, &'a str), Duration>,
     recordings: HashMap<&'a str, Option<(String, Value)>>,
     seen: HashSet<String>,
+    failed_attempts: u32,
     deadline: Instant,
 }
 
@@ -68,11 +88,23 @@ impl<'a> AudioSelection<'a> {
         record: &'a Value,
         requested: QualityTier,
     ) -> Result<Self, MediaError> {
+        Self::new_with_options(snapshot, health, record, requested, false, &[])
+    }
+
+    pub fn new_with_options(
+        snapshot: &'a RegistrySnapshot,
+        health: &MusicHealthTracker,
+        record: &'a Value,
+        requested: QualityTier,
+        strict_quality: bool,
+        excluded: &[ExcludedChoice],
+    ) -> Result<Self, MediaError> {
         let direct = record["platform"]
             .as_str()
             .ok_or(MediaError::InvalidArguments)?;
         let mut attempts = Vec::new();
-        let order = quality_attempt_order(requested, false);
+        let order = quality_attempt_order(requested, strict_quality);
+        let mut had_lossy_only = false;
         for source in &snapshot.sources {
             for (p, caps) in &source.capabilities {
                 let platform = p.as_str();
@@ -89,6 +121,17 @@ impl<'a> AudioSelection<'a> {
                 } else {
                     1
                 };
+                if strict_quality
+                    && requested.is_lossless_or_above()
+                    && !caps.qualitys.is_empty()
+                    && !caps
+                        .qualitys
+                        .iter()
+                        .filter_map(|q| QualityTier::from_wire(q))
+                        .any(|q| q.is_lossless_or_above())
+                {
+                    had_lossy_only = true;
+                }
                 let mut lossless = false;
                 for &quality in &order {
                     let alias = if caps.qualitys.is_empty() {
@@ -121,7 +164,13 @@ impl<'a> AudioSelection<'a> {
             }
         }
         if attempts.is_empty() {
-            return Err(MediaError::NoSource);
+            return Err(
+                if strict_quality && requested.is_lossless_or_above() && had_lossy_only {
+                    MediaError::StrictLosslessUnavailable
+                } else {
+                    MediaError::NoSource
+                },
+            );
         }
         attempts.sort_by_key(|a| {
             let tier = match a.quality {
@@ -147,10 +196,15 @@ impl<'a> AudioSelection<'a> {
         );
         Ok(Self {
             record,
+            direct,
+            requested,
+            strict_quality,
+            excluded: excluded.to_vec(),
             attempts: attempts.into(),
             remaining: HashMap::new(),
             recordings,
             seen: HashSet::new(),
+            failed_attempts: 0,
             deadline: Instant::now() + Duration::from_secs(75),
         })
     }
@@ -183,6 +237,14 @@ impl<'a> AudioSelection<'a> {
                 continue;
             };
             let sha = a.source.sha256.as_str();
+            if self.excluded.iter().any(|ex| {
+                ex.source_sha == sha
+                    && ex.platform == a.platform
+                    && ex.song_id == *song
+                    && (ex.quality.is_none() || ex.quality == Some(a.quality))
+            }) {
+                continue;
+            }
             if health.is_track_preview_excluded(sha, a.platform, song) {
                 continue;
             }
@@ -216,6 +278,7 @@ impl<'a> AudioSelection<'a> {
             .await;
             *left = left.saturating_sub(started.elapsed());
             let Ok(Ok(value)) = result else {
+                self.failed_attempts += 1;
                 if left.is_zero() {
                     health.record_rate_limit(sha, a.platform, 300_000);
                 } else if result.is_err() {
@@ -224,12 +287,15 @@ impl<'a> AudioSelection<'a> {
                 continue;
             };
             let Some(raw) = value.as_str().or_else(|| value["url"].as_str()) else {
+                self.failed_attempts += 1;
                 continue;
             };
             let Ok(url) = engine.policy.validate_url(raw.trim()) else {
+                self.failed_attempts += 1;
                 continue;
             };
             if is_trial_audio_url(url.as_str()) {
+                self.failed_attempts += 1;
                 health.mark_track_preview_only(sha, a.platform, song);
                 continue;
             }
@@ -239,21 +305,42 @@ impl<'a> AudioSelection<'a> {
             {
                 continue;
             }
+            let headers = extract_headers_from_json(&value);
+            let mut reasons = Vec::new();
+            if a.platform != self.direct {
+                reasons.push(format!("已跨平台切换至 {}", a.platform));
+            }
+            if a.quality < self.requested {
+                reasons.push(format!(
+                    "音质从 {} 降级为 {}",
+                    self.requested.as_str(),
+                    a.quality.as_str()
+                ));
+            }
+            if self.failed_attempts > 0 || !self.excluded.is_empty() {
+                reasons.push(format!("已自动避开不可用候选，由 {} 提供", a.source.name));
+            }
+            let failover_reason = (!reasons.is_empty()).then(|| reasons.join("；"));
             return Ok(AudioChoice {
                 source: a.source,
                 platform: a.platform,
                 song_id: song.clone(),
                 music_info: info.clone(),
+                failover_reason,
                 started,
                 resolved: ResolvedAudioUrl {
                     url: url.to_string(),
-                    headers: Vec::new(),
+                    headers,
                     quality: a.quality,
                     source_id: a.source.id.clone(),
                 },
             });
         }
-        Err(MediaError::DownloadFailed)
+        Err(if self.strict_quality && self.requested.is_lossless_or_above() {
+            MediaError::StrictLosslessUnavailable
+        } else {
+            MediaError::DownloadFailed
+        })
     }
 }
 
@@ -271,8 +358,7 @@ impl RustMediaEngine {
             return None;
         }
         let tag = detect_version_tag(title, artist, record["album"].as_str().unwrap_or_default());
-        let title = normalize_text(title);
-        let artist = normalize_text(artist);
+        let want_title = core_title(title);
         let items = self
             .search_single_platform(MusicPlatform::from_wire(platform)?, &text, 1, 15)
             .await
@@ -280,8 +366,8 @@ impl RustMediaEngine {
         let (track, info) = items
             .into_iter()
             .filter(|(track, _)| {
-                normalize_text(&track.title) == title
-                    && normalize_text(&track.artist) == artist
+                core_title(&track.title) == want_title
+                    && artists_compatible(artist, &track.artist)
                     && track.version_tag == tag
                     && track
                         .duration_ms
@@ -289,5 +375,55 @@ impl RustMediaEngine {
             })
             .min_by_key(|(track, _)| track.duration_ms.unwrap_or_default().abs_diff(duration))?;
         Some((track.song_id, info.to_lx_music_info()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gh_protocol::MusicPlatformCaps;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn make_source(id: &str, sha: &str, priority: i32, qualities: &[&str]) -> ActiveMusicSource {
+        let mut caps = BTreeMap::new();
+        caps.insert(
+            "wy".into(),
+            MusicPlatformCaps {
+                actions: vec!["musicUrl".into()],
+                qualitys: qualities.iter().map(|s| (*s).to_owned()).collect(),
+            },
+        );
+        ActiveMusicSource {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0.0".into(),
+            priority,
+            sha256: sha.into(),
+            script: String::new(),
+            capabilities: caps,
+            verified_platforms: Vec::new(),
+            failed_platforms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn strict_quality_rejects_lossy_only_sources() {
+        let snap = RegistrySnapshot {
+            generation: 1,
+            bundle_hash: "h".into(),
+            sources: vec![make_source("lossy_src", "sha_lossy", 1, &["128k", "320k"])],
+            proxy_url: String::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let health = MusicHealthTracker::new();
+        let rec = json!({"platform": "wy", "song_id": "123", "title": "测试", "artist": "歌手"});
+        let err = AudioSelection::new_with_options(&snap, &health, &rec, QualityTier::Flac, true, &[])
+            .err()
+            .expect("strict lossless must reject lossy-only source");
+        assert!(matches!(err, MediaError::StrictLosslessUnavailable));
+
+        // Non-strict allows graceful fallback to 320k/128k
+        assert!(AudioSelection::new_with_options(&snap, &health, &rec, QualityTier::Flac, false, &[]).is_ok());
     }
 }

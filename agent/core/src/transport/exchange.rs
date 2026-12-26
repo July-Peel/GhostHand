@@ -200,6 +200,7 @@ pub async fn run_single_connection(
     let mut caps = Arc::new(session::capabilities(
         &platform,
         audio_enabled,
+        ctx.audio.downloads.is_some(),
         power.is_some(),
         !cfg.service_mode,
         &native_snap,
@@ -262,6 +263,7 @@ pub async fn run_single_connection(
         probe_fields,
         music_download_manage: audio_enabled && ctx.audio.downloads.is_some(),
         music_jobs_v1: audio_enabled,
+        music_strict_quality: audio_enabled,
     };
 
     let hello_raw = match Envelope::new(MessageType::Hello, &hello)
@@ -563,6 +565,7 @@ pub async fn run_single_connection(
                 let next_caps = Arc::new(session::capabilities(
                     &platform,
                     audio_enabled,
+                    ctx.audio.downloads.is_some(),
                     latest_power.is_some(),
                     !cfg.service_mode,
                     &snap,
@@ -641,7 +644,7 @@ pub async fn run_single_connection(
                     upload_waiters.remove(&upload_id);
                     upload_tasks.remove(&task_id);
                     task_journal.mark_upload_failed(&task_id, "reliable_outbox_full");
-                    let _ = reply.send(session::failed(&call, "浏览器截图上传失败"));
+                    let _ = reply.send(session::failed(&call, "E_UPLOAD"));
                     continue;
                 }
                 let cfg = cfg.clone();
@@ -655,17 +658,24 @@ pub async fn run_single_connection(
                                 Ok((attachment, _meta)) => {
                                     let mut ok = session::failed(&call, "");
                                     ok.attachment_id = attachment;
-                                    ok.data = serde_json::value::to_raw_value(&serde_json::json!({
-                                        "tab_id": data.get("tab_id").cloned().unwrap_or(serde_json::Value::Null),
-                                        "url": data.get("url").and_then(serde_json::Value::as_str).unwrap_or(""),
-                                        "title": data.get("title").and_then(serde_json::Value::as_str).unwrap_or("")
-                                    })).ok();
+                                    let metadata = if call.tool_name == gh_protocol::TOOL_OBSERVE {
+                                        let mut meta = data.get("data").filter(|d| d.is_object()).cloned()
+                                            .unwrap_or_else(|| serde_json::json!({}));
+                                        for key in ["width","height","screen_width","screen_height","size_bytes"] {
+                                            if data[key].is_number() { meta[key] = data[key].clone(); }
+                                        }
+                                        meta["mime_type"] = serde_json::json!("image/jpeg");
+                                        meta
+                                    } else {
+                                        serde_json::json!({"tab_id":data["tab_id"],"url":data["url"],"title":data["title"]})
+                                    };
+                                    ok.data = serde_json::value::to_raw_value(&metadata).ok();
                                     ok
                                 }
-                                Err(_) => session::failed(&call, "浏览器截图上传失败"),
+                                Err(_) => session::failed(&call, "E_UPLOAD"),
                             }
                         }
-                        _ => session::failed(&call, "浏览器截图上传失败"),
+                        _ => session::failed(&call, "E_UPLOAD"),
                     };
                     let _ = done_tx.send(BrowserUploadDone {
                         task_id,
@@ -939,35 +949,58 @@ pub async fn run_single_connection(
                                 });
                                 continue;
                             }
-                            music_requests.spawn(async move {
+                            let download = matches!(
+                                val["action"].as_str(),
+                                Some("music.download" | "download.resume")
+                            );
+                            let run_request = async move {
                                 let _work = work;
-                                let accepted=serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"]});
-                                let Ok(e) = Envelope::new(MessageType::MusicAccepted, &accepted) else { return };
-                                let Ok(raw) = serde_json::to_string(&e) else { return };
-                                if output.send_normal(raw).await.is_err() { return; }
-                                let (tx,mut rx)=watch::channel(serde_json::Value::Null);
-                                let download=matches!(val["action"].as_str(),Some("music.download"|"download.resume"));
-                                let request=audio.handle_with_progress(&val,download.then_some(&tx),&native,local_playback);
+                                let accepted = serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"]});
+                                if let Ok(e) = Envelope::new(MessageType::MusicAccepted, &accepted) {
+                                    if let Ok(raw) = serde_json::to_string(&e) {
+                                        if output.send_normal(raw).await.is_err() && !download {
+                                            return;
+                                        }
+                                    }
+                                }
+                                let (tx, mut rx) = watch::channel(serde_json::Value::Null);
+                                let request = audio.handle_with_progress(
+                                    &val,
+                                    download.then_some(&tx),
+                                    &native,
+                                    local_playback,
+                                );
                                 tokio::pin!(request);
-                                let mut tick=interval(std::time::Duration::from_millis(500));
+                                let mut tick = interval(std::time::Duration::from_millis(500));
                                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                                let res_val=loop{
-                                    tokio::select!{
-                                        result=&mut request=>break result,
-                                        _=tick.tick(),if download=>{
-                                            if !rx.has_changed().unwrap_or(false){continue}
-                                            let progress=rx.borrow_and_update().clone();
-                                            let payload=serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"],"progress":progress});
-                                            if let Ok(e)=Envelope::new(MessageType::MusicProgress,&payload){
-                                                if let Ok(raw)=serde_json::to_string(&e){let _=output.try_normal(raw);}
+                                let res_val = loop {
+                                    tokio::select! {
+                                        result = &mut request => break result,
+                                        _ = tick.tick(), if download => {
+                                            if !rx.has_changed().unwrap_or(false) { continue }
+                                            let progress = rx.borrow_and_update().clone();
+                                            let payload = serde_json::json!({"request_id":val["request_id"],"job_id":val["job_id"],"progress":progress});
+                                            if let Ok(e) = Envelope::new(MessageType::MusicProgress, &payload) {
+                                                if let Ok(raw) = serde_json::to_string(&e) {
+                                                    let _ = output.try_normal(raw);
+                                                }
                                             }
                                         }
                                     }
                                 };
-                                if let Ok(e)=Envelope::new(MessageType::MusicResult,&res_val){
-                                    if let Ok(raw)=serde_json::to_string(&e){let _=output.send_normal(raw).await;}
+                                if let Ok(e) = Envelope::new(MessageType::MusicResult, &res_val) {
+                                    if let Ok(raw) = serde_json::to_string(&e) {
+                                        let _ = output.send_normal(raw).await;
+                                    }
                                 }
-                            });
+                            };
+                            // M06：下载过程中 Server 断连不等于用户取消，持久化下载任务脱离 WS 生命周期继续运行，
+                            // 断连后由重连时的 `download.status` 自动对账；非下载请求随连接退出清理。
+                            if download {
+                                tokio::spawn(run_request);
+                            } else {
+                                music_requests.spawn(run_request);
+                            }
                         }
                     }
                     MessageType::UploadTicket => {
