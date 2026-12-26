@@ -665,7 +665,7 @@ fn verify_signed_release<'a>(cfg: &CoreConfig, op: &'a Operation, platform: &Pla
     Ok(release)
 }
 
-/// 通过安全固定 TLS 客户端下载发行包并逐字节校验 SHA-256 摘要与大小。
+/// 通过安全固定 TLS 客户端下载发行包（支持 HTTP Range 断点续传与自动重试），并逐字节校验 SHA-256 摘要与大小。
 async fn download_and_verify_release_bytes(
     cfg: &CoreConfig,
     release: &Release,
@@ -673,31 +673,166 @@ async fn download_and_verify_release_bytes(
     let client = build_controller_download_http_client(cfg, CORE_DOWNLOAD_TIMEOUT)
         .map_err(|e| format!("构造控制端安全 HTTP 客户端失败：{e}"))?;
     let url = format!("{}/api/agent/core-updates/{}", cfg.server, release.id);
-    let mut resp = client
-        .get(&url)
-        .header("X-GhostHand-Device", &cfg.device_id)
-        .header("X-GhostHand-Token", &cfg.token)
-        .send()
-        .await
-        .map_err(|e| format!("下载更新包失败：{e}"))?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return Err(format!("下载更新包失败：HTTP {}", resp.status().as_u16()));
-    }
-    if resp.content_length().is_some_and(|size| size != release.size as u64) {
-        return Err("更新包声明长度与签名清单不符。".into());
-    }
+    let total = release.size as usize;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(release.size as usize).map_err(|_| "更新包缓冲区分配失败。")?;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("读取更新包失败：{e}"))?
-    {
-        if chunk.len() > release.size as usize - bytes.len() {
-            return Err("更新包数据超过签名清单指定的大小。".into());
+    bytes
+        .try_reserve_exact(total)
+        .map_err(|_| "更新包缓冲区分配失败。")?;
+
+    let deadline = tokio::time::Instant::now() + CORE_DOWNLOAD_TIMEOUT;
+    let mut consecutive_failures: u32 = 0;
+    let mut last_error = String::new();
+
+    while bytes.len() < total {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Err(format!(
+                "下载更新包超时（已接收 {}/{} 字节）：{}",
+                bytes.len(),
+                total,
+                if last_error.is_empty() { "超过 20 分钟限制" } else { &last_error }
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(format!(
+                "下载更新包超时（已接收 {}/{} 字节）",
+                bytes.len(),
+                total
+            ));
         }
-        bytes.extend_from_slice(&chunk);
+
+        let offset = bytes.len();
+        let mut req = client
+            .get(&url)
+            .header("X-GhostHand-Device", &cfg.device_id)
+            .header("X-GhostHand-Token", &cfg.token)
+            .timeout(remaining);
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+
+        let mut resp = match req.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                last_error = format!("下载更新包失败：{e}");
+                let backoff = Duration::from_secs((2u64 << consecutive_failures.min(4)).min(30));
+                tracing::warn!(
+                    downloaded = bytes.len(),
+                    total,
+                    backoff_secs = backoff.as_secs(),
+                    error = %e,
+                    "core update request failed; retrying"
+                );
+                let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    return Err(format!("{last_error}（已接收 {}/{} 字节）", bytes.len(), total));
+                };
+                if rem <= Duration::from_millis(500) {
+                    return Err(format!("{last_error}（已接收 {}/{} 字节）", bytes.len(), total));
+                }
+                tokio::time::sleep(backoff.min(rem)).await;
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        match status {
+            reqwest::StatusCode::OK => {
+                if offset > 0 {
+                    // 旧版控制端不支持 Range 时回退为从头接收。
+                    bytes.clear();
+                }
+                if resp.content_length().is_some_and(|size| size != release.size as u64) {
+                    return Err("更新包声明长度与签名清单不符。".into());
+                }
+            }
+            reqwest::StatusCode::PARTIAL_CONTENT if offset > 0 => {
+                let valid_range = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|cr| {
+                        cr.starts_with(&format!("bytes {offset}-"))
+                            && cr.ends_with(&format!("/{total}"))
+                    });
+                if !valid_range {
+                    return Err("更新包断点续传区间与签名清单不符。".into());
+                }
+            }
+            s if s == reqwest::StatusCode::REQUEST_TIMEOUT
+                || s == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || s.is_server_error() =>
+            {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                last_error = format!("下载更新包失败：HTTP {}", s.as_u16());
+                let backoff = Duration::from_secs((2u64 << consecutive_failures.min(4)).min(30));
+                tracing::warn!(
+                    downloaded = bytes.len(),
+                    total,
+                    status = s.as_u16(),
+                    backoff_secs = backoff.as_secs(),
+                    "core update HTTP error; retrying"
+                );
+                let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                    return Err(last_error);
+                };
+                if rem <= Duration::from_millis(500) {
+                    return Err(last_error);
+                }
+                tokio::time::sleep(backoff.min(rem)).await;
+                continue;
+            }
+            s => {
+                return Err(format!("下载更新包失败：HTTP {}", s.as_u16()));
+            }
+        }
+
+        let before = bytes.len();
+        let mut chunk_err: Option<String> = None;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.len() > total - bytes.len() {
+                        return Err("更新包数据超过签名清单指定的大小。".into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    chunk_err = Some(format!("读取更新包失败：{e}"));
+                    break;
+                }
+            }
+        }
+
+        if bytes.len() == total {
+            break;
+        }
+
+        if bytes.len() > before {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+        last_error = chunk_err.unwrap_or_else(|| {
+            format!("更新包传输提前中断（已接收 {}/{} 字节）", bytes.len(), total)
+        });
+        let backoff = Duration::from_secs((2u64 << consecutive_failures.min(4)).min(30));
+        tracing::warn!(
+            downloaded = bytes.len(),
+            total,
+            backoff_secs = backoff.as_secs(),
+            error = %last_error,
+            "core update stream interrupted; resuming via HTTP Range"
+        );
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            return Err(format!("{last_error}（已超时，进度 {}/{} 字节）", bytes.len(), total));
+        };
+        if rem <= Duration::from_millis(500) {
+            return Err(format!("{last_error}（已超时，进度 {}/{} 字节）", bytes.len(), total));
+        }
+        tokio::time::sleep(backoff.min(rem)).await;
     }
+
     if bytes.len() as i64 != release.size {
         return Err(format!(
             "更新包大小不匹配（预期 {}，实际 {}）",

@@ -81,6 +81,43 @@ fn browser_upload_cancelled(result: &gh_protocol::MCPResult) -> gh_protocol::MCP
     }
 }
 
+/// 脱离单次 WebSocket 生命周期的后台运维结果（用于自升级等跨重连任务）。
+struct DetachedOpOutcome {
+    op_id: String,
+    kind_label: String,
+    decision: crate::integrations::CoreOpDecision,
+}
+
+/// 在重启、升级、回滚或卸载前原子落盘持久化本地操作意图。
+fn persist_durable_op_intent(
+    op_id: &str,
+    kind_label: &str,
+    decision: &crate::integrations::CoreOpDecision,
+) {
+    if !decision.post_ack_uninstall && !decision.request_process_restart {
+        return;
+    }
+    let stage = if decision.post_ack_uninstall {
+        "uninstall_accepted".to_owned()
+    } else {
+        decision
+            .outcome
+            .detail
+            .strip_prefix("stage=")
+            .and_then(|detail| detail.split_whitespace().next())
+            .map(|stage| stage.trim_end_matches(':'))
+            .filter(|stage| {
+                matches!(
+                    *stage,
+                    "accepted" | "staged" | "restarting" | "rollback_requested"
+                )
+            })
+            .unwrap_or("restarting")
+            .to_owned()
+    };
+    let _ = crate::integrations::write_durable_op_intent(op_id, kind_label, &stage);
+}
+
 /// 运行带自动重连、令牌轮换应用与鉴权失配重配的 Core 主循环，同进程内保留 `ConnectionJournal`。
 pub async fn run_core_loop(
     mut cfg: CoreConfig,
@@ -98,26 +135,56 @@ pub async fn run_core_loop(
         );
     }
     let mut first_connect = true;
+    let (detached_tx, mut detached_rx) =
+        tokio::sync::mpsc::unbounded_channel::<DetachedOpOutcome>();
+    let detached_update_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut pending_detached: Vec<DetachedOpOutcome> = Vec::new();
     crate::platform::android::write_status(false);
 
-    while !*shutdown_rx.borrow() {
+    'outer: while !*shutdown_rx.borrow() {
+        while let Ok(done) = detached_rx.try_recv() {
+            if done.decision.request_process_restart {
+                persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
+                break 'outer;
+            }
+            pending_detached.push(done);
+        }
+        for item in pending_detached.drain(..) {
+            let _ = detached_tx.send(item);
+        }
+
         if let Err(err) = ensure_paired(&mut cfg).await {
             tracing::warn!(error = %err, "agent pairing failed; backing off");
             let wait = next_backoff(attempt);
             attempt = attempt.saturating_add(1);
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                _ = tokio::time::sleep(wait) => continue,
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break 'outer,
+                    Some(done) = detached_rx.recv() => {
+                        if done.decision.request_process_restart {
+                            persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
+                            break 'outer;
+                        }
+                        pending_detached.push(done);
+                    }
+                    _ = &mut sleep => break,
+                }
             }
+            continue;
         }
 
-        let outcome = run_single_connection(
+        let outcome = run_single_connection_inner(
             &cfg,
             &ctx,
             &mut journal,
             &mut task_journal,
             first_connect,
             shutdown_rx.clone(),
+            &detached_tx,
+            &mut detached_rx,
+            &detached_update_active,
         )
         .await;
         if let Some(next_token) = outcome.rotated_token {
@@ -148,9 +215,20 @@ pub async fn run_core_loop(
             break;
         }
         let wait = next_backoff(attempt);
-        tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = tokio::time::sleep(wait) => {}
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break 'outer,
+                Some(done) = detached_rx.recv() => {
+                    if done.decision.request_process_restart {
+                        persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
+                        break 'outer;
+                    }
+                    pending_detached.push(done);
+                }
+                _ = &mut sleep => break,
+            }
         }
     }
     ctx.audio.work.stop();
@@ -163,7 +241,36 @@ pub async fn run_single_connection(
     journal: &mut ConnectionJournal,
     task_journal: &mut TaskJournal,
     fresh: bool,
+    shutdown_rx: watch::Receiver<bool>,
+) -> SessionOutcome {
+    let (detached_tx, mut detached_rx) =
+        tokio::sync::mpsc::unbounded_channel::<DetachedOpOutcome>();
+    let detached_update_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run_single_connection_inner(
+        cfg,
+        ctx,
+        journal,
+        task_journal,
+        fresh,
+        shutdown_rx,
+        &detached_tx,
+        &mut detached_rx,
+        &detached_update_active,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_connection_inner(
+    cfg: &CoreConfig,
+    ctx: &Arc<CoreSessionContext>,
+    journal: &mut ConnectionJournal,
+    task_journal: &mut TaskJournal,
+    fresh: bool,
     mut shutdown_rx: watch::Receiver<bool>,
+    detached_tx: &tokio::sync::mpsc::UnboundedSender<DetachedOpOutcome>,
+    detached_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DetachedOpOutcome>,
+    detached_update_active: &Arc<std::sync::atomic::AtomicBool>,
 ) -> SessionOutcome {
     let ws_stream = match connect_controller_ws(cfg).await {
         Ok(s) => s,
@@ -536,36 +643,38 @@ pub async fn run_single_connection(
                 }
             }
             Some(_) = file_requests.join_next(), if !file_requests.is_empty() => {}
+            Some(done) = detached_rx.recv() => {
+                let DetachedOpOutcome {
+                    op_id,
+                    kind_label,
+                    decision,
+                } = done;
+                persist_durable_op_intent(&op_id, &kind_label, &decision);
+                let queued = send_reply(
+                    journal,
+                    &outbound,
+                    decision.reply_kind,
+                    &decision.outcome,
+                    true,
+                )
+                .await;
+                if decision.request_process_restart {
+                    // 升级包已在本地校验并暂存，尽力刷出 staged 回执；即使当前 WS 恰好断开也继续平滑重启，
+                    // 由新进程重连后按运行摘要向控制端自动完成确认。
+                    if queued.is_ok() {
+                        let _ = outbound
+                            .wait_control_drained(std::time::Duration::from_secs(3))
+                            .await;
+                    }
+                    graceful_shutdown = true;
+                    break "agent update staged; restarting".into();
+                }
+            }
             Some(done) = core_ops.join_next(), if !core_ops.is_empty() => {
                 let Ok((op_id, kind_label, decision)) = done else {
                     continue;
                 };
-                // 在发送重启/升级/回滚/卸载 ACK 前先落盘持久化本地操作意图。
-                if decision.post_ack_uninstall || decision.request_process_restart {
-                    let stage = if decision.post_ack_uninstall {
-                        "uninstall_accepted".to_owned()
-                    } else {
-                        decision
-                            .outcome
-                            .detail
-                            .strip_prefix("stage=")
-                            .and_then(|detail| detail.split_whitespace().next())
-                            .map(|stage| stage.trim_end_matches(':'))
-                            .filter(|stage| {
-                                matches!(
-                                    *stage,
-                                    "accepted" | "staged" | "restarting" | "rollback_requested"
-                                )
-                            })
-                            .unwrap_or("restarting")
-                            .to_owned()
-                    };
-                    let _ = crate::integrations::write_durable_op_intent(
-                        &op_id,
-                        &kind_label,
-                        &stage,
-                    );
-                }
+                persist_durable_op_intent(&op_id, &kind_label, &decision);
                 let queued = send_reply(
                     journal,
                     &outbound,
@@ -1521,11 +1630,55 @@ pub async fn run_single_connection(
                             });
                         }
                     }
+                    MessageType::AgentUpdate | MessageType::AndroidApkUpdate => {
+                        if let Ok(op) = env.parse_payload::<gh_protocol::Operation>() {
+                            let op_id = op.id.clone();
+                            let kind = env.msg_type;
+                            let kind_label = format!("{kind:?}");
+                            if detached_update_active
+                                .swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                let busy = gh_protocol::OperationOutcome {
+                                    id: op_id,
+                                    success: false,
+                                    detail: "已有升级任务正在后台下载执行中，请勿重复发起".into(),
+                                };
+                                let _ = send_reply(
+                                    journal,
+                                    &outbound,
+                                    MessageType::AgentUpdateResult,
+                                    &busy,
+                                    true,
+                                )
+                                .await;
+                                continue;
+                            }
+                            let tx = detached_tx.clone();
+                            let active = Arc::clone(detached_update_active);
+                            let op_cfg = cfg.clone();
+                            let op_platform = platform.clone();
+                            let native = Arc::clone(&ctx.native_helper);
+                            tokio::spawn(async move {
+                                let decision = crate::integrations::handle_core_operation(
+                                    &op_cfg,
+                                    &op_platform,
+                                    &native,
+                                    kind,
+                                    op,
+                                )
+                                .await;
+                                active.store(false, std::sync::atomic::Ordering::Release);
+                                let _ = tx.send(DetachedOpOutcome {
+                                    op_id,
+                                    kind_label,
+                                    decision,
+                                });
+                            });
+                        }
+                    }
                     MessageType::AgentRestart
                     | MessageType::HelperRestart
                     | MessageType::LogCollect
-                    | MessageType::AgentUpdate
-                    | MessageType::AndroidApkUpdate
                     | MessageType::AgentRollback
                     | MessageType::AgentUninstall
                     | MessageType::DeviceReboot

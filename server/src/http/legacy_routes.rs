@@ -1404,7 +1404,7 @@ async fn get_agent_release_file(
     build_binary_response(bytes, "application/zip", true)
 }
 
-/// 下载 Core 热更新二进制包（强制校验 HTTPS/回环来源、设备身份及 `agent_releases` 排队记录，按库内 64 位 SHA-256 从隔离目录读取）。
+/// 下载 Core 热更新二进制包（强制校验 HTTPS/回环来源、设备身份及排队/近期更新记录，支持 HTTP Range 断点续传）。
 async fn get_agent_core_update_file(
     agent: AgentAuth,
     State(state): State<AppState>,
@@ -1417,6 +1417,7 @@ async fn get_agent_core_update_file(
     validate_safe_filename(&release)?;
     let dev = agent.device_id.clone();
     let rel = release.clone();
+    let resume_cutoff = now_unix_ms() - 1_500_000;
     let sha_opt: Option<String> = state
         .stores
         .main
@@ -1425,12 +1426,18 @@ async fn get_agent_core_update_file(
                 "SELECT r.sha256
                  FROM agent_releases r
                  JOIN device_operations o ON o.release_id = r.id
-                 WHERE r.id = ?1 AND o.device_id = ?2 AND o.state = 'queued'
+                 WHERE r.id = ?1 AND o.device_id = ?2
+                   AND (
+                       o.state = 'queued'
+                       OR (o.state = 'unknown' AND o.created_at >= ?3)
+                   )
                    AND (
                        (r.component = 'core-binary' AND o.kind = 'agent.update')
                        OR (r.component = 'android-apk' AND o.kind = 'android.apk_update')
-                   )",
-                params![rel, dev],
+                   )
+                 ORDER BY o.created_at DESC
+                 LIMIT 1",
+                params![rel, dev, resume_cutoff],
                 |r| r.get(0),
             )
             .optional()
@@ -1443,8 +1450,11 @@ async fn get_agent_core_update_file(
         return Err(ApiError::not_found("更新包校验摘要无效。"));
     }
     let path = state.agent_keys.core_updates_dir().join(&digest);
-    let bytes = fs::read(path).map_err(|_| ApiError::not_found("Core 更新包不存在。"))?;
-    build_binary_response(bytes, "application/octet-stream", true)
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    build_range_file_response(&path, range_hdr.as_deref(), "application/octet-stream", true)
 }
 
 /// 为节点日志收集操作签发 10 分钟一次性上传票据（强制校验设备身份与 `log.collect` 操作归属）。
@@ -2197,6 +2207,88 @@ fn build_binary_response(
     if no_store {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(resp)
+}
+
+/// 解析单段 HTTP `Range: bytes=<start>-<end?>` 头；返回 `Some((start, end_inclusive))`。
+fn parse_single_byte_range(raw: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total - 1
+    } else {
+        let parsed: u64 = end_s.trim().parse().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total - 1)
+    };
+    Some((start, end))
+}
+
+/// 从磁盘文件构造支持单段 HTTP `Range`（`206 Partial Content`）与 `Accept-Ranges: bytes` 的二进制响应。
+fn build_range_file_response(
+    path: &std::path::Path,
+    range_header: Option<&str>,
+    content_type: &str,
+    no_store: bool,
+) -> Result<Response, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = fs::File::open(path).map_err(|_| ApiError::not_found("Core 更新包不存在。"))?;
+    let total = file
+        .metadata()
+        .map_err(|_| ApiError::not_found("Core 更新包不存在。"))?
+        .len();
+
+    let Some(raw_range) = range_header else {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(total as usize)
+            .map_err(|_| ApiError::internal("分配更新包响应缓冲区失败。"))?;
+        file.read_to_end(&mut bytes)
+            .map_err(|_| ApiError::not_found("读取 Core 更新包失败。"))?;
+        let mut resp = build_binary_response(bytes, content_type, no_store)?;
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return Ok(resp);
+    };
+
+    let Some((start, end)) = parse_single_byte_range(raw_range, total) else {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total}")) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, val);
+        }
+        resp.headers_mut()
+            .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return Ok(resp);
+    };
+
+    let len = (end - start + 1) as usize;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|_| ApiError::internal("定位更新包续传偏移失败。"))?;
+    let mut chunk = vec![0u8; len];
+    file.read_exact(&mut chunk)
+        .map_err(|_| ApiError::internal("读取更新包续传片段失败。"))?;
+
+    let mut resp = build_binary_response(chunk, content_type, no_store)?;
+    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+        resp.headers_mut().insert(header::CONTENT_RANGE, val);
     }
     Ok(resp)
 }

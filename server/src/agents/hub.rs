@@ -1373,10 +1373,21 @@ impl AgentHub {
                     tx.query_row(
                         "SELECT o.id FROM device_operations o
                          JOIN agent_releases r ON r.id = o.release_id
-                         WHERE o.device_id = ?1 AND o.kind = 'agent.update' AND o.state = 'queued'
+                         WHERE o.device_id = ?1 AND o.kind = 'agent.update'
+                           AND (
+                               o.state = 'queued'
+                               OR (o.state = 'unknown' AND o.detail IN (?5, ?6))
+                           )
                            AND r.sha256 = ?2 AND r.component = ?3 AND r.platform=?4
                          ORDER BY o.created_at DESC LIMIT 1",
-                        params![dev, core_sha256, CORE_UPDATE_COMPONENT, hello_platform.as_str()],
+                        params![
+                            dev,
+                            core_sha256,
+                            CORE_UPDATE_COMPONENT,
+                            hello_platform.as_str(),
+                            LOST_OPERATION,
+                            TRIAL_TIMEOUT
+                        ],
                         |r| r.get::<_, String>(0),
                     )
                     .optional()
