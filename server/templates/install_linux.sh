@@ -71,7 +71,7 @@ http_get() {
     URL="$1"
     OUT="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-redirs 0 --connect-timeout 15 --max-time 600 \
+        curl -fsSL --max-redirs 0 --connect-timeout 15 --max-time 1200 \
             -H "Authorization: Bearer ${AUTH_TOKEN}" \
             "$URL" -o "$OUT"
     else

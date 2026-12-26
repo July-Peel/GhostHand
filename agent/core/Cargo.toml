@@ -1,6 +1,6 @@
 [package]
 name = "ghosthand-core"
-version.workspace = true
+version = "2.0.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "GhostHand 2.0 Rust Core agent with built-in TCPing probe, optional host sampling, native IPC, and audio engine"

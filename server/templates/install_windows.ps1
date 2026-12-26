@@ -92,7 +92,7 @@ function Install-GhostHand {
             }
             $download = Join-Path $stage $name
             Write-Host "Downloading $name..."
-            Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 600 -Uri ($baseUrl + 'files/' + $name) -Headers $headers -OutFile $download
+            Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 1200 -Uri ($baseUrl + 'files/' + $name) -Headers $headers -OutFile $download
             if ((Get-Item -LiteralPath $download).Length -ne $entries[0].size -or
                 (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $entries[0].sha256) {
                 throw "Checksum mismatch for $name. Run the install command again after uploads are complete."

@@ -488,6 +488,8 @@ pub async fn run_single_connection(
     let mut needs_re_enroll = false;
     let mut music_requests = tokio::task::JoinSet::<()>::new();
     let mut file_requests = tokio::task::JoinSet::<()>::new();
+    let mut core_ops =
+        tokio::task::JoinSet::<(String, String, crate::integrations::CoreOpDecision)>::new();
     let loop_reason: String = loop {
         tokio::select! {
             biased;
@@ -534,6 +536,67 @@ pub async fn run_single_connection(
                 }
             }
             Some(_) = file_requests.join_next(), if !file_requests.is_empty() => {}
+            Some(done) = core_ops.join_next(), if !core_ops.is_empty() => {
+                let Ok((op_id, kind_label, decision)) = done else {
+                    continue;
+                };
+                // 在发送重启/升级/回滚/卸载 ACK 前先落盘持久化本地操作意图。
+                if decision.post_ack_uninstall || decision.request_process_restart {
+                    let stage = if decision.post_ack_uninstall {
+                        "uninstall_accepted".to_owned()
+                    } else {
+                        decision
+                            .outcome
+                            .detail
+                            .strip_prefix("stage=")
+                            .and_then(|detail| detail.split_whitespace().next())
+                            .map(|stage| stage.trim_end_matches(':'))
+                            .filter(|stage| {
+                                matches!(
+                                    *stage,
+                                    "accepted" | "staged" | "restarting" | "rollback_requested"
+                                )
+                            })
+                            .unwrap_or("restarting")
+                            .to_owned()
+                    };
+                    let _ = crate::integrations::write_durable_op_intent(
+                        &op_id,
+                        &kind_label,
+                        &stage,
+                    );
+                }
+                let queued = send_reply(
+                    journal,
+                    &outbound,
+                    decision.reply_kind,
+                    &decision.outcome,
+                    true,
+                )
+                .await;
+                if decision.post_ack_uninstall || decision.request_process_restart {
+                    // 使用真实单写者队列排空信号等待可靠 ACK 刷出，绝不以固定 250ms sleep 代替。
+                    let flushed = queued.is_ok()
+                        && outbound
+                            .wait_control_drained(std::time::Duration::from_secs(3))
+                            .await;
+                    if !flushed {
+                        tracing::warn!(
+                            op_id = %op_id,
+                            "operation receipt was not flushed, deferring lifecycle transition"
+                        );
+                        break "operation receipt delivery interrupted".into();
+                    }
+                }
+                if decision.post_ack_uninstall {
+                    crate::integrations::run_post_ack_uninstall(&platform);
+                    crate::integrations::clear_durable_op_intent();
+                }
+                if decision.request_process_restart {
+                    graceful_shutdown = true;
+                    break "agent operation requested restart".into();
+                }
+            }
             Some(done) = music_requests.join_next(), if !music_requests.is_empty() => {
                 if done.is_err() { break "music request interrupted".into(); }
             }
@@ -1470,70 +1533,22 @@ pub async fn run_single_connection(
                     | MessageType::DeviceScreenOff => {
                         if let Ok(op) = env.parse_payload::<gh_protocol::Operation>() {
                             let op_id = op.id.clone();
-                            let kind_label = format!("{:?}", env.msg_type);
-                            let decision = crate::integrations::handle_core_operation(
-                                cfg,
-                                &platform,
-                                &ctx.native_helper,
-                                env.msg_type,
-                                op,
-                            )
-                            .await;
-                            // 在发送重启/升级/回滚/卸载 ACK 前先落盘持久化本地操作意图。
-                            if decision.post_ack_uninstall || decision.request_process_restart {
-                                let stage = if decision.post_ack_uninstall {
-                                    "uninstall_accepted".to_owned()
-                                } else {
-                                    decision
-                                        .outcome
-                                        .detail
-                                        .strip_prefix("stage=")
-                                        .and_then(|detail| detail.split_whitespace().next())
-                                        .map(|stage| stage.trim_end_matches(':'))
-                                        .filter(|stage| {
-                                            matches!(
-                                                *stage,
-                                                "accepted" | "staged" | "restarting" | "rollback_requested"
-                                            )
-                                        })
-                                        .unwrap_or("restarting")
-                                        .to_owned()
-                                };
-                                let _ = crate::integrations::write_durable_op_intent(
-                                    &op_id,
-                                    &kind_label,
-                                    &stage,
-                                );
-                            }
-                            let queued = send_reply(
-                                journal,
-                                &outbound,
-                                decision.reply_kind,
-                                &decision.outcome,
-                                true,
-                            )
-                            .await;
-                            if decision.post_ack_uninstall || decision.request_process_restart {
-                                // 使用真实单写者队列排空信号等待可靠 ACK 刷出，绝不以固定 250ms sleep 代替。
-                                let flushed = queued.is_ok() && outbound
-                                    .wait_control_drained(std::time::Duration::from_secs(3))
-                                    .await;
-                                if !flushed {
-                                    tracing::warn!(
-                                        op_id = %op_id,
-                                        "operation receipt was not flushed, deferring lifecycle transition"
-                                    );
-                                    break "operation receipt delivery interrupted".into();
-                                }
-                            }
-                            if decision.post_ack_uninstall {
-                                crate::integrations::run_post_ack_uninstall(&platform);
-                                crate::integrations::clear_durable_op_intent();
-                            }
-                            if decision.request_process_restart {
-                                graceful_shutdown = true;
-                                break "agent operation requested restart".into();
-                            }
+                            let kind = env.msg_type;
+                            let kind_label = format!("{kind:?}");
+                            let op_cfg = cfg.clone();
+                            let op_platform = platform.clone();
+                            let native = Arc::clone(&ctx.native_helper);
+                            core_ops.spawn(async move {
+                                let decision = crate::integrations::handle_core_operation(
+                                    &op_cfg,
+                                    &op_platform,
+                                    &native,
+                                    kind,
+                                    op,
+                                )
+                                .await;
+                                (op_id, kind_label, decision)
+                            });
                         }
                     }
                     _ => {}
@@ -1557,6 +1572,7 @@ pub async fn run_single_connection(
     }
     drop(calls);
     for (_, worker) in upload_workers.drain() { worker.abort(); }
+    core_ops.abort_all();
     for id in upload_tasks.keys() { ctx.tasks.remove(id); }
     task_journal.recover_interrupted_uploads();
     music_requests.abort_all();

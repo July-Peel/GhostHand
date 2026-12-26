@@ -50,12 +50,31 @@ pub fn verify_leaf_certificate_pin(
     Ok(())
 }
 
+/// 控制端大文件下载（更新包、组件等）的总超时上限（20 分钟）。
+pub const CORE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 /// 构造统一 HTTP 客户端（禁止自动重定向，并将真实 WebPKI + 叶证书指纹固定配置注入底层 TLS 握手）。
 pub fn build_controller_http_client(cfg: &CoreConfig) -> Result<reqwest::Client, ConnectError> {
     let tls = build_controller_tls_config(cfg)?;
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(ConnectError::Http)
+}
+
+/// 构造大文件下载专用 HTTP 客户端：保留证书指纹固定与禁重定向，分离连接/空闲读超时与总时长上限。
+pub fn build_controller_download_http_client(
+    cfg: &CoreConfig,
+    total_timeout: Duration,
+) -> Result<reqwest::Client, ConnectError> {
+    let tls = build_controller_tls_config(cfg)?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(total_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(ConnectError::Http)

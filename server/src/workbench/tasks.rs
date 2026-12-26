@@ -406,12 +406,13 @@ pub(crate) fn sweep_in_tx(
     let mut devices = std::collections::BTreeSet::new();
     // A disconnected or corrupted trial must not keep the upgrade slot
     // occupied forever. A verified late receipt can still resolve this status.
+    // Allow up to 20 minutes for slow binary downloads plus 5 minutes for trial confirmation.
     let mut expired_trials = tx.prepare(
         "UPDATE device_operations SET state='unknown', detail=?1, finished_at=?2
          WHERE state='queued' AND kind IN ('agent.update','agent.rollback')
            AND (detail LIKE 'stage=staged:%' OR detail LIKE 'stage=rollback_requested:%'
                 OR detail=?3)
-           AND created_at<=?2-900000 RETURNING device_id,id,kind",
+           AND created_at<=?2-1500000 RETURNING device_id,id,kind",
     )?;
     let trials = expired_trials
         .query_map(params![crate::agents::hub::TRIAL_TIMEOUT, now, crate::agents::pair::LINUX_UPDATE_RECONNECT], |r| {

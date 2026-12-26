@@ -9,11 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-pub const CORE_VERSION: &str = if cfg!(any(target_os = "android", all(target_os = "linux", feature = "android-module"))) {
-    "2.0.1"
-} else {
-    env!("CARGO_PKG_VERSION")
-};
+pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Error)]
 pub enum CoreConfigError {

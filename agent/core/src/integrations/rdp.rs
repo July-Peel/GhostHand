@@ -145,7 +145,9 @@ mod win_impl {
         CoreRdpSessionEntry, ProcessInformation, StartupInfoW, TokenUser, WtsSessionInfoW,
     };
     use crate::ipc::NativeHelperBridge;
-    use crate::transport::connect::build_controller_http_client;
+    use crate::transport::connect::{
+        build_controller_download_http_client, build_controller_http_client, CORE_DOWNLOAD_TIMEOUT,
+    };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -648,7 +650,7 @@ mod win_impl {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_path_buf))
             })?;
-        let client = build_controller_http_client(cfg).ok()?;
+        let client = build_controller_download_http_client(cfg, CORE_DOWNLOAD_TIMEOUT).ok()?;
         let url = format!("{}/api/agent/components/freerdp", cfg.server.trim_end_matches('/'));
         let resp = tokio::time::timeout(
             Duration::from_secs(25),
@@ -669,7 +671,7 @@ mod win_impl {
             .get("x-ghosthand-sha256")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_ascii_lowercase());
-        let bytes = tokio::time::timeout(Duration::from_secs(60), resp.bytes())
+        let bytes = tokio::time::timeout(CORE_DOWNLOAD_TIMEOUT, resp.bytes())
             .await
             .ok()?
             .ok()?;

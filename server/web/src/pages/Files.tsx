@@ -1,6 +1,6 @@
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { DragEvent, MouseEvent } from 'react'
+import type { DragEvent } from 'react'
 import {
   ActionIcon,
   Badge,
@@ -209,7 +209,6 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
   const [overwriteUpload, setOverwriteUpload] = useState(false)
 
   const [selected, setSelected] = useState<string[]>([])
-  const [lastAnchor, setLastAnchor] = useState('')
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
   const [dialog, setDialog] = useState<InputDialog | null>(null)
@@ -293,7 +292,6 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
     if (busy) return
     setContextMenu(null)
     setSelected([])
-    setLastAnchor('')
     setFilterText('')
     setAddress(path)
     setOffset(0)
@@ -538,37 +536,11 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
     }, { refresh: true })
   }
 
-  function handleRowClick(entry: FileEntry, event: MouseEvent) {
-    if (entry.kind === 'drive') {
-      setSelected([entry.name])
-      setLastAnchor(entry.name)
-      return
-    }
-    if (event.shiftKey && lastAnchor) {
-      const start = entries.findIndex(item => item.name === lastAnchor)
-      const end = entries.findIndex(item => item.name === entry.name)
-      if (start !== -1 && end !== -1) {
-        const [from, to] = start < end ? [start, end] : [end, start]
-        const range = entries.slice(from, to + 1).filter(item => item.kind !== 'drive').map(item => item.name)
-        setSelected(range)
-        return
-      }
-    }
-    if (event.ctrlKey || event.metaKey) {
-      setSelected(prev => prev.includes(entry.name) ? prev.filter(n => n !== entry.name) : [...prev, entry.name])
-      setLastAnchor(entry.name)
-      return
-    }
-    setSelected([entry.name])
-    setLastAnchor(entry.name)
-  }
-
   function toggleCheckbox(entry: FileEntry, checked: boolean) {
     if (entry.kind === 'drive') return
     setSelected(prev => checked
       ? (prev.includes(entry.name) ? prev : [...prev, entry.name])
       : prev.filter(n => n !== entry.name))
-    setLastAnchor(entry.name)
   }
 
   function buildActions(entry?: FileEntry): MenuAction[] {
@@ -691,7 +663,6 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
     if (busy || !online || !listing.data) return
     if (entry && !selectedSet.has(entry.name)) {
       setSelected([entry.name])
-      setLastAnchor(entry.name)
     }
     setContextMenu({ x, y, entry })
   }
@@ -1034,7 +1005,6 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
                       data-drop-active={isDropActive}
                       tabIndex={0}
                       style={{ cursor: 'default', userSelect: 'none' }}
-                      onClick={event => handleRowClick(entry, event)}
                       onDoubleClick={() => !busy && open(entry)}
                       onKeyDown={event => {
                         if (event.target !== event.currentTarget || busy) return

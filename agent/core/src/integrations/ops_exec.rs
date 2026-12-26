@@ -17,7 +17,9 @@ use crate::integrations::ops_models::{
 };
 use crate::integrations::update::verify_release_signature;
 use crate::ipc::NativeHelperBridge;
-use crate::transport::connect::build_controller_http_client;
+use crate::transport::connect::{
+    build_controller_download_http_client, build_controller_http_client, CORE_DOWNLOAD_TIMEOUT,
+};
 
 /// 采集日志原始文本上限（6 MiB），保证压缩后始终远小于服务端 8 MiB 上限。
 const MAX_RAW_LOG_BYTES: usize = 6 << 20;
@@ -668,7 +670,7 @@ async fn download_and_verify_release_bytes(
     cfg: &CoreConfig,
     release: &Release,
 ) -> Result<Vec<u8>, String> {
-    let client = build_controller_http_client(cfg)
+    let client = build_controller_download_http_client(cfg, CORE_DOWNLOAD_TIMEOUT)
         .map_err(|e| format!("构造控制端安全 HTTP 客户端失败：{e}"))?;
     let url = format!("{}/api/agent/core-updates/{}", cfg.server, release.id);
     let mut resp = client
@@ -686,7 +688,11 @@ async fn download_and_verify_release_bytes(
     }
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(release.size as usize).map_err(|_| "更新包缓冲区分配失败。")?;
-    while let Some(chunk) = resp.chunk().await.map_err(|_| "读取更新包失败。")? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取更新包失败：{e}"))?
+    {
         if chunk.len() > release.size as usize - bytes.len() {
             return Err("更新包数据超过签名清单指定的大小。".into());
         }

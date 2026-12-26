@@ -9,9 +9,9 @@ const secret = /(?:password|passphrase|passcode|verification code|one.time code|
 
 function preferredMode(deviceID: string): InputMode {
   try {
-    if (localStorage.getItem('terminal.input.' + deviceID) === 'local') return 'local'
+    if (localStorage.getItem('terminal.input.' + deviceID) === 'live') return 'live'
   } catch { /* Storage may be disabled. */ }
-  return 'live'
+  return 'local'
 }
 
 // One editor per WebSocket. Neither the draft nor history survives a reconnect.

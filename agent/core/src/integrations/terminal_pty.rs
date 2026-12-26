@@ -270,6 +270,7 @@ mod conpty {
     type Handle = *mut core::ffi::c_void;
 
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const INFINITE: u32 = 0xFFFF_FFFF;
@@ -545,7 +546,8 @@ mod conpty {
                 attr,
                 0,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                &con as *const Handle as *const core::ffi::c_void,
+                // This attribute takes the HPCON itself, not the address of the handle.
+                con,
                 std::mem::size_of::<Handle>(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -561,6 +563,9 @@ mod conpty {
 
         let mut startup: StartupInfoExW = unsafe { std::mem::zeroed() };
         startup.startup.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+        // Leave the standard handles null for ConPTY to populate, even when
+        // the parent process has redirected stdin/stdout/stderr.
+        startup.startup.flags = STARTF_USESTDHANDLES;
         startup.attribute_list = attr;
         let mut info = ProcessInformation {
             process: std::ptr::null_mut(),
@@ -693,6 +698,63 @@ mod conpty {
         }
         block.push(0);
         Some(block)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{spawn_with_pty, TerminalIo};
+    use gh_protocol::TerminalShell;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
+
+    async fn check_interactive_shell(shell: TerminalShell, command: &[u8]) {
+        let mut spawned = spawn_with_pty(Some(shell), 120, 32).unwrap();
+        let TerminalIo::Pty {
+            mut reader,
+            mut writer,
+            ..
+        } = spawned.io
+        else {
+            panic!("{shell:?} fell back to pipes");
+        };
+        let mut output = Vec::new();
+        let result = timeout(Duration::from_secs(15), async {
+            let mut buf = [0; 4096];
+            let mut sent = false;
+            loop {
+                let n = reader.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "{shell:?} closed before returning a result");
+                output.extend_from_slice(&buf[..n]);
+                if !sent && output.contains(&b'>') {
+                    writer.write_all(command).await.unwrap();
+                    writer.flush().await.unwrap();
+                    output.clear();
+                    sent = true;
+                }
+                // Only the evaluated result counts, never the echoed command.
+                if sent && output.windows(5).any(|s| s == b"80235") {
+                    break;
+                }
+            }
+        })
+        .await;
+        spawned.child.kill().await;
+        assert!(
+            result.is_ok(),
+            "{shell:?} timed out: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[tokio::test]
+    async fn powershell_conpty_round_trip() {
+        check_interactive_shell(TerminalShell::Powershell, b"12345 + 67890\r").await;
+    }
+
+    #[tokio::test]
+    async fn cmd_conpty_round_trip() {
+        check_interactive_shell(TerminalShell::Cmd, b"set /a 12345 + 67890\r").await;
     }
 }
 

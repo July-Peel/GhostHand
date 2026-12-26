@@ -639,8 +639,8 @@ export function TerminalSurface({
   const [title, updateTitle] = useState('')
   const [notice, setNotice] = useState('')
   const controls = useRef<ReturnType<typeof attachTerminal>>(undefined)
-  const [mode, setMode] = useState<InputMode>('live')
-  const [phase, setPhase] = useState<InputPhase>('waiting')
+  const [mode, setMode] = useState<InputMode>('local')
+  const [phase, setPhase] = useState<InputPhase>('editing')
   const statusText = notice || (mode === 'local' && status.state === 'connected' ? phaseHints[phase] : status.text)
 
   useLayoutEffect(() => {
