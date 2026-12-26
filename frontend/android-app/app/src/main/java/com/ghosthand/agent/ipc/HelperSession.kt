@@ -249,7 +249,7 @@ internal class HelperSession(
                     } catch (_: CancellationException) {
                         response = error("E_CANCELLED")
                     } catch (failure: ToolError) {
-                        log.warn("Android 工具执行失败：$method/${params.string("tool_name")} -> ${failure.message}")
+                        log.warn("Android 工具执行失败：$method/${params.string("tool_name")} -> ${failure.message}", failure)
                         response = error(failure.message.orEmpty())
                     } catch (failure: IllegalArgumentException) {
                         response = error(failure.message?.takeIf { it.isNotBlank() } ?: "E_TOOL_ARGUMENTS")
