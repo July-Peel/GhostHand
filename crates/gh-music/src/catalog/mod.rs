@@ -202,7 +202,7 @@ fn parse_song(platform: MusicPlatform, row: &Value) -> Option<TrackCandidate> {
         }
     }
     let artist = clean(&artist);
-    let album = clean(
+    let album_name = clean(
         &field(
             row,
             &[
@@ -218,16 +218,16 @@ fn parse_song(platform: MusicPlatform, row: &Value) -> Option<TrackCandidate> {
         .unwrap_or_default(),
     );
     let pic = url_field(row, &["pic", "picUrl", "cover", "img"])
-        .or_else(|| url_field(self::album(row), &["picUrl", "pic", "cover"]))
+        .or_else(|| url_field(album(row), &["picUrl", "pic", "cover"]))
         .unwrap_or_default();
-    let version_tag = crate::matching::detect_version_tag(&title, &artist, &album);
+    let version_tag = crate::matching::detect_version_tag(&title, &artist, &album_name);
     Some(TrackCandidate {
         track_id: format_track_id(platform, &id),
         platform,
         song_id: id,
         title,
         artist,
-        album,
+        album: album_name,
         duration_ms: duration(row),
         version_tag,
         is_original: version_tag == VersionTag::Original,
