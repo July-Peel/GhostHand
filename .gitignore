@@ -15,19 +15,16 @@
 /target/
 **/dist/
 **/node_modules/
-backend/out/
-backend/bin/
 *.exe
 
 # Windows Helper (.NET / Visual Studio / Installer)
-frontend/helper-windows/.vs/
-frontend/helper-windows/**/bin/
-frontend/helper-windows/**/obj/
-frontend/helper-windows/installer/Output/
+agent/helper-windows/.vs/
+agent/helper-windows/**/bin/
+agent/helper-windows/**/obj/
+agent/helper-windows/installer/Output/
 
 # 运行时数据、本地数据库与环境变量
 data/
-backend/data/
 *.db
 *.db-*
 .env
@@ -39,6 +36,6 @@ backend/data/
 Thumbs.db
 
 # Android build output and local SDK configuration
-frontend/android-app/.gradle/
-frontend/android-app/**/build/
-frontend/android-app/local.properties
+agent/android-app/.gradle/
+agent/android-app/**/build/
+agent/android-app/local.properties

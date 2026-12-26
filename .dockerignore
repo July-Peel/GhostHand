@@ -5,8 +5,10 @@
 **/.env
 **/.env.*
 target
-backend
-frontend
+agent/android-app
+agent/android-module
+agent/chrome-extension
+agent/helper-windows
 doc
 计划文档
 示范文件

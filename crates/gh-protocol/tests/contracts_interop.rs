@@ -1,4 +1,4 @@
-//! Integration tests verifying `gh-protocol` against shared `contracts/` vectors.
+//! Integration tests verifying `gh-protocol` against shared wire and IPC vectors.
 
 use gh_protocol::{
     music_bundle_hash, sha256_hex, Envelope, HelloPayload, HelperFrame, LineFrameDecoder,
@@ -9,7 +9,7 @@ use gh_protocol::{
 
 #[test]
 fn v1_wire_vectors_match_go_compat_byte_for_byte() {
-    let raw = include_str!("../../../contracts/wire/v1-vectors.json");
+    let raw = include_str!("fixtures/v1-vectors.json");
     let doc: serde_json::Value = serde_json::from_str(raw).expect("valid vectors JSON");
 
     let hello_legacy: Envelope = serde_json::from_value(doc["hello_legacy"].clone()).unwrap();
@@ -65,7 +65,7 @@ fn v1_wire_vectors_match_go_compat_byte_for_byte() {
 
 #[test]
 fn probe_wire_vectors_roundtrip() {
-    let raw = include_str!("../../../contracts/wire/probe-v1-vectors.json");
+    let raw = include_str!("fixtures/probe-v1-vectors.json");
     let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
 
     let cfg: ProbeConfigurePayload = serde_json::from_value(doc["probe_configure"].clone()).unwrap();
@@ -85,7 +85,7 @@ fn probe_wire_vectors_roundtrip() {
 
 #[test]
 fn ipc_vectors_parse_and_reject_invalid_frames() {
-    let raw = include_str!("../../../contracts/ipc/helper-jsonrpc-v1.json");
+    let raw = include_str!("fixtures/helper-jsonrpc-v1.json");
     let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
     let mut decoder = LineFrameDecoder::new(ANDROID_IPC_MAX_FRAME_BYTES);
     for valid in doc["valid_frames"].as_array().unwrap() {

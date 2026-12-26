@@ -13,7 +13,7 @@ pub const BROWSER_HOST_NAME: &str = "com.ghosthand.nativemessage";
 /// GhostHand Chrome 扩展来源 URI。
 pub const BROWSER_ORIGIN: &str = "chrome-extension://mfbgehccogcjllkhnmhdkhfmbfbgjjnh/";
 
-/// 扩展包版本号（与 `frontend/chrome-extension/manifest.json` 保持一致）。
+/// 扩展包版本号（与 `agent/chrome-extension/manifest.json` 保持一致）。
 pub const BROWSER_BUNDLE_VERSION: &str = "1.0.0";
 
 /// 判断命令行参数是否包含 Chrome/Edge 拉起 Native Messaging Host 时的约定来源参数（兼容 `--parent-window` 位于首参数的情况）。
@@ -91,7 +91,7 @@ pub fn cleanup_after_browser_ext_uninstall(browser: &str) {
     }
 }
 
-/// 将内置的 `frontend/chrome-extension` 静态资源解包至 `ProgramData\GhostHand\chrome-extension\1.0.0` 并注册 Native Messaging Host。
+/// 将内置的 `agent/chrome-extension` 静态资源解包至 `ProgramData\GhostHand\chrome-extension\1.0.0` 并注册 Native Messaging Host。
 pub fn unpack_windows_browser_bundle(browser: &str) -> Result<UnpackedBrowserBundle, String> {
     #[cfg(windows)]
     {
@@ -123,35 +123,35 @@ mod win_bundle {
     const EMBEDDED_FILES: &[(&str, &[u8])] = &[
         (
             "manifest.json",
-            include_bytes!("../../../../frontend/chrome-extension/manifest.json"),
+            include_bytes!("../../../chrome-extension/manifest.json"),
         ),
         (
             "background.js",
-            include_bytes!("../../../../frontend/chrome-extension/background.js"),
+            include_bytes!("../../../chrome-extension/background.js"),
         ),
         (
             "content-script.js",
-            include_bytes!("../../../../frontend/chrome-extension/content-script.js"),
+            include_bytes!("../../../chrome-extension/content-script.js"),
         ),
         (
             "icons/icon16.png",
-            include_bytes!("../../../../frontend/chrome-extension/icons/icon16.png"),
+            include_bytes!("../../../chrome-extension/icons/icon16.png"),
         ),
         (
             "icons/icon48.png",
-            include_bytes!("../../../../frontend/chrome-extension/icons/icon48.png"),
+            include_bytes!("../../../chrome-extension/icons/icon48.png"),
         ),
         (
             "icons/icon128.png",
-            include_bytes!("../../../../frontend/chrome-extension/icons/icon128.png"),
+            include_bytes!("../../../chrome-extension/icons/icon128.png"),
         ),
         (
             "js/html2canvas.js",
-            include_bytes!("../../../../frontend/chrome-extension/js/html2canvas.js"),
+            include_bytes!("../../../chrome-extension/js/html2canvas.js"),
         ),
         (
             "js/jquery-3.6.0.min.js",
-            include_bytes!("../../../../frontend/chrome-extension/js/jquery-3.6.0.min.js"),
+            include_bytes!("../../../chrome-extension/js/jquery-3.6.0.min.js"),
         ),
     ];
 

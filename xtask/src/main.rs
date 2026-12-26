@@ -288,10 +288,10 @@ fn write_module_zip(
 /// 收集并编译纯 Rust Android Core + 内嵌精简模块的原版 Kotlin APK + 完整 Root 模块 ZIP，
 /// 生成带 SHA-256 摘要的发布清单（对齐旧版 `scripts/build-android.go` 两步构建）。
 fn run_build_android(opts: &AndroidBuildOptions) -> Result<Vec<PackagedArtifactSummary>, String> {
-    let module_dir = opts.repo_root.join("frontend").join("android-module");
-    let apk_dir = opts.repo_root.join("frontend").join("android-app");
+    let module_dir = opts.repo_root.join("agent").join("android-module");
+    let apk_dir = opts.repo_root.join("agent").join("android-app");
     if !module_dir.is_dir() || !apk_dir.is_dir() {
-        return Err("missing frontend/android-module or frontend/android-app directory".into());
+        return Err("missing agent/android-module or agent/android-app directory".into());
     }
     if opts.dry_run {
         println!(

@@ -23,7 +23,7 @@ pub const BROWSER_MAX_REQUEST_BYTES: usize = 512 << 10;
 /// 单条来自扩展的响应帧最大字节数（8 MiB）。
 pub const BROWSER_MAX_RESPONSE_BYTES: usize = 8 << 20;
 
-/// 扩展响应帧解析结构（对齐 `frontend/chrome-extension/background.js` 与 Go `browserResponse`）。
+/// 扩展响应帧解析结构（对齐 `agent/chrome-extension/background.js` 与 Go `browserResponse`）。
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrowserBridgeReply {
     #[serde(rename = "requestId", default)]

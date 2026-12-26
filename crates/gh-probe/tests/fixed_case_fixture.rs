@@ -4,7 +4,7 @@ use gh_probe::{compute_window_stats, TcpSample};
 
 #[test]
 fn tcping_fixed_case_fixture_matches_expected_stats() {
-    let fixture_raw = include_str!("../../../tests/fixtures/probe/tcping-fixed-case.json");
+    let fixture_raw = include_str!("fixtures/tcping-fixed-case.json");
     let fixture: serde_json::Value = serde_json::from_str(fixture_raw).unwrap();
     let samples: Vec<TcpSample> = serde_json::from_value(fixture["samples"].clone()).unwrap();
     let stats = compute_window_stats(&samples);

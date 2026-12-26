@@ -1,4 +1,4 @@
 server/templates/install_linux.sh text eol=lf
-frontend/android-module/*.sh text eol=lf
-frontend/android-module/module.prop text eol=lf
-frontend/android-module/sepolicy.rule text eol=lf
+agent/android-module/*.sh text eol=lf
+agent/android-module/module.prop text eol=lf
+agent/android-module/sepolicy.rule text eol=lf

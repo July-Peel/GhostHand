@@ -793,9 +793,8 @@ mod win_impl {
             .unwrap_or(false)
     }
 
-    /// 嵌入经生产验证的 Go 1.0 RDP 证书与防火墙探测脚本（先输出证书 JSON，再做可选防火墙探测）。
-    const RDP_PREFLIGHT_SCRIPT: &str =
-        include_str!("../../../../frontend/core/cmd/core/rdp_preflight_windows.ps1");
+    /// 嵌入经生产验证的 RDP 证书与防火墙探测脚本（先输出证书 JSON，再做可选防火墙探测）。
+    const RDP_PREFLIGHT_SCRIPT: &str = include_str!("rdp_preflight_windows.ps1");
 
     /// 通过本机 PowerShell 探测 RDP 监听器真实绑定证书的 SHA-256 指纹（`Win32_TSGeneralSetting` →
     /// `LocalMachine\My` → `LocalMachine\Remote Desktop` 并校验有效期），以及可选的入站防火墙放行状态。

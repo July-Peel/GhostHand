@@ -1,9 +1,9 @@
 # GhostHand 2.0 Multi-Stage Container Build (Node 22 Web + Rust Server + Non-root Distroless)
 FROM node:22-alpine AS web
 WORKDIR /src/web
-COPY backend/web/package.json backend/web/package-lock.json ./
+COPY server/web/package.json server/web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
-COPY backend/web/ ./
+COPY server/web/ ./
 RUN npm run build
 
 FROM rust:bookworm AS server
@@ -13,7 +13,7 @@ COPY crates/ ./crates/
 COPY server/ ./server/
 COPY agent/ ./agent/
 COPY xtask/ ./xtask/
-COPY --from=web /src/web/dist/ ./backend/web/dist/
+COPY --from=web /src/web/dist/ ./server/web/dist/
 RUN cargo build --release --package ghosthand-server \
     && install -d /out/rootfs/data \
     && touch /out/rootfs/data/.keep
