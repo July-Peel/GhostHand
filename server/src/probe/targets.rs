@@ -54,6 +54,8 @@ pub struct StoredProbeTarget {
     pub preset_id: Option<String>,
     #[serde(default)]
     pub color: String,
+    #[serde(default)]
+    pub sort_order: i32,
 }
 
 impl StoredProbeTarget {
@@ -165,14 +167,14 @@ pub(super) fn read_device_targets(
 ) -> rusqlite::Result<Vec<StoredProbeTarget>> {
     let sql = if include_retired {
         "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                    enabled, created_at, updated_at, retired_at, preset_id, color
+                    enabled, created_at, updated_at, retired_at, preset_id, color, sort_order
              FROM probe_targets WHERE device_id = ?1
-             ORDER BY retired_at IS NOT NULL ASC, created_at ASC, target_id ASC"
+             ORDER BY retired_at IS NOT NULL ASC, sort_order ASC, created_at ASC, target_id ASC"
     } else {
         "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                    enabled, created_at, updated_at, retired_at, preset_id, color
+                    enabled, created_at, updated_at, retired_at, preset_id, color, sort_order
              FROM probe_targets WHERE device_id = ?1 AND retired_at IS NULL
-             ORDER BY created_at ASC, target_id ASC"
+             ORDER BY sort_order ASC, created_at ASC, target_id ASC"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![dev], |r| {
@@ -191,6 +193,7 @@ pub(super) fn read_device_targets(
             retired_at: r.get(11)?,
             preset_id: r.get(12)?,
             color: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            sort_order: r.get::<_, i64>(14)? as i32,
         })
     })?;
     let mut list = Vec::new();
@@ -245,11 +248,19 @@ pub async fn create_probe_target(
                 return Err(TargetRepoError::DuplicateEndpoint);
             }
 
+            let next_sort: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM probe_targets WHERE device_id = ?1 AND retired_at IS NULL",
+                    params![dev],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::Sqlite)?;
+
             tx.execute(
                 "INSERT INTO probe_targets(
                     target_id, device_id, label, host, port, family,
-                    interval_ms, timeout_ms, enabled, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                    interval_ms, timeout_ms, enabled, created_at, updated_at, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
                 params![
                     target_id,
                     dev,
@@ -260,7 +271,8 @@ pub async fn create_probe_target(
                     norm.interval_ms as i64,
                     norm.timeout_ms as i64,
                     norm.enabled as i64,
-                    now
+                    now,
+                    next_sort
                 ],
             )
             .map_err(DbError::Sqlite)?;
@@ -317,7 +329,7 @@ pub async fn update_probe_target(
             let existing: Option<StoredProbeTarget> = tx
                 .query_row(
                     "SELECT target_id, device_id, label, host, port, family, interval_ms, timeout_ms,
-                            enabled, created_at, updated_at, retired_at, preset_id, color
+                            enabled, created_at, updated_at, retired_at, preset_id, color, sort_order
                      FROM probe_targets
                      WHERE device_id = ?1 AND target_id = ?2 AND retired_at IS NULL",
                     params![dev, tid],
@@ -337,6 +349,7 @@ pub async fn update_probe_target(
                             retired_at: r.get(11)?,
                             preset_id: r.get(12)?,
                             color: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                            sort_order: r.get::<_, i64>(14)? as i32,
                         })
                     },
                 )
@@ -388,8 +401,8 @@ pub async fn update_probe_target(
                 tx.execute(
                     "INSERT INTO probe_targets(
                         target_id, device_id, label, host, port, family,
-                        interval_ms, timeout_ms, enabled, created_at, updated_at, color
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                        interval_ms, timeout_ms, enabled, created_at, updated_at, color, sort_order
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
                     params![
                         new_tid,
                         dev,
@@ -401,7 +414,8 @@ pub async fn update_probe_target(
                         norm.timeout_ms as i64,
                         norm.enabled as i64,
                         now,
-                        cur.color
+                        cur.color,
+                        cur.sort_order as i64
                     ],
                 )
                 .map_err(DbError::Sqlite)?;
@@ -431,7 +445,7 @@ pub async fn update_probe_target(
     res
 }
 
-/// Retire a target (`enabled = 0, retired_at = now`) while preserving historical metrics until expiry.
+/// Mark a target as retired (`enabled = 0, retired_at = now`) so its history and row can be purged immediately.
 pub async fn retire_probe_target(
     main: &SqliteStore,
     device_id: &str,
@@ -468,6 +482,59 @@ pub async fn retire_probe_target(
         .await?;
 
     res
+}
+
+/// Update display ordering (`sort_order`) for a device's active probe targets.
+pub async fn reorder_probe_targets(
+    main: &SqliteStore,
+    device_id: &str,
+    target_ids: &[String],
+) -> Result<(), DbError> {
+    let dev = device_id.to_owned();
+    let requested = target_ids.to_vec();
+    let now = now_unix_ms();
+
+    main.write(move |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT target_id FROM probe_targets
+             WHERE device_id = ?1 AND retired_at IS NULL
+             ORDER BY sort_order ASC, created_at ASC, target_id ASC",
+        )?;
+        let current: Vec<String> = stmt
+            .query_map(params![dev], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if current.is_empty() {
+            return Ok(());
+        }
+
+        let current_set: std::collections::HashSet<&str> =
+            current.iter().map(String::as_str).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut ordered = Vec::with_capacity(current.len());
+
+        for tid in &requested {
+            if current_set.contains(tid.as_str()) && seen.insert(tid.as_str()) {
+                ordered.push(tid.as_str());
+            }
+        }
+        for tid in &current {
+            if seen.insert(tid.as_str()) {
+                ordered.push(tid.as_str());
+            }
+        }
+
+        for (idx, tid) in ordered.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE probe_targets SET sort_order = ?1, updated_at = ?2
+                 WHERE device_id = ?3 AND target_id = ?4 AND retired_at IS NULL",
+                params![idx as i64, now, dev, tid],
+            )?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub(super) fn bump_config_revision(

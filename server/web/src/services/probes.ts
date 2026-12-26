@@ -49,6 +49,7 @@ export type ProbeTarget = {
   interval_ms: number
   timeout_ms: number
   color?: string
+  sort_order?: number
   enabled: boolean
   retired_at: number | null
   effective_interval_ms: number | null
@@ -90,6 +91,7 @@ export type DeviceTcpSeriesItem = {
   label: string
   endpoint: string
   color: string
+  sort_order?: number
   enabled: boolean
   retired_at: number | null
   step: 'raw' | '1m' | '1h'
@@ -281,12 +283,10 @@ export function isDeviceProbeEligibleClient(device: Device): { eligible: boolean
   return { eligible: true, reason: null }
 }
 
-/** Pick representative target for device card (Stage 2 B02.1 #5):
- * prefer latest-abnormal enabled target (tie-break by stable target_id), else first enabled target. */
+/** Pick representative target for device card:
+ * prefer latest-abnormal enabled target in user sort order, else first enabled target. */
 export function selectRepresentativeTarget(targets: ProbeTarget[]): ProbeTarget | null {
-  const active = targets
-    .filter(t => t.enabled && t.retired_at === null)
-    .sort((a, b) => a.target_id.localeCompare(b.target_id))
+  const active = targets.filter(t => t.enabled && t.retired_at === null)
   if (active.length === 0) return null
   const abnormal = active.find(t => t.stats_5m.latest_outcome !== null && t.stats_5m.latest_outcome !== 'ok')
   return abnormal ?? active[0]
@@ -476,6 +476,24 @@ export const probeService = {
       return await request<DeviceProbeDetail>(
         `${deviceProbeBase(deviceId)}/targets/${encodeURIComponent(targetId)}/delete`,
         post({ expected_revision: expectedRevision }, csrf),
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async reorderTargets(
+    deviceId: string,
+    targetIds: string[],
+    csrf: string,
+  ): Promise<DeviceProbeDetail> {
+    if (isDevMockEnabled()) {
+      return mutateMockProbe(deviceId, { kind: 'reorder_targets', targetIds })
+    }
+    try {
+      return await request<DeviceProbeDetail>(
+        `${deviceProbeBase(deviceId)}/targets/reorder`,
+        post({ target_ids: targetIds }, csrf),
       )
     } catch (err) {
       wrapLegacyNotFound(err)

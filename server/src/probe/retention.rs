@@ -153,11 +153,72 @@ pub async fn run_retention_sweep(metrics: &SqliteStore) -> Result<(), DbError> {
         .await
 }
 
-/// Retired identifiers remain queryable until their final possible hour expires.
-pub async fn prune_retired_targets(main: &SqliteStore) -> Result<(), DbError> {
-    let cutoff = now_unix_ms() / STEP_1H_MS * STEP_1H_MS - HOUR_RETENTION_MS;
-    main.write(move |tx| {
-        tx.execute("DELETE FROM probe_targets WHERE enabled=0 AND retired_at < ?1", [cutoff])?;
-        Ok(())
-    }).await
+/// Immediately purge all retired targets: delete their historical samples and buckets
+/// from `metrics.db`, evict them from the in-memory 5m window cache, and remove the
+/// retired rows from `probe_targets` in `main.db`.
+pub async fn purge_retired_targets(
+    stores: &DbStores,
+    windows: &TcpWindowCache,
+) -> Result<usize, DbError> {
+    let Some(metrics) = &stores.metrics else {
+        return Ok(0);
+    };
+    let retired: Vec<(String, String)> = stores
+        .main
+        .read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT device_id, target_id FROM probe_targets WHERE retired_at IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for item in rows {
+                list.push(item?);
+            }
+            Ok(list)
+        })
+        .await?;
+
+    if retired.is_empty() {
+        return Ok(0);
+    }
+
+    for (device_id, target_id) in &retired {
+        windows.clear_target(device_id, target_id);
+    }
+
+    let retired_metrics = retired.clone();
+    metrics
+        .write(move |tx| {
+            for (device_id, target_id) in &retired_metrics {
+                tx.execute(
+                    "DELETE FROM tcping_samples WHERE device_id = ?1 AND target_id = ?2",
+                    params![device_id, target_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM tcping_buckets WHERE device_id = ?1 AND target_id = ?2",
+                    params![device_id, target_id],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
+    let count = retired.len();
+    stores
+        .main
+        .write(move |tx| {
+            for (device_id, target_id) in &retired {
+                tx.execute(
+                    "DELETE FROM probe_targets
+                     WHERE device_id = ?1 AND target_id = ?2 AND retired_at IS NOT NULL",
+                    params![device_id, target_id],
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+
+    Ok(count)
 }

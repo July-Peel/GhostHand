@@ -216,6 +216,7 @@ export function WorkspaceShell({
       return (
         <OverviewPage
           devices={devices}
+          csrfToken={session.csrf_token}
           loading={query.isPending}
           error={query.isError ? errorText(query.error) : null}
           onRetry={() => void query.refetch()}

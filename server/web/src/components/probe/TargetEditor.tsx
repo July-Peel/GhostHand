@@ -107,7 +107,7 @@ export function TargetEditor({
           </SimpleGrid>
 
           <Checkbox size="xs" label="保存后立即启用" checked={enabled} onChange={e => setEnabled(e.currentTarget.checked)} />
-          {willRetire && <Alert color="yellow" variant="light" py={6}><Text size="xs">修改地址/端口/地址族/超时将创建新目标，保留原历史曲线。</Text></Alert>}
+          {willRetire && <Alert color="yellow" variant="light" py={6}><Text size="xs">修改地址/端口/地址族/超时将重建目标，原目标的历史记录会被清空。</Text></Alert>}
           {(fieldError || error) && <Alert color="red" variant="light" py={6}><Text size="xs">{fieldError || error}</Text></Alert>}
 
           <Group justify="flex-end" gap="xs">

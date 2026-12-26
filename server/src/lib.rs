@@ -95,6 +95,9 @@ pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), 
     let probe_host_cache = Arc::new(HostStateCache::new());
     let probe_live = ProbeLiveHub::new();
 
+    if let Err(err) = crate::probe::purge_retired_targets(&stores, &probe_windows).await {
+        tracing::warn!(error = %err, "startup retired target purge failed");
+    }
     if let Some(metrics) = &stores.metrics {
         let _ = probe_windows.hydrate_from_metrics(metrics).await;
     }
@@ -178,7 +181,12 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
                     if let Some(metrics) = &maint_state.stores.metrics {
                         if let Err(err) = run_retention_sweep(metrics).await {
                             tracing::warn!(error = %err, "metrics retention failed");
-                        } else if let Err(err) = crate::probe::prune_retired_targets(&maint_state.stores.main).await {
+                        } else if let Err(err) = crate::probe::purge_retired_targets(
+                            &maint_state.stores,
+                            &maint_state.probe_windows,
+                        )
+                        .await
+                        {
                             tracing::warn!(error = %err, "retired target cleanup failed");
                         }
                     }

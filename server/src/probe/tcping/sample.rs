@@ -126,7 +126,15 @@ pub async fn ingest_tcp_result(
         .await?;
 
     if inserted {
-        windows.push_sample(sample.clone());
+        let still_allowed = runtime.get(device_id).is_some_and(|s| {
+            s.enabled
+                && s.conn_gen == conn_gen
+                && s.revision == payload.revision
+                && s.allowed_targets.contains_key(&payload.target_id)
+        });
+        if still_allowed {
+            windows.push_sample(sample.clone());
+        }
         Ok(Some(sample))
     } else {
         Ok(None)

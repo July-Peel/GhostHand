@@ -37,7 +37,7 @@ import {
   probeTargetHistoryKey,
   selectRepresentativeTarget,
 } from '../services/probes'
-import type { ProbeTarget, ProbeTargetMutationInput, ProbeWindowKey } from '../services/probes'
+import type { DeviceProbeDetail, ProbeTarget, ProbeTargetMutationInput, ProbeWindowKey } from '../services/probes'
 import { useProbeStore } from '../state/probeStore'
 import { ProbeSwitch } from '../components/probe/ProbeSwitch'
 import { TargetEditor } from '../components/probe/TargetEditor'
@@ -91,12 +91,16 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const config = configQuery.data
   const presets = presetsQuery.data ?? []
 
-  const boundPresetIds = useMemo(() => {
+  const activeTargets = useMemo(() => {
     if (!config) return []
-    return config.targets
-      .filter(t => t.retired_at === null && t.preset_id)
-      .map(t => t.preset_id as string)
+    return config.targets.filter(t => t.retired_at === null)
   }, [config])
+
+  const boundPresetIds = useMemo(() => {
+    return activeTargets
+      .filter(t => t.preset_id)
+      .map(t => t.preset_id as string)
+  }, [activeTargets])
 
   const activePresetIds = selectedPresetIds ?? boundPresetIds
   const bindingsDirty = useMemo(() => {
@@ -111,20 +115,20 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   }, [boundPresetIds, selectedPresetIds])
 
   const selectedTarget = useMemo(() => {
-    if (!config || config.targets.length === 0) return null
+    if (activeTargets.length === 0) return null
     if (urlTarget) {
-      const matched = config.targets.find(t => t.target_id === urlTarget)
+      const matched = activeTargets.find(t => t.target_id === urlTarget)
       if (matched) return matched
     }
-    return selectRepresentativeTarget(config.targets) ?? config.targets[0]
-  }, [config, urlTarget])
+    return selectRepresentativeTarget(activeTargets) ?? activeTargets[0]
+  }, [activeTargets, urlTarget])
 
   useEffect(() => {
     if (!config || !urlTarget) return
-    if (!config.targets.some(t => t.target_id === urlTarget)) {
+    if (!activeTargets.some(t => t.target_id === urlTarget)) {
       setSearchParams(p => { p.delete('target') }, true)
     }
-  }, [config, urlTarget, setSearchParams])
+  }, [config, activeTargets, urlTarget, setSearchParams])
 
   const seriesQuery = useQuery({
     queryKey: probeSeriesKey(device.id, windowKey),
@@ -228,12 +232,15 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
   const updateTarget = useMutation({
     mutationFn: ({ targetId: tid, input }: { targetId: string; input: Partial<ProbeTargetMutationInput> & { expected_revision: number } }) =>
       probeService.updateTarget(device.id, tid, input, session.csrf_token),
-    onSuccess: updated => {
+    onSuccess: (updated, vars) => {
       setConflictBanner('')
       setEditorMode('closed')
       client.setQueryData(probeConfigKey(device.id), updated)
       void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: devicesKey })
+      if (updated.active_target_id && updated.active_target_id !== vars.targetId && urlTarget === vars.targetId) {
+        setSearchParams(p => { p.set('target', updated.active_target_id!) }, true)
+      }
     },
     onError: handleMutationError,
   })
@@ -244,7 +251,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     onSuccess: updated => {
       setConflictBanner('')
       client.setQueryData(probeConfigKey(device.id), updated)
-      notifications.show({ message: '目标已退役', color: 'teal' })
+      notifications.show({ message: '目标已删除', color: 'teal' })
       void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: devicesKey })
@@ -252,12 +259,54 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     onError: handleMutationError,
   })
 
+  const reorderTargets = useMutation({
+    mutationFn: (targetIds: string[]) =>
+      probeService.reorderTargets(device.id, targetIds, session.csrf_token),
+    onMutate: async targetIds => {
+      const key = probeConfigKey(device.id)
+      await client.cancelQueries({ queryKey: key })
+      const previous = client.getQueryData<DeviceProbeDetail>(key)
+      if (previous) {
+        const byId = new Map(previous.targets.map(t => [t.target_id, t]))
+        const ordered: ProbeTarget[] = []
+        const seen = new Set<string>()
+        for (const id of targetIds) {
+          const item = byId.get(id)
+          if (item && !seen.has(id)) {
+            seen.add(id)
+            ordered.push(item)
+          }
+        }
+        for (const t of previous.targets) {
+          if (!seen.has(t.target_id)) ordered.push(t)
+        }
+        client.setQueryData<DeviceProbeDetail>(key, {
+          ...previous,
+          targets: ordered.map((t, idx) => ({ ...t, sort_order: idx })),
+        })
+      }
+      return { previous }
+    },
+    onSuccess: updated => {
+      client.setQueryData(probeConfigKey(device.id), updated)
+      void client.invalidateQueries({ queryKey: probeSeriesKey(device.id, windowKey) })
+      void client.invalidateQueries({ queryKey: devicesKey })
+    },
+    onError: (err, _targetIds, ctx) => {
+      if (ctx?.previous) {
+        client.setQueryData(probeConfigKey(device.id), ctx.previous)
+      }
+      notifications.show({ message: errorText(err), color: 'red' })
+    },
+  })
+
   const mutationBusy =
     updateConfig.isPending ||
     syncBindings.isPending ||
     createTarget.isPending ||
     updateTarget.isPending ||
-    deleteTarget.isPending
+    deleteTarget.isPending ||
+    reorderTargets.isPending
 
   function togglePreset(presetId: string) {
     const current = new Set(activePresetIds)
@@ -266,11 +315,11 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
     setSelectedPresetIds(Array.from(current))
   }
 
-  function confirmRetire(target: ProbeTarget) {
+  function confirmDelete(target: ProbeTarget) {
     modals.openConfirmModal({
-      title: `退役目标「${target.label}」`,
-      children: <Text size="sm">设备将停止探测此目标，历史记录将保留至过期。</Text>,
-      labels: { confirm: '确认退役', cancel: '取消' },
+      title: `删除目标「${target.label}」`,
+      children: <Text size="sm">设备将停止探测此目标，并立即删除其历史记录。</Text>,
+      labels: { confirm: '确认删除', cancel: '取消' },
       confirmProps: { color: 'red' },
       onConfirm: () => deleteTarget.mutate(target),
     })
@@ -458,9 +507,14 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
 
                   <Card padding="md">
                     <Stack gap="sm">
-                      <Title order={5}>监测目标</Title>
+                      <Group justify="space-between" wrap="wrap" gap="xs">
+                        <Title order={5}>监测目标</Title>
+                        {activeTargets.length > 1 && (
+                          <Text size="xs" c="dimmed">拖拽可调整顺序，设备主页展示前 3 个启用的探针</Text>
+                        )}
+                      </Group>
                       <TargetTable
-                        targets={config.targets}
+                        targets={activeTargets}
                         selectedTargetId={selectedTarget?.target_id ?? null}
                         busy={mutationBusy}
                         onSelect={tid => setSearchParams(p => { p.set('target', tid) }, true)}
@@ -469,7 +523,8 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                           targetId: target.target_id,
                           input: { expected_revision: config.revision, enabled: !target.enabled },
                         })}
-                        onRetire={confirmRetire}
+                        onDelete={confirmDelete}
+                        onReorder={targetIds => reorderTargets.mutate(targetIds)}
                       />
                     </Stack>
                   </Card>

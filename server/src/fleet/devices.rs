@@ -33,6 +33,7 @@ pub struct DeviceDto {
     pub ssh_managed: bool,
     pub revoked: bool,
     pub music_download_manage: bool,
+    pub sort_order: i32,
     pub probe: DeviceProbeSummaryDto,
 }
 
@@ -67,10 +68,10 @@ pub async fn list_devices_with_probes(
                         EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id = d.id AND c.revoked_at IS NOT NULL) AS is_revoked,
                         EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state = 'waiting_user') AS has_waiting_user,
                         EXISTS(SELECT 1 FROM tasks t WHERE t.device_id = d.id AND t.state IN ('queued','dispatched','running','paused','cancelling')) AS has_running_task,
-                        d.task_protocol, COALESCE(d.caps_json, '[]')
+                        d.task_protocol, COALESCE(d.caps_json, '[]'), d.sort_order
                  FROM devices d
                  WHERE d.id <> ?1 AND (d.is_demo = 0 OR ?2 = 1)
-                 ORDER BY d.group_name ASC, d.name ASC, d.id ASC",
+                 ORDER BY d.sort_order ASC, d.group_name ASC, d.name ASC, d.id ASC",
             )?;
             let rows = stmt.query_map(params![FREE_CHAT_DEVICE_ID, demo_flag], |r| {
                 Ok((
@@ -95,6 +96,7 @@ pub async fn list_devices_with_probes(
                     r.get::<_, i64>(18)? != 0,
                     r.get::<_, i64>(19)? > 0,
                     r.get::<_, String>(20)?,
+                    r.get::<_, i64>(21)? as i32,
                 ))
             })?;
             let mut list = Vec::new();
@@ -128,6 +130,7 @@ pub async fn list_devices_with_probes(
         has_running_task,
         negotiated_tasks,
         caps_json,
+        sort_order,
     ) in raw_rows
     {
         let probe = match check_probe_access(main, &id, false).await {
@@ -188,11 +191,68 @@ pub async fn list_devices_with_probes(
             ssh_managed,
             revoked,
             music_download_manage,
+            sort_order,
             probe,
         });
     }
 
     Ok(out)
+}
+
+/// Update `devices.sort_order` according to `device_ids` (supports both full-list and
+/// group/search subset reordering by permuting only the slots occupied by `device_ids`).
+pub async fn reorder_devices(main: &SqliteStore, device_ids: &[String]) -> Result<(), DbError> {
+    let requested = device_ids.to_vec();
+    main.write(move |tx| {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM devices
+             WHERE id <> ?1
+             ORDER BY sort_order ASC, group_name ASC, name ASC, id ASC",
+        )?;
+        let current: Vec<String> = stmt
+            .query_map(params![FREE_CHAT_DEVICE_ID], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        if current.is_empty() {
+            return Ok(());
+        }
+
+        let current_set: std::collections::HashSet<&str> =
+            current.iter().map(String::as_str).collect();
+        let mut seen = std::collections::HashSet::new();
+        let valid_req: Vec<&str> = requested
+            .iter()
+            .map(String::as_str)
+            .filter(|id| current_set.contains(id) && seen.insert(*id))
+            .collect();
+
+        if valid_req.is_empty() {
+            return Ok(());
+        }
+
+        let req_set: std::collections::HashSet<&str> = valid_req.iter().copied().collect();
+        let mut req_iter = valid_req.into_iter();
+        let mut merged = Vec::with_capacity(current.len());
+        for id in &current {
+            if req_set.contains(id.as_str()) {
+                if let Some(next_id) = req_iter.next() {
+                    merged.push(next_id);
+                }
+            } else {
+                merged.push(id.as_str());
+            }
+        }
+
+        for (idx, id) in merged.into_iter().enumerate() {
+            tx.execute(
+                "UPDATE devices SET sort_order = ?1 WHERE id = ?2",
+                params![idx as i64, id],
+            )?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 fn unsupported_probe_summary(reason: &str) -> DeviceProbeSummaryDto {

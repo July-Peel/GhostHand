@@ -124,6 +124,8 @@ export function ProbePresetSettings({
       closeEditor()
       notifications.show({ message: '已更新并同步至绑定设备', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
+      void client.invalidateQueries({ queryKey: ['probe-config'] })
+      void client.invalidateQueries({ queryKey: ['probe-series'] })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
     onError: err => setFormError(errorText(err)),
@@ -134,6 +136,8 @@ export function ProbePresetSettings({
     onSuccess: () => {
       notifications.show({ message: '已删除全局目标', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
+      void client.invalidateQueries({ queryKey: ['probe-config'] })
+      void client.invalidateQueries({ queryKey: ['probe-series'] })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
     onError: err => notifications.show({ message: errorText(err), color: 'red' }),
@@ -190,7 +194,7 @@ export function ProbePresetSettings({
   function confirmDelete(preset: ProbeTargetPreset) {
     modals.openConfirmModal({
       title: `删除「${preset.label}」`,
-      children: <Text size="sm">已绑定的 {preset.bound_devices} 台设备将停止探测此目标。</Text>,
+      children: <Text size="sm">已绑定的 {preset.bound_devices} 台设备将停止探测此目标，并删除其历史记录。</Text>,
       labels: { confirm: '确认删除', cancel: '取消' },
       confirmProps: { color: 'red' },
       onConfirm: () => deleteMut.mutate(preset.preset_id),

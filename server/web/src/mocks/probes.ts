@@ -286,11 +286,33 @@ type MockMutation =
   | { kind: 'create_target'; input: ProbeTargetMutationInput }
   | { kind: 'update_target'; targetId: string; input: Partial<ProbeTargetMutationInput> & { expected_revision: number } }
   | { kind: 'delete_target'; targetId: string; expected_revision: number }
+  | { kind: 'reorder_targets'; targetIds: string[] }
 
 export function mutateMockProbe(deviceId: string, action: MockMutation): DeviceProbeDetail {
   const store = ensureStore()
   const existing = store.get(deviceId)
   if (!existing) throw new ApiError(404, '设备不支持或未找到探针配置。')
+
+  if (action.kind === 'reorder_targets') {
+    const next = structuredClone(existing)
+    const byId = new Map(next.targets.map(t => [t.target_id, t]))
+    const ordered: ProbeTarget[] = []
+    const seen = new Set<string>()
+    for (const id of action.targetIds) {
+      const found = byId.get(id)
+      if (found && !seen.has(id)) {
+        seen.add(id)
+        ordered.push(found)
+      }
+    }
+    for (const t of next.targets) {
+      if (!seen.has(t.target_id)) ordered.push(t)
+    }
+    next.targets = ordered.map((t, idx) => ({ ...t, sort_order: idx }))
+    store.set(deviceId, next)
+    return structuredClone(next)
+  }
+
   const expected = action.kind === 'create_target' || action.kind === 'update_target'
     ? action.input.expected_revision
     : action.expected_revision
@@ -338,9 +360,7 @@ export function mutateMockProbe(deviceId: string, action: MockMutation): DeviceP
       (action.input.family !== undefined && action.input.family !== cur.family) ||
       (action.input.timeout_ms !== undefined && action.input.timeout_ms !== cur.timeout_ms)
     if (needsRetire) {
-      cur.enabled = false
-      cur.retired_at = Date.now()
-      next.targets.push({
+      next.targets.splice(idx, 1, {
         ...structuredClone(cur),
         target_id: `t_${Math.random().toString(36).slice(2, 8)}`,
         label: action.input.label ?? cur.label,
@@ -362,10 +382,9 @@ export function mutateMockProbe(deviceId: string, action: MockMutation): DeviceP
       }
     }
   } else if (action.kind === 'delete_target') {
-    const cur = next.targets.find(t => t.target_id === action.targetId)
-    if (!cur) throw new ApiError(404, '目标不存在。')
-    cur.enabled = false
-    cur.retired_at = Date.now()
+    const idx = next.targets.findIndex(t => t.target_id === action.targetId)
+    if (idx < 0) throw new ApiError(404, '目标不存在。')
+    next.targets.splice(idx, 1)
   }
 
   const hasActiveTargets = next.targets.some(t => t.enabled && t.retired_at === null)

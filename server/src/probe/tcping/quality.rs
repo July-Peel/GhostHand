@@ -88,6 +88,7 @@ pub struct ProbeTargetDto {
     pub interval_ms: u32,
     pub timeout_ms: u32,
     pub color: String,
+    pub sort_order: i32,
     pub enabled: bool,
     pub retired_at: Option<i64>,
     pub effective_interval_ms: Option<u32>,
@@ -105,6 +106,7 @@ pub struct DeviceTcpSeriesItemDto {
     pub label: String,
     pub endpoint: String,
     pub color: String,
+    pub sort_order: i32,
     pub enabled: bool,
     pub retired_at: Option<i64>,
     pub step: &'static str,
@@ -188,7 +190,7 @@ pub async fn build_device_probe_detail(
     auth_dev: &AuthorizedProbeDevice,
     latest_host: Option<HostSnapshotDto>,
 ) -> Result<DeviceProbeDetailDto, DbError> {
-    let targets = list_device_targets(main, &auth_dev.device_id, true).await?;
+    let targets = list_device_targets(main, &auth_dev.device_id, false).await?;
     let rt = runtime.get(&auth_dev.device_id)
         .filter(|rt| rt.conn_gen == auth_dev.conn_gen && rt.revision == auth_dev.revision);
     let now = now_unix_ms();
@@ -253,6 +255,7 @@ pub async fn build_device_probe_detail(
             interval_ms: t.interval_ms,
             timeout_ms: t.timeout_ms,
             color,
+            sort_order: t.sort_order,
             enabled: t.enabled,
             retired_at: t.retired_at,
             effective_interval_ms: Some(eff_interval),
@@ -335,12 +338,12 @@ pub async fn build_device_probe_detail(
 
 /// Build compact `DeviceProbeSummaryDto` embedded inside `GET /api/devices` and `/api/probes/live`.
 pub fn summarize_probe_detail(detail: &DeviceProbeDetailDto) -> DeviceProbeSummaryDto {
-    let mut active: Vec<&ProbeTargetDto> = detail
+    // Preserve user-defined target order (`sort_order ASC, created_at ASC, target_id ASC`).
+    let active: Vec<&ProbeTargetDto> = detail
         .targets
         .iter()
         .filter(|t| t.enabled && t.retired_at.is_none())
         .collect();
-    active.sort_by(|a, b| a.target_id.cmp(&b.target_id));
 
     let abnormal_count = active
         .iter()
@@ -702,13 +705,13 @@ fn map_raw_sample_row(r: &rusqlite::Row<'_>) -> Result<TcpSample, rusqlite::Erro
     })
 }
 
-/// Ensure a target belongs to `device_id` (allowing retired targets for history queries).
+/// Ensure an active (non-retired) target belongs to `device_id`.
 pub async fn target_belongs_to_device(
     main: &SqliteStore,
     device_id: &str,
     target_id: &str,
 ) -> Result<Option<StoredProbeTarget>, DbError> {
-    let all = list_device_targets(main, device_id, true).await?;
+    let all = list_device_targets(main, device_id, false).await?;
     Ok(all.into_iter().find(|t| t.target_id == target_id))
 }
 
@@ -749,6 +752,7 @@ pub async fn query_device_tcping_series(
             label: t.label,
             endpoint: format_endpoint(&t.host, t.port),
             color,
+            sort_order: t.sort_order,
             enabled: t.enabled,
             retired_at: t.retired_at,
             step: hist.step,

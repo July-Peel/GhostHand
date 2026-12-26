@@ -114,6 +114,15 @@ impl TcpWindowCache {
             .retain(|(dev, _), _| dev != device_id);
     }
 
+    pub fn clear_target(&self, device_id: &str, target_id: &str) {
+        let key = (device_id.to_owned(), target_id.to_owned());
+        self.windows.write().expect("tcp window lock").remove(&key);
+        self.last_observed
+            .write()
+            .expect("tcp last_observed lock")
+            .remove(&key);
+    }
+
     /// Rehydrate recent 5-minute windows from `metrics.db` on server startup (Stage 3 §3.4 #5).
     pub async fn hydrate_from_metrics(&self, metrics: &SqliteStore) -> Result<usize, DbError> {
         let cutoff = now_unix_ms() - WINDOW_5M_MS;

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   ActionIcon,
   Badge,
@@ -8,16 +9,23 @@ import {
   Container,
   Group,
   Loader,
+  Paper,
+  Portal,
   SegmentedControl,
   SimpleGrid,
   Stack,
   Text,
   TextInput,
   Title,
+  Transition,
 } from '@mantine/core'
-import { Bot, Plus, Search, Wifi, X } from 'lucide-react'
-import type { Device } from '../api'
+import { notifications } from '@mantine/notifications'
+import { Ban, Bot, Plus, Search, Wifi, X } from 'lucide-react'
+import { devicesKey, errorText } from '../api'
+import type { Device, DevicesResponse } from '../api'
 import { DeviceCard } from '../components/devices/DeviceCard'
+import { useSortableList } from '../components/common/useSortableList'
+import { reorderDevices } from '../services/devices'
 import { useOverviewStore } from '../state/overview'
 import { useProbeStore } from '../state/probeStore'
 import { isDevMockEnabled, setDevMockEnabled } from '../mocks/probes'
@@ -26,13 +34,35 @@ function isOnline(device: Device) {
   return device.conn_state === 'online' || device.conn_state === 'unstable'
 }
 
-function overviewPriority(device: Device) {
+function defaultTieBreak(device: Device) {
   if (isOnline(device)) return device.ssh_managed ? 1 : 0
   return device.ssh_managed ? 2 : 3
 }
 
+function sortOverviewDevices(devices: Device[]): Device[] {
+  return [...devices].sort((a, b) => {
+    // Online devices always stay ahead of offline/sleeping devices.
+    const onlineDiff = (isOnline(b) ? 1 : 0) - (isOnline(a) ? 1 : 0)
+    if (onlineDiff !== 0) return onlineDiff
+    const orderA = a.sort_order ?? 0
+    const orderB = b.sort_order ?? 0
+    if (orderA !== orderB) return orderA - orderB
+    const tieDiff = defaultTieBreak(a) - defaultTieBreak(b)
+    if (tieDiff !== 0) return tieDiff
+    return a.name.localeCompare(b.name, 'zh-CN')
+  })
+}
+
+/** Merge a reordered visible subset back into the full device order without disturbing hidden items. */
+function mergeVisibleOrder(fullIds: string[], nextVisibleIds: string[]): string[] {
+  const visibleSet = new Set(nextVisibleIds)
+  let cursor = 0
+  return fullIds.map(id => (visibleSet.has(id) ? nextVisibleIds[cursor++] : id))
+}
+
 export function OverviewPage({
   devices,
+  csrfToken,
   loading,
   error,
   onRetry,
@@ -45,6 +75,7 @@ export function OverviewPage({
   onToggleMock,
 }: {
   devices: Device[]
+  csrfToken: string
   loading: boolean
   error: string | null
   onRetry: () => void
@@ -56,6 +87,7 @@ export function OverviewPage({
   onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
   onToggleMock: () => void
 }) {
+  const client = useQueryClient()
   const scrollerRef = useRef<HTMLDivElement>(null)
   const filter = useOverviewStore(s => s.filter)
   const group = useOverviewStore(s => s.group)
@@ -87,10 +119,7 @@ export function OverviewPage({
     return ['all', ...Array.from(names)]
   }, [devices])
 
-  const sortedDevices = useMemo(
-    () => [...devices].sort((a, b) => overviewPriority(a) - overviewPriority(b)),
-    [devices],
-  )
+  const sortedDevices = useMemo(() => sortOverviewDevices(devices), [devices])
 
   const visibleDevices = useMemo(() => {
     const needle = filter.trim().toLowerCase()
@@ -101,11 +130,73 @@ export function OverviewPage({
     })
   }, [sortedDevices, filter, group])
 
+  const reorderMutation = useMutation({
+    mutationFn: (deviceIds: string[]) => reorderDevices(deviceIds, csrfToken),
+    onMutate: async deviceIds => {
+      await client.cancelQueries({ queryKey: devicesKey })
+      const previous = client.getQueryData<DevicesResponse>(devicesKey)
+      if (previous) {
+        const rank = new Map(deviceIds.map((id, idx) => [id, idx]))
+        client.setQueryData<DevicesResponse>(devicesKey, {
+          ...previous,
+          devices: previous.devices.map(d => {
+            const nextOrder = rank.get(d.id)
+            return nextOrder !== undefined ? { ...d, sort_order: nextOrder } : d
+          }),
+        })
+      }
+      return { previous }
+    },
+    onError: (err, _deviceIds, ctx) => {
+      if (ctx?.previous) {
+        client.setQueryData(devicesKey, ctx.previous)
+      }
+      notifications.show({ message: errorText(err), color: 'red' })
+    },
+  })
+
+  const canDragCards = visibleDevices.length > 1 && !loading && !error
+
+  const {
+    orderedItems: displayDevices,
+    activeDrag,
+    containerProps,
+    registerOverlay,
+    registerItem,
+    wasJustDragging,
+  } = useSortableList({
+    items: visibleDevices,
+    getId: d => d.id,
+    disabled: !canDragCards,
+    layout: 'grid',
+    scrollContainerRef: scrollerRef,
+    canSwap: (dragged, target) => {
+      const draggedOnline = isOnline(dragged)
+      const targetOnline = isOnline(target)
+      if (!draggedOnline && targetOnline) {
+        return '不能将离线设备拖拽到在线设备前面'
+      }
+      if (draggedOnline && !targetOnline) {
+        return '在线设备始终排在离线设备前面'
+      }
+      return true
+    },
+    onCommit: (_nextItems, nextVisibleIds) => {
+      const fullIds = sortedDevices.map(d => d.id)
+      const mergedIds = mergeVisibleOrder(fullIds, nextVisibleIds)
+      reorderMutation.mutate(mergedIds)
+    },
+    onBlockedDrop: reason => {
+      notifications.show({ message: reason, color: 'orange', autoClose: 2200 })
+    },
+  })
+
   const showGroup = group === 'all' && allGroups.length > 2
   const onlineCount = devices.filter(isOnline).length
   const sleepingCount = devices.filter(d => d.conn_state === 'sleeping').length
 
   function rememberAnd(device: Device, fn: () => void) {
+    if (wasJustDragging()) return
     setLastFocusedDeviceId(device.id)
     fn()
   }
@@ -222,14 +313,18 @@ export function OverviewPage({
             </Center>
           )}
 
-          {visibleDevices.length > 0 && (
-            <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} spacing="md">
-              {visibleDevices.map(device => (
+          {displayDevices.length > 0 && (
+            <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} spacing="md" {...containerProps}>
+              {displayDevices.map(device => (
                 <DeviceCard
                   key={device.id}
                   device={device}
                   showGroup={showGroup}
                   focused={device.id === lastFocusedId}
+                  cardRef={registerItem(device.id)}
+                  draggable={canDragCards}
+                  isPlaceholder={activeDrag?.id === device.id}
+                  isBlockedTarget={activeDrag?.blockedTargetId === device.id}
                   onOpenDetail={d => rememberAnd(d, () => onOpenDetail(d))}
                   onOpenChat={d => rememberAnd(d, () => onOpenChat(d))}
                   onOpenProbe={(d, targetId, tab) => rememberAnd(d, () => onOpenProbe(d, targetId, tab))}
@@ -239,6 +334,69 @@ export function OverviewPage({
           )}
         </Stack>
       </Container>
+
+      <Portal>
+        <Transition mounted={Boolean(activeDrag)} transition="pop" duration={150} exitDuration={0}>
+          {transitionStyles =>
+            activeDrag ? (
+              <Box
+                ref={registerOverlay}
+                pos="fixed"
+                top={0}
+                left={0}
+                w={activeDrag.width}
+                style={{ zIndex: 1200, pointerEvents: 'none', willChange: 'transform' }}
+              >
+                <Transition mounted={Boolean(activeDrag.blockedReason)} transition="slide-down" duration={150}>
+                  {badgeStyles => (
+                    <Box
+                      pos="absolute"
+                      left="50%"
+                      style={{
+                        ...badgeStyles,
+                        bottom: 'calc(100% + 8px)',
+                        transform: `${badgeStyles.transform ?? ''} translateX(-50%)`.trim(),
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <Badge
+                        size="sm"
+                        color="orange"
+                        variant="filled"
+                        radius="xl"
+                        leftSection={<Ban size={12} />}
+                        style={{ boxShadow: 'var(--mantine-shadow-md)' }}
+                      >
+                        {activeDrag.blockedReason}
+                      </Badge>
+                    </Box>
+                  )}
+                </Transition>
+                <Paper
+                  radius="md"
+                  shadow="xl"
+                  bd={
+                    activeDrag.blockedReason
+                      ? '2px solid var(--mantine-color-orange-6)'
+                      : '2px solid var(--mantine-color-indigo-5)'
+                  }
+                  style={transitionStyles}
+                >
+                  <DeviceCard
+                    device={activeDrag.item}
+                    showGroup={showGroup}
+                    draggable
+                    isOverlay
+                    onOpenDetail={() => {}}
+                    onOpenChat={() => {}}
+                    onOpenProbe={() => {}}
+                  />
+                </Paper>
+              </Box>
+            ) : <Box />
+          }
+        </Transition>
+      </Portal>
     </Box>
   )
 }

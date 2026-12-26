@@ -365,14 +365,14 @@ pub async fn update_probe_preset(
             // 查找所有绑定了该模板的活跃设备目标并同步更新。
             let mut stmt = tx
                 .prepare(
-                    "SELECT target_id, device_id, enabled
+                    "SELECT target_id, device_id, enabled, sort_order
                      FROM probe_targets
                      WHERE preset_id = ?1 AND retired_at IS NULL",
                 )
                 .map_err(DbError::Sqlite)?;
-            let bound_rows: Vec<(String, String, bool)> = stmt
+            let bound_rows: Vec<(String, String, bool, i64)> = stmt
                 .query_map(params![pid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?))
                 })
                 .map_err(DbError::Sqlite)?
                 .collect::<rusqlite::Result<Vec<_>>>()
@@ -380,7 +380,7 @@ pub async fn update_probe_preset(
             drop(stmt);
 
             let mut affected_devices = Vec::new();
-            for (tid, dev, was_enabled) in bound_rows {
+            for (tid, dev, was_enabled, cur_sort_order) in bound_rows {
                 if need_retire {
                     tx.execute(
                         "UPDATE probe_targets SET enabled = 0, retired_at = ?1, updated_at = ?1
@@ -404,8 +404,8 @@ pub async fn update_probe_preset(
                             "INSERT INTO probe_targets(
                                 target_id, device_id, label, host, port, family,
                                 interval_ms, timeout_ms, enabled, created_at, updated_at,
-                                preset_id, color
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12)",
+                                preset_id, color, sort_order
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)",
                             params![
                                 new_tid,
                                 dev,
@@ -418,7 +418,8 @@ pub async fn update_probe_preset(
                                 was_enabled as i64,
                                 now,
                                 pid,
-                                color
+                                color,
+                                cur_sort_order
                             ],
                         )
                         .map_err(DbError::Sqlite)?;
@@ -607,7 +608,7 @@ pub async fn sync_device_preset_bindings(
                             )
                             .map_err(DbError::Sqlite)?;
                         } else {
-                            // 取消勾选 -> 退役该绑定实例，保留历史曲线。
+                            // 取消勾选 -> 标记退役，随后立即清理其历史记录并删除该目标行。
                             tx.execute(
                                 "UPDATE probe_targets SET enabled = 0, retired_at = ?1, updated_at = ?1
                                  WHERE target_id = ?2 AND device_id = ?3",
@@ -622,6 +623,14 @@ pub async fn sync_device_preset_bindings(
                     }
                 }
             }
+
+            let mut next_sort: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM probe_targets WHERE device_id = ?1 AND retired_at IS NULL",
+                    params![dev],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::Sqlite)?;
 
             let mut total_active = custom_count + kept_preset_ids.len();
             for pid in &desired {
@@ -663,8 +672,8 @@ pub async fn sync_device_preset_bindings(
                     "INSERT INTO probe_targets(
                         target_id, device_id, label, host, port, family,
                         interval_ms, timeout_ms, enabled, created_at, updated_at,
-                        preset_id, color
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?10, ?11)",
+                        preset_id, color, sort_order
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?10, ?11, ?12)",
                     params![
                         new_tid,
                         dev,
@@ -676,10 +685,12 @@ pub async fn sync_device_preset_bindings(
                         timeout_ms,
                         now,
                         pid,
-                        color
+                        color,
+                        next_sort
                     ],
                 )
                 .map_err(DbError::Sqlite)?;
+                next_sort += 1;
                 active_endpoints.insert(ep);
                 total_active += 1;
             }

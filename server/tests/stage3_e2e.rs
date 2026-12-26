@@ -962,3 +962,384 @@ async fn llm_max_brain_steps_upgrades_from_v16_defaults_to_188_and_persists_via_
     assert_eq!(reloaded.llm.max_brain_steps, 999);
     srv2.stop().await;
 }
+
+/// 验证退役探针（删除目标、修改端点重建、取消勾选全局模板、以及启动时已存在的历史退役记录）
+/// 会立即删除历史样本与聚合桶，且不再出现在设备探针详情页中。
+#[tokio::test]
+async fn retired_probe_targets_purge_history_and_disappear_from_device_page() {
+    let dir = TempDir::new().unwrap();
+    let srv = spawn_server(ServerConfig::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("start server");
+    let base = format!("http://{}", srv.local_addr);
+    let client = reqwest::Client::builder().cookie_store(true).build().unwrap();
+
+    // 1. Admin login & pair a probe-capable agent.
+    let login_resp: Value = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let csrf = login_resp["csrf_token"].as_str().unwrap().to_owned();
+
+    let device_token = new_token();
+    let pair_resp: Value = client
+        .post(format!("{base}/api/agent/pair"))
+        .json(&json!({
+            "key": "test-fixed-node-key-0123456789",
+            "machine_id": "retire-purge-machine-0001",
+            "token": device_token,
+            "name": "退役清理测试节点",
+            "group": "联调",
+            "platform": "linux",
+            "arch": "amd64",
+            "os_version": "Debian 12"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_id = pair_resp["device_id"].as_str().unwrap().to_owned();
+
+    let ws_url = format!("ws://{}/api/agent/connect", srv.local_addr);
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    let hello = HelloPayload {
+        music_sources_hash: String::new(),
+        tts_config_hash: String::new(),
+        music_engine_ready: false,
+        music_verify_ready: false,
+        music_verify_max_script_size: 0,
+        device_id: device_id.clone(),
+        token: device_token.clone(),
+        agent_version: "2.0.0-sim".into(),
+        core_sha256: String::new(),
+        platform: Platform::Linux,
+        last_ack: 0,
+        fresh: true,
+        caps_hash: "m5-tasks-v2-linux-uninstall-update".into(),
+        running_tasks: vec![],
+        task_inventory: true,
+        desktop_operations: false,
+        terminal_operations: true,
+        file_operations: false,
+        pending_task_results: vec![],
+        state: DeviceState {
+            helper_state: "none".into(),
+            desktop_state: "headless".into(),
+            battery_pct: None,
+            charging: None,
+            heartbeat_sec: Some(30),
+        },
+        probe_versions: vec![1],
+        probe_fields: vec!["tcping_v1".into()],
+        music_download_manage: false,
+        music_jobs_v1: true,
+        music_strict_quality: true,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&Envelope::new(MessageType::Hello, &hello).unwrap()).unwrap(),
+    ))
+    .await
+    .unwrap();
+    let _welcome = ws.next().await.unwrap().unwrap();
+    let _init_cfg = ws.next().await.unwrap().unwrap();
+
+    // 2. Enable probe, create a custom target and a global preset, bind the preset.
+    let _: Value = client
+        .post(format!("{base}/api/devices/{device_id}/probe"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "expected_revision": 0, "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    let create_resp: Value = client
+        .post(format!("{base}/api/devices/{device_id}/probe/targets"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "expected_revision": 1,
+            "label": "自定义目标",
+            "host": "custom.example",
+            "port": 443,
+            "family": "ipv4",
+            "interval_ms": 15000,
+            "timeout_ms": 2000,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let custom_tid = create_resp["active_target_id"].as_str().unwrap().to_owned();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    let preset_resp: Value = client
+        .post(format!("{base}/api/settings/probe-targets"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({
+            "label": "全局目标",
+            "host": "preset.example",
+            "port": 443,
+            "family": "ipv4",
+            "interval_ms": 15000,
+            "timeout_ms": 2000
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preset_id = preset_resp["preset_id"].as_str().unwrap().to_owned();
+
+    let bind_resp: Value = client
+        .post(format!("{base}/api/devices/{device_id}/probe/bindings"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "expected_revision": 2, "preset_ids": [&preset_id] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preset_tid = bind_resp["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["preset_id"].as_str() == Some(preset_id.as_str()))
+        .unwrap()["target_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = ws.next().await.unwrap().unwrap();
+
+    // 3. Report samples for both targets and confirm metrics rows exist.
+    let applied = ProbeAppliedPayload {
+        revision: 3,
+        running: true,
+        host_running: false,
+        targets: vec![
+            ProbeTargetApplied {
+                target_id: custom_tid.clone(),
+                effective_interval_ms: 15000,
+                error_code: None,
+            },
+            ProbeTargetApplied {
+                target_id: preset_tid.clone(),
+                effective_interval_ms: 15000,
+                error_code: None,
+            },
+        ],
+        error_code: None,
+    };
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&Envelope::new(MessageType::ProbeApplied, &applied).unwrap()).unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    let now_ts = gh_protocol::now_unix_ms();
+    for tid in [&custom_tid, &preset_tid] {
+        let sample = ProbeTcpResultPayload {
+            target_id: tid.clone(),
+            revision: 3,
+            sample_no: 1,
+            sampled_at: now_ts - 1000,
+            outcome: TcpOutcome::Ok,
+            latency_us: Some(18_000),
+            dns_us: Some(1_000),
+            family: ProbeActualFamily::Ipv4,
+            effective_interval_ms: 15000,
+        };
+        ws.send(WsMessage::Text(
+            serde_json::to_string(&Envelope::new(MessageType::ProbeTcpResult, &sample).unwrap())
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let count_metrics = |metrics: &ghosthand_server::db::SqliteStore, dev: String, tid: String| {
+        let metrics = metrics.clone();
+        async move {
+            metrics
+                .read(move |conn| {
+                    let s: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM tcping_samples WHERE device_id = ?1 AND target_id = ?2",
+                        rusqlite::params![dev, tid],
+                        |r| r.get(0),
+                    )?;
+                    let b: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM tcping_buckets WHERE device_id = ?1 AND target_id = ?2",
+                        rusqlite::params![dev, tid],
+                        |r| r.get(0),
+                    )?;
+                    Ok((s, b))
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let metrics = srv.state.stores.metrics_store().unwrap();
+    assert_eq!(count_metrics(metrics, device_id.clone(), custom_tid.clone()).await, (1, 1));
+    assert_eq!(count_metrics(metrics, device_id.clone(), preset_tid.clone()).await, (1, 1));
+
+    // 4. Delete custom target -> removed from detail API, history returns 404, metrics & DB row purged.
+    let after_del: Value = client
+        .post(format!(
+            "{base}/api/devices/{device_id}/probe/targets/{custom_tid}/delete"
+        ))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "expected_revision": 3 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    assert!(after_del["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["target_id"].as_str() != Some(custom_tid.as_str()) && t["retired_at"].is_null()));
+    assert_eq!(count_metrics(metrics, device_id.clone(), custom_tid.clone()).await, (0, 0));
+
+    let hist_status = client
+        .get(format!(
+            "{base}/api/devices/{device_id}/probe/targets/{custom_tid}/history?from={}&to={}&step=raw",
+            now_ts - 60_000,
+            now_ts + 60_000
+        ))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(hist_status.as_u16(), 404);
+
+    // 5. Uncheck global preset binding -> preset target removed from detail API & metrics purged.
+    let after_unbind: Value = client
+        .post(format!("{base}/api/devices/{device_id}/probe/bindings"))
+        .header("X-CSRF-Token", &csrf)
+        .json(&json!({ "expected_revision": 4, "preset_ids": [] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let _ = ws.next().await.unwrap().unwrap();
+    assert!(after_unbind["targets"].as_array().unwrap().is_empty());
+    assert_eq!(count_metrics(metrics, device_id.clone(), preset_tid.clone()).await, (0, 0));
+
+    // 6. Seed a pre-existing retired target + metrics directly in DB and verify startup purges both.
+    let legacy_retired_tid = "t_legacy_retired_001".to_owned();
+    let dev_clone = device_id.clone();
+    let tid_clone = legacy_retired_tid.clone();
+    srv.state
+        .stores
+        .main
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO probe_targets(
+                    target_id, device_id, label, host, port, family,
+                    interval_ms, timeout_ms, enabled, created_at, updated_at, retired_at
+                 ) VALUES (?1, ?2, '旧退役目标', 'old.example', 443, 'ipv4', 15000, 2000, 0, ?3, ?3, ?3)",
+                rusqlite::params![tid_clone, dev_clone, now_ts - 5000],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let dev_clone = device_id.clone();
+    let tid_clone = legacy_retired_tid.clone();
+    metrics
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO tcping_samples(
+                    device_id, target_id, conn_gen, revision, sample_no,
+                    sampled_at, received_at, family, effective_interval_ms, outcome, latency_us, dns_us
+                 ) VALUES (?1, ?2, 1, 1, 1, ?3, ?3, 'ipv4', 15000, 'ok', 15000, 1000)",
+                rusqlite::params![dev_clone, tid_clone, now_ts - 4000],
+            )?;
+            tx.execute(
+                "INSERT INTO tcping_buckets(
+                    device_id, target_id, step_ms, bucket_ms,
+                    ok_n, timeout_n, refused_n, connect_error_n, dns_error_n, local_error_n,
+                    latency_sum_us, latency_min_us, latency_max_us
+                 ) VALUES (?1, ?2, 60000, ?3, 1, 0, 0, 0, 0, 0, 15000, 15000, 15000)",
+                rusqlite::params![dev_clone, tid_clone, ((now_ts - 4000) / 60_000) * 60_000],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    drop(ws);
+    srv.stop().await;
+
+    let srv2 = spawn_server(ServerConfig::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("restart server for startup retired purge");
+    let metrics2 = srv2.state.stores.metrics_store().unwrap();
+    assert_eq!(
+        count_metrics(metrics2, device_id.clone(), legacy_retired_tid.clone()).await,
+        (0, 0)
+    );
+    let remaining_targets: i64 = srv2
+        .state
+        .stores
+        .main
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM probe_targets", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(remaining_targets, 0);
+
+    let base2 = format!("http://{}", srv2.local_addr);
+    let client2 = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let _ = client2
+        .post(format!("{base2}/api/login"))
+        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    let detail_after_restart: Value = client2
+        .get(format!("{base2}/api/devices/{device_id}/probe"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(detail_after_restart["targets"].as_array().unwrap().is_empty());
+
+    srv2.stop().await;
+}

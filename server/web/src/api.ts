@@ -96,6 +96,7 @@ export type Device = {
   auto_approve: boolean
   ssh_managed?: boolean
   revoked?: boolean
+  sort_order?: number
   probe?: DeviceProbeSummary
   music_download_manage?: boolean
 }
@@ -164,7 +165,7 @@ export type MessagePage = {
   has_older: boolean
   llm_session?: { session_tokens: number; cached_tokens: number; cache_hit_rate: number; compaction_count: number }
 }
-type DevicesResponse = {
+export type DevicesResponse = {
   devices: Device[]
   commands: Command[]
   free_chat: { enabled: boolean; model: string; task_state: Device['task_state'] }
@@ -243,6 +244,8 @@ export const api = {
     '/api/settings/llm/models', post({ base_url: baseURL, api_key: key }, csrf),
   ),
   devices: (signal: AbortSignal) => request<DevicesResponse>('/api/devices', { signal }),
+  reorderDevices: (deviceIds: string[], csrf: string) =>
+    request<void>('/api/devices/reorder', post({ device_ids: deviceIds }, csrf)),
   renameDevice: (id: string, name: string, csrf: string) =>
     request<{ id: string; name: string }>(devicePath(id) + '/rename', post({ name }, csrf)),
   messages: (id: string, before: number, signal: AbortSignal) => request<MessagePage>(

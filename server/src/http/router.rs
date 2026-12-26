@@ -28,8 +28,8 @@ use crate::agents::{
 use crate::auth::{build_set_cookie, derive_csrf, is_https_request, SESSION_TTL_SECS};
 use crate::db::health::{check_ready, inspect_health};
 use crate::fleet::{
-    builtin_commands, create_ssh_device, get_ssh_status, list_devices_with_probes, CreateSshInput,
-    SshError,
+    builtin_commands, create_ssh_device, get_ssh_status, list_devices_with_probes, reorder_devices,
+    CreateSshInput, SshError,
 };
 use crate::http::errors::ApiError;
 use crate::http::limits::security_headers_middleware;
@@ -47,9 +47,10 @@ use crate::music::{
 use crate::probe::{
     build_device_probe_detail, check_probe_access, create_probe_preset, create_probe_target,
     delete_probe_preset, list_probe_presets, parse_raw_cursor, process_purge_queue,
-    query_device_tcping_series, query_host_history, query_target_history, retire_probe_target,
-    sync_device_preset_bindings, target_belongs_to_device, update_device_probe_config,
-    update_probe_preset, update_probe_target, PresetRepoError, ProbeAccessError, ProbeConfigError,
+    purge_retired_targets, query_device_tcping_series, query_host_history, query_target_history,
+    reorder_probe_targets, retire_probe_target, sync_device_preset_bindings,
+    target_belongs_to_device, update_device_probe_config, update_probe_preset,
+    update_probe_target, PresetRepoError, ProbeAccessError, ProbeConfigError,
     ProbeLiveEvent, ProbeTargetPresetInput, TargetPatch, TargetRepoError,
 };
 use crate::workbench::attachments;
@@ -93,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent/connect", get(agent_connect_ws))
         // Devices & Fleet
         .route("/api/devices", get(get_devices))
+        .route("/api/devices/reorder", post(post_reorder_devices))
         .route("/api/devices/:device/files", post(crate::http::files::files)
             .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)))
         .route("/api/devices/:device/rename", post(post_rename_device))
@@ -163,6 +165,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/devices/:device/probe/targets",
             post(post_create_probe_target),
+        )
+        .route(
+            "/api/devices/:device/probe/targets/reorder",
+            post(post_reorder_probe_targets),
         )
         .route(
             "/api/devices/:device/probe/targets/:target/update",
@@ -947,6 +953,23 @@ async fn get_devices(
 }
 
 #[derive(Deserialize)]
+struct ReorderDevicesInput {
+    device_ids: Vec<String>,
+}
+
+async fn post_reorder_devices(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+    Json(input): Json<ReorderDevicesInput>,
+) -> Result<StatusCode, ApiError> {
+    reorder_devices(&state.stores.main, &input.device_ids).await?;
+    if let Some(first) = input.device_ids.first() {
+        state.events.device_changed(first.clone());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 struct RenameInput {
     name: String,
 }
@@ -1561,6 +1584,9 @@ async fn post_update_probe_target(
     .map_err(map_target_repo_err)?;
 
     state.hub.push_probe_config(&device).await;
+    if let Err(err) = purge_retired_targets(&state.stores, &state.probe_windows).await {
+        tracing::warn!(error = %err, "retired target purge failed after target update");
+    }
     state.events.device_changed(device.clone());
 
     let updated_auth =
@@ -1604,6 +1630,38 @@ async fn post_delete_probe_target(
     .map_err(map_target_repo_err)?;
 
     state.hub.push_probe_config(&device).await;
+    if let Err(err) = purge_retired_targets(&state.stores, &state.probe_windows).await {
+        tracing::warn!(error = %err, "retired target purge failed after target delete");
+    }
+    state.events.device_changed(device.clone());
+
+    let updated_auth =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let detail = build_device_probe_detail(
+        &state.stores.main,
+        &state.probe_runtime,
+        &state.probe_windows,
+        &updated_auth,
+        state.probe_host_cache.latest_snapshot(&device),
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(detail).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct ReorderTargetsInput {
+    target_ids: Vec<String>,
+}
+
+async fn post_reorder_probe_targets(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+    Json(input): Json<ReorderTargetsInput>,
+) -> Result<Json<Value>, ApiError> {
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    reorder_probe_targets(&state.stores.main, &device, &input.target_ids).await?;
     state.events.device_changed(device.clone());
 
     let updated_auth =
@@ -1730,8 +1788,13 @@ async fn post_update_probe_preset(
     )
     .await
     .map_err(map_preset_repo_err)?;
+    for dev in &affected_devices {
+        state.hub.push_probe_config(dev).await;
+    }
+    if let Err(err) = purge_retired_targets(&state.stores, &state.probe_windows).await {
+        tracing::warn!(error = %err, "retired target purge failed after preset update");
+    }
     for dev in affected_devices {
-        state.hub.push_probe_config(&dev).await;
         state.events.device_changed(dev);
     }
     Ok(Json(serde_json::to_value(updated).unwrap_or_default()))
@@ -1745,8 +1808,13 @@ async fn post_delete_probe_preset(
     let affected_devices = delete_probe_preset(&state.stores.main, &preset, session.user_id)
         .await
         .map_err(map_preset_repo_err)?;
+    for dev in &affected_devices {
+        state.hub.push_probe_config(dev).await;
+    }
+    if let Err(err) = purge_retired_targets(&state.stores, &state.probe_windows).await {
+        tracing::warn!(error = %err, "retired target purge failed after preset delete");
+    }
     for dev in affected_devices {
-        state.hub.push_probe_config(&dev).await;
         state.events.device_changed(dev);
     }
     Ok(Json(json!({ "ok": true })))
@@ -1778,6 +1846,9 @@ async fn post_sync_probe_bindings(
     .map_err(map_target_repo_err)?;
 
     state.hub.push_probe_config(&device).await;
+    if let Err(err) = purge_retired_targets(&state.stores, &state.probe_windows).await {
+        tracing::warn!(error = %err, "retired target purge failed after preset binding sync");
+    }
     state.events.device_changed(device.clone());
 
     let updated_auth =

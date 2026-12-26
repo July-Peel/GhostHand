@@ -1,6 +1,11 @@
 import type { Command, Device } from '../api'
 
 const now = () => Date.now()
+let mockDeviceOrder: string[] | null = null
+
+export function reorderMockDevices(deviceIds: string[]): void {
+  mockDeviceOrder = deviceIds.slice()
+}
 
 export function getMockDevicesResponse(): {
   devices: Device[]
@@ -8,14 +13,7 @@ export function getMockDevicesResponse(): {
   free_chat: { enabled: boolean; model: string; task_state: Device['task_state'] }
 } {
   const ts = now()
-  return {
-    commands: [
-      { slash: '/status', title: '设备状态', capability: 'device.info' },
-      { slash: '/battery', title: '查看电量', capability: 'device.battery' },
-      { slash: '/screen', title: '截屏观察', capability: 'screen.capture' },
-    ],
-    free_chat: { enabled: true, model: 'gpt-4.1-mini', task_state: 'idle' },
-    devices: [
+  const baseDevices: Device[] = [
       {
         id: 'dev_win_office',
         name: '办公室主机',
@@ -204,6 +202,23 @@ export function getMockDevicesResponse(): {
           tcp_summary: null,
         },
       },
+    ]
+
+  const orderIndex = mockDeviceOrder
+    ? new Map(mockDeviceOrder.map((id, idx) => [id, idx]))
+    : null
+  const devices = baseDevices.map((d, idx) => ({
+    ...d,
+    sort_order: orderIndex?.get(d.id) ?? idx,
+  }))
+
+  return {
+    commands: [
+      { slash: '/status', title: '设备状态', capability: 'device.info' },
+      { slash: '/battery', title: '查看电量', capability: 'device.battery' },
+      { slash: '/screen', title: '截屏观察', capability: 'screen.capture' },
     ],
+    free_chat: { enabled: true, model: 'gpt-4.1-mini', task_state: 'idle' },
+    devices,
   }
 }

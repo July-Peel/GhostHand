@@ -1,4 +1,5 @@
 import {
+  ActionIcon,
   Badge,
   Box,
   Button,
@@ -9,9 +10,10 @@ import {
   SimpleGrid,
   Stack,
   Text,
+  Tooltip,
   UnstyledButton,
 } from '@mantine/core'
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, Info, MessageSquare } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, GripVertical, Info, MessageSquare } from 'lucide-react'
 import type {
   Device,
   DeviceCardBarPoint,
@@ -26,6 +28,7 @@ import { useProbeStore } from '../../state/probeStore'
 
 const shortTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const BAR_SLOT_COUNT = 22
+const MAX_CARD_PROBES = 3
 
 function formatBytesAuto(raw: string | number | null | undefined): string {
   if (raw === null || raw === undefined) return '—'
@@ -156,6 +159,11 @@ export function DeviceCard({
   device,
   showGroup = false,
   focused,
+  cardRef,
+  draggable = false,
+  isPlaceholder = false,
+  isBlockedTarget = false,
+  isOverlay = false,
   onOpenDetail,
   onOpenChat,
   onOpenProbe,
@@ -163,6 +171,11 @@ export function DeviceCard({
   device: Device
   showGroup?: boolean
   focused?: boolean
+  cardRef?: (el: HTMLDivElement | null) => void
+  draggable?: boolean
+  isPlaceholder?: boolean
+  isBlockedTarget?: boolean
+  isOverlay?: boolean
   onOpenDetail: (device: Device) => void
   onOpenChat: (device: Device) => void
   onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
@@ -205,6 +218,7 @@ export function DeviceCard({
     return []
   })()
 
+  const visibleCardTargets = cardTargets.slice(0, MAX_CARD_PROBES)
   const isSSH = Boolean(device.ssh_managed)
   const subtitle = [showGroup && (device.group || '未分组'), device.os_version || device.arch].filter(Boolean).join(' · ')
   const isLegacyServer = probe === undefined
@@ -212,20 +226,35 @@ export function DeviceCard({
   const canOpenProbe = !isSSH && !device.is_demo && !device.revoked && !isLegacyAgent
   const isStale = probe?.status === 'stale'
   const uptimeLabel = formatUptimeBadge(effectiveHost?.uptime_s)
-  const hasAnyProbeContent = Boolean(effectiveHost) || cardTargets.length > 0
+  const hasAnyProbeContent = Boolean(effectiveHost) || visibleCardTargets.length > 0
 
   return (
     <Card
+      ref={cardRef}
       padding="md"
       radius="md"
       withBorder
-      data-device-card={device.id}
+      shadow={isOverlay ? 'xl' : undefined}
+      bg={isPlaceholder ? 'var(--mantine-color-indigo-light)' : undefined}
+      bd={
+        isPlaceholder
+          ? '1.5px dashed var(--mantine-color-indigo-5)'
+          : isBlockedTarget
+            ? '1.5px solid var(--mantine-color-orange-5)'
+            : focused && !isOverlay
+              ? '1px solid var(--mantine-color-indigo-5)'
+              : undefined
+      }
+      opacity={isPlaceholder ? 0.38 : device.revoked ? 0.72 : 1}
+      data-device-card={isOverlay ? undefined : device.id}
+      data-sortable-id={draggable && !isOverlay ? device.id : undefined}
       style={{
         display: 'flex',
         flexDirection: 'column',
         gap: 10,
-        opacity: device.revoked ? 0.72 : 1,
-        borderColor: focused ? 'var(--mantine-color-indigo-5)' : undefined,
+        cursor: draggable && !isOverlay ? 'grab' : undefined,
+        willChange: draggable && !isOverlay ? 'transform' : undefined,
+        transition: 'border-color 150ms ease, opacity 150ms ease',
       }}
     >
       <Group justify="space-between" align="flex-start" wrap="nowrap" gap="sm">
@@ -246,6 +275,20 @@ export function DeviceCard({
         <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
           {uptimeLabel && <Badge size="xs" variant="light" color="teal">{uptimeLabel}</Badge>}
           {device.is_demo && <Badge size="xs" variant="outline" color="gray">模拟</Badge>}
+          {draggable && (
+            <Tooltip label="拖拽排序" disabled={isOverlay || isPlaceholder}>
+              <ActionIcon
+                size="xs"
+                variant="subtle"
+                color={isOverlay ? 'indigo' : 'gray'}
+                data-drag-handle="true"
+                aria-label={`拖拽排序 ${device.name}`}
+                style={{ cursor: 'grab', touchAction: 'none' }}
+              >
+                <GripVertical size={14} />
+              </ActionIcon>
+            </Tooltip>
+          )}
         </Group>
       </Group>
 
@@ -278,9 +321,9 @@ export function DeviceCard({
               </UnstyledButton>
             )}
 
-            {cardTargets.length > 0 && (
+            {visibleCardTargets.length > 0 && (
               <Stack gap={4}>
-                {cardTargets.map(target => {
+                {visibleCardTargets.map(target => {
                   const abnormal = target.latest_outcome !== null && target.latest_outcome !== 'ok'
                   const lossPct = target.failure_rate_pct ?? target.timeout_rate_pct
                   const rttText = isStale

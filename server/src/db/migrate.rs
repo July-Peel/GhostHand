@@ -10,7 +10,8 @@ use thiserror::Error;
 use crate::db::legacy::{
     LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES, MAIN_LEGACY_VERSION, MAIN_TARGET_VERSION,
     MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V17_MIGRATION, MAIN_V18_MIGRATION,
-    MAIN_V18_NEW_TABLES, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION, METRICS_V1_TABLES,
+    MAIN_V18_NEW_TABLES, MAIN_V19_MIGRATION, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION,
+    METRICS_V1_TABLES,
 };
 
 #[derive(Debug, Error)]
@@ -23,7 +24,7 @@ pub enum MigrateError {
     LockBusy(String),
     #[error("unexpected journal mode `{0}`, expected `wal`")]
     InvalidJournalMode(String),
-    #[error("database schema version {0} is unsupported (expected 0, 15, 16, 17, or 18)")]
+    #[error("database schema version {0} is unsupported (expected 0, 15, 16, 17, 18, or 19)")]
     UnsupportedMainVersion(i32),
     #[error("legacy schema version {0} (< 15) must first be upgraded to v15 on a backup before migrating to 2.0")]
     LegacyVersionNeedsV15First(i32),
@@ -161,6 +162,9 @@ pub fn verify_main_schema(conn: &Connection, version: i32) -> Result<(), Migrate
         verify_expected_tables(conn, MAIN_V18_NEW_TABLES)?;
         scripts.push(MAIN_V18_MIGRATION);
     }
+    if version >= 19 {
+        scripts.push(MAIN_V19_MIGRATION);
+    }
     verify_manifest(conn, &scripts)
 }
 
@@ -248,6 +252,9 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     }
     if version < 18 {
         tx.execute_batch(MAIN_V18_MIGRATION)?;
+    }
+    if version < 19 {
+        tx.execute_batch(MAIN_V19_MIGRATION)?;
     }
     verify_critical_columns(&tx)?;
     check_foreign_keys(&tx)?;
