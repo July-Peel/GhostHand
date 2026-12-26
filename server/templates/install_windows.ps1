@@ -179,7 +179,13 @@ function Install-GhostHand {
 
         $starting = $true
         if ($service) {
-            $service.Start()
+            try {
+                $service.Start()
+            } catch {
+                $rootErr = $_.Exception
+                while ($rootErr.InnerException) { $rootErr = $rootErr.InnerException }
+                throw "Failed to start $serviceName`: $($rootErr.Message)"
+            }
         } else {
             $savedServer, $savedKey, $savedFingerprint = $env:GH_SERVER, $env:GH_KEY, $env:GH_FINGERPRINT
             try {

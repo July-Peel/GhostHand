@@ -12,20 +12,12 @@ use tracing_subscriber::EnvFilter;
 #[cfg(windows)]
 mod windows_service;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .json()
-        .init();
-
+fn main() -> ExitCode {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    let layout = LauncherLayout::default_for_exe(exe_dir.clone());
+    let layout = LauncherLayout::default_for_exe(exe_dir);
     let raw_args: Vec<String> = env::args().skip(1).collect();
 
     if let Some(sub) = raw_args.first().map(String::as_str) {
@@ -39,6 +31,8 @@ async fn main() -> ExitCode {
         core_args: raw_args,
     };
 
+    // Windows 服务模式下必须在创建任何异步运行时或后台线程前立即调用 StartServiceCtrlDispatcherW，
+    // 否则易触发 SCM 30 秒连接超时（错误 1053 / 事件 7009）。
     #[cfg(windows)]
     match windows_service::dispatch(&cfg) {
         Ok(true) => return ExitCode::SUCCESS,
@@ -49,20 +43,40 @@ async fn main() -> ExitCode {
         }
     }
 
-    let (events_tx, events_rx) = mpsc::channel(64);
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = events_tx
-            .send(ghosthand_launcher::events::ServiceEvent {
-                kind: "service_stop".into(),
-                code: 0,
-            })
-            .await;
-        let _ = shutdown_tx.send(true);
-    });
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .json()
+        .init();
 
-    run_supervisor(cfg, events_rx, shutdown_rx).await;
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build tokio runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    runtime.block_on(async move {
+        let (events_tx, events_rx) = mpsc::channel(64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = events_tx
+                .send(ghosthand_launcher::events::ServiceEvent {
+                    kind: "service_stop".into(),
+                    code: 0,
+                })
+                .await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        run_supervisor(cfg, events_rx, shutdown_rx).await;
+    });
     ExitCode::SUCCESS
 }
 

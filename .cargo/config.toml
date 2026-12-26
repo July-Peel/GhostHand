@@ -1,0 +1,4 @@
+# Statically link the MSVC C runtime on Windows x64 so ghosthand-core.exe and
+# ghosthand-launcher.exe run on clean Windows hosts without VC++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
