@@ -140,8 +140,22 @@ fn shell_std_command(shell: Option<gh_protocol::TerminalShell>) -> std::process:
             c.arg("-i");
             return c;
         }
+        let is_android = cfg!(any(
+            target_os = "android",
+            all(target_os = "linux", feature = "android-module")
+        )) || crate::identity::current_platform() == gh_protocol::Platform::Android;
+        if is_android {
+            let mut c = std::process::Command::new("/system/bin/sh");
+            c.env("TERM", "xterm-256color");
+            c.env("SHELL", "/system/bin/sh");
+            if std::env::var_os("HOME").is_none() {
+                c.env("HOME", "/data/local/tmp");
+            }
+            c.arg("-i");
+            return c;
+        }
         let mut c = std::process::Command::new("/bin/sh");
-        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        #[cfg(target_os = "linux")]
         {
             // systemd 启动的 Core 可能没有 HOME，Unix 下 home_dir 也会查询账号数据库。
             if let Some(home) = std::env::home_dir().filter(|dir| dir.is_absolute() && dir.is_dir()) {
@@ -149,7 +163,7 @@ fn shell_std_command(shell: Option<gh_protocol::TerminalShell>) -> std::process:
             }
             c.args(["-c", INTERACTIVE_UNIX_SHELL]);
         }
-        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        #[cfg(not(target_os = "linux"))]
         c.arg("-i");
         c
     }

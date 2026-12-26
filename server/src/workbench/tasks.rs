@@ -17,18 +17,15 @@ pub async fn set_device_auto_approve(
     let changed = main
         .write(move |tx| {
             let now = now_unix_ms();
-            let platform: Option<String> = tx
+            let exists: Option<i64> = tx
                 .query_row(
-                    "SELECT d.platform FROM devices d JOIN device_credentials c ON c.device_id=d.id
+                    "SELECT 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
                      WHERE d.id=?1 AND d.is_demo=0 AND c.revoked_at IS NULL",
                     params![dev],
                     |r| r.get(0),
                 )
                 .optional()?;
-            let Some(platform) = platform else {
-                return Ok(false);
-            };
-            if auto_approve && platform == "android" {
+            if exists.is_none() {
                 return Ok(false);
             }
             let n = tx.execute(
@@ -44,16 +41,13 @@ pub async fn set_device_auto_approve(
                 )?;
                 crate::workbench::events::record_change_in_tx(tx, &dev)?;
 
-                // 对齐 Go `approveTargetConfirmations`：非 Android 设备开启自动批准时，自动放行指向该设备的待审确认。
-                if auto_approve && platform != "android" {
+                // 设备开启自动批准时，自动放行指向该设备的全部待审确认。
+                if auto_approve {
                     let mut stmt = tx.prepare(
                         "SELECT c.id, c.task_id, t.device_id
                          FROM confirmations c
                          JOIN tasks t ON t.id = c.task_id
                          WHERE c.decision = 'pending' AND t.source<>'mcp_approval'
-                           AND NOT EXISTS(SELECT 1 FROM chat_messages m WHERE m.task_id=t.id AND m.type='confirm_card'
-                               AND json_valid(m.payload_json) AND json_extract(m.payload_json,'$.id')=c.id
-                               AND json_extract(m.payload_json,'$.manual_only')=1)
                            AND t.state = 'waiting_user' AND t.expires_at>?2 AND c.created_at>?2-300000
                            AND (t.device_id='__chat__' OR EXISTS(
                                SELECT 1 FROM device_credentials o WHERE o.device_id=t.device_id AND o.revoked_at IS NULL))

@@ -184,7 +184,7 @@ export function DevicePage({
               </InfoRow>
             </SimpleGrid>
 
-            {!device.is_demo && !device.revoked && (device.platform === 'windows' || device.platform === 'linux') && (
+            {!device.is_demo && !device.revoked && (device.platform === 'windows' || device.platform === 'linux' || device.platform === 'android') && (
               <Switch
                 label="免确认自动执行"
                 checked={device.auto_approve}

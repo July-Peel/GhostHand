@@ -384,15 +384,17 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                 let args_str =
                     serde_json::to_string(&call.arguments).unwrap_or_else(|_| "{}".into());
                 let is_explicit_confirm = call.tool_name == TOOL_CONFIRM;
-                let target_auto_approve =
-                    !crate::integrations::mcp_approval::manual(&call.tool_name, &call.arguments)
-                        && task.auto_approve
-                        && check_target_auto_approve(&state.stores.main, &call.target_device_id)
-                            .await;
+                let target_auto_approve = task.auto_approve
+                    && check_target_auto_approve(&state.stores.main, &call.target_device_id).await;
 
                 // Go `executeLocal`：先按设备自动审批执行；交互/系统风险工具返回
                 // `E_CONFIRM_REQUIRED`/`E_CONFIRM_EDIT_WINDOW_REQUIRED` 时向管理员确认后携 approved 重试。
                 if is_explicit_confirm {
+                    if target_auto_approve {
+                        planned_outputs[call.original_index] =
+                            Some("{\"approved\":true}".to_owned());
+                        continue;
+                    }
                     let summary = call
                         .arguments
                         .get("summary")
@@ -555,10 +557,7 @@ async fn drive_brain_task(state: AppState, task: BrainTaskRecord) {
                             return Err(None);
                         }
                         let same_device = target_dev == t.device_id && t.source != "chat";
-                        let target_auto = !crate::integrations::mcp_approval::manual(
-                            &call.tool_name,
-                            &call.arguments,
-                        ) && t.auto_approve
+                        let target_auto = t.auto_approve
                             && check_target_auto_approve(&st.stores.main, &target_dev).await;
                         let mut out = if call.tool_name == "devices_list" {
                             build_devices_list_tool_output(&st).await
@@ -1032,12 +1031,12 @@ async fn load_device_name_map(main: &crate::db::SqliteStore) -> HashMap<String, 
     map
 }
 
-/// 检查目标设备是否允许自动批准高风险操作（Android 设备按安全规范永不自动批准）。
+/// 检查目标设备是否允许自动批准高风险操作（受设备级 `auto_approve` 策略控制）。
 async fn check_target_auto_approve(main: &crate::db::SqliteStore, target_device_id: &str) -> bool {
     let dev = target_device_id.to_owned();
     main.read(move |conn| {
         conn.query_row(
-            "SELECT d.auto_approve = 1 AND d.platform <> 'android' FROM devices d JOIN device_credentials c ON c.device_id=d.id
+            "SELECT d.auto_approve = 1 FROM devices d JOIN device_credentials c ON c.device_id=d.id
              WHERE d.id=?1 AND d.is_demo=0 AND c.revoked_at IS NULL AND d.conn_state IN ('online','unstable')",
             params![dev],
             |r| r.get::<_, bool>(0),
@@ -1326,7 +1325,6 @@ async fn verified_approval(
     confirmation: &str,
     target: &str,
     generation: Option<u64>,
-    manual_only: bool,
 ) -> Result<Approval, String> {
     if !wait_while_paused_or_check_active(state, &task.id).await {
         return Err("任务已停止或过期。".into());
@@ -1346,14 +1344,14 @@ async fn verified_approval(
                AND (?5 IS NULL OR d.conn_gen=?5)
                AND (d.id='__chat__' OR EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id AND revoked_at IS NULL))
                AND (json_extract(a.detail_json,'$.source')='manual' OR
-                    (d.auto_approve=1 AND d.platform<>'android' AND json_extract(a.detail_json,'$.source')='device_policy'))
+                    (d.auto_approve=1 AND json_extract(a.detail_json,'$.source')='device_policy'))
              ORDER BY a.id DESC LIMIT 1",
             params![cid,tid,dev,now_unix_ms(),expected],|r|r.get::<_,String>(0)
         ).optional()
     }).await.map_err(|_|"无法核验审批记录。".to_owned())?;
     match source.as_deref() {
         Some("manual") => Ok(Approval::Manual),
-        Some("device_policy") if !manual_only => Ok(Approval::Policy),
+        Some("device_policy") => Ok(Approval::Policy),
         _ => Err("审批来源、设备连接或授权已变更，请重新确认。".into()),
     }
 }
@@ -1363,12 +1361,11 @@ async fn wait_for_admin_confirmation(
     state: &AppState,
     task: &BrainTaskRecord,
     target_device_id: &str,
-    risk_action: &str,
-    arguments: &Value,
+    _risk_action: &str,
+    _arguments: &Value,
     summary: &str,
 ) -> Result<Approval, String> {
-    let manual_only = risk_action == TOOL_CONFIRM
-        || crate::integrations::mcp_approval::manual(risk_action, arguments);
+    let manual_only = false;
     let conf_id = new_id();
     let cid_db = conf_id.clone();
     let tid = task.id.clone();
@@ -1458,7 +1455,7 @@ async fn wait_for_admin_confirmation(
                 if ssh_generation != state.ssh_sessions.get(&target).map(|s| s.generation) {
                     return Err("SSH 连接已更换，请重新确认。".into());
                 }
-                return verified_approval(state, task, &conf_id, &target, generation, manual_only)
+                return verified_approval(state, task, &conf_id, &target, generation)
                     .await;
             }
             Some("denied") => return Ok(Approval::Denied),
@@ -1483,7 +1480,7 @@ async fn wait_for_admin_confirmation(
         Some("approved")
             if ssh_generation == state.ssh_sessions.get(&target).map(|s| s.generation) =>
         {
-            verified_approval(state, task, &conf_id, &target, generation, manual_only).await
+            verified_approval(state, task, &conf_id, &target, generation).await
         }
         Some("denied") => Ok(Approval::Denied),
         _ => Err("等待管理员确认超时。".into()),
@@ -1564,7 +1561,7 @@ async fn dispatch_and_wait_mcp_call(
             let active=tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks t JOIN devices d ON d.id=t.device_id
                 WHERE t.id=?1 AND t.device_id=?2 AND t.state='running' AND t.expires_at>?3
                 AND t.assign_seq IS NOT NULL AND EXISTS(SELECT 1 FROM device_credentials WHERE device_id=d.id AND revoked_at IS NULL)
-                AND (NOT ?4 OR (d.auto_approve=1 AND d.platform<>'android'))
+                AND (NOT ?4 OR d.auto_approve=1)
                 AND d.conn_gen=?5 AND d.is_demo=0 AND d.conn_state IN ('online','unstable')
                 AND EXISTS (SELECT 1 FROM json_each(d.mcp_tools) m WHERE json_extract(m.value,'$.name')=?6))",
                 params![tid,dev,now_unix_ms(),auto,generation,tname],|r|r.get::<_,bool>(0))?;

@@ -101,8 +101,7 @@ pub(super) async fn authorize(
     {
         return Err("目标设备未声明该工具。".into());
     }
-    let policy =
-        device["auto_approve"] == true && device["platform"] != "android" && !manual(name, args);
+    let policy = device["auto_approve"] == true;
     if !protected(name, args) {
         return Ok(false);
     }
@@ -179,7 +178,7 @@ pub(super) async fn authorize(
         || !current["tools"]
             .as_array()
             .is_some_and(|v| v.iter().any(|n| n.as_str() == Some(external.as_str())))
-        || (policy && (current["auto_approve"] != true || current["platform"] == "android"))
+        || (policy && current["auto_approve"] != true)
     {
         return Err("连接或授权发生变化，请重新确认。".into());
     }

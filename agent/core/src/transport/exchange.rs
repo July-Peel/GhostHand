@@ -356,9 +356,10 @@ async fn run_single_connection_inner(
         task_inventory: true,
         desktop_operations: matches!(platform, Platform::Windows),
         file_operations: true,
-        terminal_operations: matches!(platform, Platform::Windows | Platform::Linux)
-            || (matches!(platform, Platform::Android)
-                && native_snap.supports_tool(gh_protocol::TOOL_TERMINAL_OPEN)),
+        terminal_operations: matches!(
+            platform,
+            Platform::Windows | Platform::Linux | Platform::Android
+        ),
         pending_task_results: pending_results,
         state: DeviceState {
             helper_state: native_snap.helper_state,

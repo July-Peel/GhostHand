@@ -473,7 +473,7 @@ export function Conversation({
             </Button>
           )}
 
-          {isAgentAICapable && device.platform !== 'android' && !device.revoked && (
+          {isAgentAICapable && !device.revoked && (
             <Tooltip label={device.auto_approve ? '免确认执行（点击切换）' : '敏感操作需确认（点击切换）'}>
               <Button
                 size="compact-xs"
@@ -1173,7 +1173,7 @@ function ConfirmationMessage({ card, device, session }: { card: ConfirmCard; dev
         {card.decision === 'pending' && (
           <Group justify="flex-end" gap="xs" wrap="wrap">
             <Button size="xs" variant="default" disabled={busy} onClick={() => decision.mutate(false)}>拒绝</Button>
-            {!card.manual_only && !crossDevice && !card.device_name && device.id !== FREE_CHAT_ID && device.platform !== 'android' && !device.revoked && (
+            {!crossDevice && !card.device_name && device.id !== FREE_CHAT_ID && !device.revoked && (
               <Button size="xs" variant="light" color="orange" disabled={busy} onClick={() => approveAll.mutate()}>
                 确认并免确认
               </Button>
