@@ -27,7 +27,6 @@ internal static class ChromeExtensionInstaller
     public static object InstallUnpackedExtension(string name, string directory, string manifest, string token, CancellationToken cancellation)
     {
         var browser = Resolve(name);
-        EnsureControlledDebugPort(browser, cancellation);
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "GhostHand", "chrome-extension");
         if (!Path.IsPathFullyQualified(directory) || !Path.IsPathFullyQualified(manifest) ||
             !string.Equals(Path.GetDirectoryName(Path.GetFullPath(directory)), root, StringComparison.OrdinalIgnoreCase) ||
@@ -109,15 +108,6 @@ internal static class ChromeExtensionInstaller
             CloseManagement(browser, token, CancellationToken.None);
             throw;
         }
-    }
-
-    /// Stop a previously launched controlled browser that is still using our
-    /// profile, then relaunch it with the loopback DevTools port. This avoids
-    /// attaching to the user's normal Chrome profile and guarantees the CDP
-    /// endpoint belongs to GhostHand.
-    private static void EnsureControlledDebugPort(Browser browser, CancellationToken cancellation)
-    {
-        ChromeBridgeClient.EnsureControlledBrowserAsync(browser.Scheme, cancellation).GetAwaiter().GetResult();
     }
 
     public static object RemoveExtensionViaUIA(string name, string token, CancellationToken cancellation)

@@ -16,14 +16,13 @@ pub const BROWSER_ORIGIN: &str = "chrome-extension://mfbgehccogcjllkhnmhdkhfmbfb
 /// 扩展包版本号（与 `frontend/chrome-extension/manifest.json` 保持一致）。
 pub const BROWSER_BUNDLE_VERSION: &str = "1.0.0";
 
-/// 判断命令行首参数是否为 Chrome/Edge 拉起 Native Messaging Host 时的约定参数。
+/// 判断命令行参数是否包含 Chrome/Edge 拉起 Native Messaging Host 时的约定来源参数（兼容 `--parent-window` 位于首参数的情况）。
 pub fn is_native_messaging_host_args(args: &[String]) -> bool {
-    let Some(first) = args.first().map(String::as_str) else {
-        return false;
-    };
-    first == BROWSER_ORIGIN
-        || first == "chrome-extension://mfbgehccogcjllkhnmhdkhfmbfbgjjnh"
-        || first == "--native-host"
+    args.iter().any(|arg| {
+        arg == BROWSER_ORIGIN
+            || arg == "chrome-extension://mfbgehccogcjllkhnmhdkhfmbfbgjjnh"
+            || arg == "--native-host"
+    })
 }
 
 /// 为即将转发给 Windows Helper 的 `browser.ext_manage` 调用准备参数：

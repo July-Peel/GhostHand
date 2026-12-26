@@ -247,13 +247,26 @@ pub async fn execute_core_or_native_tool(
             let unwrapped = unwrap_native_tool_reply(reply)?;
             if name == TOOL_BROWSER_EXT_MANAGE {
                 if ext_action == "install" {
-                    if bridge
-                        .wait_connected(&ext_browser, Duration::from_secs(6))
-                        .await
-                    {
+                    let connected = bridge
+                        .wait_connected(&ext_browser, Duration::from_secs(12))
+                        .await;
+                    if connected {
                         let _ = bridge.close_extensions_tabs(&ext_browser, &ext_token).await;
+                        native.set_browser_bridge_ready(true);
+                    } else {
+                        // 若扩展未能在等待期内完成 Native Messaging 握手，主动经 UIA 关掉管理标签页避免窗口滞留。
+                        let _ = native
+                            .call_method(
+                                "browser.ext_close_uia",
+                                json!({
+                                    "browser": ext_browser,
+                                    "install_token": ext_token,
+                                }),
+                                Duration::from_secs(8),
+                            )
+                            .await;
+                        native.set_browser_bridge_ready(bridge.has_any_connected());
                     }
-                    native.set_browser_bridge_ready(true);
                 } else if ext_action == "uninstall" || ext_action == "remove" {
                     crate::integrations::cleanup_after_browser_ext_uninstall(&ext_browser);
                     native.set_browser_bridge_ready(bridge.has_any_connected());

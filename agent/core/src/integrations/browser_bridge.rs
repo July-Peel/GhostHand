@@ -453,7 +453,9 @@ pub fn spawn_windows_browser_bridge(
 #[cfg(windows)]
 mod win_bridge {
     use std::collections::HashMap;
-    use std::os::windows::io::AsRawHandle;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -461,7 +463,7 @@ mod win_bridge {
 
     use serde_json::{json, Value};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
     use tokio::sync::{mpsc, watch};
 
     use super::{
@@ -474,11 +476,28 @@ mod win_bridge {
 
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const ERROR_PIPE_BUSY: i32 = 231;
+    // 匹配服务端 SDDL 对交互用户（IU）授予的精确权限掩码（0x12019b），去掉 FILE_CREATE_PIPE_INSTANCE（0x0004），
+    // 避免 tokio::ClientOptions 默认请求 GENERIC_WRITE（含 0x0004）导致非提权 Chrome 连接报 ERROR_ACCESS_DENIED。
+    const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
 
     static PEER_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const core::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: isize,
+        ) -> isize;
         fn GetNamedPipeClientProcessId(pipe: isize, client_process_id: *mut u32) -> i32;
         fn ProcessIdToSessionId(pid: u32, session_id: *mut u32) -> i32;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
@@ -489,6 +508,37 @@ mod win_bridge {
             size: *mut u32,
         ) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+    }
+
+    fn open_bridge_pipe_client(pipe_name: &str) -> std::io::Result<NamedPipeClient> {
+        let wide: Vec<u16> = OsStr::new(pipe_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        // SAFETY: `wide` is null-terminated UTF-16 and lives across the synchronous Win32 call.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                PIPE_CLIENT_ACCESS,
+                0,
+                core::ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                0,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is an exclusively owned overlapped named-pipe handle opened above.
+        match unsafe { NamedPipeClient::from_raw_handle(handle as RawHandle) } {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                unsafe { CloseHandle(handle) };
+                Err(err)
+            }
+        }
     }
 
     async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -525,9 +575,9 @@ mod win_bridge {
 
     /// Chrome/Edge 拉起的 Native Messaging Host 进程主循环：连接 `\\.\pipe\GhostHandChromeBridge` 并双向代理帧。
     pub async fn run_host_stdio_proxy() -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let client = loop {
-            match ClientOptions::new().open(BROWSER_BRIDGE_PIPE) {
+            match open_bridge_pipe_client(BROWSER_BRIDGE_PIPE) {
                 Ok(c) => break c,
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     if tokio::time::Instant::now() >= deadline {

@@ -463,18 +463,12 @@ internal sealed class WindowsTools
 
     private static object InstallBrowserExtension(string browser, JsonElement args, string tokenValue, CancellationToken token)
     {
-        var installed = ChromeExtensionInstaller.InstallUnpackedExtension(
+        return ChromeExtensionInstaller.InstallUnpackedExtension(
             browser,
             String(args, "extension_dir"),
             String(args, "manifest_path"),
             tokenValue,
             token);
-        // The extension remains the preferred native-messaging transport. A
-        // controlled CDP browser is started as the verified fallback only after
-        // installation succeeds, so `browser.*` never silently attaches to a
-        // user's unrelated Chrome instance.
-        ChromeBridgeClient.EnsureControlledBrowserAsync(browser, token).GetAwaiter().GetResult();
-        return installed;
     }
 
     private Observation BuildObservation(ActiveWindow window, JsonElement args, bool inspect, CancellationToken token,

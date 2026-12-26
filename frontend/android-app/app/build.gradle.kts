@@ -18,8 +18,8 @@ android {
         applicationId = "com.ghosthand.agent"
         minSdk = 28
         targetSdk = 35
-        versionCode = providers.gradleProperty("ghosthandVersionCode").orNull?.toInt() ?: 2003
-        versionName = providers.gradleProperty("ghosthandVersion").orNull ?: "2.0.3"
+        versionCode = providers.gradleProperty("ghosthandVersionCode").orNull?.toInt() ?: 2004
+        versionName = providers.gradleProperty("ghosthandVersion").orNull ?: "2.0.4"
     }
     signingConfigs {
         if (releaseKeyStore.isPresent) {

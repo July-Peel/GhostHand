@@ -907,6 +907,7 @@ async fn run_single_connection_inner(
                 upload_tasks.remove(&result.task_id);
                 upload_waiters.remove(&upload_id);
                 ctx.tasks.remove(&result.task_id);
+                bar.finish(&result.task_id, result.state);
                 let cancelled = task_journal
                     .get(&result.task_id)
                     .is_some_and(|entry| entry.upload_stage == Some(UploadStage::Cancelled));
@@ -1220,7 +1221,7 @@ async fn run_single_connection_inner(
                         }
                         let task=TaskRef{task_id:a.task_id.clone()};
                         let result=session::assign(&ctx.tasks,&platform,a.clone());
-                        if has_overlay && result.is_none() && !(android && is_screenshot) {
+                        if has_overlay && result.is_none() && !is_screenshot {
                             bar.begin(&a);
                         }
                         if result.as_ref().map_or(true,|r|r.state==TaskState::Succeeded){
@@ -1569,14 +1570,43 @@ async fn run_single_connection_inner(
                         tokio::spawn(async move {
                             let budget=req.expires_at.saturating_sub(now_unix_ms()).clamp(0,10000);
                             if budget==0{return;}
-                            let mut status=native.call_method("browser.ext_status",serde_json::json!({"browser":browser}),
-                                std::time::Duration::from_millis(budget as u64)).await.ok()
-                                .and_then(|v|serde_json::from_value::<gh_protocol::BrowserExtensionStatus>(v).ok())
-                                .filter(|s|s.valid_for(browser) && now_unix_ms()<req.expires_at);
-                            if let Some(ref mut st) = status {
-                                if crate::integrations::windows_browser_bridge().is_connected(browser) {
-                                    st.connected = true;
-                                    st.installed = true;
+                            let bridge_connected =
+                                crate::integrations::windows_browser_bridge().is_connected(browser);
+                            let mut status = native
+                                .call_method(
+                                    "browser.ext_status",
+                                    serde_json::json!({"browser":browser}),
+                                    std::time::Duration::from_millis(budget as u64),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| {
+                                    serde_json::from_value::<gh_protocol::BrowserExtensionStatus>(v)
+                                        .ok()
+                                })
+                                .filter(|s| s.valid_for(browser) && now_unix_ms() < req.expires_at);
+                            if bridge_connected {
+                                match status.as_mut() {
+                                    Some(st) => {
+                                        st.connected = true;
+                                        st.installed = true;
+                                    }
+                                    None if now_unix_ms() < req.expires_at => {
+                                        status = Some(gh_protocol::BrowserExtensionStatus {
+                                            browser: browser.to_owned(),
+                                            installed: true,
+                                            connected: true,
+                                            registered: true,
+                                            bundle_present: true,
+                                            version: crate::integrations::BROWSER_BUNDLE_VERSION
+                                                .to_owned(),
+                                            extension_id: crate::integrations::BROWSER_EXTENSION_ID
+                                                .to_owned(),
+                                            already_installed: false,
+                                            already_uninstalled: false,
+                                        });
+                                    }
+                                    None => {}
                                 }
                             }
                             let ok=status.is_some();

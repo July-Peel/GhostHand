@@ -21,7 +21,7 @@ internal static class ChromeBridgeClient
     private const int DefaultDebugPort = 9222;
     private static volatile int _activeDebugPort = DefaultDebugPort;
     private const int MaxResultBytes = 256 * 1024;
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(8) };
+    private static readonly HttpClient Http = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(3) };
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(58);
     private static readonly ConcurrentDictionary<string, CachedResponse> Responses = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, InFlightResponse> InFlight = new(StringComparer.Ordinal);
@@ -91,11 +91,18 @@ internal static class ChromeBridgeClient
     {
         var canonical = NormalizeBrowser(browser);
         if (!TryGetAliveOwnerPort(canonical, out var port)) return false;
-        var version = ProbeVersionAsync(port, CancellationToken.None).GetAwaiter().GetResult();
-        if (version is not null && ProductMatches(canonical, version.Value))
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1500));
+        try
         {
-            _activeDebugPort = port;
-            return true;
+            var version = ProbeVersionAsync(port, cts.Token).GetAwaiter().GetResult();
+            if (version is not null && ProductMatches(canonical, version.Value))
+            {
+                _activeDebugPort = port;
+                return true;
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         return false;
     }
