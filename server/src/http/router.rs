@@ -93,6 +93,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/agent/connect", get(agent_connect_ws))
         // Devices & Fleet
         .route("/api/devices", get(get_devices))
+        .route("/api/devices/:device/files", post(crate::http::files::files)
+            .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)))
         .route("/api/devices/:device/rename", post(post_rename_device))
         .route("/api/devices/:device/policy", post(post_device_policy))
         .route(

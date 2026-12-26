@@ -1,8 +1,10 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
-import { ActionIcon, Group, Text } from '@mantine/core'
+import { ActionIcon, Button, Group, SegmentedControl, Text } from '@mantine/core'
 import { Terminal, X } from 'lucide-react'
 import { CellAttribute, clamp, CURSOR_COLOR, DEFAULT_BACKGROUND, SELECTION_COLOR, TerminalBuffer } from './terminal-buffer'
 import type { TerminalCell, TerminalFrame, TerminalPosition } from './terminal-buffer'
+import { TerminalEditor } from './terminal-editor'
+import type { InputMode, InputPhase } from './terminal-editor'
 
 export type TerminalShell = 'cmd' | 'powershell' | 'sh'
 export const terminalShellNames: Record<TerminalShell, string> = { cmd: 'CMD', powershell: 'PowerShell', sh: 'Shell' }
@@ -126,7 +128,7 @@ function paint(ctx: CanvasRenderingContext2D, frame: TerminalFrame, selection: S
   }
 }
 
-function attachTerminal(elements: TerminalElements, deviceID: string, shell: TerminalShell, updateStatus: (status: Status) => void, updateTitle: (title: string) => void, notice: (text: string) => void) {
+function attachTerminal(elements: TerminalElements, deviceID: string, shell: TerminalShell, updateStatus: (status: Status) => void, updateTitle: (title: string) => void, notice: (text: string) => void, showMode: (mode: InputMode, phase: InputPhase) => void) {
   const { dialog, surface, canvas, input, scrollbar, scrollTrack } = elements
   const ctx = canvas.getContext('2d', { alpha: false })
   if (!ctx) {
@@ -134,6 +136,12 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     return
   }
   const buffer = new TerminalBuffer(120, 32)
+  const editor = new TerminalEditor(deviceID)
+  let view = buffer
+  let submitted = ''
+  let composition = ''
+  let dirty = true
+  showMode(editor.mode, editor.phase)
   const listeners = new AbortController()
   const { signal } = listeners
   let socket: WebSocket | undefined
@@ -169,22 +177,51 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     ctx.fontKerning = 'none'
     ctx.fillStyle = DEFAULT_BACKGROUND
     ctx.fillRect(0, 0, width, height)
-    const frame = buffer.frame(offset)
+    if (dirty) {
+      const { text, caret } = editor
+      view = editor.editing
+        ? buffer.preview(text.slice(0, caret) + composition + text.slice(caret), caret + composition.length)
+        : buffer.preview(submitted, submitted.length)
+      dirty = false
+    }
+    const frame = view.frame(offset)
     if (ended) frame.cursorVisible = false
     paint(ctx, frame, selection, cellWidth, document.activeElement === input, blink)
     input.style.left = `${Math.min(width - 1, frame.cursorColumn * cellWidth)}px`
     input.style.top = `${Math.max(0, Math.min(height - cellHeight, frame.cursorRow * cellHeight))}px`
-    scrollTrack.style.height = `${scrollbar.clientHeight + buffer.scrollbackCount * cellHeight}px`
-    scrollbar.scrollTop = (buffer.scrollbackCount - offset) * cellHeight
+    scrollTrack.style.height = `${scrollbar.clientHeight + view.scrollbackCount * cellHeight}px`
+    scrollbar.scrollTop = (view.scrollbackCount - offset) * cellHeight
   }
 
   function scheduleDraw() {
     if (!drawing) drawing = requestAnimationFrame(draw)
   }
 
+  function inputChanged() {
+    dirty = true
+    offset = 0
+    selection = null
+    blink = true
+    notice('')
+    showMode(editor.mode, editor.phase)
+    scheduleDraw()
+  }
+
+  function changeMode(mode: InputMode) {
+    input.focus({ preventScroll: true })
+    if (ended || composing) return
+    if (editor.text && !window.confirm('切换模式将丢弃尚未发送的命令，继续吗？')) return
+    editor.setMode(mode, buffer)
+    submitted = ''
+    inputChanged()
+  }
+
   function finish(text: string) {
     if (ended) return
     ended = true
+    editor.close()
+    submitted = composition = ''
+    dirty = true
     window.clearTimeout(connectTimer)
     pending = []
     pendingSize = 0
@@ -205,13 +242,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
 
   function sendInput(text: string, user = true) {
     if (ended || !text) return
-    if (user) {
-      offset = 0
-      selection = null
-      blink = true
-      notice('')
-      scheduleDraw()
-    }
+    if (user) inputChanged()
     if (socket?.readyState !== WebSocket.OPEN) {
       pendingSize += text.length
       if (pendingSize > 64 * 1024) finish('等待连接期间的终端输入过多。')
@@ -235,6 +266,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     if (cols !== buffer.columns || rows !== buffer.rows) {
       const activeLine = buffer.activeLine
       buffer.resize(cols, rows)
+      dirty = true
       if (offset) offset = clamp(offset + buffer.activeLine - activeLine, 0, buffer.scrollbackCount)
       selection = null
       send({ type: 'resize', cols, rows })
@@ -277,6 +309,14 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
           const activeLine = buffer.activeLine
           const alternate = buffer.isAlternateScreen
           const result = buffer.process(message.data)
+          dirty = true
+          submitted = ''
+          const phase = editor.phase
+          editor.observe(buffer, message.data, result.pasteModeStarted)
+          if (editor.phase !== phase) {
+            notice('')
+            showMode(editor.mode, editor.phase)
+          }
           if (buffer.isAlternateScreen !== alternate) {
             offset = 0
             selection = null
@@ -302,7 +342,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   function position(event: PointerEvent): TerminalPosition {
     const rect = canvas.getBoundingClientRect()
     return {
-      line: buffer.activeLine - offset + clamp(Math.floor((event.clientY - rect.top) / cellHeight), 0, buffer.rows - 1),
+      line: view.activeLine - offset + clamp(Math.floor((event.clientY - rect.top) / cellHeight), 0, view.rows - 1),
       column: clamp(Math.floor((event.clientX - rect.left) / cellWidth), 0, buffer.columns - 1),
     }
   }
@@ -330,8 +370,60 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     }
   }
 
+  function insertLocal(text: string) {
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text)) {
+      notice('输入包含终端控制字符，已取消。')
+      return
+    }
+    let value = text.replace(/\r\n?/g, '\n')
+    if (value.includes('\t') && !buffer.bracketedPasteEnabled) {
+      if (!window.confirm('远端可能把制表符当作补全键。将制表符替换为四个空格后粘贴？')) return
+      value = value.replace(/\t/g, '    ')
+    }
+    if (value.length + editor.text.length > 64 * 1024) {
+      notice('本地命令过长，已取消本次输入。')
+      return
+    }
+    editor.insert(value)
+    inputChanged()
+  }
+
+  function submit(completion: boolean) {
+    if (socket?.readyState !== WebSocket.OPEN || ended) {
+      notice('终端尚未连接，命令未发送。')
+      return
+    }
+    if (completion && /[\n\t]/.test(editor.text)) {
+      notice('多行命令或含制表符的命令不支持 Tab 补全。')
+      return
+    }
+    if (editor.text.includes('\t') && !buffer.bracketedPasteEnabled) {
+      notice('远端已关闭粘贴保护，请替换制表符后再发送。')
+      return
+    }
+    if (editor.text.includes('\n')) {
+      if (!window.confirm('即将发送多行内容，可能执行多条命令。确认发送？\n\n' + editor.text)) return
+    }
+    // Keep the draft visible during the first round trip, never append it to
+    // the real buffer. The first remote output replaces this preview.
+    submitted = editor.text
+    sendInput(editor.submit(completion, buffer.bracketedPasteEnabled))
+  }
+
+  function typeText(text: string) {
+    if (!text || ended) return
+    if (editor.editing) insertLocal(text)
+    else sendInput(text.replace(/\n/g, '\r'))
+  }
+
   function paste(text: string) {
-    if (!text) return
+    if (!text || ended) return
+    if (editor.editing) {
+      insertLocal(text)
+      return
+    }
+    if (editor.mode === 'local' && /[\r\n]/.test(text) &&
+        !window.confirm('当前处于实时交互，粘贴可能立即执行多条命令。继续吗？')) return
     sendInput(buffer.bracketedPasteEnabled
       ? `${esc}[200~${text.replace(/\r\n/g, '\n')}${esc}[201~`
       : text.replace(/\r\n|\n/g, '\r'))
@@ -342,7 +434,12 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
       notice('请按 Ctrl+V 粘贴。')
       return
     }
-    navigator.clipboard.readText().then(text => { if (!signal.aborted) paste(text) }).catch(() => {
+    const { mode, phase } = editor
+    navigator.clipboard.readText().then(text => {
+      if (signal.aborted || ended) return
+      if (editor.mode !== mode || editor.phase !== phase) notice('输入模式已变化，请重新粘贴。')
+      else paste(text)
+    }).catch(() => {
       if (!signal.aborted) notice('浏览器未允许读取剪贴板，请按 Ctrl+V 粘贴。')
     })
   }
@@ -350,38 +447,81 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   dialog.addEventListener('keydown', event => {
     // Workspace shortcuts such as Ctrl+K must stay out of the terminal.
     event.stopPropagation()
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      sendInput(esc)
-      return
-    }
-    if (event.target !== input || event.isComposing || composing || event.key === 'Process') return
+    if (event.target !== input || event.isComposing || composing || event.key === 'Process' || event.keyCode === 229) return
     const shortcut = (event.ctrlKey || event.metaKey) && !event.altKey
     if (shortcut && event.key.toLowerCase() === 'c') {
       event.preventDefault()
-      if (selection) copyText(buffer.selectionText(selection.start, selection.end))
-      else sendInput('\x03')
+      if (selection) copyText(view.selectionText(selection.start, selection.end))
+      else {
+        editor.clear()
+        if (!buffer.isAlternateScreen) editor.waitForPrompt()
+        submitted = ''
+        sendInput('\x03')
+      }
       return
     }
+    if (ended) return
     // Let editing shortcuts deliver the browser's native paste event.
     if ((shortcut && event.key.toLowerCase() === 'v') ||
       (event.shiftKey && event.key === 'Insert' && !event.ctrlKey && !event.altKey && !event.metaKey)) return
-    const sequence = keySequence(event, buffer.applicationCursorKeys)
+    const sequence = event.key === 'Escape' ? esc : keySequence(event, buffer.applicationCursorKeys)
     if (sequence) {
       event.preventDefault()
+      if (editor.mode === 'local' && event.repeat && (event.key === 'Enter' || event.key === 'Tab')) return
+      if (editor.editing) {
+        if (event.key === 'Enter' || event.key === 'Tab') {
+          submit(event.key === 'Tab')
+        } else if (sequence === '\x04' && !editor.text) {
+          editor.waitForPrompt()
+          sendInput(sequence)
+        } else if (!event.altKey && editor.edit(event.key, event.ctrlKey)) {
+          inputChanged()
+        } else {
+          notice('此快捷键需要实时交互模式。')
+        }
+        return
+      }
+      if (event.key === 'Enter' && !buffer.isAlternateScreen) editor.waitForPrompt()
       sendInput(sequence)
+    }
+  }, { signal })
+  input.addEventListener('beforeinput', event => {
+    if (composing || event.isComposing || ended) return
+    if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') {
+      event.preventDefault()
+      if (editor.editing) submit(false)
+      else {
+        if (!buffer.isAlternateScreen) editor.waitForPrompt()
+        sendInput('\r')
+      }
+    } else if (editor.editing && (event.inputType === 'deleteContentBackward' || event.inputType === 'deleteContentForward')) {
+      event.preventDefault()
+      editor.edit(event.inputType === 'deleteContentBackward' ? 'Backspace' : 'Delete', false)
+      inputChanged()
     }
   }, { signal })
   input.addEventListener('input', event => {
     if (composing || (event as InputEvent).isComposing || compositionTimer !== undefined) return
     const text = input.value
     input.value = ''
-    sendInput(text.replace(/\n/g, '\r'))
+    typeText(text)
   }, { signal })
-  input.addEventListener('compositionstart', () => { composing = true }, { signal })
+  let compositionLocal = false
+  input.addEventListener('compositionstart', () => {
+    composing = true
+    compositionLocal = editor.editing
+  }, { signal })
+  input.addEventListener('compositionupdate', event => {
+    if (!compositionLocal || !editor.editing || ended) return
+    composition = event.data
+    inputChanged()
+  }, { signal })
   input.addEventListener('compositionend', event => {
     composing = false
-    sendInput(event.data)
+    composition = ''
+    dirty = true
+    scheduleDraw()
+    if (compositionLocal === editor.editing) typeText(event.data)
     window.clearTimeout(compositionTimer)
     compositionTimer = window.setTimeout(() => {
       input.value = ''
@@ -418,7 +558,7 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     event.preventDefault()
     input.focus({ preventScroll: true })
     if (selection) {
-      copyText(buffer.selectionText(selection.start, selection.end))
+      copyText(view.selectionText(selection.start, selection.end))
       selection = null
       scheduleDraw()
     } else {
@@ -427,16 +567,16 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   }, { signal })
   surface.addEventListener('wheel', event => {
     event.preventDefault()
-    if (!buffer.scrollbackCount) return
+    if (!view.scrollbackCount) return
     const unit = event.deltaMode === 1 ? cellHeight : event.deltaMode === 2 ? surface.clientHeight : 1
     wheelPixels += event.deltaY * unit
     const lines = Math.trunc(wheelPixels / cellHeight)
     wheelPixels -= lines * cellHeight
-    offset = clamp(offset - lines, 0, buffer.scrollbackCount)
+    offset = clamp(offset - lines, 0, view.scrollbackCount)
     scheduleDraw()
   }, { signal, passive: false })
   scrollbar.addEventListener('scroll', () => {
-    const next = clamp(buffer.scrollbackCount - Math.round(scrollbar.scrollTop / cellHeight), 0, buffer.scrollbackCount)
+    const next = clamp(view.scrollbackCount - Math.round(scrollbar.scrollTop / cellHeight), 0, view.scrollbackCount)
     if (offset === next) return
     offset = next
     scheduleDraw()
@@ -453,8 +593,9 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
   }, 500)
   resize()
   const opening = requestAnimationFrame(connect)
-  return () => {
+  function dispose() {
     listeners.abort()
+    editor.close()
     observer.disconnect()
     cancelAnimationFrame(opening)
     window.clearTimeout(connectTimer)
@@ -463,6 +604,15 @@ function attachTerminal(elements: TerminalElements, deviceID: string, shell: Ter
     window.clearTimeout(compositionTimer)
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000)
   }
+  return { changeMode, dispose }
+}
+
+const phaseHints: Record<InputPhase, string> = {
+  editing: '本地编辑 · Enter 发送 · Tab 交给远端补全 · Esc 清空 · 输入密码前请切换实时交互',
+  remote: '本行由远端补全，按键实时发送，执行后自动恢复本地编辑',
+  waiting: '实时交互中，识别到命令提示符后恢复本地编辑',
+  fullscreen: '全屏程序 · 实时交互',
+  secret: '密码输入 · 实时交互',
 }
 
 export function TerminalSurface({
@@ -488,6 +638,10 @@ export function TerminalSurface({
   const [status, setStatus] = useState<Status>({ state: 'connecting', text: '正在连接…' })
   const [title, updateTitle] = useState('')
   const [notice, setNotice] = useState('')
+  const controls = useRef<ReturnType<typeof attachTerminal>>(undefined)
+  const [mode, setMode] = useState<InputMode>('live')
+  const [phase, setPhase] = useState<InputPhase>('waiting')
+  const statusText = notice || (mode === 'local' && status.state === 'connected' ? phaseHints[phase] : status.text)
 
   useLayoutEffect(() => {
     const containerElement = container.current!
@@ -497,17 +651,21 @@ export function TerminalSurface({
       onStatusChange?.(next)
     }
     handleStatus({ state: 'connecting', text: '正在连接…' })
-    const cleanup = attachTerminal({
+    controls.current = attachTerminal({
       dialog: containerElement,
       input: inputElement,
       surface: surface.current!,
       canvas: canvas.current!,
       scrollbar: scrollbar.current!,
       scrollTrack: scrollTrack.current!,
-    }, deviceID, shell, handleStatus, updateTitle, setNotice)
+    }, deviceID, shell, handleStatus, updateTitle, setNotice, (mode, phase) => {
+      setMode(mode)
+      setPhase(phase)
+    })
     inputElement.focus({ preventScroll: true })
     return () => {
-      cleanup?.()
+      controls.current?.dispose()
+      controls.current = undefined
     }
   }, [deviceID, shell, onStatusChange])
 
@@ -525,11 +683,21 @@ export function TerminalSurface({
             {terminalShellNames[shell]} · {deviceName}
           </Text>
         </Group>
-        {onClose && (
-          <ActionIcon variant="subtle" color="gray" size="xs" title="关闭终端" aria-label="关闭终端" onClick={onClose}>
-            <X size={15} />
-          </ActionIcon>
-        )}
+        <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
+          <SegmentedControl
+            size="xs"
+            aria-label="终端输入方式"
+            value={mode}
+            disabled={status.state !== 'connected'}
+            onChange={value => controls.current?.changeMode(value as InputMode)}
+            data={[{ value: 'live', label: '实时交互' }, { value: 'local', label: '本地编辑' }]}
+          />
+          {onClose && (
+            <ActionIcon variant="subtle" color="gray" size="xs" title="关闭终端" aria-label="关闭终端" onClick={onClose}>
+              <X size={15} />
+            </ActionIcon>
+          )}
+        </Group>
       </Group>
       <div className="gh-terminal-viewport">
         <div ref={surface} className="gh-terminal-surface">
@@ -538,14 +706,21 @@ export function TerminalSurface({
         </div>
         <div ref={scrollbar} className="gh-terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
       </div>
-      <Group px="sm" py={4} style={{ borderTop: '1px solid #262a34' }}>
+      <Group px="sm" py={4} gap="xs" wrap="nowrap" mih={34} style={{ borderTop: '1px solid #262a34' }}>
         <Text
           role="status"
           size="xs"
+          truncate
+          title={statusText}
           c={status.state === 'connected' ? 'teal.4' : status.state === 'connecting' ? 'yellow.4' : 'dimmed'}
         >
-          {notice || status.text}
+          {statusText}
         </Text>
+        {mode === 'local' && phase === 'waiting' && status.state === 'connected' && (
+          <Button size="compact-xs" variant="subtle" color="teal" onClick={() => controls.current?.changeMode('local')}>
+            恢复本地编辑
+          </Button>
+        )}
       </Group>
     </div>
   )

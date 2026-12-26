@@ -157,6 +157,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         task_inventory: true,
         desktop_operations: false,
         terminal_operations: true,
+        file_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
             helper_state: "none".into(),
@@ -545,6 +546,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         task_inventory: true,
         desktop_operations: false,
         terminal_operations: true,
+        file_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
             helper_state: "none".into(),

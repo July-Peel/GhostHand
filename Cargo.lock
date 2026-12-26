@@ -1019,6 +1019,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gh-files"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "gh-js-host"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -1124,6 +1136,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures-util",
+ "gh-files",
  "gh-js-host",
  "gh-music",
  "gh-probe",
@@ -1179,6 +1192,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "futures-util",
+ "gh-files",
  "gh-js-host",
  "gh-music",
  "gh-probe",

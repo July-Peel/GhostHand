@@ -134,6 +134,8 @@ pub enum MessageType {
     SshState,
     SshMcpCall,
     SshMcpResult,
+    FileRequest,
+    FileResult,
     TerminalOpen,
     TerminalInput,
     TerminalResize,
@@ -214,6 +216,8 @@ impl MessageType {
             Self::SshState => "ssh.state",
             Self::SshMcpCall => "ssh.mcp_call",
             Self::SshMcpResult => "ssh.mcp_result",
+            Self::FileRequest => "files.request",
+            Self::FileResult => "files.result",
             Self::TerminalOpen => "terminal.open",
             Self::TerminalInput => "terminal.input",
             Self::TerminalResize => "terminal.resize",
@@ -291,6 +295,8 @@ impl MessageType {
             "ssh.state" => Self::SshState,
             "ssh.mcp_call" => Self::SshMcpCall,
             "ssh.mcp_result" => Self::SshMcpResult,
+            "files.request" => Self::FileRequest,
+            "files.result" => Self::FileResult,
             "terminal.open" => Self::TerminalOpen,
             "terminal.input" => Self::TerminalInput,
             "terminal.resize" => Self::TerminalResize,
@@ -342,6 +348,8 @@ impl MessageType {
                 | Self::MusicSourceVerifyResult
                 | Self::TtsConfigSync
                 | Self::TtsConfigSyncResult
+                | Self::FileRequest
+                | Self::FileResult
                 | Self::TerminalOpen
                 | Self::TerminalInput
                 | Self::TerminalResize
@@ -699,6 +707,8 @@ pub struct HelloPayload {
     pub desktop_operations: bool,
     #[serde(rename = "terminal_operations", default, skip_serializing_if = "is_false")]
     pub terminal_operations: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_operations: bool,
     #[serde(rename = "pending_task_results", default, deserialize_with = "crate::deserialize_null_default", skip_serializing_if = "Vec::is_empty")]
     pub pending_task_results: Vec<String>,
     #[serde(rename = "state", default)]

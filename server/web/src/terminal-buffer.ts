@@ -132,6 +132,58 @@ export class TerminalBuffer {
     return this.screen.lines[index - this.activeLine]
   }
 
+  get textBeforeCursor() {
+    const { row, column, wrapPending } = this.cursor
+    return this.screen.lines[row].cells.slice(0, column + Number(wrapPending)).map(cell => cell.text).join('')
+  }
+
+  // Only the display copy sees the draft. VT parsing, cursor queries and incoming
+  // output must always use the real remote screen, including during local wraps.
+  preview(text: string, caret: number): TerminalBuffer {
+    if (!text || this.alternate) return this
+    const view = new TerminalBuffer(this.columns, 1)
+    view.rows = this.rows
+    view.history = this.history.slice()
+    view.historyStart = this.historyStart
+    view.historyEnd = this.historyEnd
+    view.primary.bottom = this.rows - 1
+    view.primary.cursor = { ...this.cursor }
+    // A combining mark can update the previous wrapped line.
+    view.primary.lines = this.primary.lines.map((line, row) =>
+      row < this.cursor.row - 1 ? line : { ...line, cells: line.cells.slice() })
+
+    // Use put() directly so draft text can never be interpreted as VT commands.
+    let index = 0
+    let caretLine = -1
+    let caretColumn = 0
+    for (const char of text) {
+      const wrap = char !== '\n' && char !== '\t' && characterWidth(char) > 0 &&
+        (view.cursor.wrapPending || view.cursor.column + characterWidth(char) > this.columns)
+      if (index === caret) {
+        caretLine = view.activeLine + view.cursor.row + Number(wrap)
+        caretColumn = wrap ? 0 : view.cursor.column
+      }
+      // Stop drawing the suffix before it would scroll the caret off screen.
+      if (caretLine === view.activeLine && view.cursor.row === this.rows - 1 && (char === '\n' || wrap)) break
+      if (char === '\n') {
+        view.cursor.column = 0
+        view.lineFeed()
+      } else if (char === '\t') {
+        view.tab(1)
+      } else {
+        view.put(char)
+      }
+      index += char.length
+    }
+    if (caretLine >= 0) view.move(caretLine - view.activeLine, caretColumn)
+    else if (view.cursor.wrapPending) {
+      view.screen.lines[view.cursor.row].wrapped = true
+      view.cursor.column = 0
+      view.lineFeed()
+    }
+    return view
+  }
+
   frame(offset: number): TerminalFrame {
     const firstLine = this.activeLine - clamp(offset, 0, this.scrollbackCount)
     const cursorRow = this.activeLine + this.cursor.row - firstLine
@@ -195,9 +247,10 @@ export class TerminalBuffer {
     screen.bottom = this.rows - 1
   }
 
-  process(text: string): { responses: string[]; title?: string } {
+  process(text: string) {
     const responses: string[] = []
     let title: string | undefined
+    let pasteModeStarted = false
     for (const char of text) {
       if (char === '\x18' || char === '\x1a') {
         this.state = 'text'
@@ -241,7 +294,11 @@ export class TerminalBuffer {
         this.escape(char)
       } else if (this.state === 'csi' || this.state === 'discardCSI') {
         if (char >= '@' && char <= '~') {
-          if (this.state === 'csi') this.csi(char, this.sequence, responses)
+          if (this.state === 'csi') {
+            const wasEnabled = this.bracketedPasteEnabled
+            this.csi(char, this.sequence, responses)
+            if (!wasEnabled && this.bracketedPasteEnabled) pasteModeStarted = true
+          }
           this.sequence = ''
           this.state = 'text'
         } else if (this.sequence.length < 128 && this.state === 'csi') {
@@ -253,7 +310,7 @@ export class TerminalBuffer {
         this.put(this.charsets[this.activeCharset] ? graphicCharacters[char] ?? char : char)
       }
     }
-    return { responses, title }
+    return { responses, title, pasteModeStarted: pasteModeStarted && this.bracketedPasteEnabled }
   }
 
   private control(char: string) {

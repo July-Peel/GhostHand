@@ -55,6 +55,7 @@ import { PairingPage } from '../pages/Pairing'
 import { ChatPage } from '../pages/Chat'
 import { ProbePage } from '../pages/Probe'
 import { TerminalPage } from '../pages/Terminal'
+import { FilesPage } from '../pages/Files'
 import { MusicPage } from '../pages/Music'
 import { SettingsPage } from '../pages/Settings'
 import { useDraftsStore } from '../state/drafts'
@@ -108,6 +109,7 @@ export function WorkspaceShell({
     route.kind === 'device_chat' ||
     route.kind === 'device_probe' ||
     route.kind === 'device_terminal' ||
+    route.kind === 'device_files' ||
     route.kind === 'device_music'
       ? route.deviceId
       : null
@@ -206,7 +208,8 @@ export function WorkspaceShell({
   const isFullHeightView =
     route.kind === 'device_chat' ||
     route.kind === 'free_chat' ||
-    route.kind === 'device_terminal'
+    route.kind === 'device_terminal' ||
+    route.kind === 'device_files'
 
   function renderMainContent(): ReactNode {
     if (route.kind === 'overview') {
@@ -284,11 +287,12 @@ export function WorkspaceShell({
       return <RouteError title="设备不存在" message={`ID: ${route.deviceId}`} />
     }
 
-    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_music', DeviceSection> = {
+    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_files' | 'device_music', DeviceSection> = {
       device: 'detail',
       device_chat: 'chat',
       device_probe: 'probe',
       device_terminal: 'terminal',
+      device_files: 'files',
       device_music: 'music',
     }
     const activeSection = sectionMap[route.kind]
@@ -314,6 +318,9 @@ export function WorkspaceShell({
         break
       case 'device_terminal':
         body = <TerminalPage device={targetDevice} />
+        break
+      case 'device_files':
+        body = <FilesPage key={targetDevice.id} device={targetDevice} session={session} />
         break
       case 'device_music':
         body = <MusicPage key={targetDevice.id} device={targetDevice} session={session} />

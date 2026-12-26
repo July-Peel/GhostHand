@@ -125,16 +125,17 @@ impl CoreAudioRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn native_play_attempt(
-        self: &Arc<Self>,
-        scope: &str,
-        args: &Value,
+    fn native_play_attempt<'a>(
+        self: &'a Arc<Self>,
+        scope: &'a str,
+        args: &'a Value,
         ticket: u64,
         strict_quality: bool,
         excluded: Vec<gh_music::ExcludedChoice>,
         retry: bool,
         resume_position_ms: Option<i64>,
-    ) -> Result<Value> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
+        Box::pin(async move {
         let (staged, meta) = self
             .stage_track(None, scope, args, ticket, strict_quality, &excluded)
             .await
@@ -161,70 +162,73 @@ impl CoreAudioRuntime {
         .await
         .map_err(|_| UNAVAILABLE)?
         .map_err(|_| UNAVAILABLE)?;
-        let _guard = self.sync_lock.lock().await;
-        let mut active = self.native.lock().map_err(|_| UNAVAILABLE)?;
-        if self.play_generation.load(Ordering::SeqCst) != ticket {
-            return Err("E_CANCELLED");
-        }
-        prepared
-            .player
-            .SetVolume(meta.volume as f64 / 100.0)
-            .map_err(|_| UNAVAILABLE)?;
-        // 0 = active, 1 = ended, 2 = failed
-        let (done, mut completed) = tokio::sync::watch::channel(0u8);
-        let ended = done.clone();
-        let end = prepared
-            .player
-            .MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
-                move |_, _| {
-                    ended.send_replace(1u8);
-                    Ok(())
-                },
-            ))
-            .map_err(|_| UNAVAILABLE)?;
-        let fail = prepared
-            .player
-            .MediaFailed(
-                &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(move |_, _| {
-                    done.send_replace(2u8);
-                    Ok(())
-                }),
-            )
-            .map_err(|_| {
-                let _ = prepared.player.RemoveMediaEnded(end);
-                UNAVAILABLE
-            })?;
-        let source_player = prepared.player.clone();
-        prepared.detach = Some(Box::new(move || {
-            let _ = source_player.RemoveMediaEnded(end);
-            let _ = source_player.RemoveMediaFailed(fail);
-        }));
-        prepared.player.Play().map_err(|_| UNAVAILABLE)?;
-        if let Some(pos) = resume_position_ms.filter(|p| *p > 2_000) {
-            if let Ok(pb) = prepared.player.PlaybackSession() {
-                let _ = pb.SetPosition(TimeSpan {
-                    Duration: pos.saturating_mul(10_000),
-                });
+        let (session, mut completed) = {
+            let _guard = self.sync_lock.lock().await;
+            let mut active = self.native.lock().map_err(|_| UNAVAILABLE)?;
+            if self.play_generation.load(Ordering::SeqCst) != ticket {
+                return Err("E_CANCELLED");
             }
-        }
-        *active = Some(prepared);
-        let (session, _) = self.player.start_session(
-            ticket,
-            meta.track_id.clone(),
-            meta.title.clone(),
-            meta.artist.clone(),
-            String::new(),
-            mime,
-            meta.duration_ms,
-            meta.volume,
-            meta.marquee.clone(),
-            meta.subtitles.clone(),
-            None,
-        );
-        *self.save_progress.lock().expect("music archive lock") =
-            archive.map(|progress| (session.session_id.clone(), progress));
-        drop(active);
-        drop(_guard);
+            prepared
+                .player
+                .SetVolume(meta.volume as f64 / 100.0)
+                .map_err(|_| UNAVAILABLE)?;
+            // 0 = active, 1 = ended, 2 = failed
+            let (done, completed) = tokio::sync::watch::channel(0u8);
+            let ended = done.clone();
+            let end = prepared
+                .player
+                .MediaEnded(&TypedEventHandler::<MediaPlayer, IInspectable>::new(
+                    move |_, _| {
+                        ended.send_replace(1u8);
+                        Ok(())
+                    },
+                ))
+                .map_err(|_| UNAVAILABLE)?;
+            let fail = prepared
+                .player
+                .MediaFailed(
+                    &TypedEventHandler::<MediaPlayer, MediaPlayerFailedEventArgs>::new(
+                        move |_, _| {
+                            done.send_replace(2u8);
+                            Ok(())
+                        },
+                    ),
+                )
+                .map_err(|_| {
+                    let _ = prepared.player.RemoveMediaEnded(end);
+                    UNAVAILABLE
+                })?;
+            let source_player = prepared.player.clone();
+            prepared.detach = Some(Box::new(move || {
+                let _ = source_player.RemoveMediaEnded(end);
+                let _ = source_player.RemoveMediaFailed(fail);
+            }));
+            prepared.player.Play().map_err(|_| UNAVAILABLE)?;
+            if let Some(pos) = resume_position_ms.filter(|p| *p > 2_000) {
+                if let Ok(pb) = prepared.player.PlaybackSession() {
+                    let _ = pb.SetPosition(TimeSpan {
+                        Duration: pos.saturating_mul(10_000),
+                    });
+                }
+            }
+            *active = Some(prepared);
+            let (session, _) = self.player.start_session(
+                ticket,
+                meta.track_id.clone(),
+                meta.title.clone(),
+                meta.artist.clone(),
+                String::new(),
+                mime,
+                meta.duration_ms,
+                meta.volume,
+                meta.marquee.clone(),
+                meta.subtitles.clone(),
+                None,
+            );
+            *self.save_progress.lock().expect("music archive lock") =
+                archive.map(|progress| (session.session_id.clone(), progress));
+            (session, completed)
+        };
 
         // 短暂等待（最多 1.5s）捕获首帧起播状态或即时解码失败，避免已失败流仍返回 buffering。
         let mut initial_status = "buffering".to_owned();
@@ -388,6 +392,7 @@ impl CoreAudioRuntime {
             "format":meta.format,"size_bytes":meta.size_bytes, "progressive":args["path"].as_str().is_none(),
             "saved_path":meta.local_path.unwrap_or_default(), "has_lyric":!meta.subtitles.is_empty(),
         }))
+        })
     }
 
     /// 执行本地播放控制指令（播放、暂停、停止、进度跳转、音量调节与状态查询）。

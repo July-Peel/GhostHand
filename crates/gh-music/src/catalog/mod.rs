@@ -218,7 +218,7 @@ fn parse_song(platform: MusicPlatform, row: &Value) -> Option<TrackCandidate> {
         .unwrap_or_default(),
     );
     let pic = url_field(row, &["pic", "picUrl", "cover", "img"])
-        .or_else(|| url_field(album(row), &["picUrl", "pic", "cover"]))
+        .or_else(|| url_field(self::album(row), &["picUrl", "pic", "cover"]))
         .unwrap_or_default();
     let version_tag = crate::matching::detect_version_tag(&title, &artist, &album);
     Some(TrackCandidate {

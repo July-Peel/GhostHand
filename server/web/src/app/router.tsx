@@ -11,6 +11,7 @@ export type ParsedRoute =
   | { kind: 'device_chat'; deviceId: string }
   | { kind: 'device_probe'; deviceId: string }
   | { kind: 'device_terminal'; deviceId: string }
+  | { kind: 'device_files'; deviceId: string }
   | { kind: 'device_music'; deviceId: string }
   | { kind: 'settings'; section: SettingsSection }
   | { kind: 'not_found'; path: string }
@@ -50,6 +51,7 @@ export function parseRoute(pathname: string): ParsedRoute {
       case 'chat': return { kind: 'device_chat', deviceId }
       case 'probe': return { kind: 'device_probe', deviceId }
       case 'terminal': return { kind: 'device_terminal', deviceId }
+      case 'files': return { kind: 'device_files', deviceId }
       case 'music': return { kind: 'device_music', deviceId }
       default: return { kind: 'not_found', path: pathname }
     }
@@ -73,6 +75,7 @@ export function sanitizeRedirectTarget(rawPath: string): string {
 }
 
 export const deviceDetailPath = (id: string) => `/devices/${encodeURIComponent(id)}`
+export const deviceFilesPath = (id: string) => `/devices/${encodeURIComponent(id)}/files`
 export const deviceChatPath = (id: string) => `/devices/${encodeURIComponent(id)}/chat`
 export const deviceProbePath = (id: string, query?: { tab?: 'host' | 'latency'; target?: string; window?: string }) => {
   const base = `/devices/${encodeURIComponent(id)}/probe`

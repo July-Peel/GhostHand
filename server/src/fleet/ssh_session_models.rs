@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use gh_protocol::SshSessionPhase;
 use serde::Serialize;
@@ -76,6 +77,13 @@ pub struct SshReconnectOutcome {
     pub message: String,
 }
 
+/// 直连 SSH 复用的持久 SFTP 子系统会话条目。
+pub(crate) struct DirectSftpEntry {
+    pub(crate) generation: u64,
+    pub(crate) session: gh_files::RemoteSession,
+    pub(crate) last_used: Instant,
+}
+
 /// 控制器全局 SSH 会话表管理器模型。
 #[derive(Default)]
 pub struct SshSessionManager {
@@ -84,6 +92,8 @@ pub struct SshSessionManager {
     /// 单调递增的连接代号计数器。
     pub(crate) next_gen: AtomicU64,
     pub(crate) operations:std::sync::Mutex<HashMap<String,std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    /// 直连模式复用的持久 SFTP 会话池（按 `device_id` 隔离，连接变更或断连时立即回收）。
+    pub(crate) sftp_sessions: RwLock<HashMap<String, Arc<tokio::sync::Mutex<Option<DirectSftpEntry>>>>>,
 }
 
 /// Only the uniquely created directory belongs to this attempt.

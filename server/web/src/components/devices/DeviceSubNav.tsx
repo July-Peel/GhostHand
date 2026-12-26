@@ -1,17 +1,18 @@
 import { Group, Tabs } from '@mantine/core'
-import { Activity, Info, MessageSquare, Music2, Terminal } from 'lucide-react'
+import { Activity, FolderOpen, Info, MessageSquare, Music2, Terminal } from 'lucide-react'
 import type { Device } from '../../api'
 import { isDeviceProbeEligibleClient } from '../../services/probes'
 import {
   deviceChatPath,
   deviceDetailPath,
+  deviceFilesPath,
   deviceMusicPath,
   deviceProbePath,
   deviceTerminalPath,
   useRouter,
 } from '../../app/router'
 
-export type DeviceSection = 'chat' | 'probe' | 'music' | 'terminal' | 'detail'
+export type DeviceSection = 'chat' | 'probe' | 'music' | 'terminal' | 'files' | 'detail'
 
 export function DeviceSubNav({ device, active }: { device: Device; active: DeviceSection }) {
   const { navigate } = useRouter()
@@ -38,6 +39,9 @@ export function DeviceSubNav({ device, active }: { device: Device; active: Devic
       case 'detail':
         navigate(deviceDetailPath(device.id))
         break
+      case 'files':
+        navigate(deviceFilesPath(device.id))
+        break
     }
   }
 
@@ -60,6 +64,11 @@ export function DeviceSubNav({ device, active }: { device: Device; active: Devic
           {terminalOk && (
             <Tabs.Tab value="terminal" leftSection={<Terminal size={14} />} disabled={!terminalOnline && active !== 'terminal'}>
               终端
+            </Tabs.Tab>
+          )}
+          {!device.is_demo && !device.revoked && device.platform !== 'chat' && (
+            <Tabs.Tab value="files" leftSection={<FolderOpen size={14} />} disabled={!terminalOnline && active !== 'files'}>
+              文件
             </Tabs.Tab>
           )}
           <Tabs.Tab value="detail" leftSection={<Info size={14} />}>详情</Tabs.Tab>

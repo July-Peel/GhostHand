@@ -18,8 +18,8 @@ use tokio::process::Command;
 
 use crate::fleet::ssh::{disconnect_ssh_device, PendingHostKey, SshError};
 use crate::fleet::ssh_session_models::{
-    DirectSshLaunchContext, ServerSshTempDir, SshCredentialRow, SshReconnectOutcome,
-    SshSessionManager, SshSessionRecord, SshTransportMode,
+    DirectSftpEntry, DirectSshLaunchContext, ServerSshTempDir, SshCredentialRow,
+    SshReconnectOutcome, SshSessionManager, SshSessionRecord, SshTransportMode,
 };
 use crate::http::session::AppState;
 
@@ -59,6 +59,7 @@ impl SshSessionManager {
     pub fn insert(&self, record: SshSessionRecord) {
         let mut map = self.sessions.write().expect("ssh sessions lock");
         if !map.get(&record.device_id).is_some_and(|old| old.generation >= record.generation) {
+            self.evict_sftp(&record.device_id);
             map.insert(record.device_id.clone(), record);
         }
     }
@@ -67,22 +68,67 @@ impl SshSessionManager {
         let mut map = self.sessions.write().expect("ssh sessions lock");
         if map.get(device_id).is_some_and(|rec| rec.generation == generation) {
             map.remove(device_id);
+            self.evict_sftp(device_id);
         }
     }
 
     pub(crate) fn retire_host(&self, host: &str, conn_gen: u64) {
-        self.sessions.write().expect("ssh sessions lock").retain(|_, rec| {
-            !matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
-                if host_agent_id == host && *host_conn_gen == conn_gen)
+        let mut removed_ids = Vec::new();
+        self.sessions.write().expect("ssh sessions lock").retain(|id, rec| {
+            let retire = matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
+                if host_agent_id == host && *host_conn_gen == conn_gen);
+            if retire {
+                removed_ids.push(id.clone());
+            }
+            !retire
         });
+        for id in removed_ids {
+            self.evict_sftp(&id);
+        }
     }
 
     /// 移除并返回指定设备的 SSH 会话记录。
     pub fn remove(&self, device_id: &str) -> Option<SshSessionRecord> {
+        self.evict_sftp(device_id);
         self.sessions
             .write()
             .expect("ssh sessions lock")
             .remove(device_id)
+    }
+
+    pub(crate) fn evict_sftp(&self, device_id: &str) {
+        let removed = self
+            .sftp_sessions
+            .write()
+            .expect("ssh sftp pool lock")
+            .remove(device_id);
+        if let Some(slot) = removed {
+            let cleared = slot.try_lock().map(|mut guard| guard.take()).is_ok();
+            if !cleared {
+                tokio::spawn(async move {
+                    slot.lock().await.take();
+                });
+            }
+        }
+    }
+
+    pub(crate) fn sftp_slot(
+        &self,
+        device_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<Option<DirectSftpEntry>>> {
+        if let Some(slot) = self
+            .sftp_sessions
+            .read()
+            .expect("ssh sftp pool lock")
+            .get(device_id)
+        {
+            return std::sync::Arc::clone(slot);
+        }
+        let mut map = self.sftp_sessions.write().expect("ssh sftp pool lock");
+        std::sync::Arc::clone(
+            map.entry(device_id.to_owned())
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(None))),
+        )
     }
 
     /// 查询指定设备当前是否已建立活跃 SSH 会话。
@@ -183,6 +229,18 @@ impl SshSessionManager {
     /// 清空全部内存 SSH 会话（停服或批量回收时调用）。
     pub fn clear_all(&self) {
         self.sessions.write().expect("ssh sessions lock").clear();
+        let drained: Vec<_> = self
+            .sftp_sessions
+            .write()
+            .expect("ssh sftp pool lock")
+            .drain()
+            .map(|(_, slot)| slot)
+            .collect();
+        for slot in drained {
+            if let Ok(mut guard) = slot.try_lock() {
+                guard.take();
+            }
+        }
     }
 }
 
@@ -968,14 +1026,9 @@ pub async fn prepare_direct_ssh_context(
     })
 }
 
-/// 在直连 SSH 上下文中执行一条带超时与输出上限保护的远端 Shell 命令。
-async fn run_direct_ssh_command(
-    ctx: &DirectSshLaunchContext,
-    remote_cmd: &str,
-    timeout_sec: u64,
-) -> Result<(i32, String, String), String> {
+/// Direct commands and SFTP use the same pinned host and authentication.
+fn direct_command(ctx: &DirectSshLaunchContext) -> Command {
     let port_s = ctx.port.to_string();
-    let target = format!("{}@{}", ctx.username, ctx.host);
     let kh_opt = format!("UserKnownHostsFile={}", ctx.known_hosts.to_string_lossy());
     let mut cmd = Command::new("ssh");
     cmd.args([
@@ -1019,8 +1072,65 @@ async fn run_direct_ssh_command(
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
         cmd.env("DISPLAY", "ghosthand:0");
     }
+    cmd
+}
+
+pub(crate) async fn direct_files_pooled(
+    state: &AppState,
+    device_id: &str,
+    generation: u64,
+    request: &gh_files::Request,
+) -> Result<serde_json::Value, String> {
+    const SFTP_IDLE_TTL: Duration = Duration::from_secs(90);
+    let slot = state.ssh_sessions.sftp_slot(device_id);
+    let mut guard = slot.lock().await;
+    let reusable = guard.as_mut().is_some_and(|entry| {
+        entry.generation == generation
+            && entry.last_used.elapsed() < SFTP_IDLE_TTL
+            && entry.session.is_alive()
+    });
+    if !reusable {
+        guard.take();
+        let ctx = prepare_direct_ssh_context(state, device_id, generation).await?;
+        let mut cmd = direct_command(&ctx);
+        cmd.args(["-T", "-s", "--"])
+            .arg(format!("{}@{}", ctx.username, ctx.host))
+            .arg("sftp");
+        let session = gh_files::RemoteSession::open(cmd)
+            .await
+            .map_err(|e| e.to_string())?;
+        // 认证握手完成后立即释放临时凭据目录，不让密钥/askpass 脚本在空闲期间驻留磁盘。
+        drop(ctx);
+        *guard = Some(DirectSftpEntry {
+            generation,
+            session,
+            last_used: std::time::Instant::now(),
+        });
+    }
+    let entry = guard.as_mut().expect("sftp session initialized");
+    match entry.session.execute(request).await {
+        Ok(value) => {
+            entry.last_used = std::time::Instant::now();
+            Ok(value)
+        }
+        Err(err) => {
+            if !entry.session.is_alive() {
+                guard.take();
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+/// 在直连 SSH 上下文中执行一条带超时与输出上限保护的远端 Shell 命令。
+async fn run_direct_ssh_command(
+    ctx: &DirectSshLaunchContext,
+    remote_cmd: &str,
+    timeout_sec: u64,
+) -> Result<(i32, String, String), String> {
+    let mut cmd = direct_command(ctx);
     cmd.arg("--")
-        .arg(&target)
+        .arg(format!("{}@{}", ctx.username, ctx.host))
         .arg(remote_cmd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

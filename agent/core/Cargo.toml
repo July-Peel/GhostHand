@@ -18,6 +18,7 @@ path = "src/main.rs"
 android-module = ["gh-js-host/android-module"]
 
 [dependencies]
+gh-files.workspace = true
 axum = "0.7"
 base64.workspace = true
 ed25519-dalek = "2"

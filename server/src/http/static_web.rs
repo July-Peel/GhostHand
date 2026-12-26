@@ -25,7 +25,7 @@ pub fn is_registered_spa_route(path: &str) -> bool {
         return true;
     }
     if parts.len() == 3 && parts[0] == "devices" && !parts[1].is_empty() && parts[1] != "new" {
-        return matches!(parts[2], "chat" | "probe" | "terminal" | "music");
+        return matches!(parts[2], "chat" | "probe" | "terminal" | "files" | "music");
     }
     false
 }

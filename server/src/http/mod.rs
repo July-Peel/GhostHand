@@ -3,6 +3,7 @@
 pub mod agent_auth;
 pub mod agent_auth_models;
 pub mod errors;
+mod files;
 pub mod legacy_models;
 pub mod legacy_routes;
 pub mod limits;

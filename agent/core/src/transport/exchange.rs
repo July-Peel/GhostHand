@@ -248,6 +248,7 @@ pub async fn run_single_connection(
         running_tasks,
         task_inventory: true,
         desktop_operations: matches!(platform, Platform::Windows),
+        file_operations: true,
         terminal_operations: matches!(platform, Platform::Windows | Platform::Linux)
             || (matches!(platform, Platform::Android)
                 && native_snap.supports_tool(gh_protocol::TOOL_TERMINAL_OPEN)),
@@ -486,6 +487,7 @@ pub async fn run_single_connection(
     let mut graceful_shutdown = false;
     let mut needs_re_enroll = false;
     let mut music_requests = tokio::task::JoinSet::<()>::new();
+    let mut file_requests = tokio::task::JoinSet::<()>::new();
     let loop_reason: String = loop {
         tokio::select! {
             biased;
@@ -531,6 +533,7 @@ pub async fn run_single_connection(
                     }
                 }
             }
+            Some(_) = file_requests.join_next(), if !file_requests.is_empty() => {}
             Some(done) = music_requests.join_next(), if !music_requests.is_empty() => {
                 if done.is_err() { break "music request interrupted".into(); }
             }
@@ -1262,6 +1265,37 @@ pub async fn run_single_connection(
                             (id,result)
                         });
                     }
+                    MessageType::FileRequest if env.seq == 0 => {
+                        if let Ok(call) = env.parse_payload::<gh_files::Call>() {
+                            let relay = Arc::clone(&ssh_relay);
+                            let out = outbound.clone();
+                            let busy = file_requests.len() >= 4;
+                            let request = async move {
+                                let action = async {
+                                    if busy { return Err("设备文件操作繁忙，请稍后重试。".to_owned()); }
+                                    if call.target.is_empty() && call.generation == 0 {
+                                        gh_files::native(&call.request).await.map_err(|e| e.to_string())
+                                    } else {
+                                        relay.files(&call).await
+                                    }
+                                };
+                                let result = tokio::time::timeout(std::time::Duration::from_secs(115), action)
+                                    .await.unwrap_or_else(|_| Err("文件操作超时，请刷新确认结果。".into()));
+                                let reply = gh_protocol::SshMcpResultPayload {
+                                    call_id: call.id, target_device_id: call.target, generation: call.generation,
+                                    task_id: String::new(),
+                                    data: result.as_ref().ok().and_then(|v| serde_json::value::to_raw_value(v).ok()),
+                                    error: result.err().unwrap_or_default(),
+                                };
+                                if let Ok(frame) = Envelope::new(MessageType::FileResult, &reply) {
+                                    if let Ok(raw) = serde_json::to_string(&frame) {
+                                        let _ = out.send_normal(raw).await;
+                                    }
+                                }
+                            };
+                            if busy { request.await; } else { file_requests.spawn(request); }
+                        }
+                    }
                     MessageType::TerminalOpen => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
                             let result = if tf.target_device_id.trim().is_empty() {
@@ -1526,6 +1560,7 @@ pub async fn run_single_connection(
     for id in upload_tasks.keys() { ctx.tasks.remove(id); }
     task_journal.recover_interrupted_uploads();
     music_requests.abort_all();
+    file_requests.abort_all();
     terminals.close_all();
     ssh_relay.close_all();
     probe_supervisor.stop_all().await;

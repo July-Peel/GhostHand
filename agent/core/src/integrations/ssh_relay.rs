@@ -447,6 +447,7 @@ impl CoreSshRelayManager {
             host: session.host.clone(),
             port: session.port,
             secret: session.secret.clone(),
+            sftp: tokio::sync::Mutex::new(None),
         });
         let master = start_control_master(session, &channel).await?;
         *channel.master.lock().await = Some(master);
@@ -528,6 +529,50 @@ impl CoreSshRelayManager {
             .remove(ssh_device_id);
         if let Some(channel) = removed {
             channel.shutdown().await;
+        }
+    }
+
+    pub(crate) async fn files(&self, call: &gh_files::Call) -> Result<Value, String> {
+        const SFTP_IDLE_TTL: Duration = Duration::from_secs(90);
+        let session = self.sessions.read().expect("core ssh relay lock")
+            .get(&call.target).filter(|s| s.generation == call.generation
+                && s.phase == SshSessionPhase::Ready && !s.host_key_fp.is_empty()).cloned()
+            .ok_or(E_SSH_DISCONNECTED)?;
+        let channel = self.channel_for(&call.target, call.generation).ok_or(E_SSH_DISCONNECTED)?;
+        let mut sftp_guard = channel.sftp.lock().await;
+        let reusable = sftp_guard.as_mut().is_some_and(|(sftp, last_used)| {
+            last_used.elapsed() < SFTP_IDLE_TTL && sftp.is_alive()
+        });
+        if !reusable {
+            sftp_guard.take();
+            let mut cmd = {
+                let guard = channel.auth_dir.lock().await;
+                let auth = guard.as_ref().ok_or(E_SSH_DISCONNECTED)?;
+                build_ssh_command(&session, auth, &channel.control_path, false)
+            };
+            cmd.args(["-T", "-s", "--"])
+                .arg(format!("{}@{}", session.username, session.host))
+                .arg("sftp");
+            let sftp = gh_files::RemoteSession::open(cmd)
+                .await
+                .map_err(|e| e.to_string())?;
+            *sftp_guard = Some((sftp, std::time::Instant::now()));
+        }
+        let (sftp, last_used) = sftp_guard.as_mut().expect("sftp session initialized");
+        let outcome = sftp.execute(&call.request).await;
+        match outcome {
+            Ok(value) => {
+                *last_used = std::time::Instant::now();
+                drop(sftp_guard);
+                channel.touch().await;
+                Ok(value)
+            }
+            Err(err) => {
+                if !sftp.is_alive() {
+                    sftp_guard.take();
+                }
+                Err(err.to_string())
+            }
         }
     }
 

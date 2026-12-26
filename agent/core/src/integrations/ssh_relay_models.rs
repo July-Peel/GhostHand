@@ -76,6 +76,8 @@ pub struct PersistentSshChannel {
     pub port: u16,
     /// Password is retained only in memory for SSH_ASKPASS child environments.
     pub secret: String,
+    /// 复用的持久 SFTP 子系统会话及最近活跃时间，随通道销毁同步回收。
+    pub sftp: Mutex<Option<(gh_files::RemoteSession, Instant)>>,
 }
 
 impl PersistentSshChannel {
@@ -110,6 +112,7 @@ impl PersistentSshChannel {
 
     /// 主动关闭主连接并清理隔离凭据目录。
     pub async fn shutdown(&self) {
+        self.sftp.lock().await.take();
         if let Some(mut child) = self.master.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;

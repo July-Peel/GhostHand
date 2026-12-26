@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/gh-files",
     "crates/gh-protocol",
     "crates/gh-probe",
     "crates/gh-music",
@@ -19,6 +20,7 @@ rust-version = "1.80"
 license = "UNLICENSED"
 
 [workspace.dependencies]
+gh-files = { path = "crates/gh-files" }
 base64 = "0.22"
 hex = "0.4"
 rand = "0.8"
