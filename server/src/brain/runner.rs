@@ -1361,7 +1361,7 @@ async fn wait_for_admin_confirmation(
     state: &AppState,
     task: &BrainTaskRecord,
     target_device_id: &str,
-    _risk_action: &str,
+    risk_action: &str,
     _arguments: &Value,
     summary: &str,
 ) -> Result<Approval, String> {
