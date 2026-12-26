@@ -1604,6 +1604,7 @@ async fn run_single_connection_inner(
                                                 .to_owned(),
                                             already_installed: false,
                                             already_uninstalled: false,
+                                            error: String::new(),
                                         });
                                     }
                                     None => {}
