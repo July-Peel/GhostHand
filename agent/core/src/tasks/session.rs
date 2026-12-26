@@ -230,6 +230,9 @@ pub async fn capture_and_upload(
         "arguments": {"quality": 82, "window_only": false},
         "approved": true
     }), Duration::from_secs(30)).await?;
+    if let Some(err) = response.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Err(err.to_owned());
+    }
     // Android returns `image_base64`, while the Windows Helper serializes the
     // byte[] as `jpeg`.  Accept both native wire representations without ever
     // treating a missing/failed capture as a fabricated image.
@@ -566,7 +569,15 @@ pub fn capabilities(
                     ));
         }
         if is_native_delegated_tool(name) {
-            if platform == &Platform::Android && name != TOOL_POWER_SCREEN && !native.accessibility_ready { return false; }
+            // 新版 Android APK 会在握手中按 Root 优先、无障碍兜底真实声明 `supported_tools`，
+            // 仅在旧版未上报 `supported_tools` 时才沿用 `accessibility_ready` 兜底门控。
+            if platform == &Platform::Android
+                && name != TOOL_POWER_SCREEN
+                && native.supported_tools.is_empty()
+                && !native.accessibility_ready
+            {
+                return false;
+            }
             if matches!(name, TOOL_BROWSER_TABS | TOOL_BROWSER_ACT
                 | gh_protocol::TOOL_BROWSER_INSPECT | gh_protocol::TOOL_BROWSER_EVAL)
                 && !native.browser_bridge_ready { return false; }

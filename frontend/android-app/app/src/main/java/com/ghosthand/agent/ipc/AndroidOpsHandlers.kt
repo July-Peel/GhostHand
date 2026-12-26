@@ -122,7 +122,7 @@ internal object AndroidOpsHandlers {
         ).map { JsonPrimitive(it) },
     )
 
-    /** 按当前无障碍服务与系统版本真实返回可执行 MCP 工具列表，绝不虚报桌面/浏览器/终端能力。 */
+    /** 按当前 Root 权限与无障碍服务真实返回可执行 MCP 工具列表：Root 最优先，无 Root 时回退无障碍。 */
     fun supportedMcpTools(accessibilityReady: Boolean): JsonArray {
         val tools = mutableListOf("device.get_status", "device.power_screen")
         val rootReady = rootAvailable()
@@ -132,7 +132,7 @@ internal object AndroidOpsHandlers {
                 "process.list", "process.manage",
             )
         }
-        if (accessibilityReady) tools += listOf(
+        if (rootReady || accessibilityReady) tools += listOf(
             "ui.inspect",
             "ui.click",
             "ui.input_text",
@@ -142,9 +142,8 @@ internal object AndroidOpsHandlers {
             "app.launch",
             "clipboard.manage",
         )
-        // `screen.observe` 由无障碍服务截图实现（Android 11+ takeScreenshot），
-        // 与 Root 无关，因此只依赖无障碍就绪状态。
-        if (accessibilityReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // `screen.observe` 优先通过 Root `screencap -p` 实现，无 Root 时回退无障碍 `takeScreenshot`（Android 11+）。
+        if (rootReady || (accessibilityReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)) {
             tools.add("screen.observe")
         }
         return JsonArray(tools.map { JsonPrimitive(it) })
@@ -820,6 +819,23 @@ internal object AndroidOpsHandlers {
                 return AndroidOpsOutcome(false, "sha256_mismatch", "failed", "APK SHA-256 摘要校验失败。")
             }
         }
+        // Root 最优先：直接静默执行 `pm install -r -d`，无需交互授权或未知来源权限。
+        if (rootAvailable()) {
+            val quoted = "'" + apkFile.absolutePath.replace("'", "'\\''") + "'"
+            val res = Shell.cmd("pm install -r -d $quoted").exec()
+            if (res.isSuccess) {
+                return AndroidOpsOutcome(
+                    ok = true,
+                    code = "ok",
+                    stage = "installed",
+                    message = "已通过 Root 静默完成 APK 安装。",
+                    detail = buildJsonObject {
+                        put("operation_id", opId)
+                        put("method", "root_pm_install")
+                    },
+                )
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
@@ -867,15 +883,18 @@ internal object AndroidOpsHandlers {
         }
     }
 
-    /** 执行 Android 电源与屏幕控制（熄屏使用无障碍锁屏、亮屏尝试唤醒锁、重启校验系统权限）。 */
+    /** 执行 Android 电源与屏幕控制（Root 最优先，无 Root 时回退无障碍锁屏 / WakeLock / 系统 API）。 */
     @Suppress("DEPRECATION")
     fun handleDevicePower(context: Context, method: String, params: JsonObject): AndroidOpsOutcome {
         val opId = params.string("operation_id")
         return when (method) {
             "device.screen_off" -> {
+                if (rootAvailable() && Shell.cmd("input keyevent 223").exec().isSuccess) {
+                    return AndroidOpsOutcome(true, "ok", "screen_off", "已通过 Root 触发 Android 锁屏/熄屏。")
+                }
                 val acc = context.ghostHand.accessibility.value
                 if (acc == null) {
-                    AndroidOpsOutcome(false, "permission_denied", "failed", "无障碍服务未启用，无法锁屏/熄屏。")
+                    AndroidOpsOutcome(false, "permission_denied", "failed", "无 Root 且无障碍服务未启用，无法锁屏/熄屏。")
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val ok = acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
                     if (ok) {
@@ -899,6 +918,9 @@ internal object AndroidOpsHandlers {
                 }
             }
             "device.wake" -> {
+                if (rootAvailable() && Shell.cmd("input keyevent 224").exec().isSuccess) {
+                    return AndroidOpsOutcome(true, "ok", "awake", "已通过 Root 触发 Android 屏幕唤醒。")
+                }
                 try {
                     val pm = requireNotNull(context.getSystemService(PowerManager::class.java))
                     val wl = pm.newWakeLock(
@@ -915,6 +937,12 @@ internal object AndroidOpsHandlers {
                 }
             }
             "device.reboot" -> {
+                if (rootAvailable()) {
+                    val res = Shell.cmd("svc power reboot || reboot").exec()
+                    if (res.isSuccess) {
+                        return AndroidOpsOutcome(true, "accepted", "rebooting", "已通过 Root 提交系统重启请求。")
+                    }
+                }
                 try {
                     val pm = requireNotNull(context.getSystemService(PowerManager::class.java))
                     pm.reboot("ghosthand_remote_reboot:$opId")

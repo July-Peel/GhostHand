@@ -12,6 +12,7 @@ import com.ghosthand.agent.ghostHand
 import com.ghosthand.agent.overlay.OverlayWindowHost
 import com.ghosthand.agent.overlay.OverlayPermission
 import com.ghosthand.agent.overlay.TaskMarqueeOverlay
+import com.ghosthand.agent.tools.AndroidToolsDispatcher
 import com.ghosthand.agent.tools.MusicPlayerTool
 import com.ghosthand.agent.tools.MediaBadge
 import java.io.Closeable
@@ -39,6 +40,7 @@ internal class HelperSession(
     private var closed = false
     private val heartbeatID = java.util.concurrent.atomic.AtomicInteger(100)
     @Volatile private var client: CoreIpcClient? = null
+    private val tools = AndroidToolsDispatcher(context)
     private val audioEvents = Channel<Pair<CoreIpcClient, JsonObject>>(64)
     private val audio = MusicPlayerTool(context, scope, ::audioEvent, updateMedia)
     private data class Pending(val task: String, val job: Job)
@@ -209,7 +211,6 @@ internal class HelperSession(
                 val job = scope.launch(start = CoroutineStart.LAZY) {
                     var response: JsonObject
                     try {
-                        val service = context.ghostHand.accessibility.value
                         val data = when (method) {
                             "mcp.call" -> if (params.string("tool_name") == "device.get_status") {
                                 withContext(Dispatchers.IO) {
@@ -223,18 +224,20 @@ internal class HelperSession(
                                     "screen_off", "lock_workstation" -> "device.screen_off"
                                     else -> throw ToolError("E_TOOL_ARGUMENTS")
                                 }
-                                val outcome = AndroidOpsHandlers.handleDevicePower(context, operation, args)
+                                val outcome = withContext(Dispatchers.IO) {
+                                    AndroidOpsHandlers.handleDevicePower(context, operation, args)
+                                }
                                 if (!outcome.ok) throw ToolError(outcome.code)
                                 outcome.toJsonObject()
                             } else if (params.string("tool_name") == "screen.observe" && !captureHidden) {
                                 try {
                                     prepareCapture()
-                                    service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
+                                    tools.execute(params)
                                 } finally {
                                     finishCapture()
                                 }
                             } else {
-                                service?.tools?.execute(params) ?: throw ToolError("E_HELPER_UNAVAILABLE")
+                                tools.execute(params)
                             }
                             "overlay.prepare_capture" -> {
                                 prepareCapture()
@@ -246,6 +249,7 @@ internal class HelperSession(
                     } catch (_: CancellationException) {
                         response = error("E_CANCELLED")
                     } catch (failure: ToolError) {
+                        log.warn("Android 工具执行失败：$method/${params.string("tool_name")} -> ${failure.message}")
                         response = error(failure.message.orEmpty())
                     } catch (failure: IllegalArgumentException) {
                         response = error(failure.message?.takeIf { it.isNotBlank() } ?: "E_TOOL_ARGUMENTS")
@@ -437,6 +441,7 @@ internal class HelperSession(
         context.ghostHand.taskActive.value = false
         captureHandler.removeCallbacks(restoreCapture)
         taskOverlay?.remove()
+        tools.inspector.clear()
         scope.cancel()
         audio.close()
         client?.closeSafely()

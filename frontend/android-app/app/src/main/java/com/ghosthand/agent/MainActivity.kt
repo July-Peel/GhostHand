@@ -202,7 +202,7 @@ class MainActivity : ComponentActivity() {
 
             HorizontalDivider()
             Text("设备配对", style = MaterialTheme.typography.titleLarge)
-            Text("配对后，控制端可通过 Root 工具管理本机。启用无障碍后，可远程操作界面。")
+            Text("配对后，控制端将优先通过 Root 执行全部截屏、界面和系统操作；无 Root 时自动回退无障碍。")
             if (scan) {
                 QrScanner(this@MainActivity, Modifier.fillMaxWidth().height(240.dp), onScan = { value ->
                     scan = false

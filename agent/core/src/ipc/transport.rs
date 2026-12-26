@@ -291,9 +291,16 @@ async fn run_android_helper_supervisor(
     while !*shutdown_rx.borrow() {
         let snap = bridge.snapshot();
         let connected = snap.helper_state == "ready";
+        // Root 权限已使 APK 具备完整 UI 与截屏能力时，不再强制依赖或反复重绑无障碍服务。
+        let root_ui_ready = connected
+            && snap
+                .supported_tools
+                .iter()
+                .any(|t| t == gh_protocol::TOOL_OBSERVE);
+        let ui_ready = connected && (root_ui_ready || snap.accessibility_ready);
         let now = std::time::Instant::now();
 
-        if connected && snap.accessibility_ready {
+        if ui_ready {
             unavailable_since = None;
             unbound_since = None;
             attempt = 0;
@@ -308,12 +315,9 @@ async fn run_android_helper_supervisor(
             } else {
                 if now >= next_permission {
                     next_permission = now + Duration::from_secs(45);
-                    let _ = tokio::task::spawn_blocking(|| {
-                        crate::platform::android::ensure_android_helper_permissions();
-                        if let Err(err) = crate::platform::android::configure_accessibility(false, false) {
-                            tracing::warn!(error = %err, "enable Android accessibility failed");
-                        }
-                    })
+                    let _ = tokio::task::spawn_blocking(
+                        crate::platform::android::ensure_android_helper_permissions,
+                    )
                     .await;
                 }
 
@@ -357,7 +361,7 @@ async fn run_android_helper_supervisor(
                         bridge.update_android_desktop_status(ds, None);
                     }
                 } else {
-                    // IPC connected, but accessibility not bound yet.
+                    // 仅在无 Root UI 能力时才回退启用/重绑无障碍服务。
                     unavailable_since = None;
                     let since = *unbound_since.get_or_insert(now);
                     let task_paused = bridge
@@ -371,12 +375,11 @@ async fn run_android_helper_supervisor(
                     {
                         next_rebind = now + Duration::from_secs(45);
                         let _ = tokio::task::spawn_blocking(|| {
-                            if crate::platform::android::android_helper_accessibility_enabled() {
-                                if let Err(err) =
-                                    crate::platform::android::configure_accessibility(true, false)
-                                {
-                                    tracing::warn!(error = %err, "rebind Android accessibility failed");
-                                }
+                            let force = crate::platform::android::android_helper_accessibility_enabled();
+                            if let Err(err) =
+                                crate::platform::android::configure_accessibility(force, false)
+                            {
+                                tracing::warn!(error = %err, "fallback Android accessibility setup failed");
                             }
                         })
                         .await;
@@ -386,7 +389,12 @@ async fn run_android_helper_supervisor(
         }
 
         let snap_after = bridge.snapshot();
-        if snap_after.helper_state == "ready" && snap_after.accessibility_ready {
+        let after_root_ui_ready = snap_after.helper_state == "ready"
+            && snap_after
+                .supported_tools
+                .iter()
+                .any(|t| t == gh_protocol::TOOL_OBSERVE);
+        if snap_after.helper_state == "ready" && (after_root_ui_ready || snap_after.accessibility_ready) {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = helper_wake.notified() => {}

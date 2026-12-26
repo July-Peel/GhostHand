@@ -2,30 +2,36 @@ package com.ghosthand.agent.tools
 
 import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.PowerManager
 import android.util.Base64
 import android.view.Display
+import com.ghosthand.agent.ghostHand
 import com.ghosthand.agent.ipc.*
 import com.ghosthand.agent.service.GhostHandAccessibilityService
+import com.topjohnwu.superuser.Shell
 import java.io.ByteArrayOutputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
-internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilityService) {
-    val inspector = UiInspector(service)
-    private val gesture = GestureExecutor(service, inspector)
-    private val clipboard = ClipboardTool(service)
-    private val textInput = TextInputExecutor(inspector, clipboard)
-    private val waiter = UiWaiter(inspector, service.windowEvents)
-    private val launcher = AppLauncher(service)
+internal class AndroidToolsDispatcher(private val context: Context) {
+    val inspector = UiInspector(context)
+    private val gesture = GestureExecutor(context, inspector)
+    private val clipboard = ClipboardTool(context)
+    private val textInput = TextInputExecutor(context, inspector, clipboard)
+    private val waiter = UiWaiter(inspector, context.ghostHand.windowEvents)
+    private val launcher = AppLauncher(context)
 
     private fun ensureUnlocked() {
-        if (!requireNotNull(service.getSystemService(PowerManager::class.java)).isInteractive ||
-            requireNotNull(service.getSystemService(KeyguardManager::class.java)).isKeyguardLocked) {
+        if (!requireNotNull(context.getSystemService(PowerManager::class.java)).isInteractive ||
+            requireNotNull(context.getSystemService(KeyguardManager::class.java)).isKeyguardLocked) {
             throw ToolError("E_DESKTOP_LOCKED")
         }
     }
@@ -65,8 +71,32 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
         }
     }
 
-    /** 通过 Android API 30+ AccessibilityService.takeScreenshot 截取受限大小 JPEG 画面供视觉观察。 */
+    /** 截屏优先走 Root `screencap -p`（不依赖无障碍，不受冷却和 FLAG_SECURE 限制），无 Root 或失败时再回退无障碍 `takeScreenshot`。 */
     private suspend fun observeScreen(): JsonObject {
+        if (AndroidOpsHandlers.rootAvailable()) {
+            val rootFrame = runCatching { observeScreenViaRoot() }.getOrNull()
+            if (rootFrame != null) return rootFrame
+        }
+        val service = context.ghostHand.accessibility.value
+            ?: throw ToolError(
+                if (AndroidOpsHandlers.rootAvailable()) "E_SCREEN_CAPTURE_FAILED" else "E_HELPER_UNAVAILABLE",
+            )
+        return observeScreenViaAccessibility(service)
+    }
+
+    private suspend fun observeScreenViaRoot(): JsonObject? = withContext(Dispatchers.IO) {
+        val res = Shell.cmd("screencap -p | base64").exec()
+        if (!res.isSuccess) return@withContext null
+        val encoded = res.out.joinToString("")
+        if (encoded.isEmpty()) return@withContext null
+        val pngBytes = runCatching { Base64.decode(encoded, Base64.DEFAULT) }.getOrNull()
+            ?.takeIf { it.isNotEmpty() } ?: return@withContext null
+        val bitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+            ?: return@withContext null
+        encodeScreenshot(bitmap)
+    }
+
+    private suspend fun observeScreenViaAccessibility(service: GhostHandAccessibilityService): JsonObject {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             throw ToolError("E_CAP_UNSUPPORTED")
         }
@@ -117,22 +147,24 @@ internal class AndroidToolsDispatcher(private val service: GhostHandAccessibilit
                 "keep_awake" -> "device.keep_awake"
                 else -> throw ToolError("E_TOOL_ARGUMENTS")
             }
-            val res = AndroidOpsHandlers.handleDevicePower(service, mapped, args)
+            val res = withContext(Dispatchers.IO) {
+                AndroidOpsHandlers.handleDevicePower(context, mapped, args)
+            }
             if (!res.ok) throw ToolError(res.code)
             return res.toJsonObject()
         }
-        if (toolName == "device.get_status") return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            AndroidOpsHandlers.deviceStatus(service, args)
+        if (toolName == "device.get_status") return withContext(Dispatchers.IO) {
+            AndroidOpsHandlers.deviceStatus(context, args)
         }
         if (toolName in setOf("fs.list", "fs.read", "fs.write")) {
             if (!call.boolean("approved") && toolName == "fs.write") throw ToolError("E_APPROVAL_REQUIRED")
-            return AndroidOpsHandlers.handleFileTool(service, toolName, args)
+            return AndroidOpsHandlers.handleFileTool(context, toolName, args)
         }
         if (toolName == "shell.exec" || toolName == "script.run") {
             if (!call.boolean("approved")) throw ToolError("E_APPROVAL_REQUIRED")
             return AndroidOpsHandlers.handleCommandTool(toolName, args)
         }
-        if (toolName == "process.list") return AndroidOpsHandlers.handleProcessList(service, args)
+        if (toolName == "process.list") return AndroidOpsHandlers.handleProcessList(context, args)
         if (toolName == "process.manage") {
             if (!call.boolean("approved")) throw ToolError("E_APPROVAL_REQUIRED")
             return AndroidOpsHandlers.handleCommandTool(toolName, args)

@@ -11,7 +11,7 @@ pub const DEFAULT_COMPACT_THRESHOLD: i64 = 60_000;
 pub const DEFAULT_MAX_BRAIN_STEPS: i32 = 188;
 pub const MAX_BRAIN_STEPS: i32 = 999;
 pub const DEFAULT_LLM_INSTRUCTIONS: &str =
-    "你是 GhostHand 设备控制助手。请先观察设备状态再执行最小必要步骤，高风险操作必须向管理员确认。";
+    "你是 GhostHand 设备控制助手。请先观察设备状态再执行最小必要步骤，高风险操作必须向管理员确认。操作桌面或 Android 界面时，优先调用 ui_inspect 获取控件树、文本与 element_id，再用 element_id 点击或输入；仅在控件树无法识别内容（如图片、游戏、自绘画面）或用户明确要求看画面时才调用 screen_observe 截图。";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebDavSettingsDto {

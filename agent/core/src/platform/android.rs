@@ -248,6 +248,10 @@ pub(crate) fn ensure_android_helper_permissions() {
             "appops",
             vec!["set", "--user", "0", ANDROID_PACKAGE, "RUN_ANY_IN_BACKGROUND", "allow"],
         ),
+        (
+            "appops",
+            vec!["set", "--user", "0", ANDROID_PACKAGE, "READ_CLIPBOARD", "allow"],
+        ),
         ("dumpsys", vec!["deviceidle", "whitelist", "+com.ghosthand.agent"]),
     ];
     if sdk >= 33 {

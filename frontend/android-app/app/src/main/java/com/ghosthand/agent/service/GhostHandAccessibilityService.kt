@@ -4,14 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.view.accessibility.AccessibilityEvent
 import com.ghosthand.agent.ghostHand
-import com.ghosthand.agent.tools.AndroidToolsDispatcher
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
 class GhostHandAccessibilityService : AccessibilityService() {
-    internal val windowEvents = MutableStateFlow(0L)
-    internal val tools by lazy { AndroidToolsDispatcher(this) }
-
     override fun onServiceConnected() {
         super.onServiceConnected()
         ghostHand.accessibility.value = this
@@ -20,12 +15,12 @@ class GhostHandAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event != null && event.packageName?.toString() != packageName) {
-            windowEvents.update { it + 1 }
+            ghostHand.windowEvents.update { it + 1 }
         }
     }
 
     override fun onInterrupt() {
-        tools.inspector.clear()
+        // 工具实例由 HelperSession 持有，无障碍中断不影响 Root 路径执行。
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -40,6 +35,5 @@ class GhostHandAccessibilityService : AccessibilityService() {
 
     private fun disconnect() {
         if (ghostHand.accessibility.value === this) ghostHand.accessibility.value = null
-        tools.inspector.clear()
     }
 }

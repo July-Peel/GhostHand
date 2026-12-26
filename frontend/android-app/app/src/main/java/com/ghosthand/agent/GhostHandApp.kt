@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class GhostHandApp : Application() {
     val accessibility = MutableStateFlow<GhostHandAccessibilityService?>(null)
+    val windowEvents = MutableStateFlow(0L)
     val connected = MutableStateFlow(false)
     val coreVersion = MutableStateFlow("")
     val coreOnline = MutableStateFlow<Boolean?>(null)

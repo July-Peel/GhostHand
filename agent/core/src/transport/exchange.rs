@@ -1336,7 +1336,25 @@ async fn run_single_connection_inner(
                                                 result.attachment_id = attachment;
                                                 result
                                             },
-                                            Err(err) => session::outcome(task_id.clone(), TaskState::Failed, Some(ErrorCode::Upload), Some(serde_json::json!({"error": err}))),
+                                            Err(err) => {
+                                                tracing::warn!(task_id = %task_id, error = %err, "screenshot capture or upload failed");
+                                                let code = if err == "E_DESKTOP_LOCKED" {
+                                                    ErrorCode::DesktopLocked
+                                                } else if err == "E_HELPER_UNAVAILABLE" {
+                                                    ErrorCode::HelperUnavailable
+                                                } else if err == "E_CAP_UNSUPPORTED" {
+                                                    ErrorCode::CapUnsupported
+                                                } else if err == "E_TIMEOUT" {
+                                                    ErrorCode::Timeout
+                                                } else if err == "E_CANCELLED" {
+                                                    ErrorCode::Cancelled
+                                                } else if err.starts_with("E_UPLOAD") {
+                                                    ErrorCode::Upload
+                                                } else {
+                                                    ErrorCode::Internal
+                                                };
+                                                session::outcome(task_id.clone(), TaskState::Failed, Some(code), Some(serde_json::json!({"error": err})))
+                                            }
                                         }
                                     },
                                     Ok(Err(_)) => session::outcome(task_id.clone(), TaskState::Cancelled, Some(ErrorCode::Cancelled), None),
