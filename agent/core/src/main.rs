@@ -5,6 +5,7 @@
 //! - `ghosthand-core [run|pair|connect] --server URL --key KEY [--config FILE] [--helper PATH] [--service]`
 
 use std::env;
+use std::io::BufRead;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -15,7 +16,6 @@ use ghosthand_core::integrations::check_core_update_arg;
 use ghosthand_core::platform::platform_supports_audio;
 use ghosthand_core::tasks::TaskInventory;
 use ghosthand_core::transport::{run_core_loop, CoreSessionContext};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
@@ -143,27 +143,28 @@ async fn main() -> ExitCode {
                 None
             };
 
-            // In `--service` mode (launched by Go or Rust Launcher), closing stdin signals graceful exit
-            // and JSON lines carry Windows SCM `ServiceEvent` notifications (Stage 4 C02 / F03).
-            // Linux systemd/OpenRC services normally have stdin connected to /dev/null.
-            // Only a Windows launcher owns the lifetime of the service via this pipe.
+            // Launcher keeps stdin open until Core exits on update/restart. Tokio
+            // waits for blocking stdin reads at shutdown, so use a detached OS
+            // thread. EOF still requests graceful shutdown on service stop.
             if cfg.service_mode && platform == gh_protocol::Platform::Windows {
                 let tx_stdin = shutdown_tx.clone();
                 let helper_bridge = Arc::clone(&ctx.native_helper);
-                tokio::spawn(async move {
-                    let stdin = tokio::io::stdin();
-                    let mut lines = BufReader::new(stdin).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Ok(ev) = serde_json::from_str::<
-                            ghosthand_core::platform::windows::LauncherServiceEvent,
-                        >(&line)
-                        {
-                            tracing::info!(kind = %ev.kind, code = ev.code, "received launcher service event");
-                            helper_bridge.on_service_event(&ev);
+                if let Err(err) = std::thread::Builder::new()
+                    .name("launcher-events".into())
+                    .spawn(move || {
+                        use ghosthand_core::platform::windows::LauncherServiceEvent;
+                        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                            if let Ok(ev) = serde_json::from_str::<LauncherServiceEvent>(&line) {
+                                tracing::info!(kind = %ev.kind, code = ev.code, "received launcher service event");
+                                helper_bridge.on_service_event(&ev);
+                            }
                         }
-                    }
-                    let _ = tx_stdin.send(true);
-                });
+                        let _ = tx_stdin.send(true);
+                    })
+                {
+                    tracing::error!(error = %err, "failed to start launcher event reader");
+                    return ExitCode::FAILURE;
+                }
             }
 
             let tx_ctrlc = shutdown_tx.clone();

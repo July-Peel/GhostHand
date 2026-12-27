@@ -55,6 +55,10 @@ webpki-roots = "0.26"
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(windows)'.dev-dependencies]
+axum = { version = "0.7", features = ["ws"] }
+ghosthand-launcher = { path = "../launcher" }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Foundation", "System_Power", "Media_Playback", "Media_Core", "Storage_Streams"] }
 

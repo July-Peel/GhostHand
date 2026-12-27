@@ -1474,6 +1474,7 @@ dependencies = [
  "gh-probe",
  "gh-protocol",
  "gh-tts",
+ "ghosthand-launcher",
  "hex",
  "hmac 0.12.1",
  "libc",
