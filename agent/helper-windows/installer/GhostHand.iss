@@ -1,4 +1,4 @@
-#define AppVersion "2.0.4"
+#define AppVersion "2.0.5"
 #ifndef Stage
 #define Stage "..\dist"
 #endif

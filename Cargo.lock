@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-core"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-launcher"
-version = "2.0.4"
+version = "2.0.5"
 dependencies = [
  "gh-protocol",
  "serde",
