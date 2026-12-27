@@ -141,6 +141,19 @@ fn keys_for(name: &str) -> Option<&'static [&'static str]> {
         TOOL_FS_LIST => Some(&["path", "pattern", "recursive", "limit"]),
         TOOL_FS_READ => Some(&["path", "offset_line", "max_lines"]),
         TOOL_FS_WRITE => Some(&["path", "content", "mode"]),
+        TOOL_FS_MANAGE => Some(&[
+            "action",
+            "path",
+            "target_path",
+            "pattern",
+            "contains",
+            "recursive",
+            "overwrite",
+            "limit",
+        ]),
+        TOOL_DESKTOP_RDP => Some(&["action"]),
+        TOOL_PROBE_METRICS => Some(&["action", "from", "to", "step"]),
+        TOOL_DEVICE_OPS => Some(&["action", "hours"]),
         TOOL_CLIPBOARD => Some(&["action", "text"]),
         TOOL_POWER_SCREEN => Some(&["action", "duration_sec"]),
         _ => None,
@@ -439,6 +452,55 @@ pub fn validate_base_tool(name: &str, raw: &[u8]) -> Result<(), String> {
                         && no_nul(content)
                         && optional_enum(mode, &["overwrite", "append"])
                 }
+                _ => false,
+            }
+        }
+        TOOL_FS_MANAGE => {
+            let target_path = opt_str(&fields, "target_path")?;
+            let pattern = opt_str(&fields, "pattern")?;
+            let contains = opt_str(&fields, "contains")?;
+            opt_bool(&fields, "recursive")?;
+            opt_bool(&fields, "overwrite")?;
+            let limit = opt_i64(&fields, "limit")?;
+            let path_ok = !path.trim().is_empty() && chars_len(path) <= 512 && no_path_breaks(path);
+            let target_ok =
+                !target_path.trim().is_empty() && chars_len(target_path) <= 512 && no_path_breaks(target_path);
+            let pattern_ok = chars_len(pattern) <= 128
+                && no_path_breaks(pattern)
+                && !pattern.contains("..")
+                && !pattern.contains(['/', '\\']);
+            let contains_ok = chars_len(contains) <= 200 && no_nul(contains);
+            let limit_ok = limit.map_or(true, |l| (1..=200).contains(&l));
+            path_ok
+                && pattern_ok
+                && contains_ok
+                && limit_ok
+                && match action {
+                    "stat" | "mkdir" | "delete" | "search" => target_path.is_empty(),
+                    "move" | "copy" => target_ok,
+                    _ => false,
+                }
+        }
+        TOOL_DESKTOP_RDP => matches!(action, "preflight" | "unlock" | "lock"),
+        TOOL_PROBE_METRICS => {
+            let from = opt_i64(&fields, "from")?;
+            let to = opt_i64(&fields, "to")?;
+            let step = opt_str(&fields, "step")?;
+            optional_enum(action, &["overview", "host_history", "tcping_series"])
+                && optional_enum(step, &["auto", "raw", "1m", "1h"])
+                && from.map_or(true, |f| f >= 0)
+                && to.map_or(true, |t| t >= 1)
+                && match (from, to) {
+                    (Some(f), Some(t)) => t > f,
+                    _ => true,
+                }
+        }
+        TOOL_DEVICE_OPS => {
+            let hours = opt_i64(&fields, "hours")?;
+            match action {
+                "collect_logs" => hours.map_or(true, |h| (1..=168).contains(&h)),
+                "history" | "restart_helper" | "restart_agent" | "reboot" | "wake"
+                | "screen_off" => hours.is_none(),
                 _ => false,
             }
         }
@@ -877,5 +939,16 @@ mod tests {
         assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame","frame_id":12})).is_ok());
         assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame","selector":"iframe#box"})).is_ok());
         assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame"})).is_err());
+        assert!(check(TOOL_FS_MANAGE, json!({"action":"stat","path":"/tmp/a"})).is_ok());
+        assert!(check(TOOL_FS_MANAGE, json!({"action":"move","path":"/tmp/a","target_path":"/tmp/b"})).is_ok());
+        assert!(check(TOOL_FS_MANAGE, json!({"action":"move","path":"/tmp/a"})).is_err());
+        assert!(check(TOOL_DESKTOP_RDP, json!({"action":"unlock"})).is_ok());
+        assert!(check(TOOL_DESKTOP_RDP, json!({"action":"bad"})).is_err());
+        assert!(check(TOOL_PROBE_METRICS, json!({})).is_ok());
+        assert!(check(TOOL_PROBE_METRICS, json!({"action":"host_history","from":100,"to":200,"step":"1m"})).is_ok());
+        assert!(check(TOOL_PROBE_METRICS, json!({"action":"host_history","from":200,"to":100})).is_err());
+        assert!(check(TOOL_DEVICE_OPS, json!({"action":"history"})).is_ok());
+        assert!(check(TOOL_DEVICE_OPS, json!({"action":"collect_logs","hours":12})).is_ok());
+        assert!(check(TOOL_DEVICE_OPS, json!({"action":"restart_helper","hours":12})).is_err());
     }
 }

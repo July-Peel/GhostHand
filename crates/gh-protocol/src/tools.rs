@@ -28,12 +28,16 @@ pub const TOOL_TERMINAL_OPEN: &str = "terminal.open";
 pub const TOOL_FS_LIST: &str = "fs.list";
 pub const TOOL_FS_READ: &str = "fs.read";
 pub const TOOL_FS_WRITE: &str = "fs.write";
+pub const TOOL_FS_MANAGE: &str = "fs.manage";
 pub const TOOL_CLIPBOARD: &str = "clipboard.manage";
 pub const TOOL_POWER_SCREEN: &str = "device.power_screen";
 pub const TOOL_CONFIRM: &str = "human.confirm";
 
 pub const TOOL_SSH_CONNECT: &str = "ssh.connect";
 pub const TOOL_SSH_DISCONNECT: &str = "ssh.disconnect";
+pub const TOOL_DESKTOP_RDP: &str = "desktop.rdp";
+pub const TOOL_PROBE_METRICS: &str = "probe.metrics";
+pub const TOOL_DEVICE_OPS: &str = "device.ops";
 
 pub const TOOL_BROWSER_EXT_MANAGE: &str = "browser.ext_manage";
 pub const TOOL_BROWSER_TABS: &str = "browser.tabs";

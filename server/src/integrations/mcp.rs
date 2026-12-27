@@ -319,36 +319,24 @@ async fn dispatch_jsonrpc(state: &AppState, user: i64, body: Value, device: &str
         "ping" => json!({}),
         "tools/list" => {
             let require_device = device.is_empty();
-            let Ok(list) = devices(state).await else {
-                return error(-32603, "读取设备列表失败。");
-            };
             let target = if require_device {
                 None
             } else {
+                let Ok(list) = devices(state).await else {
+                    return error(-32603, "读取设备列表失败。");
+                };
                 let Some(d) = find(&list, device) else {
                     return error(-32002, "设备不可用。");
                 };
-                Some(d)
+                Some(d.clone())
             };
-            let ssh = target.map_or_else(
-                || list.iter().any(|d| d["ssh_managed"] == true),
-                |d| d["ssh_managed"] == true,
-            );
-            let visible = target.map(std::slice::from_ref).unwrap_or(&list);
+            // 不论设备当前是否在线，始终全量暴露项目内全部规范 MCP 工具；
+            // 实际调用时再校验目标设备是否在线与能力是否匹配并返回清晰错误。
             let tools: Vec<Value> = gh_protocol::canonical_external_tools()
                 .iter()
-                .filter(|spec| match spec.external_name {
-                    "devices_list" | "device_get_status" => true,
-                    "ssh_connect" | "ssh_disconnect" => ssh,
-                    _ => visible.iter().any(|d| {
-                        d["tools"]
-                            .as_array()
-                            .is_some_and(|tools| tools.iter().any(|t| t == spec.external_name))
-                    }),
-                })
                 .map(|spec| {
                     let mut tool = gh_protocol::build_addressed_tool_json(spec, require_device);
-                    if let Some(platform) = target.and_then(|d| d["platform"].as_str()) {
+                    if let Some(platform) = target.as_ref().and_then(|d| d["platform"].as_str()) {
                         constrain_schema(platform, spec.internal_name, &mut tool["inputSchema"]);
                     }
                     tool
@@ -691,6 +679,303 @@ async fn dispatch_jsonrpc(state: &AppState, user: i64, body: Value, device: &str
                         }
                     }
                 }
+                "desktop_rdp" => {
+                    let mut args_map = args.clone();
+                    let target = args_map
+                        .remove("device_id")
+                        .unwrap_or_else(|| json!(device));
+                    let Some(d) = find(&list, target.as_str().unwrap_or_default()) else {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("请指定有效的 Windows 设备 ID 或唯一名称。")
+                        }));
+                    };
+                    if !device.is_empty() && find(&list, device) != Some(d) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("目标设备与当前已绑定设备不符。")
+                        }));
+                    }
+                    if d["platform"] != "windows" || d["ssh_managed"] == true {
+                        tool_error("desktop_rdp 仅支持 Windows Agent 设备。")
+                    } else if state
+                        .hub
+                        .get_peer(d["id"].as_str().unwrap_or_default())
+                        .is_none()
+                    {
+                        tool_error("目标设备当前离线，无法执行 RDP 操作。")
+                    } else {
+                        let clean_args = Value::Object(args_map);
+                        if let Err(err) = gh_protocol::validate_base_tool(
+                            gh_protocol::TOOL_DESKTOP_RDP,
+                            clean_args.to_string().as_bytes(),
+                        ) {
+                            tool_error(&err)
+                        } else {
+                            match super::mcp_approval::authorize_server_tool(
+                                state,
+                                user,
+                                d,
+                                gh_protocol::TOOL_DESKTOP_RDP,
+                                &clean_args,
+                            )
+                            .await
+                            {
+                                Err(e) => tool_error(&e),
+                                Ok(_) => {
+                                    let kind = match clean_args["action"].as_str() {
+                                        Some("preflight") => gh_protocol::MessageType::RdpPreflight,
+                                        Some("unlock") => gh_protocol::MessageType::RdpUnlock,
+                                        Some("lock") => gh_protocol::MessageType::RdpLock,
+                                        _ => {
+                                            return Some(json!({
+                                                "jsonrpc": "2.0",
+                                                "id": id,
+                                                "result": tool_error("无效的 RDP 操作类型。")
+                                            }));
+                                        }
+                                    };
+                                    let dev_id = d["id"].as_str().unwrap_or_default();
+                                    match crate::agents::dispatch_rdp_operation(
+                                        state, dev_id, kind, user,
+                                    )
+                                    .await
+                                    {
+                                        Ok(mut out) => {
+                                            if let Some(obj) = out.as_object_mut() {
+                                                obj.insert("device_id".into(), json!(dev_id));
+                                            }
+                                            tool_result(out)
+                                        }
+                                        Err(err) => tool_error(&err.message),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "probe_metrics" => {
+                    let mut args_map = args.clone();
+                    let target = args_map
+                        .remove("device_id")
+                        .unwrap_or_else(|| json!(device));
+                    let Some(d) = find(&list, target.as_str().unwrap_or_default()) else {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("请指定有效的设备 ID 或唯一名称。")
+                        }));
+                    };
+                    if !device.is_empty() && find(&list, device) != Some(d) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("目标设备与当前已绑定设备不符。")
+                        }));
+                    }
+                    let clean_args = Value::Object(args_map);
+                    if let Err(err) = gh_protocol::validate_base_tool(
+                        gh_protocol::TOOL_PROBE_METRICS,
+                        clean_args.to_string().as_bytes(),
+                    ) {
+                        tool_error(&err)
+                    } else {
+                        let dev_id = d["id"].as_str().unwrap_or_default();
+                        match crate::probe::check_probe_access(&state.stores.main, dev_id, false)
+                            .await
+                        {
+                            Err(err) => tool_error(&err.to_string()),
+                            Ok(auth_dev) => {
+                                let action = clean_args["action"].as_str().unwrap_or("overview");
+                                let now = gh_protocol::now_unix_ms();
+                                let to = clean_args["to"].as_i64().unwrap_or(now);
+                                let from = clean_args["from"]
+                                    .as_i64()
+                                    .unwrap_or_else(|| to.saturating_sub(3_600_000).max(0));
+                                let step = clean_args["step"].as_str().unwrap_or("auto");
+                                match action {
+                                    "overview" => {
+                                        match crate::probe::build_device_probe_detail(
+                                            &state.stores.main,
+                                            &state.probe_runtime,
+                                            &state.probe_windows,
+                                            &auth_dev,
+                                            state.probe_host_cache.latest_snapshot(dev_id),
+                                        )
+                                        .await
+                                        {
+                                            Ok(detail) => tool_result(
+                                                serde_json::to_value(detail).unwrap_or_default(),
+                                            ),
+                                            Err(err) => tool_error(&err.to_string()),
+                                        }
+                                    }
+                                    "host_history" => match state.stores.metrics_store() {
+                                        Err(err) => tool_error(&err.to_string()),
+                                        Ok(metrics) => {
+                                            if from < 0 || to <= from {
+                                                tool_error("历史查询需要 0 <= from < to。")
+                                            } else {
+                                                match crate::probe::query_host_history(
+                                                    metrics, dev_id, from, to, step,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(history) => tool_result(
+                                                        serde_json::to_value(history)
+                                                            .unwrap_or_default(),
+                                                    ),
+                                                    Err(err) => tool_error(&err.to_string()),
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "tcping_series" => match state.stores.metrics_store() {
+                                        Err(err) => tool_error(&err.to_string()),
+                                        Ok(metrics) => {
+                                            if from < 0 || to <= from {
+                                                tool_error("历史查询需要 0 <= from < to。")
+                                            } else {
+                                                match crate::probe::query_device_tcping_series(
+                                                    &state.stores.main,
+                                                    metrics,
+                                                    dev_id,
+                                                    from,
+                                                    to,
+                                                    step,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(series) => tool_result(
+                                                        serde_json::to_value(series)
+                                                            .unwrap_or_default(),
+                                                    ),
+                                                    Err(err) => tool_error(&err.to_string()),
+                                                }
+                                            }
+                                        }
+                                    },
+                                    _ => tool_error("不支持的探针查询动作。"),
+                                }
+                            }
+                        }
+                    }
+                }
+                "device_ops" => {
+                    let mut args_map = args.clone();
+                    let target = args_map
+                        .remove("device_id")
+                        .unwrap_or_else(|| json!(device));
+                    let Some(d) = find(&list, target.as_str().unwrap_or_default()) else {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("请指定有效的设备 ID 或唯一名称。")
+                        }));
+                    };
+                    if !device.is_empty() && find(&list, device) != Some(d) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": tool_error("目标设备与当前已绑定设备不符。")
+                        }));
+                    }
+                    if d["ssh_managed"] == true {
+                        tool_error("device_ops 仅支持 Agent 接入设备。")
+                    } else {
+                        let clean_args = Value::Object(args_map);
+                        if let Err(err) = gh_protocol::validate_base_tool(
+                            gh_protocol::TOOL_DEVICE_OPS,
+                            clean_args.to_string().as_bytes(),
+                        ) {
+                            tool_error(&err)
+                        } else if clean_args["action"].as_str() != Some("history")
+                            && state
+                                .hub
+                                .get_peer(d["id"].as_str().unwrap_or_default())
+                                .is_none()
+                        {
+                            tool_error("目标设备当前离线，无法执行该运维操作。")
+                        } else {
+                            match super::mcp_approval::authorize_server_tool(
+                                state,
+                                user,
+                                d,
+                                gh_protocol::TOOL_DEVICE_OPS,
+                                &clean_args,
+                            )
+                            .await
+                            {
+                                Err(e) => tool_error(&e),
+                                Ok(_) => {
+                                    let dev_id = d["id"].as_str().unwrap_or_default();
+                                    let action = clean_args["action"].as_str().unwrap_or("");
+                                    if action == "history" {
+                                        match crate::agents::get_connection_history(
+                                            &state.stores.main,
+                                            dev_id,
+                                        )
+                                        .await
+                                        {
+                                            Ok(hist) => {
+                                                let mut val =
+                                                    serde_json::to_value(hist).unwrap_or_default();
+                                                if let Some(obj) = val.as_object_mut() {
+                                                    obj.insert("device_id".into(), json!(dev_id));
+                                                }
+                                                tool_result(val)
+                                            }
+                                            Err(err) => tool_error(&err.to_string()),
+                                        }
+                                    } else {
+                                        let (kind, hours) = match action {
+                                            "collect_logs" => (
+                                                "log.collect",
+                                                clean_args["hours"].as_i64().unwrap_or(24) as i32,
+                                            ),
+                                            "restart_helper" => ("helper.restart", 0),
+                                            "restart_agent" => ("agent.restart", 0),
+                                            "reboot" => ("device.reboot", 0),
+                                            "wake" => ("device.wake", 0),
+                                            "screen_off" => ("device.screen_off", 0),
+                                            _ => {
+                                                return Some(json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": id,
+                                                    "result": tool_error("不支持的设备运维操作。")
+                                                }));
+                                            }
+                                        };
+                                        match crate::agents::queue_operation(
+                                            &state.stores.main,
+                                            &state.agent_keys,
+                                            dev_id,
+                                            user,
+                                            kind,
+                                            hours,
+                                        )
+                                        .await
+                                        {
+                                            Ok(op_id) => {
+                                                state.hub.wake_outbox(dev_id);
+                                                state.events.device_changed(dev_id.to_owned());
+                                                tool_result(json!({
+                                                    "device_id": dev_id,
+                                                    "operation_id": op_id,
+                                                    "kind": kind,
+                                                    "state": "queued"
+                                                }))
+                                            }
+                                            Err(err) => tool_error(&err.to_string()),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 "device_get_status" => {
                     let target = args
                         .get("device_id")
@@ -963,6 +1248,7 @@ pub(crate) async fn live_capabilities(
         gh_protocol::TOOL_FS_LIST,
         gh_protocol::TOOL_FS_READ,
         gh_protocol::TOOL_FS_WRITE,
+        gh_protocol::TOOL_FS_MANAGE,
         gh_protocol::TOOL_SHELL_EXEC,
         gh_protocol::TOOL_SCRIPT_RUN,
         gh_protocol::TOOL_PROCESSES,
@@ -1480,6 +1766,9 @@ fn format_mcp_error_code(code: &str) -> String {
         "E_SSH_DISCONNECTED" => "SSH 连接已断开（E_SSH_DISCONNECTED）。".into(),
         "E_HELPER_UNAVAILABLE" => {
             "目标设备原生 Helper/APK 尚未就绪（E_HELPER_UNAVAILABLE）。".into()
+        }
+        "E_DESKTOP_LOCKED" => {
+            "目标设备桌面已锁定或无活跃用户会话，请先调用 desktop_rdp(action=\"unlock\") 解锁桌面后再重试（E_DESKTOP_LOCKED）。".into()
         }
         "E_BROWSER_BRIDGE_UNAVAILABLE" => {
             "未检测到已连接的 GhostHand Chrome 扩展，请打开浏览器并确认已启用「GhostHand Browser Bridge」扩展，或先调用 browser_ext_manage(action=\"install\") 安装（E_BROWSER_BRIDGE_UNAVAILABLE）。".into()

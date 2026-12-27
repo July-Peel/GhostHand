@@ -133,6 +133,7 @@ pub async fn execute_core_or_native_tool(
         TOOL_FS_LIST => exec_fs_list(args),
         TOOL_FS_READ => exec_fs_read(args),
         TOOL_FS_WRITE => exec_fs_write(args),
+        TOOL_FS_MANAGE => exec_fs_manage(args),
         TOOL_PROCESSES => exec_process_list(args).await,
         TOOL_PROCESS_MANAGE => exec_process_manage(args).await,
         TOOL_SHELL_EXEC => {
@@ -194,9 +195,6 @@ pub async fn execute_core_or_native_tool(
         }
         name if is_native_delegated_tool(name) => {
             let snap = native.snapshot();
-            if snap.helper_state != "ready" {
-                return Err("E_HELPER_UNAVAILABLE".into());
-            }
             let bridge = crate::integrations::windows_browser_bridge();
             let mut forward_args = args.clone();
             let mut ext_action = String::new();
@@ -220,7 +218,7 @@ pub async fn execute_core_or_native_tool(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                // 卸载时优先通知已连接扩展自行卸载，避免多余的 UI 自动化操作。
+                // 卸载时优先通知已连接扩展自行卸载，不强依赖 Helper。
                 if (ext_action == "uninstall" || ext_action == "remove")
                     && bridge.uninstall_connected(&ext_browser).await
                 {
@@ -233,6 +231,26 @@ pub async fn execute_core_or_native_tool(
                         "via": "native_messaging"
                     }));
                 }
+                // 查询状态时若 Helper 暂不可用，仍可直接回报 Native Messaging 连接状态与桌面状态。
+                if ext_action == "status" && snap.helper_state != "ready" {
+                    return Ok(json!({
+                        "browser": ext_browser,
+                        "connected": bridge.is_connected(&ext_browser),
+                        "helper_ready": false,
+                        "desktop_state": snap.desktop_state,
+                    }));
+                }
+            }
+            if snap.helper_state != "ready" {
+                if cfg!(windows)
+                    && matches!(
+                        snap.desktop_state.as_str(),
+                        "locked" | "no_session" | "screen_off"
+                    )
+                {
+                    return Err("E_DESKTOP_LOCKED".into());
+                }
+                return Err("E_HELPER_UNAVAILABLE".into());
             }
             let payload = json!({
                 "call_id": call.call_id.clone(),
@@ -605,6 +623,307 @@ pub fn exec_fs_write(args: &serde_json::Map<String, Value>) -> Result<Value, Str
         "bytes_written": content.len(),
         "mode": effective_mode,
     }))
+}
+
+fn copy_dir_bounded(src: &Path, dst: &Path, remaining: &mut usize) -> Result<usize, String> {
+    fs::create_dir_all(dst).map_err(|e| map_io_error("E_FS_IO", &e))?;
+    let mut copied = 0usize;
+    for entry in fs::read_dir(src).map_err(|e| map_io_error("E_FS_IO", &e))? {
+        let entry = entry.map_err(|e| map_io_error("E_FS_IO", &e))?;
+        let ft = entry.file_type().map_err(|e| map_io_error("E_FS_IO", &e))?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if *remaining == 0 {
+            return Err("E_FS_IO: recursive copy exceeded 2000 items limit".into());
+        }
+        *remaining -= 1;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copied += copy_dir_bounded(&from, &to, remaining)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// 跨平台安全文件与目录管理：`stat` / `mkdir` / `move` / `copy` / `delete` / `search`。
+pub fn exec_fs_manage(args: &serde_json::Map<String, Value>) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("E_TOOL_ARGUMENTS")?;
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars().count() <= 512
+                && !s.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+        })
+        .ok_or("path_invalid")?;
+    let expanded = expand_allowed_path(raw_path)?;
+    let path = Path::new(&expanded);
+    let recursive = args
+        .get("recursive")
+        .and_then(Value::as_bool)
+        .unwrap_or(action == "search");
+    let overwrite = args
+        .get("overwrite")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    match action {
+        "stat" => match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                let mod_time = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                Ok(json!({
+                    "action": "stat",
+                    "path": expanded,
+                    "exists": true,
+                    "is_file": ft.is_file(),
+                    "is_dir": ft.is_dir(),
+                    "is_symlink": ft.is_symlink(),
+                    "size": meta.len(),
+                    "readonly": meta.permissions().readonly(),
+                    "mod_time": mod_time,
+                }))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({
+                "action": "stat",
+                "path": expanded,
+                "exists": false,
+            })),
+            Err(e) => Err(map_io_error("E_FS_IO", &e)),
+        },
+        "mkdir" => {
+            fs::create_dir_all(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            Ok(json!({
+                "status": "ok",
+                "action": "mkdir",
+                "path": expanded,
+            }))
+        }
+        "move" | "copy" => {
+            let raw_target = args
+                .get("target_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.chars().count() <= 512
+                        && !s.chars().any(|c| c == '\0' || c == '\r' || c == '\n')
+                })
+                .ok_or("path_invalid")?;
+            let expanded_target = expand_allowed_path(raw_target)?;
+            let target = Path::new(&expanded_target);
+            let src_meta = fs::symlink_metadata(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            if src_meta.file_type().is_symlink() {
+                return Err("path_invalid: refusing to operate on symlink".into());
+            }
+            if target.symlink_metadata().is_ok() {
+                if !overwrite {
+                    return Err("already_exists: target_path already exists".into());
+                }
+                if target
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err("path_invalid: refusing to overwrite symlink".into());
+                }
+                if target.is_dir() && !src_meta.is_dir() {
+                    return Err("path_invalid: cannot overwrite directory with file".into());
+                }
+            }
+            if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            }
+            if action == "move" {
+                if overwrite && target.is_file() {
+                    let _ = fs::remove_file(target);
+                }
+                if let Err(err) = fs::rename(path, target) {
+                    // 跨磁盘/跨挂载点重命名回退为受控复制后删除原路径。
+                    if src_meta.is_file() {
+                        fs::copy(path, target).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                        fs::remove_file(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                    } else if src_meta.is_dir() {
+                        let mut budget = 2000usize;
+                        copy_dir_bounded(path, target, &mut budget)?;
+                        fs::remove_dir_all(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                    } else {
+                        return Err(map_io_error("E_FS_IO", &err));
+                    }
+                }
+                Ok(json!({
+                    "status": "ok",
+                    "action": "move",
+                    "path": expanded,
+                    "target_path": expanded_target,
+                }))
+            } else if src_meta.is_file() {
+                let bytes = fs::copy(path, target).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                Ok(json!({
+                    "status": "ok",
+                    "action": "copy",
+                    "path": expanded,
+                    "target_path": expanded_target,
+                    "bytes_copied": bytes,
+                }))
+            } else if src_meta.is_dir() {
+                if !recursive {
+                    return Err("E_TOOL_ARGUMENTS: directory copy requires recursive=true".into());
+                }
+                let mut budget = 2000usize;
+                let files_copied = copy_dir_bounded(path, target, &mut budget)?;
+                Ok(json!({
+                    "status": "ok",
+                    "action": "copy",
+                    "path": expanded,
+                    "target_path": expanded_target,
+                    "files_copied": files_copied,
+                }))
+            } else {
+                Err("path_invalid: unsupported source file type".into())
+            }
+        }
+        "delete" => {
+            if path.parent().is_none() {
+                return Err("path_invalid: refusing to delete filesystem root".into());
+            }
+            let meta = fs::symlink_metadata(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            if meta.file_type().is_symlink() || meta.is_file() {
+                fs::remove_file(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+            } else if meta.is_dir() {
+                if recursive {
+                    fs::remove_dir_all(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                } else {
+                    fs::remove_dir(path).map_err(|e| map_io_error("E_FS_IO", &e))?;
+                }
+            }
+            Ok(json!({
+                "status": "ok",
+                "action": "delete",
+                "path": expanded,
+                "recursive": recursive,
+            }))
+        }
+        "search" => {
+            if !path.is_dir() {
+                return Err("path_invalid: search path must be a directory".into());
+            }
+            let pattern = args
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let contains = args
+                .get("contains")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let contains_lower = contains.map(str::to_ascii_lowercase);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+
+            let mut stack = vec![path.to_path_buf()];
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            let mut visited_dirs = 0usize;
+            const MAX_VISITED_DIRS: usize = 2000;
+            const MAX_CONTENT_SCAN_BYTES: u64 = 1 << 20;
+
+            while let Some(dir) = stack.pop() {
+                visited_dirs += 1;
+                if visited_dirs > MAX_VISITED_DIRS {
+                    truncated = true;
+                    break;
+                }
+                let Ok(read_dir) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for item in read_dir {
+                    let Ok(entry) = item else { continue };
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let entry_path = entry.path();
+                    if recursive && ft.is_dir() {
+                        stack.push(entry_path.clone());
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(pat) = pattern {
+                        if !glob_match_ci(pat, &name) {
+                            continue;
+                        }
+                    }
+                    let mut preview: Option<String> = None;
+                    let mut line_no: Option<usize> = None;
+                    if let Some(ref needle) = contains_lower {
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if meta.len() > MAX_CONTENT_SCAN_BYTES {
+                            continue;
+                        }
+                        let Ok(raw) = fs::read(&entry_path) else { continue };
+                        if raw.contains(&0) {
+                            continue;
+                        }
+                        let Ok(text) = std::str::from_utf8(&raw) else { continue };
+                        let found = text.lines().enumerate().find(|(_, line)| {
+                            line.to_ascii_lowercase().contains(needle.as_str())
+                        });
+                        let Some((idx, line)) = found else { continue };
+                        line_no = Some(idx + 1);
+                        preview = Some(line.trim().chars().take(160).collect());
+                    }
+                    if matches.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let mut row = json!({
+                        "name": name,
+                        "path": entry_path.to_string_lossy(),
+                        "is_dir": ft.is_dir(),
+                    });
+                    if let Some(ln) = line_no {
+                        row["line"] = json!(ln);
+                    }
+                    if let Some(prev) = preview {
+                        row["preview"] = json!(prev);
+                    }
+                    matches.push(row);
+                }
+                if truncated {
+                    break;
+                }
+            }
+
+            Ok(json!({
+                "action": "search",
+                "path": expanded,
+                "count": matches.len(),
+                "truncated": truncated,
+                "matches": matches,
+            }))
+        }
+        _ => Err("E_TOOL_ARGUMENTS".into()),
+    }
 }
 
 /// 列出结构化系统进程列表：支持 `filter`、`sort_by`（`cpu`/`memory`/`pid`/`name`）与最大 300 条上限（Doc 08 §7.5）。

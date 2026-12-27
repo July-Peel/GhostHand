@@ -205,6 +205,148 @@ where
                 "mode": if append { "append" } else { "overwrite" },
             })
         }
+        crate::TOOL_FS_MANAGE => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                .ok_or("E_TOOL_ARGUMENTS")?;
+            let is_write = !matches!(action, "stat" | "search");
+            if is_write && !approved {
+                return Err("E_CONFIRM_REQUIRED".into());
+            }
+            let q = direct_shell_quote(path);
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+            match action {
+                "stat" => {
+                    let cmd = format!(
+                        "if [ ! -e {q} ] && [ ! -L {q} ]; then printf 'MISSING\\n'; exit 0; fi\n\
+                         if [ -L {q} ]; then t='symlink'; elif [ -d {q} ]; then t='dir'; elif [ -f {q} ]; then t='file'; else t='other'; fi\n\
+                         sz=$(stat -c '%s' -- {q} 2>/dev/null || wc -c < {q} 2>/dev/null || printf '0')\n\
+                         mt=$(stat -c '%Y' -- {q} 2>/dev/null || printf '0')\n\
+                         printf 'OK\\t%s\\t%s\\t%s\\n' \"$t\" \"$sz\" \"$mt\""
+                    );
+                    let (code, stdout, stderr) = run(cmd, 15).await?;
+                    if code != 0 {
+                        return Err(format!("{}: {}", crate::E_SSH_REMOTE_FAILED, stderr));
+                    }
+                    let line = stdout.lines().next().unwrap_or("");
+                    if line == "MISSING" {
+                        json!({"action": "stat", "path": path, "exists": false})
+                    } else {
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        let kind = cols.get(1).copied().unwrap_or("other");
+                        let size = cols.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                        let mod_time = cols.get(3).and_then(|s| s.parse::<i64>().ok()).map(|s| s.saturating_mul(1000)).unwrap_or(0);
+                        json!({
+                            "action": "stat",
+                            "path": path,
+                            "exists": true,
+                            "is_file": kind == "file",
+                            "is_dir": kind == "dir",
+                            "is_symlink": kind == "symlink",
+                            "size": size,
+                            "mod_time": mod_time,
+                        })
+                    }
+                }
+                "mkdir" => {
+                    let (code, _, stderr) = run(format!("mkdir -p -- {q}"), 15).await?;
+                    if code != 0 {
+                        return Err(format!("{}: {}", crate::E_SSH_REMOTE_FAILED, stderr));
+                    }
+                    json!({"status": "ok", "action": "mkdir", "path": path})
+                }
+                "move" | "copy" => {
+                    let target = args
+                        .get("target_path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+                        .ok_or("E_TOOL_ARGUMENTS")?;
+                    let qt = direct_shell_quote(target);
+                    let guard = if overwrite {
+                        String::new()
+                    } else {
+                        format!("[ ! -e {qt} ] && [ ! -L {qt} ] || {{ echo 'already_exists' >&2; exit 2; }}; ")
+                    };
+                    let dir = format!(r#"mkdir -p -- "$(dirname -- {qt})""#);
+                    let op = if action == "move" {
+                        format!("mv -f -- {q} {qt}")
+                    } else if recursive {
+                        format!("cp -R -- {q} {qt}")
+                    } else {
+                        format!("[ ! -d {q} ] || {{ echo 'directory_requires_recursive' >&2; exit 3; }}; cp -- {q} {qt}")
+                    };
+                    let (code, _, stderr) = run(format!("{guard}{dir} && {op}"), 30).await?;
+                    if code != 0 {
+                        return Err(format!("{}: {}", crate::E_SSH_REMOTE_FAILED, stderr.trim()));
+                    }
+                    json!({"status": "ok", "action": action, "path": path, "target_path": target})
+                }
+                "delete" => {
+                    if path.trim() == "/" {
+                        return Err("E_TOOL_ARGUMENTS".into());
+                    }
+                    let cmd = if recursive {
+                        format!("rm -rf -- {q}")
+                    } else {
+                        format!("if [ -d {q} ] && [ ! -L {q} ]; then rmdir -- {q}; else rm -f -- {q}; fi")
+                    };
+                    let (code, _, stderr) = run(cmd, 25).await?;
+                    if code != 0 {
+                        return Err(format!("{}: {}", crate::E_SSH_REMOTE_FAILED, stderr.trim()));
+                    }
+                    json!({"status": "ok", "action": "delete", "path": path, "recursive": recursive})
+                }
+                "search" => {
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200);
+                    let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("").trim();
+                    let contains = args.get("contains").and_then(Value::as_str).unwrap_or("");
+                    let name_arg = if pattern.is_empty() {
+                        String::new()
+                    } else {
+                        format!("-iname {}", direct_shell_quote(pattern))
+                    };
+                    let cmd = if contains.is_empty() {
+                        format!(
+                            "find {q} -mindepth 1 {name_arg} 2>/dev/null | head -n {}",
+                            limit + 1
+                        )
+                    } else {
+                        let qc = direct_shell_quote(contains);
+                        format!(
+                            "find {q} -type f {name_arg} -size -1024k -print0 2>/dev/null | xargs -0 grep -l -F -- {qc} 2>/dev/null | head -n {}",
+                            limit + 1
+                        )
+                    };
+                    let (code, stdout, _) = run(cmd, 25).await?;
+                    if code != 0 && stdout.trim().is_empty() {
+                        json!({"action": "search", "path": path, "count": 0, "truncated": false, "matches": []})
+                    } else {
+                        let mut items: Vec<Value> = stdout
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .map(|l| json!({"path": l}))
+                            .collect();
+                        let truncated = items.len() > limit as usize;
+                        items.truncate(limit as usize);
+                        json!({
+                            "action": "search",
+                            "path": path,
+                            "count": items.len(),
+                            "truncated": truncated,
+                            "matches": items
+                        })
+                    }
+                }
+                _ => return Err("E_TOOL_ARGUMENTS".into()),
+            }
+        }
         crate::TOOL_PROCESSES => {
             let limit = args
                 .get("limit")

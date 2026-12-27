@@ -1051,10 +1051,15 @@ mod tests {
             TOOL_BROWSER_READ,
             TOOL_BROWSER_ACT,
             TOOL_BROWSER_EVAL,
+            gh_protocol::TOOL_BROWSER_EXT_MANAGE,
+            gh_protocol::TOOL_WINDOWS,
+            gh_protocol::TOOL_WINDOW_CONTROL,
+            gh_protocol::TOOL_TERMINAL_OPEN,
+            gh_protocol::TOOL_FS_MANAGE,
         ] {
             assert!(
                 names.contains(&required),
-                "Windows caps.report should expose {required} even before Chrome connects"
+                "Windows caps.report should expose {required} even before Helper/Chrome connects"
             );
         }
     }

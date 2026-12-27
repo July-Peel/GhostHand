@@ -1,4 +1,4 @@
-//! 外部 MCP 37 个规范工具与 6 类设备资源清单的统一构造与解析逻辑（对齐 Go `proto/{mcp,browser_mcp,audio_mcp}.go` 并扩展 `browser_read`）。
+//! 外部 MCP 41 个规范工具与 6 类设备资源清单的统一构造与解析逻辑（对齐 Go `proto/{mcp,browser_mcp,audio_mcp}.go` 并扩展浏览器/RDP/探针/运维/文件管理工具）。
 
 use serde_json::{json, Value};
 
@@ -9,37 +9,37 @@ use crate::tools::*;
 pub const CANONICAL_DEVICE_RESOURCES: &[CanonicalResourceSpec] = &[
     CanonicalResourceSpec {
         suffix: "status",
-        name: "设备状态",
+        name: "设备状态（全平台）",
         mime_type: "application/json",
         backing_tool: TOOL_STATUS,
     },
     CanonicalResourceSpec {
         suffix: "audio",
-        name: "音频与朗读状态",
+        name: "音频与朗读状态（仅 Windows / Android）",
         mime_type: "application/json",
         backing_tool: TOOL_MUSIC_CONTROL,
     },
     CanonicalResourceSpec {
         suffix: "desktop",
-        name: "屏幕画面",
+        name: "屏幕画面（仅 Windows / Android）",
         mime_type: "image/jpeg",
         backing_tool: TOOL_OBSERVE,
     },
     CanonicalResourceSpec {
         suffix: "windows",
-        name: "当前窗口",
+        name: "当前窗口（仅 Windows）",
         mime_type: "application/json",
         backing_tool: TOOL_WINDOWS,
     },
     CanonicalResourceSpec {
         suffix: "processes",
-        name: "当前进程",
+        name: "当前进程（全平台）",
         mime_type: "application/json",
         backing_tool: TOOL_PROCESSES,
     },
     CanonicalResourceSpec {
         suffix: "clipboard",
-        name: "系统剪贴板",
+        name: "系统剪贴板（仅 Windows / Android）",
         mime_type: "text/plain",
         backing_tool: TOOL_CLIPBOARD,
     },
@@ -50,7 +50,7 @@ pub fn external_tool_name(internal: &str) -> String {
     internal.replace('.', "_")
 }
 
-/// 构造全部 37 个外部 MCP 规范工具清单（3 服务端 + 21 基础设备 + 6 浏览器 + 7 音视频媒体）。
+/// 构造全部 41 个外部 MCP 规范工具清单（6 服务端 + 22 基础设备 + 6 浏览器 + 7 音视频媒体）。
 pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
     // Go `proto/audio_mcp.go` 的公共选择器：track_id/keyword + 平台曲目身份 + 音质枚举。
     let music_selector = json!({
@@ -185,12 +185,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
     });
 
     vec![
-        // 01-03: 服务端工具
+        // 01-06: 服务端工具
         CanonicalToolSpec {
             internal_name: "devices_list",
             external_name: "devices_list",
             origin: CanonicalToolOrigin::Server,
-            description: "列出已接入且未吊销的可见设备、分组、在线状态与可用能力。",
+            description: "[全局] 列出已接入且未吊销的可见设备、平台类型（windows/linux/android）、是否 SSH 托管、在线状态与可用工具；调用设备工具前建议先查此清单确认 device_id 与平台。",
             risk_level: "read_only",
             read_only: true,
             addressed: false,
@@ -200,7 +200,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_SSH_CONNECT,
             external_name: "ssh_connect",
             origin: CanonicalToolOrigin::Server,
-            description: "为已配置且经管理员授权的 SSH 受管设备建立连接会话。",
+            description: "[仅 SSH 设备] 为已配置且经管理员授权的 SSH 受管设备建立连接会话（Agent 直连设备无需调用）。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -210,18 +210,76 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_SSH_DISCONNECT,
             external_name: "ssh_disconnect",
             origin: CanonicalToolOrigin::Server,
-            description: "断开指定 SSH 受管设备的连接会话并释放关联终端资源。",
+            description: "[仅 SSH 设备] 断开指定 SSH 受管设备的连接会话并释放关联终端资源。",
             risk_level: "system",
             read_only: false,
             addressed: true,
             base_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         },
-        // 04-24: 基础设备工具 (21 项)
+        CanonicalToolSpec {
+            internal_name: TOOL_DESKTOP_RDP,
+            external_name: "desktop_rdp",
+            origin: CanonicalToolOrigin::Server,
+            description: "[仅 Windows Agent] 对 Windows 节点执行 RDP 远程桌面预检（preflight）、自动解锁（unlock，激活锁屏桌面供 UI/窗口/Chrome 操作）或锁屏（lock）；不支持 Linux/Android/SSH。",
+            risk_level: "system",
+            read_only: false,
+            addressed: true,
+            base_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["preflight", "unlock", "lock"] }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        },
+        CanonicalToolSpec {
+            internal_name: TOOL_PROBE_METRICS,
+            external_name: "probe_metrics",
+            origin: CanonicalToolOrigin::Server,
+            description: "[仅 Agent 设备：Windows / Linux / Android（不含 SSH）] 查询设备实时与历史主机监控指标（CPU/内存/磁盘/网速）及多目标 TCPing 延迟/丢包/抖动探针数据。",
+            risk_level: "read_only",
+            read_only: true,
+            addressed: true,
+            base_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["overview", "host_history", "tcping_series"] },
+                    "from": { "type": "integer", "minimum": 0 },
+                    "to": { "type": "integer", "minimum": 1 },
+                    "step": { "type": "string", "enum": ["auto", "raw", "1m", "1h"] }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        CanonicalToolSpec {
+            internal_name: TOOL_DEVICE_OPS,
+            external_name: "device_ops",
+            origin: CanonicalToolOrigin::Server,
+            description: "[仅 Agent 设备：Windows / Linux / Android（不含 SSH）] 查询连接与运维历史（history），或下发运维指令：collect_logs/restart_agent（Windows/Linux/Android 通用）、restart_helper（仅 Windows/Android）、reboot/wake/screen_off（仅 Android）。",
+            risk_level: "system",
+            read_only: false,
+            addressed: true,
+            base_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["history", "collect_logs", "restart_helper", "restart_agent", "reboot", "wake", "screen_off"]
+                    },
+                    "hours": { "type": "integer", "minimum": 1, "maximum": 168 }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        },
+        // 07-28: 基础设备工具 (22 项)
         CanonicalToolSpec {
             internal_name: TOOL_STATUS,
             external_name: "device_get_status",
             origin: CanonicalToolOrigin::Device,
-            description: "读取设备实时或最近上报的状态、系统版本、电量与会话信息。",
+            description: "[全平台：Windows / Linux / Android / SSH] 读取设备实时或最近上报的状态、系统版本、电量、桌面锁屏状态与会话信息。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -238,7 +296,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_INSPECT,
             external_name: "ui_inspect",
             origin: CanonicalToolOrigin::Device,
-            description: "【界面操作首选】检查当前可见界面控件树，返回元素 element_id、文本、坐标与状态属性；查看界面内容或执行点击、输入前应优先调用此工具，无需先截图。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 【界面操作首选】检查当前可见界面控件树，返回 element_id、文本、坐标与状态属性；查看界面或执行点击、输入前应优先调用，无需先截图。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -258,7 +316,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_OBSERVE,
             external_name: "screen_observe",
             origin: CanonicalToolOrigin::Device,
-            description: "【视觉兜底】截取当前画面用于视觉观察。仅在 ui_inspect 控件树无法识别目标（如图片、游戏、自绘画面或明确要求查看画面）时调用，不要作为界面操作的第一步。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 【视觉兜底】截取当前画面用于视觉观察。仅在 ui_inspect 控件树无法识别目标（如图片、游戏、自绘画面）或用户明确要求看画面时调用，不要作为界面操作的第一步。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -278,7 +336,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_CLICK,
             external_name: "ui_click",
             origin: CanonicalToolOrigin::Device,
-            description: "在已授权桌面或移动界面执行点击交互；优先传入 ui_inspect 返回的 element_id，其次再使用坐标。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 在已授权桌面或移动界面执行点击交互；优先传入 ui_inspect 返回的 element_id，其次再使用坐标。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -301,7 +359,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_INPUT,
             external_name: "ui_input_text",
             origin: CanonicalToolOrigin::Device,
-            description: "向当前授权焦点控件或指定 element_id 输入文本；优先结合 ui_inspect 返回的 element_id 定位输入框。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 向当前授权焦点控件或指定 element_id 输入文本；优先结合 ui_inspect 返回的 element_id 定位输入框。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -322,7 +380,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_KEY,
             external_name: "ui_press_key",
             origin: CanonicalToolOrigin::Device,
-            description: "在授权交互会话中发送按键组合。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 发送按键或快捷键组合（Windows 支持组合键；Android 支持 back/home/recents 等系统键）。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -340,7 +398,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_SCROLL,
             external_name: "ui_scroll_swipe",
             origin: CanonicalToolOrigin::Device,
-            description: "在授权界面上执行滚动或滑动操作。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 在授权桌面或移动界面上执行滚动或滑动操作。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -362,7 +420,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_LAUNCH,
             external_name: "app_launch",
             origin: CanonicalToolOrigin::Device,
-            description: "在遵循系统权限的前提下启动用户允许的应用。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 启动用户允许的本地应用（Windows 支持程序名/路径；Android 支持包名/应用名）。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -382,7 +440,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_PROCESSES,
             external_name: "process_list",
             origin: CanonicalToolOrigin::Device,
-            description: "按允许范围分页列出设备进程摘要。",
+            description: "[全平台：Windows / Linux / Android / SSH] 按允许范围分页列出设备进程摘要（支持过滤与排序）。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -401,7 +459,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_PROCESS_MANAGE,
             external_name: "process_manage",
             origin: CanonicalToolOrigin::Device,
-            description: "在明确审批后管理受管范围内的用户进程或系统服务。",
+            description: "[全平台：Windows / Linux / Android / SSH] 在明确审批后结束进程（kill/kill_tree）或管理系统服务（service_*）。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -426,7 +484,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_WINDOWS,
             external_name: "window_list",
             origin: CanonicalToolOrigin::Device,
-            description: "列出当前授权用户会话中的可见窗口。",
+            description: "[仅 Windows Agent] 列出当前授权桌面会话中的可见窗口（需桌面已解锁且 Helper 就绪）；不支持 Linux/Android/SSH。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -444,7 +502,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_WINDOW_CONTROL,
             external_name: "window_control",
             origin: CanonicalToolOrigin::Device,
-            description: "对当前授权会话内指定窗口执行聚焦、缩放或关闭控制。",
+            description: "[仅 Windows Agent] 对当前授权桌面会话内指定窗口执行聚焦、最小化、最大化、还原、移动缩放或关闭控制；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -465,7 +523,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_WAIT,
             external_name: "ui_wait_for",
             origin: CanonicalToolOrigin::Device,
-            description: "有超时上限地等待指定窗口或文本状态出现。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 有超时上限地等待指定窗口、控件或文本状态出现/消失。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -486,7 +544,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_SHELL_EXEC,
             external_name: "shell_exec",
             origin: CanonicalToolOrigin::Device,
-            description: "在受管运维策略与明确授权下执行单次受限命令。",
+            description: "[全平台：Windows / Linux / Android / SSH] 在受管策略与明确授权下执行单次受限命令（Windows 支持 powershell/pwsh/cmd 及 run_as；Linux/SSH 支持 sh/bash/ash；Android 支持 sh）。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -507,7 +565,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_SCRIPT_RUN,
             external_name: "script_run",
             origin: CanonicalToolOrigin::Device,
-            description: "在受管运维策略与完整性审批后运行受信任脚本。",
+            description: "[全平台：Windows / Linux / Android / SSH] 在受管策略与审批后运行脚本（Windows 支持 powershell/pwsh/cmd/python；Linux/SSH/Android 支持 sh/ash/bash/python）。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -530,7 +588,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_TERMINAL_OPEN,
             external_name: "terminal_open",
             origin: CanonicalToolOrigin::Device,
-            description: "在授权用户会话中打开可见本地终端窗口。",
+            description: "[仅 Windows Agent] 在授权用户桌面会话中打开可见本地终端窗口（PowerShell/CMD/Windows Terminal）；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -550,7 +608,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_FS_LIST,
             external_name: "fs_list",
             origin: CanonicalToolOrigin::Device,
-            description: "列出用户授权目录下的文件与子目录（受条数与符号链接边界限制）。",
+            description: "[全平台：Windows / Linux / Android / SSH] 列出授权目录下的文件与子目录（支持通配符过滤与递归，受条数与符号链接边界限制）。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -570,7 +628,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_FS_READ,
             external_name: "fs_read",
             origin: CanonicalToolOrigin::Device,
-            description: "按行区间分段读取用户授权范围内的文本文件。",
+            description: "[全平台：Windows / Linux / Android / SSH] 按行区间分段读取授权范围内的文本文件。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -589,7 +647,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_FS_WRITE,
             external_name: "fs_write",
             origin: CanonicalToolOrigin::Device,
-            description: "在明确路径审批下向授权目录写入文件，失败保留原文件。",
+            description: "[全平台：Windows / Linux / Android / SSH] 在明确路径审批下向授权目录覆盖或追加写入文本文件，失败保留原文件。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -605,10 +663,34 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             }),
         },
         CanonicalToolSpec {
+            internal_name: TOOL_FS_MANAGE,
+            external_name: "fs_manage",
+            origin: CanonicalToolOrigin::Device,
+            description: "[全平台：Windows / Linux / Android / SSH] 文件与目录管理：查询元信息（stat）、按名/内容搜索（search）、创建目录（mkdir）、移动/重命名（move）、复制（copy）或删除（delete）。",
+            risk_level: "system",
+            read_only: false,
+            addressed: true,
+            base_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["stat", "mkdir", "move", "copy", "delete", "search"] },
+                    "path": { "type": "string", "maxLength": 512 },
+                    "target_path": { "type": "string", "maxLength": 512 },
+                    "pattern": { "type": "string", "maxLength": 128 },
+                    "contains": { "type": "string", "maxLength": 200 },
+                    "recursive": { "type": "boolean" },
+                    "overwrite": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "required": ["action", "path"],
+                "additionalProperties": false
+            }),
+        },
+        CanonicalToolSpec {
             internal_name: TOOL_CLIPBOARD,
             external_name: "clipboard_manage",
             origin: CanonicalToolOrigin::Device,
-            description: "经本次明确授权后读取或写入当前会话系统剪贴板。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 经本次明确授权后读取、写入或清空当前会话系统剪贴板。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -626,7 +708,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_POWER_SCREEN,
             external_name: "device_power_screen",
             origin: CanonicalToolOrigin::Device,
-            description: "按平台策略控制屏幕唤醒、常亮、熄屏或锁定。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 按平台策略控制屏幕唤醒（wake）、常亮（keep_awake）、熄屏（screen_off）或锁定（lock_workstation）。",
             risk_level: "system",
             read_only: false,
             addressed: true,
@@ -640,12 +722,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "additionalProperties": false
             }),
         },
-        // 25-30: 浏览器扩展工具 (6 项)
+        // 29-34: 浏览器扩展工具 (6 项，仅 Windows Agent + Chrome/Edge 插件)
         CanonicalToolSpec {
             internal_name: TOOL_BROWSER_EXT_MANAGE,
             external_name: "browser_ext_manage",
             origin: CanonicalToolOrigin::Browser,
-            description: "检查或按官方授权流程管理浏览器扩展状态。",
+            description: "[仅 Windows Agent] 检查、安装或卸载 Chrome/Edge 的 GhostHand Browser Bridge 扩展；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -663,7 +745,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_TABS,
             external_name: "browser_tabs",
             origin: CanonicalToolOrigin::Browser,
-            description: "在已授权浏览器上下文中列出、切换或打开标签页（排除隐私窗口）。",
+            description: "[仅 Windows Agent · Chrome/Edge 插件] 列出、打开、切换、刷新、前进/后退或关闭浏览器标签页（浏览器未开时自动拉起用户浏览器等待插件连接）；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -682,7 +764,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_INSPECT,
             external_name: "browser_inspect",
             origin: CanonicalToolOrigin::Browser,
-            description: "检查已授权页面元素结构（脱敏表单凭据与敏感内容），返回可交互控件及 gh_id。",
+            description: "[仅 Windows Agent · Chrome/Edge 插件] 零截图扫描当前网页及所有 iframe 的可交互控件结构，返回 gh_id、frame_id、xpath 与文本摘要（脱敏密码）；不支持 Linux/Android/SSH。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -697,7 +779,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_READ,
             external_name: "browser_read",
             origin: CanonicalToolOrigin::Browser,
-            description: "智能读取网页纯净正文（Markdown 结构、支持分页）、链接清单、HTML 表格、标题大纲或页面元信息（含当前选中文本），适合阅读总结与结构化抓取。",
+            description: "[仅 Windows Agent · Chrome/Edge 插件] 智能读取网页纯净 Markdown 正文（支持分页）、链接清单、HTML 表格、标题大纲或页面元信息（含当前选中文本）；不支持 Linux/Android/SSH。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -723,7 +805,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_ACT,
             external_name: "browser_act",
             origin: CanonicalToolOrigin::Browser,
-            description: "在已授权页面执行明确交互动作，不可重复动作不自动重试。",
+            description: "[仅 Windows Agent · Chrome/Edge 插件] 在网页或 iframe 内执行点击、双击、右键、填表、清空、按键、下拉选择、勾选、滚屏、等待、切入 iframe、Cookie 读写、截图及 batch 多步批处理；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -745,7 +827,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_EVAL,
             external_name: "browser_eval",
             origin: CanonicalToolOrigin::Browser,
-            description: "受独立安全策略管控的页面脚本求值入口（默认拒绝未审批脚本）。",
+            description: "[仅 Windows Agent · Chrome/Edge 插件] 在指定标签页或 iframe 的页面主上下文（MAIN world）执行动态 JavaScript 并返回 JSON 结果（需审批）；不支持 Linux/Android/SSH。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -762,12 +844,12 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "additionalProperties": false
             }),
         },
-        // 30-36: 音乐与 TTS 媒体工具 (7 项)
+        // 35-41: 音乐与 TTS 媒体工具 (7 项，仅 Windows / Android)
         CanonicalToolSpec {
             internal_name: TOOL_MUSIC_SEARCH,
             external_name: "music_search",
             origin: CanonicalToolOrigin::Audio,
-            description: "跨五大音乐平台搜索歌曲并返回稳定 track_id 与音质候选。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 跨五大音乐平台搜索歌曲并返回稳定 track_id 与音质候选。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -787,7 +869,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_MUSIC_DOWNLOAD,
             external_name: "music_download",
             origin: CanonicalToolOrigin::Audio,
-            description: "下载完整音频及可选歌词文件到设备授权音乐目录。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 下载完整音频及可选歌词文件到设备授权音乐目录。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -797,7 +879,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_MUSIC_PLAY,
             external_name: "music_play",
             origin: CanonicalToolOrigin::Audio,
-            description: "通过 track_id、关键词、平台曲目身份或本地授权路径播放音乐。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 通过 track_id、关键词、平台曲目身份或本地授权路径在设备上播放音乐。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -807,7 +889,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_MUSIC_CONTROL,
             external_name: "music_control",
             origin: CanonicalToolOrigin::Audio,
-            description: "查询播放状态或控制暂停、继续、停止、跳转、音量与跑马灯模式。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 查询音乐播放状态或控制暂停、继续、停止、跳转、音量与跑马灯模式。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -827,7 +909,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_TTS_SPEAK,
             external_name: "tts_speak",
             origin: CanonicalToolOrigin::Audio,
-            description: "在目标设备上合成并朗读文本（支持语速、音调、字幕模式与保存音频）。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 在目标设备上合成并朗读文本（支持语速、音调、字幕模式与保存音频）。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -856,7 +938,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_TTS_CONTROL,
             external_name: "tts_control",
             origin: CanonicalToolOrigin::Audio,
-            description: "查询朗读状态或控制暂停、继续、停止、段内跳转、前后段、音量与字幕模式。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 查询朗读状态或控制暂停、继续、停止、段内跳转、前后段、音量与字幕模式。",
             risk_level: "interactive",
             read_only: false,
             addressed: true,
@@ -876,7 +958,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_TTS_VOICES,
             external_name: "tts_voices",
             origin: CanonicalToolOrigin::Audio,
-            description: "读取设备生效的默认语音配置及按语言过滤的可用语音列表。",
+            description: "[仅 Windows / Android（不含 Linux/SSH）] 读取设备生效的默认语音配置及按语言过滤的可用 TTS 语音列表。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
@@ -978,17 +1060,22 @@ mod tests {
 
     use super::*;
 
-    /// 校验外部 MCP 规范清单严格包含 37 个不重名工具（不含内部 `human.confirm`）与 6 类资源。
+    /// 校验外部 MCP 规范清单严格包含 41 个不重名工具（不含内部 `human.confirm`）与 6 类资源。
     #[test]
-    fn canonical_manifest_has_exact_37_tools_and_6_resources() {
+    fn canonical_manifest_has_exact_41_tools_and_6_resources() {
         let tools = canonical_external_tools();
-        assert_eq!(tools.len(), 37);
+        assert_eq!(tools.len(), 41);
 
         let mut ext_names = HashSet::new();
         let mut int_names = HashSet::new();
         for tool in &tools {
             assert_ne!(tool.internal_name, TOOL_CONFIRM);
             assert_eq!(external_tool_name(tool.internal_name), tool.external_name);
+            assert!(
+                tool.description.starts_with('['),
+                "tool {} description should start with a platform tag",
+                tool.external_name
+            );
             assert!(ext_names.insert(tool.external_name), "duplicate external tool {}", tool.external_name);
             assert!(int_names.insert(tool.internal_name), "duplicate internal tool {}", tool.internal_name);
         }

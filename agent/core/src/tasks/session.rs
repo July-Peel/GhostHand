@@ -8,7 +8,7 @@ use gh_protocol::{
     now_unix_ms, CapabilitiesReport, Capability, CapsReportPayload, ErrorCode, Lane,
     MCPCall, MCPResource, MCPResult, MCPTool, Platform, TaskAssignment, TaskResultPayload,
     TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
-    TOOL_FS_READ, TOOL_FS_WRITE, TOOL_INPUT, TOOL_INSPECT, TOOL_KEY, TOOL_LAUNCH,
+    TOOL_FS_MANAGE, TOOL_FS_READ, TOOL_FS_WRITE, TOOL_INPUT, TOOL_INSPECT, TOOL_KEY, TOOL_LAUNCH,
     TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD, TOOL_MUSIC_PLAY, TOOL_MUSIC_SEARCH, TOOL_OBSERVE,
     TOOL_POWER_SCREEN, TOOL_PROCESSES, TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SCROLL,
     TOOL_SHELL_EXEC, TOOL_STATUS, TOOL_TTS_CONTROL, TOOL_TTS_SPEAK,
@@ -509,6 +509,7 @@ pub fn capabilities(
                 TOOL_FS_LIST,
                 TOOL_FS_READ,
                 TOOL_FS_WRITE,
+                TOOL_FS_MANAGE,
             ] {
                 add_canonical(name);
             }
@@ -528,6 +529,7 @@ pub fn capabilities(
                 TOOL_FS_LIST,
                 TOOL_FS_READ,
                 TOOL_FS_WRITE,
+                TOOL_FS_MANAGE,
                 TOOL_PROCESSES,
                 TOOL_PROCESS_MANAGE,
                 TOOL_POWER_SCREEN,
@@ -568,10 +570,10 @@ pub fn capabilities(
                     ));
         }
         if is_native_delegated_tool(name) {
-            // Windows 节点在线时始终对外开放 Chrome 扩展浏览器 MCP 工具（调用时按需拉起用户浏览器并等待扩展连接）。
-            if platform == &Platform::Windows
-                && crate::integrations::is_extension_browser_tool(name)
-            {
+            // Windows 节点在线即常驻对外暴露全部 Windows 桌面、窗口、终端与浏览器扩展 MCP 工具，
+            // 避免因锁屏或 Helper 重连竞态导致外部 MCP 客户端在 tools/list 中丢失工具；
+            // 真正调用时若 Helper 未就绪或桌面锁定，再返回清晰错误码（如 E_DESKTOP_LOCKED / E_HELPER_UNAVAILABLE）。
+            if platform == &Platform::Windows {
                 return true;
             }
             // 新版 Android APK 会在握手中按 Root 优先、无障碍兜底真实声明 `supported_tools`，
@@ -786,6 +788,7 @@ pub async fn tool_call(
             TOOL_FS_LIST
                 | TOOL_FS_READ
                 | TOOL_FS_WRITE
+                | TOOL_FS_MANAGE
                 | TOOL_SHELL_EXEC
                 | TOOL_SCRIPT_RUN
                 | TOOL_PROCESSES
@@ -796,6 +799,7 @@ pub async fn tool_call(
             TOOL_FS_LIST => super::tool_exec::exec_fs_list(&args),
             TOOL_FS_READ => super::tool_exec::exec_fs_read(&args),
             TOOL_FS_WRITE => super::tool_exec::exec_fs_write(&args),
+            TOOL_FS_MANAGE => super::tool_exec::exec_fs_manage(&args),
             TOOL_PROCESSES => super::tool_exec::exec_process_list(&args).await,
             TOOL_PROCESS_MANAGE => super::tool_exec::exec_process_manage(&args).await,
             TOOL_SHELL_EXEC => super::tool_exec::exec_shell(&args).await,
@@ -910,6 +914,7 @@ pub async fn tool_call(
             TOOL_FS_LIST
                 | TOOL_FS_READ
                 | TOOL_FS_WRITE
+                | TOOL_FS_MANAGE
                 | TOOL_PROCESSES
                 | TOOL_PROCESS_MANAGE
                 | TOOL_SHELL_EXEC
