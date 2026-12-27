@@ -8,13 +8,14 @@ use crate::tools::*;
 /// Go `proto.ErrToolArguments` 的对外错误文案（保持与 1.0 完全一致）。
 pub const ERR_TOOL_ARGUMENTS: &str = "工具参数无效";
 
-/// 判断是否为 5 个浏览器桥接工具之一（对齐 Go `IsBrowserTool`）。
+/// 判断是否为 6 个浏览器桥接工具之一（对齐 Go `IsBrowserTool` 并包含 `browser.read`）。
 pub fn is_browser_tool(name: &str) -> bool {
     matches!(
         name,
         TOOL_BROWSER_EXT_MANAGE
             | TOOL_BROWSER_TABS
             | TOOL_BROWSER_INSPECT
+            | TOOL_BROWSER_READ
             | TOOL_BROWSER_ACT
             | TOOL_BROWSER_EVAL
     )
@@ -478,11 +479,12 @@ const BROWSER_TAB_ACTIONS: &[&str] = &[
     "list", "open", "navigate", "activate", "close", "reload", "back", "forward",
 ];
 const BROWSER_DOM_ACTIONS: &[&str] = &[
-    "click", "click_link", "fill", "select", "check", "hover", "focus", "scroll",
-    "scroll_to_view", "wait", "switch_frame", "switch_top_frame", "list_frames", "exists",
-    "get_text", "get_html", "get_attr", "get_similar", "get_value", "get_select", "get_options",
-    "get_checked", "get_rect", "get_parent", "get_children", "get_siblings", "get_title",
-    "get_url", "get_source", "cookie_get", "cookie_set",
+    "click", "double_click", "right_click", "click_link", "fill", "clear", "press_key", "select",
+    "check", "hover", "focus", "scroll", "scroll_to_view", "wait", "switch_frame",
+    "switch_top_frame", "list_frames", "exists", "get_text", "get_html", "get_attr", "get_similar",
+    "get_value", "get_select", "get_options", "get_checked", "get_rect", "get_parent",
+    "get_children", "get_siblings", "get_title", "get_url", "get_source", "cookie_get",
+    "cookie_set",
 ];
 const BROWSER_STEP_EXTRA: &[&str] = &[
     "open", "navigate", "activate", "close", "reload", "back", "forward", "inspect",
@@ -590,9 +592,9 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
         "wait_complete", "timeout_ms",
     ];
     let dom: &[&str] = &[
-        "gh_id", "xpath", "selector", "text", "value", "clear_first", "submit", "state",
-        "text_contains", "all", "attribute", "attributes", "direction", "distance", "pages",
-        "name", "path", "http_only", "secure", "same_site", "expiration_date",
+        "gh_id", "xpath", "selector", "text", "value", "key", "modifiers", "clear_first", "submit",
+        "state", "text_contains", "all", "attribute", "attributes", "direction", "distance",
+        "pages", "name", "path", "http_only", "secure", "same_site", "expiration_date",
     ];
     let mut keys: Vec<&str> = common.to_vec();
     let actions: Vec<&str> = match name {
@@ -607,6 +609,18 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
         }
         TOOL_BROWSER_INSPECT => {
             keys.extend_from_slice(inspect);
+            vec![]
+        }
+        TOOL_BROWSER_READ => {
+            keys.extend_from_slice(&[
+                "mode",
+                "selector",
+                "xpath",
+                "filter_text",
+                "offset",
+                "max_chars",
+                "max_items",
+            ]);
             vec![]
         }
         TOOL_BROWSER_EVAL => {
@@ -645,6 +659,9 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
     let index = opt_i64(&fields, "index")?;
     let gh_id = opt_i64(&fields, "gh_id")?;
     let max_elements = opt_i64(&fields, "max_elements")?;
+    let offset = opt_i64(&fields, "offset")?;
+    let max_chars = opt_i64(&fields, "max_chars")?;
+    let max_items = opt_i64(&fields, "max_items")?;
     let timeout_ms = opt_i64(&fields, "timeout_ms")?;
     let distance = opt_i64(&fields, "distance")?;
     let pages = opt_i64(&fields, "pages")?;
@@ -656,6 +673,9 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
     let text = opt_str(&fields, "text")?;
     let text_contains = opt_str(&fields, "text_contains")?;
     let filter_text = opt_str(&fields, "filter_text")?;
+    let read_mode = opt_str(&fields, "mode")?;
+    let key_arg = opt_str(&fields, "key")?;
+    let modifiers = str_array(&fields, "modifiers")?;
     let name_arg = opt_str(&fields, "name")?;
     let path = opt_str(&fields, "path")?;
     let attribute = opt_str(&fields, "attribute")?;
@@ -686,6 +706,9 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
         || !browser_bound(index, 0, 2147483647)
         || !browser_bound(gh_id, 1, 2147483647)
         || !browser_bound(max_elements, 1, 400)
+        || !browser_bound(offset, 0, 500000)
+        || !browser_bound(max_chars, 200, 40000)
+        || !browser_bound(max_items, 1, 300)
         || !browser_bound(timeout_ms, 1, 30000)
         || !browser_bound(distance, 0, 50000)
         || !browser_bound(pages, 1, 20)
@@ -697,6 +720,12 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
         || text.len() > 1000
         || text_contains.len() > 1000
         || filter_text.len() > 200
+        || !optional_enum(read_mode, &["article", "links", "tables", "headings", "meta"])
+        || key_arg.len() > 64
+        || modifiers.len() > 4
+        || modifiers
+            .iter()
+            .any(|m| !matches!(m.as_str(), "Ctrl" | "Control" | "Alt" | "Shift" | "Meta" | "Cmd"))
         || name_arg.len() > 256
         || path.len() > 2048
         || attribute.len() > 100
@@ -766,9 +795,11 @@ fn validate_browser_tool_inner(name: &str, raw: &[u8], step: bool) -> Result<(),
         }
         "select" => has_locator && (index.is_some() || browser_selection(value_arg)),
         "cookie_set" => !name_arg.trim().is_empty() && browser_scalar(value_arg),
-        "click" | "click_link" | "hover" | "focus" | "scroll_to_view" | "switch_frame"
-        | "exists" | "get_text" | "get_html" | "get_attr" | "get_similar" | "get_value"
-        | "get_select" | "get_options" | "get_checked" | "get_rect" | "get_parent"
+        "press_key" => !key_arg.trim().is_empty(),
+        "switch_frame" => has_locator || frame_id.is_some(),
+        "click" | "double_click" | "right_click" | "click_link" | "clear" | "hover" | "focus"
+        | "scroll_to_view" | "exists" | "get_text" | "get_html" | "get_attr" | "get_similar"
+        | "get_value" | "get_select" | "get_options" | "get_checked" | "get_rect" | "get_parent"
         | "get_children" | "get_siblings" | "screenshot_element" => has_locator,
         _ => true,
     };
@@ -833,5 +864,18 @@ mod tests {
         assert!(check(TOOL_BROWSER_EVAL, json!({"script":"return 1"})).is_ok());
         assert!(check(TOOL_BROWSER_EVAL, json!({"script":" "})).is_err());
         assert!(check(TOOL_BROWSER_EXT_MANAGE, json!({"action":"remove"})).is_err());
+        assert!(check(TOOL_BROWSER_READ, json!({})).is_ok());
+        assert!(check(TOOL_BROWSER_READ, json!({"mode":"tables","max_items":20})).is_ok());
+        assert!(check(TOOL_BROWSER_READ, json!({"mode":"invalid"})).is_err());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"press_key","key":"Escape"})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"press_key","key":"Enter","modifiers":["Ctrl"]})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"press_key"})).is_err());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"double_click","gh_id":2})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"right_click","selector":"#row"})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"clear","selector":"#q"})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"clear"})).is_err());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame","frame_id":12})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame","selector":"iframe#box"})).is_ok());
+        assert!(check(TOOL_BROWSER_ACT, json!({"action":"switch_frame"})).is_err());
     }
 }

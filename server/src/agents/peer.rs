@@ -100,6 +100,13 @@ impl DesktopQueries {
     pub(crate) fn clear(&self){self.0.lock().expect("desktop queries").clear();}
 }
 
+#[derive(Clone)]
+struct TerminalRoute {
+    target: String,
+    generation: u64,
+    tx: mpsc::Sender<TerminalWsEvent>,
+}
+
 /// 在线 Agent 会话句柄。
 #[derive(Clone)]
 pub struct ConnectedPeer {
@@ -130,12 +137,13 @@ pub struct ConnectedPeer {
     pub music_strict_quality: bool,
     pub terminal_operations: bool,
     pub(crate) file_operations: bool,
+    pub(crate) ssh_relay_v1: bool,
     /// Rust Core 2.x 用 Base64 传输 PTY 字节，旧版 Go Core 直接收发文本。
     pub(crate) terminal_base64: bool,
     tx: mpsc::Sender<String>,
     close_tx: watch::Sender<bool>,
     outbox_notify: Arc<Notify>,
-    terminals: Arc<RwLock<HashMap<String, mpsc::Sender<TerminalWsEvent>>>>,
+    terminals: Arc<RwLock<HashMap<String, TerminalRoute>>>,
 }
 
 impl ConnectedPeer {
@@ -177,6 +185,7 @@ impl ConnectedPeer {
             music_strict_quality: false,
             terminal_operations,
             file_operations: false,
+            ssh_relay_v1: false,
             terminal_base64: false,
             tx,
             close_tx,
@@ -336,16 +345,18 @@ impl ConnectedPeer {
     pub fn register_terminal(
         &self,
         session_id: String,
+        target: &str,
+        generation: u64,
     ) -> Result<mpsc::Receiver<TerminalWsEvent>, &'static str> {
         if !self.terminal_operations {
             return Err("unsupported");
         }
         let mut map = self.terminals.write().expect("peer terminals lock");
-        if map.len() >= MAX_TERMINAL_SESSIONS {
+        if map.len() >= MAX_TERMINAL_SESSIONS || map.contains_key(&session_id) {
             return Err("busy");
         }
         let (tx, rx) = mpsc::channel(64);
-        map.insert(session_id, tx);
+        map.insert(session_id, TerminalRoute { target: target.into(), generation, tx });
         Ok(rx)
     }
 
@@ -358,19 +369,28 @@ impl ConnectedPeer {
     }
 
     /// 将节点上报的终端输出或退出事件路由至对应浏览器 WebSocket 会话。
-    pub fn deliver_terminal_event(&self, session_id: &str, event: TerminalWsEvent) {
-        let remove = event.kind == "exit";
-        let sender = {
-            let mut map = self.terminals.write().expect("peer terminals lock");
-            if remove {
-                map.remove(session_id)
-            } else {
-                map.get(session_id).cloned()
-            }
+    pub async fn deliver_terminal_event(&self, id: &str, target: &str, generation: u64, event: TerminalWsEvent) {
+        let route = {
+            let map = self.terminals.read().expect("peer terminals lock");
+            map.get(id).filter(|r| r.target == target && r.generation == generation).cloned()
         };
-        if let Some(tx) = sender {
-            let _ = tx.try_send(event);
+        let Some(route) = route else { return };
+        let exit = event.kind == "exit";
+        // Apply bounded backpressure. Close a stalled browser route explicitly
+        // instead of silently dropping bytes and corrupting the terminal.
+        let result = tokio::time::timeout(std::time::Duration::from_millis(500), route.tx.send(event)).await;
+        if exit || !matches!(result, Ok(Ok(()))) {
+            self.remove_terminal(id);
         }
+    }
+
+    pub(crate) fn retire_ssh_routes(&self, target: &str, generation: u64) {
+        self.terminals.write().expect("peer terminals lock")
+            .retain(|_, route| route.target != target || route.generation != generation);
+        self.mcp_pending.lock().expect("pending calls").retain(|_, call| {
+            !matches!(&call.source, ReplySource::Files { target: id, generation: g }
+                | ReplySource::Ssh { target: id, generation: g } if id == target && *g == generation)
+        });
     }
 
     /// 节点断开时通知并关闭该节点下的全部交互终端会话。
@@ -380,7 +400,7 @@ impl ConnectedPeer {
             .write()
             .expect("peer terminals lock")
             .drain()
-            .map(|(_, tx)| tx)
+            .map(|(_, route)| route.tx)
             .collect();
         for tx in drained {
             let _ = tx.try_send(TerminalWsEvent {
@@ -423,6 +443,48 @@ impl ConnectedPeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_routes_are_isolated_by_device_and_generation() {
+        let (tx, _rx) = mpsc::channel(8);
+        let (close_tx, _closed) = watch::channel(false);
+        let peer = ConnectedPeer::new(
+            "relay".into(), 2, 30, false, false, false, false, true,
+            tx, close_tx, Arc::new(Notify::new()),
+        );
+        let mut term = peer.register_terminal("pty".into(), "a", 9).unwrap();
+        let event = || TerminalWsEvent {
+            kind: "output".into(), data: "ok".into(), exit_code: None, error: String::new(),
+        };
+        peer.deliver_terminal_event("pty", "b", 9, event()).await;
+        peer.deliver_terminal_event("pty", "a", 8, event()).await;
+        assert!(term.try_recv().is_err());
+        let source = |target: &str, generation| ReplySource::Ssh {
+            target: target.into(), generation,
+        };
+        let command = peer.register_scoped_pending(
+            "cmd".into(), Some("task".into()), source("a", 9),
+        ).unwrap();
+        let files = peer.register_scoped_pending(
+            "file".into(), None, ReplySource::Files { target: "a".into(), generation: 9 },
+        ).unwrap();
+        let other = peer.register_scoped_pending("other".into(), None, source("b", 9)).unwrap();
+        let result = |id: &str| gh_protocol::MCPResult {
+            task_id: "task".into(), call_id: id.into(), data: None,
+            attachment_id: String::new(), error: String::new(),
+        };
+        assert!(!peer.complete_scoped_pending(2, result("cmd"), source("b", 9)));
+        assert!(!peer.complete_scoped_pending(2, result("cmd"), source("a", 8)));
+        peer.retire_ssh_routes("a", 8);
+        peer.deliver_terminal_event("pty", "a", 9, event()).await;
+        assert_eq!(term.try_recv().unwrap().data, "ok");
+        peer.retire_ssh_routes("a", 9);
+        assert!(term.is_closed());
+        assert!(command.await.is_err());
+        assert!(files.await.is_err());
+        assert!(peer.complete_scoped_pending(2, result("other"), source("b", 9)));
+        assert!(other.await.is_ok());
+    }
 
     /// 校验 MCP pending 按 `(conn_gen, call_id)` 隔离：旧连接代迟到结果被丢弃，超限被拒绝，断连全量清理。
     #[tokio::test]

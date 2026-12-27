@@ -82,7 +82,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
   const [sshSecret, setSSHSecret] = useState('')
   const [sshHostAgentID, setSSHHostAgentID] = useState('')
 
-  const hostAgents = devices.filter(d => !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID)
+  const hostAgents = devices.filter(d => (d.platform === 'linux' || d.platform === 'windows') && !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID)
 
   const createSSH = useMutation({
     mutationFn: () => {

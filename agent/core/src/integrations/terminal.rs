@@ -35,10 +35,6 @@ impl TerminalManager {
                 kill_tx: None,
                 pid: None,
                 pty: None,
-                ssh_generation: None,
-                target_device_id: String::new(),
-                ssh_channel: None,
-                ssh_child: None,
             },
         );
     }
@@ -121,10 +117,6 @@ impl TerminalManager {
                 kill_tx: Some(kill_tx),
                 pid,
                 pty,
-                ssh_generation: None,
-                target_device_id: String::new(),
-                ssh_channel: None,
-                ssh_child: None,
             },
         );
 

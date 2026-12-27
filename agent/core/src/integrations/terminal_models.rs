@@ -30,14 +30,6 @@ pub(crate) struct ActiveTerminalHandle {
     pub pid: Option<u32>,
     /// Real pseudo-terminal control (absent when the session fell back to pipes).
     pub(crate) pty: Option<PtyControl>,
-    /// 远端 SSH 终端所属连接代号（本地终端为空）。
-    pub(crate) ssh_generation: Option<u64>,
-    /// 远端 SSH 目标设备 ID（本地终端为空）。
-    pub(crate) target_device_id: String,
-    /// 远端终端复用通道（本地终端为空）。
-    pub(crate) ssh_channel: Option<std::sync::Arc<crate::integrations::ssh_relay_models::PersistentSshChannel>>,
-    /// 远端终端本地 `ssh` 客户端子进程句柄（用于取消时强制终止）。
-    pub(crate) ssh_child: Option<std::sync::Arc<tokio::sync::Mutex<crate::integrations::terminal_pty::TerminalChild>>>,
 }
 
 /// Core 交互式终端会话生命周期管理器模型。

@@ -678,7 +678,7 @@ async fn dispatch_jsonrpc(state: &AppState, user: i64, body: Value, device: &str
                                 Err(err) => tool_error(&err.to_string()),
                             }
                         } else {
-                            match crate::fleet::reconnect_ssh_device(state, &dev_id, user).await {
+                            match crate::fleet::ssh_session::ensure_ssh_device(state, &dev_id, user).await {
                                 Ok(outcome) => {
                                     let connected =
                                         outcome.phase == "ready" && outcome.conn_state == "online";
@@ -1167,6 +1167,7 @@ pub(crate) async fn dispatch_device_mcp_tool(
                     generation: ssh_rec.generation,
                     tool_name: internal_name.to_owned(),
                     arguments: raw_args,
+                    timeout_sec: timeout_sec.saturating_sub(2).max(1),
                     approved,
                 };
                 if let Err(err) = host_peer
@@ -1481,7 +1482,19 @@ fn format_mcp_error_code(code: &str) -> String {
             "目标设备原生 Helper/APK 尚未就绪（E_HELPER_UNAVAILABLE）。".into()
         }
         "E_BROWSER_BRIDGE_UNAVAILABLE" => {
-            "目标设备浏览器扩展桥接尚未就绪（E_BROWSER_BRIDGE_UNAVAILABLE）。".into()
+            "未检测到已连接的 GhostHand Chrome 扩展，请打开浏览器并确认已启用「GhostHand Browser Bridge」扩展，或先调用 browser_ext_manage(action=\"install\") 安装（E_BROWSER_BRIDGE_UNAVAILABLE）。".into()
+        }
+        "E_BROWSER_EXTENSION_NOT_CONNECTED" => {
+            "已尝试拉起目标设备的浏览器，但未检测到 GhostHand Chrome 扩展连接。请先调用 browser_ext_manage(action=\"install\") 或在工作台安装并在 chrome://extensions 中启用「GhostHand Browser Bridge」扩展后重试（E_BROWSER_EXTENSION_NOT_CONNECTED）。".into()
+        }
+        "E_BROWSER_NOT_INSTALLED" => {
+            "目标设备未安装对应的 Chrome/Edge 浏览器，请先安装浏览器及 GhostHand 扩展后重试（E_BROWSER_NOT_INSTALLED）。".into()
+        }
+        "E_BROWSER_DESKTOP_LOCKED" => {
+            "目标设备桌面未解锁或无活跃用户会话，无法拉起 Chrome 连接 GhostHand 扩展（E_BROWSER_DESKTOP_LOCKED）。".into()
+        }
+        "E_BROWSER_LAUNCH_FAILED" => {
+            "未能拉起目标设备的 Chrome/Edge 浏览器，请确认已手动打开浏览器并启用 GhostHand 扩展后重试（E_BROWSER_LAUNCH_FAILED）。".into()
         }
         "E_CANCELLED" => "操作已被取消或用户拒绝（E_CANCELLED）。".into(),
         "E_TIMEOUT" => "设备执行该工具超时（E_TIMEOUT）。".into(),

@@ -91,6 +91,32 @@ pub fn cleanup_after_browser_ext_uninstall(browser: &str) {
     }
 }
 
+/// 若本地已存在已解包的扩展目录，则同步刷新内置扩展文件、Native Messaging 清单及 HKLM 注册表，
+/// 确保 `ghosthand-core.exe` 升级或移动路径后 Chrome 启动时能顺利建立 Native Messaging 连接。
+pub fn refresh_windows_browser_host_if_unpacked(browser: &str) {
+    #[cfg(windows)]
+    {
+        win_bundle::refresh_host_if_unpacked(browser);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = browser;
+    }
+}
+
+/// 通过 Windows 系统命令拉起用户日常的 Chrome/Edge 浏览器（不创建隔离配置目录），以便激活已安装的扩展。
+pub fn launch_windows_browser_command(browser: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_bundle::launch_user_browser(browser)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = browser;
+        Err("E_CAP_UNSUPPORTED".into())
+    }
+}
+
 /// 将内置的 `agent/chrome-extension` 静态资源解包至 `ProgramData\GhostHand\chrome-extension\1.0.0` 并注册 Native Messaging Host。
 pub fn unpack_windows_browser_bundle(browser: &str) -> Result<UnpackedBrowserBundle, String> {
     #[cfg(windows)]
@@ -236,5 +262,84 @@ mod win_bundle {
         if root.is_dir() {
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    /// 若已存在扩展解包目录，则刷新最新内嵌扩展文件与 Native Messaging Host 指向。
+    pub fn refresh_host_if_unpacked(browser: &str) {
+        let ext_dir = bundle_root().join(BROWSER_BUNDLE_VERSION);
+        if ext_dir.join("manifest.json").is_file() {
+            let _ = unpack_and_register(browser);
+        }
+    }
+
+    fn query_app_path_reg(hive: &str, exe_name: &str) -> Option<PathBuf> {
+        let key = format!(r"{hive}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+        for view in ["/reg:64", "/reg:32"] {
+            let Ok(out) = std::process::Command::new("reg.exe")
+                .args(["query", &key, "/ve", view])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let Some(idx) = line.find("REG_SZ") else {
+                    continue;
+                };
+                let candidate = line[idx + "REG_SZ".len()..]
+                    .trim()
+                    .trim_matches('"')
+                    .to_owned();
+                if candidate.is_empty() {
+                    continue;
+                }
+                let path = PathBuf::from(&candidate);
+                if path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(exe_name))
+                {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// 查找本机安装的 Chrome 或 Edge 可执行文件路径。
+    pub fn find_browser_executable(browser: &str) -> Result<PathBuf, String> {
+        let is_edge = browser.eq_ignore_ascii_case("edge") || browser.eq_ignore_ascii_case("msedge");
+        let exe_name = if is_edge { "msedge.exe" } else { "chrome.exe" };
+        let rel = if is_edge {
+            r"Microsoft\Edge\Application\msedge.exe"
+        } else {
+            r"Google\Chrome\Application\chrome.exe"
+        };
+
+        for hive in ["HKLM", "HKCU"] {
+            if let Some(found) = query_app_path_reg(hive, exe_name) {
+                return Ok(found);
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let candidate = PathBuf::from(base).join(rel);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err("E_BROWSER_NOT_INSTALLED".into())
+    }
+
+    /// 查找并在活跃交互桌面拉起用户的 Chrome/Edge 浏览器。
+    pub fn launch_user_browser(browser: &str) -> Result<(), String> {
+        let exe = find_browser_executable(browser)?;
+        crate::ipc::windows_helper::launch_desktop_program(&exe, &[])
     }
 }

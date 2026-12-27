@@ -316,6 +316,14 @@ async fn run_single_connection_inner(
     let work_counter = ctx.audio.work.clone();
     let terminals = Arc::new(crate::integrations::TerminalManager::default());
     let ssh_relay = Arc::new(crate::integrations::CoreSshRelayManager::new());
+    // Detached SSH workers can outlive a cancelled exchange future.
+    struct RelayGuard(Arc<crate::integrations::CoreSshRelayManager>);
+    impl Drop for RelayGuard {
+        fn drop(&mut self) {
+            self.0.close_all();
+        }
+    }
+    let relay_guard = RelayGuard(ssh_relay.clone());
     let native_notify = ctx.native_helper.state_notifier();
     let mut music_events = ctx.native_helper.audio_events("music");
 
@@ -356,6 +364,7 @@ async fn run_single_connection_inner(
         task_inventory: true,
         desktop_operations: matches!(platform, Platform::Windows),
         file_operations: true,
+        ssh_relay_v1: matches!(platform, Platform::Windows | Platform::Linux),
         terminal_operations: matches!(
             platform,
             Platform::Windows | Platform::Linux | Platform::Android
@@ -1493,9 +1502,7 @@ async fn run_single_connection_inner(
                             let result = if tf.target_device_id.trim().is_empty() {
                                 terminals.open_process(&tf, Arc::clone(&outbound))
                             } else {
-                                ssh_relay
-                                    .open_terminal(&tf, Arc::clone(&outbound))
-                                    .await
+                                ssh_relay.open_terminal(&tf, Arc::clone(&outbound))
                             };
                             if let Err(err) = result {
                                 crate::integrations::send_terminal_exit_for(
@@ -1515,7 +1522,7 @@ async fn run_single_connection_inner(
                             let result = if tf.target_device_id.trim().is_empty() {
                                 terminals.write_input(&tf.session_id, &tf.data).await
                             } else {
-                                ssh_relay.write_terminal_input(&tf).await
+                                ssh_relay.write_terminal_input(&tf)
                             };
                             if let Err(err) = result {
                                 crate::integrations::send_terminal_exit_for(
@@ -1539,9 +1546,7 @@ async fn run_single_connection_inner(
                                     tf.rows.max(5) as u16,
                                 );
                             } else {
-                                ssh_relay
-                                    .resize_terminal(&tf, tf.cols.max(20) as u16, tf.rows.max(5) as u16)
-                                    .await;
+                                let _ = ssh_relay.resize_terminal(&tf);
                             }
                         }
                     }
@@ -1550,7 +1555,7 @@ async fn run_single_connection_inner(
                             if tf.target_device_id.trim().is_empty() {
                                 terminals.close(&tf.session_id);
                             } else {
-                                ssh_relay.close_terminal(&tf).await;
+                                ssh_relay.close_terminal(&tf);
                             }
                         }
                     }
@@ -1646,27 +1651,17 @@ async fn run_single_connection_inner(
                             }
                         });
                     }
-                    MessageType::SshConnect => {
+                    MessageType::SshConnect if env.seq == 0 && matches!(platform, Platform::Windows | Platform::Linux) => {
                         if let Ok(req) = env.parse_payload::<gh_protocol::SshConnectPayload>() {
-                            let relay = Arc::clone(&ssh_relay);
-                            let out = outbound.clone();
-                            tokio::spawn(async move {
-                                let state_payload = relay.handle_connect(req).await;
-                                if let Ok(e) = Envelope::new(MessageType::SshState, &state_payload) {
-                                    if let Ok(raw) = serde_json::to_string(&e) {
-                                        let _ = out.send_normal(raw).await;
-                                    }
-                                }
-                            });
+                            ssh_relay.connect(req, outbound.clone());
                         }
                     }
-                    MessageType::SshDisconnect => {
+                    MessageType::SshDisconnect if env.seq == 0 => {
                         if let Ok(req) = env.parse_payload::<gh_protocol::SshDisconnectPayload>() {
-                            let state_payload = ssh_relay.handle_disconnect(&req).await;
-                            let _ = send_reply(journal, &outbound, MessageType::SshState, &state_payload, false).await;
+                            ssh_relay.disconnect(&req);
                         }
                     }
-                    MessageType::SshMcpCall => {
+                    MessageType::SshMcpCall if env.seq == 0 => {
                         if let Ok(call) = env.parse_payload::<gh_protocol::SshMcpCallPayload>() {
                             let relay = Arc::clone(&ssh_relay);
                             let out = outbound.clone();
@@ -1781,7 +1776,7 @@ async fn run_single_connection_inner(
     music_requests.abort_all();
     file_requests.abort_all();
     terminals.close_all();
-    ssh_relay.close_all();
+    drop(relay_guard);
     probe_supervisor.stop_all().await;
     writer_task.abort();
     SessionOutcome {

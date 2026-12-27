@@ -7,8 +7,7 @@ use tokio::sync::oneshot;
 use gh_protocol::{
     now_unix_ms, CapabilitiesReport, Capability, CapsReportPayload, ErrorCode, Lane,
     MCPCall, MCPResource, MCPResult, MCPTool, Platform, TaskAssignment, TaskResultPayload,
-    TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT,
-    TOOL_BROWSER_TABS, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
+    TaskState, BRAIN_TASK_CAPABILITY, TOOL_BROWSER_ACT, TOOL_CLICK, TOOL_CLIPBOARD, TOOL_FS_LIST,
     TOOL_FS_READ, TOOL_FS_WRITE, TOOL_INPUT, TOOL_INSPECT, TOOL_KEY, TOOL_LAUNCH,
     TOOL_MUSIC_CONTROL, TOOL_MUSIC_DOWNLOAD, TOOL_MUSIC_PLAY, TOOL_MUSIC_SEARCH, TOOL_OBSERVE,
     TOOL_POWER_SCREEN, TOOL_PROCESSES, TOOL_PROCESS_MANAGE, TOOL_SCRIPT_RUN, TOOL_SCROLL,
@@ -569,6 +568,12 @@ pub fn capabilities(
                     ));
         }
         if is_native_delegated_tool(name) {
+            // Windows 节点在线时始终对外开放 Chrome 扩展浏览器 MCP 工具（调用时按需拉起用户浏览器并等待扩展连接）。
+            if platform == &Platform::Windows
+                && crate::integrations::is_extension_browser_tool(name)
+            {
+                return true;
+            }
             // 新版 Android APK 会在握手中按 Root 优先、无障碍兜底真实声明 `supported_tools`，
             // 仅在旧版未上报 `supported_tools` 时才沿用 `accessibility_ready` 兜底门控。
             if platform == &Platform::Android
@@ -578,9 +583,6 @@ pub fn capabilities(
             {
                 return false;
             }
-            if matches!(name, TOOL_BROWSER_TABS | TOOL_BROWSER_ACT
-                | gh_protocol::TOOL_BROWSER_INSPECT | gh_protocol::TOOL_BROWSER_EVAL)
-                && !native.browser_bridge_ready { return false; }
             return native.supports_tool(name);
         }
         true

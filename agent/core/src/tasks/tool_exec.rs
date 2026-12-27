@@ -115,6 +115,7 @@ pub fn is_native_delegated_tool(name: &str) -> bool {
             | TOOL_BROWSER_EXT_MANAGE
             | TOOL_BROWSER_TABS
             | TOOL_BROWSER_INSPECT
+            | TOOL_BROWSER_READ
             | TOOL_BROWSER_ACT
             | TOOL_BROWSER_EVAL
     )
@@ -184,17 +185,19 @@ pub async fn execute_core_or_native_tool(
         TOOL_SCRIPT_RUN => {
             exec_script(args).await
         }
+        name if crate::integrations::is_extension_browser_tool(name) => {
+            // 浏览器自动化工具仅走 Chrome/Edge Native Messaging 扩展；
+            // 未连接时自动以命令拉起用户浏览器并等待扩展连接，不回退到空白 CDP 实例。
+            crate::integrations::windows_browser_bridge()
+                .execute_browser_mcp_tool(name, args, native)
+                .await
+        }
         name if is_native_delegated_tool(name) => {
             let snap = native.snapshot();
             if snap.helper_state != "ready" {
                 return Err("E_HELPER_UNAVAILABLE".into());
             }
-            // 若 Windows Chrome/Edge Native Messaging 扩展已连接，直接走原生扩展桥接执行浏览器工具；
-            // 未连接时自动回退至 Helper 侧执行路径。
             let bridge = crate::integrations::windows_browser_bridge();
-            if let Some(res) = bridge.try_execute_mcp_tool(name, args).await {
-                return res;
-            }
             let mut forward_args = args.clone();
             let mut ext_action = String::new();
             let mut ext_browser = String::from("chrome");

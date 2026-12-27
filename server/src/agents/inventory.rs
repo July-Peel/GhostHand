@@ -17,7 +17,7 @@ pub async fn run_startup_recovery(main: &SqliteStore) -> Result<(), DbError> {
             [FREE_CHAT_DEVICE_ID],
         )?;
         tx.execute(
-            "UPDATE device_ssh_credentials SET enabled = 0, last_error = '' WHERE enabled = 1",
+            "UPDATE device_ssh_credentials SET enabled = 0, sftp_available=NULL, retry_at=0, last_error = '' WHERE enabled = 1 OR keep_connected=1",
             [],
         )?;
         tx.execute(

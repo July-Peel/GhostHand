@@ -508,13 +508,16 @@ pub async fn serve_native_connection<R, W>(
                         match serde_json::from_value::<WindowsHelperRegistration>(params) {
                             Ok(reg) => match verify_windows_helper_registration(&cfg.nonce, None, &reg) {
                                 Ok(reply) => {
+                                    let browser_ready = reg.browser_bridge
+                                        || crate::integrations::windows_browser_bridge()
+                                            .has_any_connected();
                                     let inst = bridge
                                         .on_registered_with_caps(
                                             "windows-helper".into(),
                                             true,
                                             reg.audio,
                                             reg.mcp || reg.tasks,
-                                            reg.browser_bridge,
+                                            browser_ready,
                                             reg.methods.clone(),
                                             reg.tools.clone(),
                                         )

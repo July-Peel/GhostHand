@@ -378,8 +378,9 @@ impl AgentHub {
             Arc::clone(&outbox_notify),
         );
         // 按当前宿主连接选择终端协议。不能通过内容猜测，普通文本也可能是合法的 Base64。
-        peer.terminal_base64 = hello.agent_version.trim().trim_start_matches('v').starts_with("2.");
+        peer.terminal_base64 = hello.ssh_relay_v1 || hello.agent_version.trim().trim_start_matches('v').starts_with("2.");
         peer.file_operations = hello.file_operations && !is_ssh;
+        peer.ssh_relay_v1 = hello.ssh_relay_v1 && !is_ssh && matches!(hello.platform, Platform::Windows | Platform::Linux);
         peer.browser_supported =
             hello.desktop_operations && hello.platform == gh_protocol::Platform::Windows && !is_ssh;
         peer.music_engine_ready = hello.music_engine_ready && !is_ssh;
@@ -696,14 +697,33 @@ impl AgentHub {
                 MessageType::SshState if env.seq == 0 => {
                     if let Ok(st) = env.parse_payload::<gh_protocol::SshStatePayload>() {
                         let target = st.ssh_device_id.clone();
+                        if !self.ssh_sessions.get(&target).is_some_and(|r| r.generation == st.generation
+                            && matches!(r.mode, crate::fleet::SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
+                                if host_agent_id == device_id && host_conn_gen == conn_gen)) { continue; }
+                        let _operation = self.ssh_sessions.lock_device(&target).await;
+                        let generation = st.generation;
                         let host = device_id.clone();
                         let sessions = Arc::clone(&self.ssh_sessions);
                         let applied = self.stores.main.exec_maintenance(move |conn| {
                             sessions.persist_agent_state(conn, &host, conn_gen, &st)
                         }).await;
-                        if matches!(applied, Ok(true)) {
-                            self.stores.main.notify_changed();
-                            self.events.device_changed(target);
+                        match applied {
+                            Ok(true) => {
+                                if !self.ssh_sessions.get(&target).is_some_and(|r|
+                                    r.generation == generation && r.phase == gh_protocol::SshSessionPhase::Ready)
+                                {
+                                    peer.retire_ssh_routes(&target, generation);
+                                }
+                                self.stores.main.notify_changed();
+                                self.events.device_changed(target);
+                            }
+                            Ok(false) => continue,
+                            Err(error) => {
+                                // A lost disconnect report could leave the old session usable.
+                                // Retire this host connection through normal disconnect cleanup.
+                                tracing::warn!(device_id, %error, "could not persist SSH state");
+                                break;
+                            }
                         }
                     }
                 }
@@ -718,7 +738,7 @@ impl AgentHub {
                         }, ReplySource::Files { target: reply.target_device_id, generation: reply.generation });
                     }
                 }
-                MessageType::SshMcpResult => {
+                MessageType::SshMcpResult if env.seq == 0 => {
                     if let Ok(res) = env.parse_payload::<gh_protocol::SshMcpResultPayload>() {
                         if !self.ssh_sessions.get(&res.target_device_id).is_some_and(|rec| {
                             rec.phase == gh_protocol::SshSessionPhase::Ready &&
@@ -789,27 +809,27 @@ impl AgentHub {
                 MessageType::TerminalOutput => {
                     if let Ok(tf) = env.parse_payload::<TerminalFrame>() {
                         peer.deliver_terminal_event(
-                            &tf.session_id,
+                            &tf.session_id, &tf.target_device_id, tf.generation,
                             TerminalWsEvent {
                                 kind: "output".into(),
                                 data: tf.data,
                                 exit_code: None,
                                 error: String::new(),
                             },
-                        );
+                        ).await;
                     }
                 }
                 MessageType::TerminalExit => {
                     if let Ok(tf) = env.parse_payload::<TerminalFrame>() {
                         peer.deliver_terminal_event(
-                            &tf.session_id,
+                            &tf.session_id, &tf.target_device_id, tf.generation,
                             TerminalWsEvent {
                                 kind: "exit".into(),
                                 data: String::new(),
                                 exit_code: tf.exit_code,
                                 error: tf.error,
                             },
-                        );
+                        ).await;
                     }
                 }
                 MessageType::ProbeApplied if probe_v1 => {

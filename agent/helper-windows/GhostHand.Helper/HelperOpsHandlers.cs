@@ -55,6 +55,7 @@ internal static class HelperOpsHandlers
         "audio.play",
         "audio.control",
         "browser.ext_status",
+        "browser.launch",
         "browser.ext_manage",
         "browser.ext_install",
         "browser.ext_remove_uia",
@@ -89,11 +90,40 @@ internal static class HelperOpsHandlers
         "browser.ext_manage",
         "browser.tabs",
         "browser.inspect",
+        "browser.read",
         "browser.act",
         "browser.eval",
         "shell.exec",
         "device.get_status"
     ];
+
+    /// <summary>
+    /// 在活跃交互桌面以当前用户身份拉起日常 Chrome/Edge 浏览器，以便激活已安装的 GhostHand 扩展。
+    /// </summary>
+    public static object HandleBrowserLaunch(JsonElement data)
+    {
+        var browser = data.TryGetProperty("browser", out var bProp) && bProp.ValueKind == JsonValueKind.String
+            ? (bProp.GetString() ?? "chrome").Trim().ToLowerInvariant()
+            : "chrome";
+        if (string.IsNullOrEmpty(browser)) browser = "chrome";
+        if (browser is "msedge") browser = "edge";
+        if (!DesktopCapture.IsDefaultDesktop())
+        {
+            return FailOutcome("E_DESKTOP_LOCKED", "locked", "Desktop session is locked.");
+        }
+        try
+        {
+            return ChromeExtensionInstaller.LaunchUserBrowser(browser);
+        }
+        catch (CaptureException ex)
+        {
+            return FailOutcome(ex.Message, "failed", ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return FailOutcome("E_BROWSER_LAUNCH_FAILED", "failed", ex.Message);
+        }
+    }
 
     /// <summary>
     /// 只读查询本地 Chrome 或 Edge 扩展的安装、注册表项与离线扩展包状态，绝不修改浏览器状态。

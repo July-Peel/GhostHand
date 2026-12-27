@@ -1,4 +1,4 @@
-//! 外部 MCP 36 个规范工具与 6 类设备资源清单的统一构造与解析逻辑（对齐 Go `proto/{mcp,browser_mcp,audio_mcp}.go`）。
+//! 外部 MCP 37 个规范工具与 6 类设备资源清单的统一构造与解析逻辑（对齐 Go `proto/{mcp,browser_mcp,audio_mcp}.go` 并扩展 `browser_read`）。
 
 use serde_json::{json, Value};
 
@@ -50,7 +50,7 @@ pub fn external_tool_name(internal: &str) -> String {
     internal.replace('.', "_")
 }
 
-/// 构造全部 36 个外部 MCP 规范工具清单（3 服务端 + 21 基础设备 + 5 浏览器 + 7 音视频媒体）。
+/// 构造全部 37 个外部 MCP 规范工具清单（3 服务端 + 21 基础设备 + 6 浏览器 + 7 音视频媒体）。
 pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
     // Go `proto/audio_mcp.go` 的公共选择器：track_id/keyword + 平台曲目身份 + 音质枚举。
     let music_selector = json!({
@@ -122,6 +122,8 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
         "selector": { "type": "string", "maxLength": 2048 },
         "text": { "type": "string", "maxLength": 1000 },
         "value": { "type": ["string", "number", "boolean", "array"], "items": { "type": "string" }, "maxItems": 100 },
+        "key": { "type": "string", "maxLength": 64 },
+        "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Ctrl", "Control", "Alt", "Shift", "Meta", "Cmd"] }, "maxItems": 4 },
         "clear_first": { "type": "boolean" },
         "submit": { "type": "boolean" },
         "state": { "type": "string", "enum": ["appear", "disappear", "text_contains", "complete"] },
@@ -141,14 +143,14 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
     });
     let browser_tab_actions = json!(["list", "open", "navigate", "activate", "close", "reload", "back", "forward"]);
     let browser_step_actions = json!([
-        "click", "click_link", "fill", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
+        "click", "double_click", "right_click", "click_link", "fill", "clear", "press_key", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
         "wait", "switch_frame", "switch_top_frame", "list_frames", "exists", "get_text", "get_html",
         "get_attr", "get_similar", "get_value", "get_select", "get_options", "get_checked", "get_rect",
         "get_parent", "get_children", "get_siblings", "get_title", "get_url", "get_source",
         "cookie_get", "cookie_set", "open", "navigate", "activate", "close", "reload", "back", "forward", "inspect"
     ]);
     let browser_tool_actions = json!([
-        "click", "click_link", "fill", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
+        "click", "double_click", "right_click", "click_link", "fill", "clear", "press_key", "select", "check", "hover", "focus", "scroll", "scroll_to_view",
         "wait", "switch_frame", "switch_top_frame", "list_frames", "exists", "get_text", "get_html",
         "get_attr", "get_similar", "get_value", "get_select", "get_options", "get_checked", "get_rect",
         "get_parent", "get_children", "get_siblings", "get_title", "get_url", "get_source",
@@ -638,7 +640,7 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
                 "additionalProperties": false
             }),
         },
-        // 25-29: 浏览器扩展工具 (5 项)
+        // 25-30: 浏览器扩展工具 (6 项)
         CanonicalToolSpec {
             internal_name: TOOL_BROWSER_EXT_MANAGE,
             external_name: "browser_ext_manage",
@@ -680,13 +682,39 @@ pub fn canonical_external_tools() -> Vec<CanonicalToolSpec> {
             internal_name: TOOL_BROWSER_INSPECT,
             external_name: "browser_inspect",
             origin: CanonicalToolOrigin::Browser,
-            description: "检查已授权页面元素结构（脱敏表单凭据与敏感内容）。",
+            description: "检查已授权页面元素结构（脱敏表单凭据与敏感内容），返回可交互控件及 gh_id。",
             risk_level: "read_only",
             read_only: true,
             addressed: true,
             base_schema: json!({
                 "type": "object",
                 "properties": merge_props(&[&browser_target_props, &browser_inspect_props]),
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        CanonicalToolSpec {
+            internal_name: TOOL_BROWSER_READ,
+            external_name: "browser_read",
+            origin: CanonicalToolOrigin::Browser,
+            description: "智能读取网页纯净正文（Markdown 结构、支持分页）、链接清单、HTML 表格、标题大纲或页面元信息（含当前选中文本），适合阅读总结与结构化抓取。",
+            risk_level: "read_only",
+            read_only: true,
+            addressed: true,
+            base_schema: json!({
+                "type": "object",
+                "properties": merge_props(&[
+                    &browser_target_props,
+                    &json!({
+                        "mode": { "type": "string", "enum": ["article", "links", "tables", "headings", "meta"] },
+                        "selector": { "type": "string", "maxLength": 2048 },
+                        "xpath": { "type": "string", "maxLength": 2048 },
+                        "filter_text": { "type": "string", "maxLength": 200 },
+                        "offset": { "type": "integer", "minimum": 0, "maximum": 500000 },
+                        "max_chars": { "type": "integer", "minimum": 200, "maximum": 40000 },
+                        "max_items": { "type": "integer", "minimum": 1, "maximum": 300 }
+                    }),
+                ]),
                 "required": [],
                 "additionalProperties": false
             }),
@@ -950,11 +978,11 @@ mod tests {
 
     use super::*;
 
-    /// 校验外部 MCP 规范清单严格包含 36 个不重名工具（不含内部 `human.confirm`）与 6 类资源。
+    /// 校验外部 MCP 规范清单严格包含 37 个不重名工具（不含内部 `human.confirm`）与 6 类资源。
     #[test]
-    fn canonical_manifest_has_exact_36_tools_and_6_resources() {
+    fn canonical_manifest_has_exact_37_tools_and_6_resources() {
         let tools = canonical_external_tools();
-        assert_eq!(tools.len(), 36);
+        assert_eq!(tools.len(), 37);
 
         let mut ext_names = HashSet::new();
         let mut int_names = HashSet::new();

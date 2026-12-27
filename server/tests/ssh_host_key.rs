@@ -54,7 +54,7 @@ async fn relay_requires_confirmation_of_the_current_observation() {
         MessageType::Hello,
         json!({
             "device_id":host["device_id"], "token":token, "platform":"linux",
-            "agent_ver":"2.0.0", "last_ack":0, "fresh":true, "caps_hash":"test",
+            "agent_ver":"2.0.0", "ssh_relay_v1":true, "file_operations":true, "last_ack":0, "fresh":true, "caps_hash":"test",
             "state":{"helper_state":"none","desktop_state":"headless"}
         }),
     ))
@@ -89,7 +89,12 @@ async fn relay_requires_confirmation_of_the_current_observation() {
     };
     let confirm = |body: &Value| post(&format!("{path}/confirm-host-key")).json(body);
     let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    for confirmed in [false, true] {
+    for (confirmed, failure) in [
+        (false, Some(gh_protocol::E_SSH_KEX_UNSUPPORTED)),
+        (false, None),
+        (true, Some(gh_protocol::E_SSH_LOCAL_SETUP)),
+        (true, None),
+    ] {
         let result: Value = post(&format!("{path}/reconnect"))
             .json(&json!({}))
             .send()
@@ -117,15 +122,20 @@ async fn relay_requires_confirmation_of_the_current_observation() {
         .await
         .unwrap();
         assert_eq!(req.confirm_host_key, confirmed);
+        assert_eq!(req.secret, if confirmed { "test-only" } else { "" });
         assert_eq!(req.host_key_fp, if confirmed { fp } else { "" });
-        let phase = if confirmed {
+        let phase = if failure.is_some() {
+            "failed"
+        } else if confirmed {
             "ready"
         } else {
             "awaiting_host_key"
         };
         ws.send(frame(MessageType::SshState, json!({
             "ssh_device_id":req.ssh_device_id, "generation":req.generation, "attempt_id":req.attempt_id,
-            "phase":phase, "state":if confirmed {"online"} else {"offline"}, "host_key_fp":fp
+            "phase":phase, "state":if phase == "ready" {"online"} else {"offline"},
+            "error": failure.unwrap_or(""), "sftp_available": phase == "ready",
+            "host_key_fp":if confirmed || failure.is_none() {fp} else {""}
         }))).await.unwrap();
         let current = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -138,10 +148,119 @@ async fn relay_requires_confirmation_of_the_current_observation() {
         })
         .await
         .unwrap();
-        assert_eq!(current["enabled"], confirmed);
+        assert_eq!(current["enabled"], phase == "ready");
+        assert_eq!(current["keep_connected"], phase == "ready");
+        if let Some(error) = failure {
+            assert_eq!(current["last_error"], error);
+            assert!(current["pending_host_key"].is_null());
+            continue;
+        }
         if confirmed {
             assert!(current["pending_host_key"].is_null());
             assert_eq!(current["host_key_fp"], fp);
+            assert_eq!(current["sftp_available"], true);
+
+            let files = post(&format!("devices/{}/files", req.ssh_device_id))
+                .json(&json!({"op":"list","path":"/"}))
+                .send();
+            let relay = async {
+                loop {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    if !msg.is_text() {
+                        continue;
+                    }
+                    let env: Envelope = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    if env.msg_type != MessageType::FileRequest {
+                        continue;
+                    }
+                    env.validate().unwrap();
+                    let call: gh_files::Call = env.parse_payload().unwrap();
+                    assert_eq!(call.generation, req.generation);
+                    assert_eq!(call.target, req.ssh_device_id);
+                    assert_eq!(call.request.path, "/");
+                    ws.send(frame(
+                        MessageType::FileResult,
+                        json!({
+                            "call_id":call.id, "target_device_id":call.target,
+                            "generation":call.generation, "task_id":"", "data":{"entries":[]}
+                        }),
+                    ))
+                    .await
+                    .unwrap();
+                    break;
+                }
+            };
+            let (response, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(files, relay) })
+                    .await
+                    .unwrap();
+            assert_eq!(
+                response
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap(),
+                json!({"entries":[]})
+            );
+
+            ws.send(frame(MessageType::SshState, json!({
+                "ssh_device_id":req.ssh_device_id, "generation":req.generation, "attempt_id":req.attempt_id,
+                "phase":"failed", "state":"offline", "error":gh_protocol::E_SSH_DISCONNECTED,
+                "host_key_fp":fp
+            }))).await.unwrap();
+            let retry: SshConnectPayload = tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    if !msg.is_text() {
+                        continue;
+                    }
+                    let env: Envelope = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    if env.msg_type == MessageType::SshConnect {
+                        break env.parse_payload().unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(retry.generation > req.generation);
+            assert_ne!(retry.attempt_id, req.attempt_id);
+            assert_eq!(retry.host_key_fp, fp);
+            assert_eq!(retry.ssh_device_id, req.ssh_device_id);
+            assert_eq!(status().await["retry_count"], 1);
+            post(&format!("{path}/disconnect"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            ws.send(frame(MessageType::SshState, json!({
+                "ssh_device_id":retry.ssh_device_id, "generation":retry.generation,
+                "attempt_id":retry.attempt_id, "phase":"ready", "state":"online", "host_key_fp":fp
+            }))).await.unwrap();
+            // The following ping is processed after the late receipt on this socket.
+            ws.send(frame(MessageType::Ping, json!({}))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = ws.next().await {
+                    let msg = msg.unwrap();
+                    if !msg.is_text() {
+                        continue;
+                    }
+                    let env: Envelope = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    if env.msg_type == MessageType::Pong {
+                        return;
+                    }
+                }
+                panic!("relay closed before pong");
+            })
+            .await
+            .unwrap();
+            let stopped = status().await;
+            assert_eq!(stopped["enabled"], false);
+            assert_eq!(stopped["keep_connected"], false);
+            assert_eq!(stopped["retry_at"], 0);
             break;
         }
         assert_eq!(current["host_key_fp"], "");

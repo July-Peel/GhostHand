@@ -123,7 +123,8 @@ pub async fn revoke_device(
                 crate::workbench::tasks::retire_device_tasks(tx, &dev, now)?;
                 tx.execute("UPDATE device_sessions SET disconnected_at=?1, reason='revoked'
                             WHERE device_id=?2 AND disconnected_at IS NULL", params![now, dev])?;
-                tx.execute("UPDATE device_ssh_credentials SET enabled=0 WHERE device_id=?1", [&dev])?;
+                tx.execute("UPDATE device_ssh_credentials SET enabled=0,keep_connected=0,retry_at=0,retry_count=0,sftp_available=NULL
+                            WHERE device_id=?1 OR host_agent_id=?1", [&dev])?;
                 crate::music::MusicRequestService::interrupt_in_tx(tx, Some(&dev), now)?;
                 // 在同一主库事务中同步关闭探针开关、提升 revision、离线设备并写审计日志（T3 修复）。
                 tx.execute(
@@ -217,6 +218,8 @@ pub async fn delete_device(
             }
             crate::workbench::tasks::cancel_device_confirmations(tx, &dev, now).map_err(DbError::Sqlite)?;
             crate::fleet::retire_host_devices(tx, &dev, now).map_err(DbError::Sqlite)?;
+            tx.execute("UPDATE device_ssh_credentials SET keep_connected=0,retry_at=0,retry_count=0,sftp_available=NULL
+                        WHERE host_agent_id=?1", [&dev]).map_err(DbError::Sqlite)?;
             // Enqueue cross-DB metrics cleanup in the same transaction before deleting the device.
             enqueue_device_purge_in_tx(tx, &dev, now).map_err(DbError::Sqlite)?;
             crate::workbench::attachments::queue_device(tx,&dev).map_err(DbError::Sqlite)?;

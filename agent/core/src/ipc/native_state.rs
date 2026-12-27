@@ -94,14 +94,11 @@ impl NativeHelperBridge {
         self.helper_restart.notify_one();
     }
 
-    /// 更新当前活跃实例的浏览器桥接就绪标记（如安装 Chrome 插件成功后立即生效）。
+    /// 更新浏览器扩展 Native Messaging 桥接就绪标记（独立于 Helper 连接状态，防止竞态丢失）。
     pub fn set_browser_bridge_ready(&self, ready: bool) {
         let changed;
         {
             let mut st = self.state.write().expect("native helper state lock");
-            if st.helper_state != "ready" {
-                return;
-            }
             changed = st.browser_bridge_ready != ready;
             st.browser_bridge_ready = ready;
         }
@@ -365,7 +362,7 @@ impl NativeHelperBridge {
             st.accessibility_ready = false;
             st.audio_ready = false;
             st.mcp_ready = false;
-            st.browser_bridge_ready = false;
+            st.browser_bridge_ready = crate::integrations::windows_browser_bridge().has_any_connected();
             st.supported_methods.clear();
             st.supported_tools.clear();
             self.release_instance(instance_id);

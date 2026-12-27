@@ -1,7 +1,7 @@
 //! Embedded SQL migrations for the legacy Go database, Rust controller and metrics.
 
 pub const MAIN_LEGACY_VERSION: i32 = 15;
-pub const MAIN_TARGET_VERSION: i32 = 19;
+pub const MAIN_TARGET_VERSION: i32 = 20;
 pub const METRICS_TARGET_VERSION: i32 = 1;
 
 /// Exact 15-step replay order matching `backend/internal/db/db.go`.
@@ -27,6 +27,7 @@ pub const MAIN_V16_MIGRATION: &str = include_str!("../../migrations/main/016_pro
 pub const MAIN_V17_MIGRATION: &str = include_str!("../../migrations/main/017_llm_max_steps.sql");
 pub const MAIN_V18_MIGRATION: &str = include_str!("../../migrations/main/018_probe_presets.sql");
 pub const MAIN_V19_MIGRATION: &str = include_str!("../../migrations/main/019_sort_order.sql");
+pub const MAIN_V20_MIGRATION: &str = include_str!("../../migrations/main/020_ssh_recovery.sql");
 pub const METRICS_V1_MIGRATION: &str = include_str!("../../migrations/metrics/001_metrics.sql");
 
 /// All 30 legacy v15 business tables.

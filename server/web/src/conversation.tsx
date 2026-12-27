@@ -220,6 +220,7 @@ export function Conversation({
 
   const ssh = useSSHConnection(device, session)
   const sshConnection = ssh.action
+  const canDisconnectSSH = terminalOnline || ssh.status.data?.keep_connected || ssh.status.data?.phase === 'connecting' || ssh.status.data?.phase === 'authenticating'
 
   const clear = useMutation({
     mutationFn: () => api.clearMessages(device.id, session.csrf_token),
@@ -467,9 +468,9 @@ export function Conversation({
               loading={sshConnection.isPending}
               disabled={device.revoked}
               leftSection={terminalOnline ? <PlugZap size={13} /> : <Plug size={13} />}
-              onClick={() => sshConnection.mutate(terminalOnline ? 'disconnect' : 'connect')}
+              onClick={() => sshConnection.mutate(canDisconnectSSH ? 'disconnect' : 'connect')}
             >
-              {terminalOnline ? '断开' : '连接'}
+              {canDisconnectSSH ? '断开' : '连接'}
             </Button>
           )}
 

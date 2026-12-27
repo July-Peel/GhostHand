@@ -46,6 +46,10 @@ export type SSHConfigStatus = {
   host_key_fp?: string
   phase?: SSHPhase | null
   pending_host_key?: PendingHostKey | null
+  keep_connected?: boolean
+  retry_count?: number
+  retry_at?: number
+  sftp_available?: boolean | null
   enabled: boolean
   last_error?: string
 }

@@ -1074,10 +1074,11 @@ async fn post_revoke_device(
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let _operation = state.ssh_sessions.lock_device(&device).await;
     revoke_device(&state.stores.main, &device, session.user_id)
         .await
         .map_err(map_device_op_err)?;
-    state.ssh_sessions.remove(&device);
+    crate::fleet::ssh_session::retire_ssh_transport(&state, &device).await;
     state.hub.disconnect_peer(&device);
     state.probe_windows.clear_device(&device);
     state.probe_host_cache.clear_device(&device);
@@ -1102,10 +1103,11 @@ async fn post_delete_device(
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let _operation = state.ssh_sessions.lock_device(&device).await;
     delete_device(&state.stores.main, &device, session.user_id)
         .await
         .map_err(map_device_op_err)?;
-    state.ssh_sessions.remove(&device);
+    crate::fleet::ssh_session::retire_ssh_transport(&state, &device).await;
     state.hub.disconnect_peer(&device);
     let _ = process_purge_queue(
         &state.stores,
@@ -1156,6 +1158,9 @@ async fn get_device_ssh(
                 host_key_fp: rec.host_key_fp,
             });
         }
+    }
+    if status.keep_connected && !status.enabled && status.phase.is_none() {
+        status.phase = Some(gh_protocol::SshSessionPhase::Reconnecting);
     }
     Ok(Json(serde_json::to_value(status).unwrap_or_default()))
 }

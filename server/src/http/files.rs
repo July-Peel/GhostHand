@@ -169,7 +169,13 @@ async fn forward(
         .await
         .map_err(|_| ApiError::conflict("文件连接已断开，请刷新确认操作结果。"))?;
     if !result.error.is_empty() {
-        return Err(ApiError::conflict(result.error));
+        let message = match result.error.as_str() {
+            gh_protocol::E_SSH_SFTP_UNAVAILABLE => "目标未能启动 SFTP v3，请检查远端文件子系统和访问权限。".into(),
+            gh_protocol::E_SSH_DISCONNECTED => "SSH 连接已中断，请刷新确认操作结果。".into(),
+            gh_protocol::E_SSH_REMOTE_FAILED => "目标拒绝打开 SSH 文件通道，请检查权限或稍后重试。".into(),
+            _ => result.error,
+        };
+        return Err(ApiError::conflict(message));
     }
     result
         .data

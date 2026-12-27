@@ -186,6 +186,14 @@ pub async fn native(request: &Request) -> io::Result<Value> {
 pub struct RemoteSession(sftp::Client);
 
 impl RemoteSession {
+    /// Start SFTP v3 on a dedicated, already authenticated SSH subsystem channel.
+    pub async fn from_stream(
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    ) -> io::Result<Self> {
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(Self(sftp::Client::start(None, writer, reader).await?))
+    }
+
     pub async fn open(command: Command) -> io::Result<Self> {
         Ok(Self(sftp::Client::open(command).await?))
     }

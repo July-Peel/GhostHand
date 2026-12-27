@@ -74,7 +74,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                 }
 
                 // 优先处理不携带 task_id 的运维、浏览器扩展状态查询与 RDP RPC，未知方法返回结构化错误而不中断管道（Doc 08 §4/5/6）。
-                if (methodName is "browser.ext_status" or "rdp.preflight" or "rdp.unlock" or "rdp.lock"
+                if (methodName is "browser.ext_status" or "browser.launch" or "rdp.preflight" or "rdp.unlock" or "rdp.lock"
                     or "helper.restart" or "device.reboot" or "device.wake" or "device.screen_off")
                 {
                     var rpcId = frame.TryGetProperty("id", out var idEl) ? idEl.GetInt32() : 0;
@@ -84,6 +84,7 @@ internal sealed class HelperTaskSession(StreamReader reader, StreamWriter writer
                         rpcResult = methodName switch
                         {
                             "browser.ext_status" => HelperOpsHandlers.HandleBrowserExtStatus(data),
+                            "browser.launch" => HelperOpsHandlers.HandleBrowserLaunch(data),
                             "rdp.preflight" => HelperOpsHandlers.HandleRdpPreflight(data),
                             "rdp.unlock" => await HelperOpsHandlers.HandleRdpUnlockAsync(data, lifetime.Token),
                             "rdp.lock" => HelperOpsHandlers.HandleRdpLock(),

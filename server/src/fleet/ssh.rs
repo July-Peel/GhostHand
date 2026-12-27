@@ -58,10 +58,15 @@ pub struct SshStatusDto {
     pub username: String,
     pub auth_kind: String,
     pub host_agent_id: String,
+    pub host_agent_name: String,
     pub host_key_fp: String,
     pub phase: Option<gh_protocol::SshSessionPhase>,
     pub pending_host_key: Option<PendingHostKey>,
     pub enabled: bool,
+    pub keep_connected: bool,
+    pub retry_count: i64,
+    pub retry_at: i64,
+    pub sftp_available: Option<bool>,
     pub last_error: String,
 }
 
@@ -110,7 +115,7 @@ pub async fn create_ssh_device(
                 .query_row(
                     "SELECT EXISTS(
                         SELECT 1 FROM devices d
-                        WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                        WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0 AND d.platform IN ('windows','linux')
                           AND EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL)
                           AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
                     )",
@@ -173,9 +178,13 @@ pub async fn get_ssh_status(main: &SqliteStore, device_id: &str) -> Result<SshSt
     let row = main
         .read(move |conn| {
             conn.query_row(
-                "SELECT host, port, username, auth_kind, COALESCE(host_agent_id, ''),
-                        COALESCE(host_key_fp, ''), enabled, COALESCE(last_error, '')
-                 FROM device_ssh_credentials WHERE device_id = ?1",
+                "SELECT s.host, s.port, s.username, s.auth_kind, COALESCE(s.host_agent_id, ''),
+                        COALESCE(h.name, ''),
+                        COALESCE(s.host_key_fp, ''), s.enabled, COALESCE(s.last_error, ''),
+                        s.keep_connected, s.retry_count, s.retry_at, s.sftp_available
+                 FROM device_ssh_credentials s
+                 LEFT JOIN devices h ON h.id = s.host_agent_id
+                 WHERE s.device_id = ?1",
                 params![dev],
                 |r| {
                     Ok(SshStatusDto {
@@ -185,11 +194,16 @@ pub async fn get_ssh_status(main: &SqliteStore, device_id: &str) -> Result<SshSt
                         username: r.get(2)?,
                         auth_kind: r.get(3)?,
                         host_agent_id: r.get(4)?,
-                        host_key_fp: r.get(5)?,
+                        host_agent_name: r.get(5)?,
+                        host_key_fp: r.get(6)?,
                         phase: None,
                         pending_host_key: None,
-                        enabled: r.get::<_, i64>(6)? != 0,
-                        last_error: r.get(7)?,
+                        enabled: r.get::<_, i64>(7)? != 0,
+                        last_error: r.get(8)?,
+                        keep_connected: r.get(9)?,
+                        retry_count: r.get(10)?,
+                        retry_at: r.get(11)?,
+                        sftp_available: r.get(12)?,
                     })
                 },
             )
@@ -210,7 +224,7 @@ pub async fn disconnect_ssh_device(
     let changed = main
         .write(move |tx| {
             let n = tx.execute(
-                "UPDATE device_ssh_credentials SET enabled = 0, last_error = '', updated_at = ?1 WHERE device_id = ?2",
+                "UPDATE device_ssh_credentials SET enabled = 0, keep_connected=0,retry_at=0,retry_count=0,sftp_available=NULL,last_error = '', updated_at = ?1 WHERE device_id = ?2",
                 params![now, dev],
             )?;
             if n == 0 {

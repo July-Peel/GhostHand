@@ -157,6 +157,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         task_inventory: true,
         desktop_operations: false,
         terminal_operations: true,
+        ssh_relay_v1: true,
         file_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
@@ -546,6 +547,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         task_inventory: true,
         desktop_operations: false,
         terminal_operations: true,
+        ssh_relay_v1: true,
         file_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
@@ -1027,6 +1029,7 @@ async fn retired_probe_targets_purge_history_and_disappear_from_device_page() {
         task_inventory: true,
         desktop_operations: false,
         terminal_operations: true,
+        ssh_relay_v1: true,
         file_operations: false,
         pending_task_results: vec![],
         state: DeviceState {

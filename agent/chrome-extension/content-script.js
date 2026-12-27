@@ -311,6 +311,240 @@
     else mouse(el, ["click"]);
   }
 
+  function doubleClickElement(el) {
+    bringIntoView(el);
+    const {x, y, width, height} = rect(el);
+    const base = {view: window, bubbles: true, cancelable: true, composed: true, clientX: x + width / 2, clientY: y + height / 2};
+    el.dispatchEvent(new MouseEvent("mouseover", base));
+    for (const detail of [1, 2]) {
+      el.dispatchEvent(new MouseEvent("mousedown", {...base, detail, buttons: 1}));
+      el.dispatchEvent(new MouseEvent("mouseup", {...base, detail, buttons: 0}));
+      el.dispatchEvent(new MouseEvent("click", {...base, detail, buttons: 0}));
+    }
+    el.dispatchEvent(new MouseEvent("dblclick", {...base, detail: 2, buttons: 0}));
+  }
+
+  function rightClickElement(el) {
+    bringIntoView(el);
+    const {x, y, width, height} = rect(el);
+    const base = {view: window, bubbles: true, cancelable: true, composed: true, clientX: x + width / 2, clientY: y + height / 2, button: 2};
+    el.dispatchEvent(new MouseEvent("mouseover", {...base, button: 0}));
+    el.dispatchEvent(new MouseEvent("mousedown", {...base, buttons: 2}));
+    el.dispatchEvent(new MouseEvent("mouseup", {...base, buttons: 0}));
+    el.dispatchEvent(new MouseEvent("contextmenu", {...base, buttons: 0}));
+  }
+
+  function clearEditable(el) {
+    return fill(el, {value: "", clear_first: true});
+  }
+
+  function normalizeKey(raw) {
+    const k = String(raw ?? "").trim();
+    const alias = {
+      esc: "Escape", escape: "Escape", enter: "Enter", return: "Enter", tab: "Tab",
+      space: " ", " ": " ", backspace: "Backspace", delete: "Delete", del: "Delete",
+      up: "ArrowUp", arrowup: "ArrowUp", down: "ArrowDown", arrowdown: "ArrowDown",
+      left: "ArrowLeft", arrowleft: "ArrowLeft", right: "ArrowRight", arrowright: "ArrowRight",
+      home: "Home", end: "End", pageup: "PageUp", pagedown: "PageDown"
+    };
+    const key = alias[k.toLowerCase()] ?? k;
+    const code = key === " " ? "Space" : key.length === 1 && /[a-z]/i.test(key) ? "Key" + key.toUpperCase() :
+      key.length === 1 && /[0-9]/.test(key) ? "Digit" + key : key;
+    return {key, code};
+  }
+
+  function pressKey(data) {
+    const hasLocator = data.gh_id != null || data.xpath || data.selector || data.text;
+    const el = hasLocator ? target(data) : (document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body);
+    if (!el) throw new Error("找不到目标元素");
+    if (hasLocator) {
+      bringIntoView(el);
+      if (typeof el.focus === "function") el.focus();
+    }
+    const mods = new Set((Array.isArray(data.modifiers) ? data.modifiers : []).map(m => String(m).toLowerCase()));
+    const {key, code} = normalizeKey(data.key);
+    const init = {
+      key, code, bubbles: true, cancelable: true, composed: true,
+      ctrlKey: mods.has("ctrl") || mods.has("control"),
+      altKey: mods.has("alt"),
+      shiftKey: mods.has("shift"),
+      metaKey: mods.has("meta") || mods.has("cmd")
+    };
+    const unhandled = el.dispatchEvent(new KeyboardEvent("keydown", init));
+    if (key.length === 1 || key === "Enter") el.dispatchEvent(new KeyboardEvent("keypress", init));
+    el.dispatchEvent(new KeyboardEvent("keyup", init));
+    if (key === "Enter" && unhandled && el instanceof HTMLInputElement && el.form && !init.ctrlKey && !init.altKey && !init.metaKey) {
+      const submitter = Array.from(el.form.elements).find(control =>
+        (control instanceof HTMLButtonElement || control instanceof HTMLInputElement) && control.type === "submit" && !control.disabled);
+      el.form.requestSubmit(submitter);
+    }
+    return {pressed: true, key};
+  }
+
+  function readScope(data) {
+    if (data.xpath || data.selector) return target(data);
+    return document.body || document.documentElement;
+  }
+
+  function pickMainContainer(root) {
+    if (root !== document.body && root !== document.documentElement) return root;
+    const preferred = root.querySelector("article, main, [role='main']");
+    if (preferred && visible(preferred) && (preferred.innerText ?? "").trim().length >= 120) return preferred;
+    return root;
+  }
+
+  function extractMarkdown(root) {
+    const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "CANVAS", "IFRAME", "OBJECT", "EMBED"]);
+    const chromeTags = new Set(["NAV", "ASIDE", "FOOTER", "HEADER"]);
+    const lines = [];
+    const blockTags = new Set(["P", "DIV", "SECTION", "ARTICLE", "MAIN", "LI", "BLOCKQUOTE", "PRE", "TR", "H1", "H2", "H3", "H4", "H5", "H6", "HR", "DT", "DD"]);
+    function walk(node, inMain) {
+      if (!node) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = node.textContent.replace(/\s+/g, " ");
+        if (text.trim()) lines.push(text);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const tag = node.tagName;
+      if (skipTags.has(tag)) return;
+      if (!inMain && chromeTags.has(tag) && node !== root) return;
+      if (node.matches("[hidden],[inert],[aria-hidden='true']")) return;
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return;
+      if (tag === "BR") { lines.push("\n"); return; }
+      if (tag === "HR") { lines.push("\n---\n"); return; }
+      if (/^H[1-6]$/.test(tag)) {
+        const text = shorten(node.innerText ?? node.textContent, 500);
+        if (text) lines.push("\n" + "#".repeat(Number(tag[1])) + " " + text + "\n");
+        return;
+      }
+      if (tag === "PRE") {
+        const code = String(node.innerText ?? node.textContent ?? "").trim();
+        if (code) lines.push("\n```\n" + code.slice(0, 12000) + "\n```\n");
+        return;
+      }
+      if (tag === "TR") {
+        const cells = Array.from(node.children).filter(c => c.tagName === "TD" || c.tagName === "TH")
+          .map(c => shorten(c.innerText ?? c.textContent, 300));
+        if (cells.some(Boolean)) lines.push("\n| " + cells.join(" | ") + " |\n");
+        return;
+      }
+      if (tag === "LI") {
+        const text = shorten(node.innerText ?? node.textContent, 1000);
+        if (text) lines.push("\n- " + text + "\n");
+        return;
+      }
+      if (tag === "BLOCKQUOTE") {
+        const text = shorten(node.innerText ?? node.textContent, 2000);
+        if (text) lines.push("\n> " + text + "\n");
+        return;
+      }
+      const nextMain = inMain || tag === "MAIN" || tag === "ARTICLE";
+      const isBlock = blockTags.has(tag);
+      if (isBlock) lines.push("\n");
+      for (const child of node.childNodes) walk(child, nextMain);
+      if (isBlock) lines.push("\n");
+    }
+    walk(root, root.matches?.("article, main, [role='main']") ?? false);
+    return lines.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function readPage(data) {
+    const mode = data.mode || "article";
+    const scope = readScope(data);
+    if (!scope) throw new Error("页面文档尚未就绪");
+    const filter = String(data.filter_text ?? "").trim().toLocaleLowerCase();
+    const maxItems = Math.min(300, Math.max(1, Number(data.max_items ?? 100)));
+    const base = {mode, url: location.href.slice(0, 4096), title: document.title.slice(0, 512)};
+
+    if (mode === "meta") {
+      const meta = name => document.querySelector(`meta[name="${name}"], meta[property="${name}"]`)?.getAttribute("content")?.slice(0, 1000) ?? "";
+      return {
+        ...base,
+        lang: document.documentElement?.lang ?? "",
+        description: meta("description"),
+        canonical: document.querySelector("link[rel='canonical']")?.getAttribute("href")?.slice(0, 2048) ?? "",
+        og_title: meta("og:title"),
+        og_description: meta("og:description"),
+        selection: String(window.getSelection?.()?.toString() ?? "").trim().slice(0, 4000)
+      };
+    }
+    if (mode === "headings") {
+      const headings = [];
+      for (const el of scope.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
+        if (!visible(el)) continue;
+        const text = shorten(el.innerText ?? el.textContent, 300);
+        if (!text || (filter && !text.toLocaleLowerCase().includes(filter))) continue;
+        headings.push({level: Number(el.tagName[1]), text});
+        if (headings.length >= maxItems) break;
+      }
+      return {...base, headings};
+    }
+    if (mode === "links") {
+      const links = [];
+      const seen = new Set();
+      let total = 0;
+      for (const el of scope.querySelectorAll("a[href]")) {
+        if (!visible(el)) continue;
+        const href = el.href?.slice(0, 2048) ?? "";
+        const text = shorten(label(el), 300);
+        if (!href || /^(javascript:|mailto:)/i.test(href) && !text) continue;
+        if (filter && !text.toLocaleLowerCase().includes(filter) && !href.toLocaleLowerCase().includes(filter)) continue;
+        const key = href + "\0" + text;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        total++;
+        if (links.length < maxItems) {
+          links.push({text, href, title: shorten(el.getAttribute("title"), 200) || undefined});
+        }
+      }
+      return {...base, total, truncated: total > links.length, links};
+    }
+    if (mode === "tables") {
+      const tables = [];
+      let total = 0;
+      for (const table of scope.querySelectorAll("table")) {
+        if (!visible(table)) continue;
+        const caption = shorten(table.caption?.innerText, 200);
+        const rows = Array.from(table.querySelectorAll("tr")).map(tr =>
+          Array.from(tr.children).filter(c => c.tagName === "TH" || c.tagName === "TD")
+            .map(c => shorten(c.innerText ?? c.textContent, 300))
+        ).filter(row => row.some(Boolean));
+        if (!rows.length) continue;
+        if (filter && !caption.toLocaleLowerCase().includes(filter) &&
+          !rows.some(r => r.some(c => c.toLocaleLowerCase().includes(filter)))) continue;
+        total++;
+        if (tables.length < Math.min(maxItems, 20)) {
+          const hasTh = table.querySelector("thead th, tr:first-child th") != null;
+          const headers = hasTh ? rows[0] : [];
+          const body = (hasTh ? rows.slice(1) : rows).slice(0, 100);
+          tables.push({caption: caption || undefined, headers, rows: body, truncated_rows: rows.length - (hasTh ? 1 : 0) > body.length});
+        }
+      }
+      return {...base, total, truncated: total > tables.length, tables};
+    }
+
+    // Default: "article" mode
+    const container = pickMainContainer(scope);
+    let full = extractMarkdown(container);
+    if (full.length < 80 && container !== scope) full = extractMarkdown(scope);
+    if (!full) full = String(scope.innerText ?? "").trim();
+    const offset = Math.max(0, Number(data.offset ?? 0));
+    const maxChars = Math.min(40000, Math.max(200, Number(data.max_chars ?? 16000)));
+    const slice = full.slice(offset, offset + maxChars);
+    const hasMore = offset + slice.length < full.length;
+    return {
+      ...base,
+      content: slice,
+      offset,
+      returned_chars: slice.length,
+      total_chars: full.length,
+      has_more: hasMore,
+      next_offset: hasMore ? offset + slice.length : undefined
+    };
+  }
+
   function similar(el) {
     let branch = el;
     const path = [];
@@ -343,6 +577,7 @@
 
   const actions = {
     "Chrome.InspectDOM": inspect,
+    "Chrome.ReadPage": readPage,
     "Chrome.GetTitle": () => document.title,
     "Chrome.GetUrl": () => location.href,
     "Chrome.GetViewSource": () => clipLargeText(document.documentElement?.outerHTML ?? ""),
@@ -367,6 +602,18 @@
       clickElement(el);
       return {clicked: true};
     },
+    "Chrome.DoubleClick": data => {
+      const el = target(data);
+      if (el.matches(":disabled")) throw new Error("目标元素已禁用");
+      doubleClickElement(el);
+      return {double_clicked: true};
+    },
+    "Chrome.RightClick": data => {
+      const el = target(data);
+      if (el.matches(":disabled")) throw new Error("目标元素已禁用");
+      rightClickElement(el);
+      return {right_clicked: true};
+    },
     "Chrome.ClickByLinkText": data => {
       const el = target(data, true);
       if (!el.matches("a[href]")) throw new Error("目标不是链接");
@@ -374,6 +621,8 @@
       return {clicked: true};
     },
     "Chrome.SetValue": data => fill(target(data), data),
+    "Chrome.Clear": data => clearEditable(target(data)),
+    "Chrome.PressKey": pressKey,
     "Chrome.GetSelect": data => read(data, el => value(selectElement(el))),
     "Chrome.SetSelect": data => select(target(data), data),
     "Chrome.GetSelectOptions": data => Array.from(selectElement(target(data)).options, option =>

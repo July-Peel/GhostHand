@@ -2,6 +2,7 @@
 
 pub mod devices;
 pub mod ssh;
+pub(crate) mod ssh_recovery;
 pub mod ssh_session;
 pub mod ssh_session_models;
 pub mod terminal;

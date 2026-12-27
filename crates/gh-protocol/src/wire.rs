@@ -342,6 +342,8 @@ impl MessageType {
                 | Self::SshConnect
                 | Self::SshDisconnect
                 | Self::SshState
+                | Self::SshMcpCall
+                | Self::SshMcpResult
                 | Self::MusicSourceSync
                 | Self::MusicSourceSyncResult
                 | Self::MusicSourceVerify
@@ -709,6 +711,9 @@ pub struct HelloPayload {
     pub terminal_operations: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_operations: bool,
+    /// Version 1 supports native multiplexing, scoped MCP, PTY and SFTP.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ssh_relay_v1: bool,
     #[serde(rename = "pending_task_results", default, deserialize_with = "crate::deserialize_null_default", skip_serializing_if = "Vec::is_empty")]
     pub pending_task_results: Vec<String>,
     #[serde(rename = "state", default)]

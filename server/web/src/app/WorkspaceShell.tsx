@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -18,7 +18,7 @@ import {
   Tooltip,
   UnstyledButton,
 } from '@mantine/core'
-import { useDisclosure } from '@mantine/hooks'
+import { useDisclosure, useMediaQuery } from '@mantine/hooks'
 import { Spotlight, spotlight } from '@mantine/spotlight'
 import type { SpotlightActionData } from '@mantine/spotlight'
 import {
@@ -73,6 +73,66 @@ export function WorkspaceShell({
   const client = useQueryClient()
   const { route, navigate } = useRouter()
   const [mobileNavOpened, { toggle: toggleMobileNav, close: closeMobileNav }] = useDisclosure(false)
+  const isCompactSplit = useMediaQuery('(max-width: 62em)') ?? false
+  const [paneState, setPaneState] = useState<{
+    deviceId: string
+    terminal: boolean
+    files: boolean
+    split: boolean
+  } | null>(null)
+
+  const workspaceRouteDeviceId =
+    route.kind === 'device_terminal' || route.kind === 'device_files' ? route.deviceId : ''
+
+  useEffect(() => {
+    if (route.kind === 'device_terminal' || route.kind === 'device_files') {
+      const id = route.deviceId
+      setPaneState(prev => {
+        const base = prev?.deviceId === id
+          ? prev
+          : { deviceId: id, terminal: false, files: false, split: false }
+        const next = {
+          ...base,
+          terminal: base.terminal || route.kind === 'device_terminal',
+          files: base.files || route.kind === 'device_files',
+        }
+        if (
+          prev &&
+          prev.deviceId === next.deviceId &&
+          prev.terminal === next.terminal &&
+          prev.files === next.files &&
+          prev.split === next.split
+        ) {
+          return prev
+        }
+        return next
+      })
+    } else {
+      setPaneState(prev => (prev === null ? prev : null))
+    }
+  }, [route.kind, workspaceRouteDeviceId])
+
+  function toggleWorkspaceSplit() {
+    if (route.kind !== 'device_terminal' && route.kind !== 'device_files') return
+    const id = route.deviceId
+    setPaneState(prev => {
+      const base = prev?.deviceId === id
+        ? prev
+        : {
+            deviceId: id,
+            terminal: route.kind === 'device_terminal',
+            files: route.kind === 'device_files',
+            split: false,
+          }
+      const nextSplit = !base.split
+      return {
+        deviceId: id,
+        terminal: base.terminal || nextSplit,
+        files: base.files || nextSplit,
+        split: nextSplit,
+      }
+    })
+  }
 
   const query = useQuery({
     queryKey: devicesKey,
@@ -318,11 +378,70 @@ export function WorkspaceShell({
         body = <ProbePage key={targetDevice.id} device={targetDevice} session={session} />
         break
       case 'device_terminal':
-        body = <TerminalPage device={targetDevice} />
+      case 'device_files': {
+        const terminalAllowed = !targetDevice.is_demo
+        const filesAllowed = !targetDevice.is_demo && !targetDevice.revoked && targetDevice.platform !== 'chat'
+        const same = paneState?.deviceId === targetDevice.id ? paneState : null
+        const split = Boolean(same?.split && terminalAllowed && filesAllowed)
+        const mountTerminal = route.kind === 'device_terminal' || split || Boolean(same?.terminal)
+        const mountFiles = route.kind === 'device_files' || split || Boolean(same?.files)
+        body = (
+          <Box
+            style={{
+              display: 'flex',
+              flexDirection: isCompactSplit ? 'column' : 'row',
+              height: '100%',
+              minHeight: 0,
+              overflow: 'hidden',
+            }}
+          >
+            {mountTerminal && (
+              <Box
+                key="terminal"
+                style={{
+                  display: split || route.kind === 'device_terminal' ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 0,
+                  borderRight: split && !isCompactSplit ? '1px solid var(--mantine-color-default-border)' : undefined,
+                  borderBottom: split && isCompactSplit ? '1px solid var(--mantine-color-default-border)' : undefined,
+                }}
+              >
+                <TerminalPage
+                  key={targetDevice.id}
+                  device={targetDevice}
+                  splitActive={split}
+                  canSplit={filesAllowed}
+                  onToggleSplit={toggleWorkspaceSplit}
+                />
+              </Box>
+            )}
+            {mountFiles && (
+              <Box
+                key="files"
+                style={{
+                  display: split || route.kind === 'device_files' ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 0,
+                }}
+              >
+                <FilesPage
+                  key={targetDevice.id}
+                  device={targetDevice}
+                  session={session}
+                  splitActive={split}
+                  canSplit={terminalAllowed}
+                  onToggleSplit={toggleWorkspaceSplit}
+                />
+              </Box>
+            )}
+          </Box>
+        )
         break
-      case 'device_files':
-        body = <FilesPage key={targetDevice.id} device={targetDevice} session={session} />
-        break
+      }
       case 'device_music':
         body = <MusicPage key={targetDevice.id} device={targetDevice} session={session} />
         break

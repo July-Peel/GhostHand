@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Badge, Box, Button, Center, Group, SegmentedControl, Text } from '@mantine/core'
-import { RefreshCw, Terminal } from 'lucide-react'
+import { FolderOpen, RefreshCw, Terminal } from 'lucide-react'
 import type { Device } from '../api'
 import { TerminalSurface, terminalShellNames } from '../terminal-modal'
 import type { TerminalShell, TerminalStatus } from '../terminal-modal'
 import { useRouter } from '../app/router'
 
-export function TerminalPage({ device }: { device: Device }) {
+export function TerminalPage({
+  device,
+  splitActive = false,
+  canSplit = false,
+  onToggleSplit,
+}: {
+  device: Device
+  splitActive?: boolean
+  canSplit?: boolean
+  onToggleSplit?: () => void
+}) {
   const { search, registerGuard, setSearchParams } = useRouter()
   const online = device.conn_state === 'online' || device.conn_state === 'unstable'
   const allowedShells: TerminalShell[] = device.platform === 'windows' ? ['powershell', 'cmd'] : ['sh']
@@ -21,10 +31,13 @@ export function TerminalPage({ device }: { device: Device }) {
 
   useEffect(() => {
     if (!online || status.state !== 'connected') return
-    return registerGuard(() =>
-      window.confirm(`离开页面将断开「${device.name}」的终端会话，确定离开？`),
-    )
-  }, [online, status.state, device.name, registerGuard])
+    return registerGuard(next => {
+      if ((next.kind === 'device_terminal' || next.kind === 'device_files') && next.deviceId === device.id) {
+        return true
+      }
+      return window.confirm(`离开页面将断开「${device.name}」的终端会话，确定离开？`)
+    })
+  }, [online, status.state, device.id, device.name, registerGuard])
 
   const badgeColor = !online ? 'gray' : status.state === 'connected' ? 'teal' : status.state === 'connecting' ? 'yellow' : 'gray'
   const badgeText = !online ? '离线' : status.state === 'connected' ? '已连接' : status.state === 'connecting' ? '连接中' : '已断开'
@@ -58,6 +71,17 @@ export function TerminalPage({ device }: { device: Device }) {
               }}
               data={allowedShells.map(item => ({ value: item, label: terminalShellNames[item] }))}
             />
+          )}
+          {canSplit && onToggleSplit && (
+            <Button
+              size="xs"
+              variant={splitActive ? 'light' : 'default'}
+              leftSection={<FolderOpen size={13} />}
+              disabled={!online && !splitActive}
+              onClick={onToggleSplit}
+            >
+              {splitActive ? '退出分屏' : '分屏文件'}
+            </Button>
           )}
           <Button
             size="xs"

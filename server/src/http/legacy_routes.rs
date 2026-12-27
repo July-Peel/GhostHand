@@ -867,7 +867,7 @@ async fn get_device_terminal_ws(
     if let Some(peer) = state.hub.get_peer(&device) {
         let session_id = new_id();
         let events_rx = peer
-            .register_terminal(session_id.clone())
+            .register_terminal(session_id.clone(), "", 0)
             .map_err(|reason| {
                 if reason == "busy" {
                     ApiError::new(StatusCode::TOO_MANY_REQUESTS, "设备已达到终端会话上限。")
@@ -912,7 +912,7 @@ async fn get_device_terminal_ws(
             };
             let session_id = new_id();
             let events_rx = host_peer
-                .register_terminal(session_id.clone())
+                .register_terminal(session_id.clone(), &device, ssh_rec.generation)
                 .map_err(|reason| {
                     if reason == "busy" {
                         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "宿主节点已达到终端会话上限。")
@@ -1616,7 +1616,7 @@ async fn post_device_ssh_config(
                     .query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM devices d
-                            WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0
+                            WHERE d.id = ?1 AND d.id <> '__chat__' AND d.is_demo = 0 AND d.platform IN ('windows','linux')
                               AND EXISTS(SELECT 1 FROM device_credentials c WHERE c.device_id=d.id AND c.revoked_at IS NULL)
                               AND NOT EXISTS(SELECT 1 FROM device_ssh_credentials s WHERE s.device_id = d.id)
                         )",
@@ -1639,7 +1639,7 @@ async fn post_device_ssh_config(
                 .execute(
                     "UPDATE device_ssh_credentials
                      SET host_key_fp = CASE WHEN host <> ?1 OR port <> ?2 OR username <> ?3 THEN '' ELSE host_key_fp END,
-                         enabled = 0, last_error = '',
+                         enabled = 0, keep_connected=0,retry_at=0,retry_count=0,sftp_available=NULL,last_error = '',
                          host = ?1, port = ?2, username = ?3, auth_kind = ?4,
                          secret_ciphertext = COALESCE(?5, secret_ciphertext),
                          host_agent_id = ?6, updated_at = ?7
@@ -1683,7 +1683,7 @@ async fn post_device_ssh_config(
     if changed == 0 {
         return Err(ApiError::not_found("SSH 设备不存在。"));
     }
-    state.ssh_sessions.remove(&device);
+    crate::fleet::ssh_session::retire_ssh_transport(&state, &device).await;
     state.events.device_changed(device);
     Ok(StatusCode::NO_CONTENT)
 }

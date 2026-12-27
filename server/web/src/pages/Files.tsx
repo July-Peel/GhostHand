@@ -55,6 +55,7 @@ import {
   RefreshCw,
   Scissors,
   Search,
+  Terminal,
   Trash2,
   Upload,
   X,
@@ -191,7 +192,19 @@ function SortHeader({
   )
 }
 
-export function FilesPage({ device, session }: { device: Device; session: Session }) {
+export function FilesPage({
+  device,
+  session,
+  splitActive = false,
+  canSplit = false,
+  onToggleSplit,
+}: {
+  device: Device
+  session: Session
+  splitActive?: boolean
+  canSplit?: boolean
+  onToggleSplit?: () => void
+}) {
   const windows = !device.ssh_managed && device.platform === 'windows'
   const root = windows ? '' : '/'
   const online = !device.revoked && !device.is_demo && ['online', 'unstable'].includes(device.conn_state)
@@ -278,9 +291,14 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
     if (!busy && !dirty) return
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true }
     window.addEventListener('beforeunload', warn)
-    const release = registerGuard(() => window.confirm(busy ? '文件操作尚未完成，确定离开？' : '有未保存的编辑，确定离开？'))
+    const release = registerGuard(next => {
+      if ((next.kind === 'device_terminal' || next.kind === 'device_files') && next.deviceId === device.id) {
+        return true
+      }
+      return window.confirm(busy ? '文件操作尚未完成，确定离开？' : '有未保存的编辑，确定离开？')
+    })
     return () => { release(); window.removeEventListener('beforeunload', warn) }
-  }, [registerGuard, busy, dirty])
+  }, [registerGuard, device.id, busy, dirty])
   useEffect(() => {
     if (listing.data && offset && offset >= total) setOffset(Math.max(0, offset - pageSize))
   }, [listing.data, total, offset])
@@ -763,6 +781,18 @@ export function FilesPage({ device, session }: { device: Device; session: Sessio
           }}
         />
         {navBtn('刷新', RefreshCw, () => void listing.refetch(), !online || listing.isFetching)}
+        {canSplit && onToggleSplit && (
+          <Button
+            size="compact-xs"
+            variant={splitActive ? 'light' : 'default'}
+            leftSection={<Terminal size={13} />}
+            disabled={!online && !splitActive}
+            onClick={onToggleSplit}
+            style={{ flexShrink: 0 }}
+          >
+            {splitActive ? '退出分屏' : '分屏终端'}
+          </Button>
+        )}
       </Group>
 
       {/* 工具操作栏 + 目录内筛选 */}

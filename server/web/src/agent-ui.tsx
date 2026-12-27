@@ -135,6 +135,11 @@ export function useSSHConnection(device: Device, session: Session) {
     queryKey: key,
     queryFn: ({ signal }) => agentAPI.sshStatus(device.id, signal),
     enabled: !!device.ssh_managed,
+    refetchInterval: query => {
+      const current = query.state.data
+      return current?.phase === 'connecting' || current?.phase === 'authenticating' ||
+        (current?.keep_connected && !current.enabled) ? 2500 : false
+    },
     refetchOnMount: 'always',
   })
   const action = useMutation({
@@ -157,9 +162,14 @@ export function useSSHConnection(device: Device, session: Session) {
 const sshErrors: Record<string, string> = {
   E_SSH_HOST_KEY_UNCONFIRMED: 'SSH 主机指纹尚未确认，请重新连接。',
   E_SSH_HOST_KEY_MISMATCH: 'SSH 主机指纹已变化，连接已阻止。',
+  E_TOOL_ARGUMENTS: 'SSH 连接配置无效，请检查地址、端口、用户名和认证方式。',
   E_SSH_AUTH_FAILED: 'SSH 认证失败，请检查凭据。',
   E_SSH_PRIVATE_KEY_INVALID: 'SSH 私钥格式无效。',
   E_SSH_KEEPALIVE_TIMEOUT: 'SSH 连接超时。',
+  E_SSH_KEX_UNSUPPORTED: 'SSH 双方没有共同支持的协商算法，请检查节点和目标主机版本。',
+  E_SSH_LOCAL_SETUP: '发起节点无法启动 SSH 工具或创建临时凭据，请检查 OpenSSH 安装和临时目录权限。',
+  E_SSH_RELAY_UNSUPPORTED: '请升级发起节点的 Windows 或 Linux Agent 以支持 SSH 中转。',
+  E_SSH_REMOTE_FAILED: 'SSH 已认证，但目标未能完成系统信息探测，请检查 Shell 权限及 uname 命令。',
   E_SSH_DISCONNECTED: 'SSH 连接已中断。',
 }
 
@@ -169,7 +179,7 @@ export function SSHFeedback({ connection, busy }: { connection: ReturnType<typeo
   const pending = data?.pending_host_key
   const phase = data?.phase
   const waiting = phase === 'connecting' || phase === 'authenticating' || phase === 'reconnecting'
-  const error = action.error || status.error
+  const error = status.error || ((action.variables === 'disconnect' || (!data?.enabled && !data?.keep_connected)) && action.error)
   const reason = data?.last_error
   if (action.isPending) return null
   return (
@@ -199,7 +209,13 @@ export function SSHFeedback({ connection, busy }: { connection: ReturnType<typeo
       ) : !error && waiting ? (
         <Group gap="xs">
           <Loader size="xs" />
-          <Text size="xs" c="dimmed">正在建立 SSH 连接…</Text>
+          <Text size="xs" c="dimmed">
+            {phase === 'reconnecting' && data?.keep_connected
+              ? data.retry_at && data.retry_at > Date.now()
+                ? 'SSH 已断开，将于 ' + new Date(data.retry_at).toLocaleTimeString() + ' 第 ' + (data.retry_count || 1) + ' 次重连'
+                : 'SSH 已断开，等待发起节点在线后自动重连…'
+              : '正在建立 SSH 连接…'}
+          </Text>
         </Group>
       ) : !error && reason ? (
         <Alert color="red" variant="light" icon={<AlertCircle size={15} />}>
@@ -217,7 +233,7 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
   const key = sshKey(device.id)
   const connection = useSSHConnection(device, session)
   const { status, action } = connection
-  const hostAgents = devices.filter(d => !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID && d.id !== device.id)
+  const hostAgents = devices.filter(d => (d.platform === 'linux' || d.platform === 'windows') && !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID && d.id !== device.id)
   const [host, setHost] = useState('')
   const [port, setPort] = useState<number | string>(22)
   const [username, setUsername] = useState('')
@@ -279,7 +295,7 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
               variant="subtle"
               color="gray"
               loading={action.isPending && action.variables === 'disconnect'}
-              disabled={busy || !data.enabled}
+              disabled={busy || !(data.enabled || data.keep_connected || data.phase === 'connecting' || data.phase === 'authenticating')}
               onClick={() => action.mutate('disconnect')}
             >
               断开
@@ -297,6 +313,9 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
             <Group gap={6}><Text size="xs" c="dimmed">地址</Text><Code fz="xs">{data.username}@{data.host}:{data.port}</Code></Group>
             <Group gap={6}><Text size="xs" c="dimmed">发起节点</Text><Text size="xs">{data.host_agent_id ? (data.host_agent_name || data.host_agent_id) : '服务端直连'}</Text></Group>
           </SimpleGrid>
+          {data.enabled && data.sftp_available === false && (
+            <Alert color="yellow" variant="light">目标未通过 SFTP 检查。终端和命令仍可使用，请检查远端文件子系统。</Alert>
+          )}
           {data.host_key_fp && (
             <Group gap={6}><Text size="xs" c="dimmed">指纹</Text><Code fz="xs">{data.host_key_fp}</Code></Group>
           )}

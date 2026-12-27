@@ -182,6 +182,18 @@ internal static class ChromeExtensionInstaller
         return new { data = new { opened = true } };
     }
 
+    public static object LaunchUserBrowser(string name)
+    {
+        var canonical = string.Equals(name?.Trim(), "edge", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name?.Trim(), "msedge", StringComparison.OrdinalIgnoreCase)
+            ? "edge"
+            : "chrome";
+        var browser = Resolve(canonical);
+        var exe = FindExecutable(browser);
+        StartInDesktop(exe, "");
+        return new { ok = true, browser = canonical, launched = true };
+    }
+
     private static Browser Resolve(string name) => name switch
     {
         "chrome" => new("chrome", "chrome", $@"Software\Google\Chrome\NativeMessagingHosts\{HostName}", @"Google\Chrome\Application\chrome.exe"),

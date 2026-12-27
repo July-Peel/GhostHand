@@ -152,6 +152,23 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let shutdown = ShutdownController::new();
 
+    let relay_state = state.clone();
+    let relay_shutdown = shutdown.clone();
+    let relay_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = relay_shutdown.wait() => break,
+                _ = tick.tick() => {
+                    if let Err(err) = crate::fleet::ssh_recovery::maintain(&relay_state).await {
+                        tracing::warn!(error = %err, "SSH recovery pass failed");
+                    }
+                }
+            }
+        }
+    });
+
     // Background maintenance loop: cross-DB purge queue + hourly rollup + retention pruning.
     let maint_state = state.clone();
     let maint_shutdown = shutdown.clone();
@@ -260,6 +277,8 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
         )
         .with_graceful_shutdown(async move { srv_shutdown.wait().await })
         .await;
+        relay_task.abort();
+        let _ = relay_task.await;
         shutdown_ssh.clear_all();
         let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), maint_task).await;

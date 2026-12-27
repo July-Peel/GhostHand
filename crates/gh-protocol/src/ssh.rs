@@ -14,7 +14,11 @@ pub const E_SSH_HOST_KEY_MISMATCH: &str = "E_SSH_HOST_KEY_MISMATCH";
 pub const E_SSH_AUTH_FAILED: &str = "E_SSH_AUTH_FAILED";
 pub const E_SSH_PRIVATE_KEY_INVALID: &str = "E_SSH_PRIVATE_KEY_INVALID";
 pub const E_SSH_KEEPALIVE_TIMEOUT: &str = "E_SSH_KEEPALIVE_TIMEOUT";
+pub const E_SSH_KEX_UNSUPPORTED: &str = "E_SSH_KEX_UNSUPPORTED";
+pub const E_SSH_LOCAL_SETUP: &str = "E_SSH_LOCAL_SETUP";
 pub const E_SSH_DISCONNECTED: &str = "E_SSH_DISCONNECTED";
+pub const E_SSH_SFTP_UNAVAILABLE: &str = "E_SSH_SFTP_UNAVAILABLE";
+pub const E_SSH_RELAY_UNSUPPORTED: &str = "E_SSH_RELAY_UNSUPPORTED";
 pub const E_SSH_REMOTE_FAILED: &str = "E_SSH_REMOTE_FAILED";
 
 /// SSH 受管会话细粒度生命周期阶段枚举（对齐 Doc 08 §3.4）。
@@ -137,6 +141,8 @@ pub struct SshStatePayload {
     pub generation: u64,
     #[serde(rename = "state")]
     pub state: ConnState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_available: Option<bool>,
     #[serde(rename = "phase", default, skip_serializing_if = "String::is_empty")]
     pub phase: String,
     #[serde(rename = "os_version", default, skip_serializing_if = "String::is_empty")]
@@ -167,6 +173,8 @@ pub struct SshMcpCallPayload {
     pub tool_name: String,
     #[serde(rename = "arguments")]
     pub arguments: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timeout_sec: u64,
     #[serde(rename = "approved", default, skip_serializing_if = "is_false")]
     pub approved: bool,
 }
@@ -185,4 +193,17 @@ pub struct SshMcpResultPayload {
     pub data: Option<Box<RawValue>>,
     #[serde(rename = "error", default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+}
+
+#[test]
+fn relay_messages_are_ephemeral_and_round_trip() {
+    use crate::{Envelope, MessageType::*};
+    for kind in [SshConnect, SshDisconnect, SshState, SshMcpCall, SshMcpResult, FileRequest, FileResult,
+                 TerminalOpen, TerminalInput, TerminalResize, TerminalClose, TerminalOutput, TerminalExit] {
+        let frame = Envelope::new(kind.clone(), &serde_json::json!({})).unwrap();
+        let decoded: Envelope = serde_json::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        assert_eq!(decoded.msg_type, kind);
+        assert_eq!(decoded.seq, 0);
+        decoded.validate().unwrap();
+    }
 }

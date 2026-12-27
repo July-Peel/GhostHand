@@ -6,13 +6,25 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use gh_protocol::{
-    TOOL_BROWSER_ACT, TOOL_BROWSER_EVAL, TOOL_BROWSER_INSPECT, TOOL_BROWSER_TABS,
+    TOOL_BROWSER_ACT, TOOL_BROWSER_EVAL, TOOL_BROWSER_INSPECT, TOOL_BROWSER_READ, TOOL_BROWSER_TABS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 
 use crate::ipc::NativeHelperBridge;
+
+/// 判断给定内部工具名是否由 Chrome/Edge 扩展 Native Messaging 直接执行。
+pub fn is_extension_browser_tool(name: &str) -> bool {
+    matches!(
+        name,
+        TOOL_BROWSER_TABS
+            | TOOL_BROWSER_INSPECT
+            | TOOL_BROWSER_READ
+            | TOOL_BROWSER_ACT
+            | TOOL_BROWSER_EVAL
+    )
+}
 
 /// Chrome/Edge Native Messaging 桥接命名管道名称（与 Go 1.0 一致）。
 pub const BROWSER_BRIDGE_PIPE: &str = r"\\.\pipe\GhostHandChromeBridge";
@@ -69,6 +81,7 @@ struct ConnectedBrowserPeer {
 pub struct WindowsBrowserBridge {
     peers: RwLock<Vec<Arc<ConnectedBrowserPeer>>>,
     changed: Notify,
+    launch_guard: Mutex<()>,
 }
 
 static GLOBAL_BROWSER_BRIDGE: OnceLock<Arc<WindowsBrowserBridge>> = OnceLock::new();
@@ -79,6 +92,7 @@ pub fn windows_browser_bridge() -> Arc<WindowsBrowserBridge> {
         Arc::new(WindowsBrowserBridge {
             peers: RwLock::new(Vec::new()),
             changed: Notify::new(),
+            launch_guard: Mutex::new(()),
         })
     }))
 }
@@ -251,18 +265,132 @@ impl WindowsBrowserBridge {
         !self.is_connected(browser)
     }
 
+    /// 仅通过 Chrome/Edge 扩展 Native Messaging 执行 `browser.tabs` / `browser.inspect` /
+    /// `browser.read` / `browser.act` / `browser.eval`：
+    /// 若扩展尚未连接，先尝试以命令拉起用户浏览器并等待扩展回连，绝不静默回退到空白 CDP 实例；
+    /// 等待超时或拉起失败时返回明确的 `E_BROWSER_*` 错误码提示安装或打开插件。
+    pub async fn execute_browser_mcp_tool(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Map<String, Value>,
+        native: &NativeHelperBridge,
+    ) -> Result<Value, String> {
+        let code = resolve_browser_extension_command(tool_name, args)
+            .ok_or_else(|| "E_TOOL_ARGUMENTS".to_owned())?;
+        let browser = args
+            .get("browser")
+            .and_then(Value::as_str)
+            .map(normalize_browser_name)
+            .unwrap_or("chrome");
+
+        if !self.is_connected(browser) {
+            self.ensure_extension_connected(browser, native).await?;
+        }
+
+        let tab_id = args.get("tab_id").and_then(Value::as_i64);
+        let frame_id = args.get("frame_id").and_then(Value::as_i64);
+        let reply = self
+            .call_command(
+                browser,
+                code,
+                tab_id,
+                frame_id,
+                Some(Value::Object(args.clone())),
+                Duration::from_secs(58),
+            )
+            .await?;
+
+        Ok(format_browser_tool_reply(tool_name, args, reply))
+    }
+
+    /// 尝试拉起用户 Chrome/Edge 浏览器并等待 GhostHand Native Messaging 扩展回连。
+    async fn ensure_extension_connected(
+        &self,
+        browser: &str,
+        native: &NativeHelperBridge,
+    ) -> Result<(), String> {
+        let _guard = self.launch_guard.lock().await;
+        if self.is_connected(browser) {
+            return Ok(());
+        }
+        // 若本地已有扩展解包目录，先刷新清单与注册表指向当前 Core 可执行文件。
+        let browser_owned = browser.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::integrations::browser::refresh_windows_browser_host_if_unpacked(&browser_owned);
+        })
+        .await;
+
+        // 优先经 Helper 在桌面用户会话通过 ShellExecute 拉起日常浏览器；不可用时直接由 Core 跨会话/同会话命令拉起。
+        let mut need_core_launch = false;
+        if native.snapshot().supports_method("browser.launch") {
+            match native
+                .call_method(
+                    "browser.launch",
+                    json!({ "browser": browser }),
+                    Duration::from_secs(8),
+                )
+                .await
+            {
+                Ok(reply) if reply.get("ok") == Some(&Value::Bool(false)) => {
+                    let code = reply
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("E_BROWSER_LAUNCH_FAILED");
+                    if code.starts_with("E_BROWSER_NOT_INSTALLED") {
+                        return Err("E_BROWSER_NOT_INSTALLED".into());
+                    }
+                    if code.starts_with("E_DESKTOP_LOCKED")
+                        || code.starts_with("E_BROWSER_DESKTOP_LOCKED")
+                    {
+                        return Err("E_BROWSER_DESKTOP_LOCKED".into());
+                    }
+                    tracing::debug!(browser, code, "helper browser.launch returned error; falling back to core command launch");
+                    need_core_launch = true;
+                }
+                Ok(_) => {}
+                Err(err) if err.starts_with("E_BROWSER_NOT_INSTALLED") => {
+                    return Err("E_BROWSER_NOT_INSTALLED".into());
+                }
+                Err(err) if err.starts_with("E_DESKTOP_LOCKED") => {
+                    return Err("E_BROWSER_DESKTOP_LOCKED".into());
+                }
+                Err(err) => {
+                    tracing::debug!(browser, error = %err, "helper browser.launch unavailable; falling back to core command launch");
+                    need_core_launch = true;
+                }
+            }
+        } else {
+            need_core_launch = true;
+        }
+
+        if need_core_launch {
+            let browser_name = browser.to_owned();
+            let direct = tokio::task::spawn_blocking(move || {
+                crate::integrations::browser::launch_windows_browser_command(&browser_name)
+            })
+            .await
+            .map_err(|_| "E_BROWSER_LAUNCH_FAILED".to_owned())?;
+            if let Err(err) = direct {
+                return Err(err);
+            }
+        }
+
+        if self.wait_connected(browser, Duration::from_secs(10)).await {
+            native.set_browser_bridge_ready(true);
+            return Ok(());
+        }
+        Err("E_BROWSER_EXTENSION_NOT_CONNECTED".into())
+    }
+
     /// 若目标浏览器已有活跃 Native Messaging 连接，则直接通过 Native Messaging 执行
-    /// `browser.tabs` / `browser.inspect` / `browser.act` / `browser.eval`（对齐 Go `executeBrowserTool`）；
-    /// 返回 `None` 表示当前无 Native Messaging 连接，交由调用方回退至 Helper。
+    /// `browser.tabs` / `browser.inspect` / `browser.read` / `browser.act` / `browser.eval`；
+    /// 返回 `None` 表示当前无 Native Messaging 连接。
     pub async fn try_execute_mcp_tool(
         &self,
         tool_name: &str,
         args: &serde_json::Map<String, Value>,
     ) -> Option<Result<Value, String>> {
-        if !matches!(
-            tool_name,
-            TOOL_BROWSER_TABS | TOOL_BROWSER_INSPECT | TOOL_BROWSER_ACT | TOOL_BROWSER_EVAL
-        ) {
+        if !is_extension_browser_tool(tool_name) {
             return None;
         }
         let browser = args
@@ -273,35 +401,7 @@ impl WindowsBrowserBridge {
         if !self.is_connected(browser) {
             return None;
         }
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let has_locator = args.contains_key("gh_id")
-            || args.get("text").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
-            || args.get("xpath")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-            || args
-                .get("selector")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-
-        let code = match tool_name {
-            TOOL_BROWSER_TABS => browser_tab_command(action),
-            TOOL_BROWSER_INSPECT => Some("Chrome.InspectDOM"),
-            TOOL_BROWSER_ACT => {
-                if action == "scroll" && has_locator {
-                    Some("Chrome.ScrollToView")
-                } else {
-                    browser_dom_command(action).or_else(|| browser_tab_command(action))
-                }
-            }
-            TOOL_BROWSER_EVAL => Some("Chrome.EvaluateJS"),
-            _ => None,
-        };
-        let Some(code) = code else {
+        let Some(code) = resolve_browser_extension_command(tool_name, args) else {
             return Some(Err("E_TOOL_ARGUMENTS".into()));
         };
 
@@ -322,16 +422,7 @@ impl WindowsBrowserBridge {
             Err(err) => return Some(Err(err)),
         };
 
-        let is_screenshot = matches!(action, "screenshot_tab" | "screenshot_element");
-        if tool_name == TOOL_BROWSER_ACT && !is_screenshot && reply.tab_id.is_some() {
-            return Some(Ok(json!({
-                "tab_id": reply.tab_id,
-                "url": reply.url,
-                "title": reply.title,
-                "data": reply.data,
-            })));
-        }
-        Some(Ok(reply.data))
+        Some(Ok(format_browser_tool_reply(tool_name, args, reply)))
     }
 
     #[cfg(windows)]
@@ -376,13 +467,93 @@ fn browser_tab_command(action: &str) -> Option<&'static str> {
     }
 }
 
+fn resolve_browser_extension_command(
+    tool_name: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Option<&'static str> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let has_locator = args.contains_key("gh_id")
+        || args
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        || args
+            .get("xpath")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        || args
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+
+    match tool_name {
+        TOOL_BROWSER_TABS => browser_tab_command(action),
+        TOOL_BROWSER_INSPECT => Some("Chrome.InspectDOM"),
+        TOOL_BROWSER_READ => Some("Chrome.ReadPage"),
+        TOOL_BROWSER_ACT => {
+            if action == "scroll" && has_locator {
+                Some("Chrome.ScrollToView")
+            } else {
+                browser_dom_command(action).or_else(|| browser_tab_command(action))
+            }
+        }
+        TOOL_BROWSER_EVAL => Some("Chrome.EvaluateJS"),
+        _ => None,
+    }
+}
+
+fn format_browser_tool_reply(
+    tool_name: &str,
+    args: &serde_json::Map<String, Value>,
+    mut reply: BrowserBridgeReply,
+) -> Value {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let is_screenshot = matches!(action, "screenshot_tab" | "screenshot_element");
+    if tool_name == TOOL_BROWSER_ACT && is_screenshot {
+        if let Some(obj) = reply.data.as_object_mut() {
+            if let Some(tab_id) = reply.tab_id {
+                obj.entry("tab_id".to_owned()).or_insert_with(|| json!(tab_id));
+            }
+            if !reply.url.is_empty() {
+                obj.entry("url".to_owned()).or_insert_with(|| json!(reply.url));
+            }
+            if !reply.title.is_empty() {
+                obj.entry("title".to_owned())
+                    .or_insert_with(|| json!(reply.title));
+            }
+        }
+        return reply.data;
+    }
+    if tool_name == TOOL_BROWSER_ACT && reply.tab_id.is_some() {
+        return json!({
+            "tab_id": reply.tab_id,
+            "url": reply.url,
+            "title": reply.title,
+            "data": reply.data,
+        });
+    }
+    reply.data
+}
+
 fn browser_dom_command(action: &str) -> Option<&'static str> {
     match action {
         "inspect" => Some("Chrome.InspectDOM"),
         "list_frames" => Some("Chrome.ListFrames"),
         "click" => Some("Chrome.Click"),
+        "double_click" => Some("Chrome.DoubleClick"),
+        "right_click" => Some("Chrome.RightClick"),
         "click_link" => Some("Chrome.ClickByLinkText"),
         "fill" => Some("Chrome.SetValue"),
+        "clear" => Some("Chrome.Clear"),
+        "press_key" => Some("Chrome.PressKey"),
         "select" => Some("Chrome.SetSelect"),
         "check" => Some("Chrome.setRadioCheckBox"),
         "hover" => Some("Chrome.Hover"),
@@ -821,5 +992,70 @@ mod win_bridge {
         drop(out_tx);
         writer_task.abort();
         tracing::info!(peer_id, browser, "Windows Chrome/Edge Native Messaging extension disconnected");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gh_protocol::Platform;
+
+    #[test]
+    fn browser_extension_command_mapping_covers_read_and_new_actions() {
+        let empty = serde_json::Map::new();
+        assert_eq!(
+            resolve_browser_extension_command(TOOL_BROWSER_READ, &empty),
+            Some("Chrome.ReadPage")
+        );
+        assert_eq!(
+            resolve_browser_extension_command(TOOL_BROWSER_INSPECT, &empty),
+            Some("Chrome.InspectDOM")
+        );
+        assert_eq!(
+            resolve_browser_extension_command(TOOL_BROWSER_EVAL, &empty),
+            Some("Chrome.EvaluateJS")
+        );
+        for (action, expected) in [
+            ("press_key", "Chrome.PressKey"),
+            ("double_click", "Chrome.DoubleClick"),
+            ("right_click", "Chrome.RightClick"),
+            ("clear", "Chrome.Clear"),
+        ] {
+            let mut args = serde_json::Map::new();
+            args.insert("action".into(), json!(action));
+            assert_eq!(
+                resolve_browser_extension_command(TOOL_BROWSER_ACT, &args),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn windows_capabilities_always_expose_extension_browser_tools() {
+        let native = NativeHelperBridge::new(&Platform::Windows).snapshot();
+        assert_eq!(native.helper_state, "unavailable");
+        assert!(!native.browser_bridge_ready);
+
+        let caps = crate::tasks::session::capabilities(
+            &Platform::Windows,
+            false,
+            false,
+            false,
+            false,
+            &native,
+        );
+        let names: Vec<&str> = caps.report.tools.iter().map(|t| t.name.as_str()).collect();
+        for required in [
+            TOOL_BROWSER_TABS,
+            TOOL_BROWSER_INSPECT,
+            TOOL_BROWSER_READ,
+            TOOL_BROWSER_ACT,
+            TOOL_BROWSER_EVAL,
+        ] {
+            assert!(
+                names.contains(&required),
+                "Windows caps.report should expose {required} even before Chrome connects"
+            );
+        }
     }
 }

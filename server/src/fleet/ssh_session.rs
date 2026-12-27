@@ -22,6 +22,7 @@ use crate::fleet::ssh_session_models::{
     SshReconnectOutcome, SshSessionManager, SshSessionRecord, SshTransportMode,
 };
 use crate::http::session::AppState;
+use super::ssh_recovery::retry_deadline;
 
 impl Drop for ServerSshTempDir {
     fn drop(&mut self) {
@@ -152,7 +153,7 @@ impl SshSessionManager {
         if !matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, attempt_id }
             if host_agent_id == host_id && *host_conn_gen == conn_gen && *attempt_id == payload.attempt_id)
             || payload.generation == 0 || payload.generation != rec.generation
-            || matches!(rec.phase, Phase::Failed | Phase::Closed | Phase::AwaitingHostKey)
+            || matches!(rec.phase, Phase::Failed | Phase::Closed | Phase::AwaitingHostKey | Phase::Reconnecting)
             || payload.arch.len() > 128 || payload.os_version.len() > 512
             || payload.arch.chars().chain(payload.os_version.chars()).any(char::is_control)
         {
@@ -179,11 +180,16 @@ impl SshSessionManager {
         let ready = phase == Phase::Ready;
         let error = match phase {
             Phase::AwaitingHostKey => E_SSH_HOST_KEY_UNCONFIRMED,
+            Phase::Reconnecting => E_SSH_DISCONNECTED,
             Phase::Failed if !fp.is_empty() && fp != rec.host_key_fp => E_SSH_HOST_KEY_MISMATCH,
             Phase::Failed => match payload.error.as_str() {
                 E_SSH_AUTH_FAILED => E_SSH_AUTH_FAILED,
                 E_SSH_PRIVATE_KEY_INVALID => E_SSH_PRIVATE_KEY_INVALID,
                 E_SSH_KEEPALIVE_TIMEOUT => E_SSH_KEEPALIVE_TIMEOUT,
+                gh_protocol::E_SSH_KEX_UNSUPPORTED => gh_protocol::E_SSH_KEX_UNSUPPORTED,
+                gh_protocol::E_SSH_LOCAL_SETUP => gh_protocol::E_SSH_LOCAL_SETUP,
+                gh_protocol::E_SSH_REMOTE_FAILED => gh_protocol::E_SSH_REMOTE_FAILED,
+                "E_TOOL_ARGUMENTS" => "E_TOOL_ARGUMENTS",
                 E_SSH_HOST_KEY_MISMATCH => E_SSH_HOST_KEY_MISMATCH,
                 _ => E_SSH_DISCONNECTED,
             },
@@ -204,8 +210,25 @@ impl SshSessionManager {
             return Ok(false);
         }
         let now = now_unix_ms();
-        tx.execute("UPDATE device_ssh_credentials SET enabled=?1,last_error=?2,updated_at=?3 WHERE device_id=?4",
-            params![ready, error, now, rec.device_id])?;
+        let retry = matches!(error, E_SSH_DISCONNECTED | E_SSH_KEEPALIVE_TIMEOUT)
+            && !rec.host_key_fp.is_empty();
+        let phase = match (retry, phase) {
+            (true, _) => Phase::Reconnecting,
+            (false, Phase::Reconnecting) => Phase::Failed,
+            (_, phase) => phase,
+        };
+        let pending = matches!(phase, Phase::Connecting | Phase::Authenticating);
+        let keep = ready || retry || (pending && !rec.host_key_fp.is_empty());
+        let count = if retry {
+            tx.query_row("SELECT retry_count FROM device_ssh_credentials WHERE device_id=?1",
+                [&rec.device_id], |r| r.get::<_, i64>(0))?.saturating_add(1)
+        } else { 0 };
+        let retry_at = if retry { retry_deadline(now, count) } else { 0 };
+        tx.execute("UPDATE device_ssh_credentials SET enabled=?1,last_error=?2,updated_at=?3,
+                     keep_connected=?5,retry_count=CASE WHEN ?9 THEN retry_count ELSE ?6 END,
+                     retry_at=CASE WHEN ?9 THEN retry_at ELSE ?7 END,sftp_available=?8 WHERE device_id=?4",
+            params![ready,error,now,rec.device_id,keep,count,retry_at,
+                    if ready {payload.sftp_available} else {None},pending])?;
         tx.execute("UPDATE devices SET conn_state=?1,
                     os_version=CASE WHEN ?2 THEN ?3 ELSE os_version END,
                     arch=CASE WHEN ?2 THEN ?4 ELSE arch END,last_seen_at=?5 WHERE id=?6",
@@ -250,12 +273,12 @@ pub(crate) fn retire_host_devices(
 ) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare(
         "SELECT s.device_id FROM device_ssh_credentials s JOIN devices d ON d.id=s.device_id
-         WHERE s.host_agent_id=?1 AND (s.enabled=1 OR d.conn_state<>'offline')",
+         WHERE s.host_agent_id=?1 AND (s.enabled=1 OR s.keep_connected=1 OR d.conn_state<>'offline')",
     )?;
     let ids = stmt.query_map([host], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
-        tx.execute("UPDATE device_ssh_credentials SET enabled=0,last_error=?1,updated_at=?2 WHERE device_id=?3",
+        tx.execute("UPDATE device_ssh_credentials SET enabled=0,last_error=?1,updated_at=?2,retry_at=0,sftp_available=NULL WHERE device_id=?3",
             params![E_SSH_DISCONNECTED, now, id])?;
         tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&id])?;
         crate::workbench::events::record_change_in_tx(tx, &id)?;
@@ -333,8 +356,63 @@ pub async fn reconnect_ssh_device(
     device_id: &str,
     user_id: i64,
 ) -> Result<SshReconnectOutcome, SshError> {
+    let _operation = state.ssh_sessions.lock_device(device_id).await;
+    connect_locked(state, device_id, Some(user_id)).await
+}
+
+/// Repeated MCP connect calls must not restart a session, close its terminals
+/// or invalidate the host key currently being reviewed by an administrator.
+pub(crate) async fn ensure_ssh_device(
+    state: &AppState,
+    device_id: &str,
+    user_id: i64,
+) -> Result<SshReconnectOutcome, SshError> {
+    use SshSessionPhase as Phase;
+    let _operation = state.ssh_sessions.lock_device(device_id).await;
+    if let Some(rec) = state.ssh_sessions.get(device_id) {
+        let mode_label = match &rec.mode {
+            SshTransportMode::HostAgent {
+                host_agent_id,
+                host_conn_gen,
+                ..
+            } => state
+                .hub
+                .get_peer(host_agent_id)
+                .is_some_and(|p| p.conn_gen == *host_conn_gen)
+                .then_some("host_agent"),
+            SshTransportMode::Direct => Some("direct"),
+        };
+        let message = match rec.phase {
+            Phase::Ready => Some("SSH 连接已就绪。"),
+            Phase::Connecting | Phase::Authenticating => Some("SSH 连接正在建立，请等待认证结果。"),
+            Phase::AwaitingHostKey => Some("请管理员在设备页面确认 SSH 主机指纹。"),
+            _ => None,
+        };
+        if let (Some(mode), Some(message)) = (mode_label, message) {
+            let ready = rec.phase == Phase::Ready;
+            return Ok(SshReconnectOutcome {
+                device_id: rec.device_id,
+                generation: rec.generation,
+                mode: mode.into(),
+                conn_state: if ready { "online" } else { "offline" }.into(),
+                phase: rec.phase.as_str().into(),
+                host_key_fp: rec.host_key_fp,
+                os_version: rec.os_version,
+                arch: rec.arch,
+                message: message.into(),
+            });
+        }
+    }
+    connect_locked(state, device_id, Some(user_id)).await
+}
+
+// Automatic recovery always re-reads both the intent and immutable route under
+// the same lock used by manual disconnect, config changes and state receipts.
+pub(super) async fn connect_locked(
+    state: &AppState, device_id: &str, actor: Option<i64>,
+) -> Result<SshReconnectOutcome, SshError> {
     let dev = device_id.to_owned();
-    let _operation=state.ssh_sessions.lock_device(device_id).await;
+    let auto = actor.is_none();
     let row: Option<SshCredentialRow> = state
         .stores
         .main
@@ -343,10 +421,12 @@ pub async fn reconnect_ssh_device(
                 "SELECT host, port, username, auth_kind, secret_ciphertext,
                         COALESCE(host_agent_id, ''), COALESCE(host_key_fp, '')
                  FROM device_ssh_credentials s WHERE s.device_id = ?1
+                   AND (?2=0 OR (s.keep_connected=1 AND s.enabled=0 AND s.host_agent_id IS NOT NULL
+                        AND s.host_key_fp<>'' AND s.retry_at<=?3))
                    AND EXISTS (SELECT 1 FROM device_credentials c WHERE c.device_id=s.device_id AND c.revoked_at IS NULL)
                    AND (s.host_agent_id IS NULL OR EXISTS (
                         SELECT 1 FROM device_credentials h WHERE h.device_id=s.host_agent_id AND h.revoked_at IS NULL))",
-                params![dev],
+                params![dev, auto, now_unix_ms()],
                 |r| {
                     Ok((
                         r.get(0)?,
@@ -367,43 +447,74 @@ pub async fn reconnect_ssh_device(
     else {
         return Err(SshError::NotFound);
     };
-    if !crate::fleet::ssh::valid_ssh_destination(&host, &username) || !(1..=65535).contains(&port_i64)
-        || !matches!(auth_kind.as_str(), SSH_AUTH_PASSWORD | SSH_AUTH_PRIVATE_KEY) {
+    retire_ssh_transport(state, device_id).await;
+    let stored_fp = normalize_host_key_fingerprint(&stored_fp_raw);
+    if !crate::fleet::ssh::valid_ssh_destination(&host, &username)
+        || !(1..=65535).contains(&port_i64)
+        || !matches!(auth_kind.as_str(), SSH_AUTH_PASSWORD | SSH_AUTH_PRIVATE_KEY)
+        || (!stored_fp.is_empty() && !valid_host_key_fp(&stored_fp))
+    {
+        persist_ssh_error(state, device_id, "E_TOOL_ARGUMENTS", actor).await?;
         return Err(SshError::Invalid("SSH 连接配置无效"));
     }
     let port = port_i64 as u16;
-    state.ssh_sessions.remove(device_id);
-    let stored_fp = normalize_host_key_fingerprint(&stored_fp_raw);
-
-    // 仅在内存解密凭据，严禁写入日志或错误消息。
-    let aad = format!("device-ssh-v1:{device_id}");
-    let secret_bytes = state
-        .cipher
-        .open(aad.as_bytes(), &ciphertext)
-        .map_err(|_| SshError::Cipher)?;
-    let secret = String::from_utf8(secret_bytes).map_err(|_| SshError::Cipher)?;
-    if secret.is_empty() {
-        return Err(SshError::Invalid("SSH 凭据为空，无法建立连接"));
-    }
-    if auth_kind == SSH_AUTH_PRIVATE_KEY
-        && !(secret.contains("-----BEGIN ")
-            && secret.contains("PRIVATE KEY-----")
-            && secret.contains("-----END "))
-    {
-        persist_ssh_error(state, device_id, E_SSH_PRIVATE_KEY_INVALID, user_id).await;
-        return Err(SshError::Invalid("SSH 私钥格式无效（E_SSH_PRIVATE_KEY_INVALID）"));
-    }
+    // Discovery requires no credential, including on an untrusted relay.
+    let secret = if stored_fp.is_empty() {
+        String::new()
+    } else {
+        let aad = format!("device-ssh-v1:{device_id}");
+        let Some(secret) = state.cipher.open(aad.as_bytes(), &ciphertext)
+            .ok().and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            persist_ssh_error(state, device_id, E_SSH_AUTH_FAILED, actor).await?;
+            return Err(SshError::Cipher);
+        };
+        if secret.is_empty() {
+            persist_ssh_error(state, device_id, E_SSH_AUTH_FAILED, actor).await?;
+            return Err(SshError::Invalid("SSH 凭据为空，无法建立连接"));
+        }
+        if auth_kind == SSH_AUTH_PRIVATE_KEY
+            && !(secret.contains("-----BEGIN ")
+                && secret.contains("PRIVATE KEY-----")
+                && secret.contains("-----END "))
+        {
+            persist_ssh_error(state, device_id, E_SSH_PRIVATE_KEY_INVALID, actor).await?;
+            return Err(SshError::Invalid("SSH 私钥格式无效（E_SSH_PRIVATE_KEY_INVALID）"));
+        }
+        secret
+    };
 
     let generation = state.ssh_sessions.alloc_generation();
     let now = now_unix_ms();
 
     if !host_agent_id.is_empty() {
-        // 1. 宿主节点代理模式：下发完整类型化 `SshConnectPayload` 由在线宿主节点完成认证与回报 `SshState`。
-        let Some(host_peer) = state.hub.get_peer(&host_agent_id) else {
-            persist_ssh_error(state, device_id, "托管宿主节点当前离线，无法建立代理 SSH 会话。", user_id)
-                .await;
+        let peer = state.hub.get_peer(&host_agent_id);
+        let supported = peer.as_ref().map(|p| p.ssh_relay_v1);
+        let id = device_id.to_owned();
+        let pinned = !stored_fp.is_empty();
+        let reason = match supported {
+            Some(true) => "",
+            Some(false) => gh_protocol::E_SSH_RELAY_UNSUPPORTED,
+            None => E_SSH_DISCONNECTED,
+        };
+        let keep = pinned && supported != Some(false);
+        state.stores.main.write(move |tx| {
+            tx.execute("UPDATE device_ssh_credentials SET enabled=0,keep_connected=?2,last_error=?3,
+                        sftp_available=NULL,retry_at=?4,retry_count=CASE WHEN ?5 THEN retry_count ELSE 0 END,
+                        updated_at=?6 WHERE device_id=?1",
+                params![id,keep,reason,if keep && supported == Some(true) { now + 40_000 } else { 0 },auto,now])?;
+            tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&id])?;
+            crate::workbench::events::record_change_in_tx(tx, &id)?;
+            Ok(())
+        }).await?;
+        let Some(host_peer) = peer else {
+            state.events.device_changed(device_id.to_owned());
             return Err(SshError::Invalid("托管宿主节点当前离线"));
         };
+        if !host_peer.ssh_relay_v1 {
+            state.events.device_changed(device_id.to_owned());
+            return Err(SshError::Invalid("请升级发起节点的 Windows 或 Linux Agent 以支持 SSH 中转"));
+        }
         let connect_payload = SshConnectPayload {
             ssh_device_id: device_id.to_owned(),
             attempt_id: new_id(),
@@ -443,8 +554,8 @@ pub async fn reconnect_ssh_device(
             .await
         {
             state.ssh_sessions.remove_generation(device_id, generation);
-            let msg = format!("向宿主节点下发 SSH 连接失败：{err}");
-            persist_ssh_error(state, device_id, &msg, user_id).await;
+            tracing::warn!(device_id, error = %err, "could not queue SSH connection");
+            super::ssh_recovery::record_outage(state, device_id, E_SSH_DISCONNECTED).await?;
             return Err(SshError::Invalid("向宿主节点下发 SSH 连接失败"));
         }
 
@@ -462,16 +573,17 @@ pub async fn reconnect_ssh_device(
         });
     }
 
+    let user_id = actor.ok_or(SshError::NotFound)?;
     // 2. 直连模式：采集真实远端公钥指纹、校验 HostKey 不漂移、真实认证并执行 `uname` 探测。
     let (known_host_line, observed_fp) = match scan_direct_host_key(&host, port, &stored_fp).await {
         Ok(pair) => pair,
         Err(code) => {
-            persist_ssh_error(state, device_id, code, user_id).await;
+            persist_ssh_error(state, device_id, code, actor).await?;
             return Err(SshError::Invalid("无法获取目标 SSH 主机公钥或连接不可达"));
         }
     };
     if !stored_fp.is_empty() && stored_fp != observed_fp {
-        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_MISMATCH, user_id).await;
+        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_MISMATCH, actor).await?;
         return Err(SshError::Invalid("SSH 主机指纹发生变化，已阻断连接并记录安全审计"));
     }
     if stored_fp.is_empty() {
@@ -481,7 +593,7 @@ pub async fn reconnect_ssh_device(
             known_host_line: known_host_line.clone(), mode: SshTransportMode::Direct,
             host_key_fp: observed_fp.clone(), os_version: String::new(), arch: String::new(), connected_at: now,
         });
-        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_UNCONFIRMED, user_id).await;
+        persist_ssh_error(state, device_id, E_SSH_HOST_KEY_UNCONFIRMED, actor).await?;
         return Ok(SshReconnectOutcome { device_id: device_id.to_owned(), generation, mode: "direct".into(), conn_state: "offline".into(), phase: SshSessionPhase::AwaitingHostKey.as_str().into(), host_key_fp: observed_fp, os_version: String::new(), arch: String::new(), message: "首次发现 SSH 主机指纹，等待管理员确认。".into() });
     }
 
@@ -497,7 +609,7 @@ pub async fn reconnect_ssh_device(
     {
         Ok(info) => info,
         Err(code) => {
-            persist_ssh_error(state, device_id, code, user_id).await;
+            persist_ssh_error(state, device_id, code, actor).await?;
             return Err(SshError::Invalid(match code {
                 E_SSH_AUTH_FAILED => "SSH 用户名/密码或私钥认证被远端拒绝（E_SSH_AUTH_FAILED）",
                 E_SSH_HOST_KEY_MISMATCH => "SSH 主机公钥校验失败（E_SSH_HOST_KEY_MISMATCH）",
@@ -564,27 +676,31 @@ pub(crate) async fn disconnect_ssh_session_report(
     user_id: i64,
 ) -> Result<(bool, Option<bool>), SshError> {
     let _operation=state.ssh_sessions.lock_device(device_id).await;
+    let changed = disconnect_ssh_device(&state.stores.main, device_id, user_id).await?;
+    let relay_queued = retire_ssh_transport(state, device_id).await;
+    if changed {
+        state.events.device_changed(device_id.to_owned());
+    }
+    Ok((changed, relay_queued))
+}
+
+pub(crate) async fn retire_ssh_transport(state: &AppState, device_id: &str) -> Option<bool> {
     let mut relay_queued = None;
     if let Some(record) = state.ssh_sessions.remove(device_id) {
         if let SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. } = record.mode {
             if let Some(peer) = state.hub.get_peer(&host_agent_id).filter(|p| p.conn_gen == host_conn_gen) {
+                peer.retire_ssh_routes(device_id, record.generation);
                 let payload = SshDisconnectPayload {
                     ssh_device_id: device_id.to_owned(),
                     generation: record.generation,
                 };
-                relay_queued = Some(matches!(tokio::time::timeout(
-                    Duration::from_secs(5), peer.send_zero_seq(MessageType::SshDisconnect, &payload)
-                ).await, Ok(Ok(()))));
+                relay_queued = Some(peer.send_zero_seq(MessageType::SshDisconnect, &payload).await.is_ok());
             } else {
                 relay_queued = Some(false);
             }
         }
     }
-    let changed = disconnect_ssh_device(&state.stores.main, device_id, user_id).await?;
-    if changed {
-        state.events.device_changed(device_id.to_owned());
-    }
-    Ok((changed, relay_queued))
+    relay_queued
 }
 
 /// 采集远端真实 SSH 主机公钥并计算规范化 `SHA256:<base64>` 指纹。
@@ -838,32 +954,30 @@ async fn persist_ssh_connected(
 }
 
 /// 持久化 SSH 连接失败或安全阻断原因、写入安全审计日志并保持设备离线。
-async fn persist_ssh_error(state: &AppState, device_id: &str, err_msg: &str, user_id: i64) {
+async fn persist_ssh_error(
+    state: &AppState, device_id: &str, err_msg: &'static str, actor: Option<i64>,
+) -> Result<(), SshError> {
     let dev = device_id.to_owned();
-    let err = err_msg.to_owned();
     let now = now_unix_ms();
-    let _ = state
-        .stores
-        .main
-        .write(move |tx| {
-            tx.execute(
-                "UPDATE device_ssh_credentials SET enabled = 0, last_error = ?1, updated_at = ?2 WHERE device_id = ?3",
-                params![err, now, dev],
-            )?;
-            tx.execute(
-                "UPDATE devices SET conn_state = 'offline' WHERE id = ?1",
-                params![dev],
-            )?;
+    state.stores.main.write(move |tx| {
+        tx.execute(
+            "UPDATE device_ssh_credentials SET enabled=0,keep_connected=0,retry_at=0,
+             retry_count=0,sftp_available=NULL,last_error=?1,updated_at=?2 WHERE device_id=?3",
+            params![err_msg, now, dev],
+        )?;
+        tx.execute("UPDATE devices SET conn_state='offline' WHERE id=?1", [&dev])?;
+        if let Some(user_id) = actor {
             tx.execute(
                 "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
                  VALUES (?1, ?2, 'ssh.connect_failed', ?3, ?4)",
-                params![user_id, dev, json!({ "error": err }).to_string(), now],
+                params![user_id, dev, json!({ "error": err_msg }).to_string(), now],
             )?;
-            crate::workbench::events::record_change_in_tx(tx, &dev)?;
-            Ok(())
-        })
-        .await;
+        }
+        crate::workbench::events::record_change_in_tx(tx, &dev)?;
+        Ok(())
+    }).await?;
     state.events.device_changed(device_id.to_owned());
+    Ok(())
 }
 
 /// 为直连模式 SSH 设备构建隔离临时 `known_hosts` 与认证文件上下文（复用与认证相同的权限加固策略）。
@@ -1107,19 +1221,12 @@ pub(crate) async fn direct_files_pooled(
             last_used: std::time::Instant::now(),
         });
     }
-    let entry = guard.as_mut().expect("sftp session initialized");
-    match entry.session.execute(request).await {
-        Ok(value) => {
-            entry.last_used = std::time::Instant::now();
-            Ok(value)
-        }
-        Err(err) => {
-            if !entry.session.is_alive() {
-                guard.take();
-            }
-            Err(err.to_string())
-        }
-    }
+    // A cancelled read can leave a partial SFTP frame on the stream.
+    let mut entry = guard.take().expect("sftp session initialized");
+    let value = entry.session.execute(request).await.map_err(|err| err.to_string())?;
+    entry.last_used = std::time::Instant::now();
+    *guard = Some(entry);
+    Ok(value)
 }
 
 /// 在直连 SSH 上下文中执行一条带超时与输出上限保护的远端 Shell 命令。

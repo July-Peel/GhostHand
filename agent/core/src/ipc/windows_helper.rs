@@ -54,6 +54,20 @@ pub fn query_windows_desktop_state(session_id: u32) -> String {
     win_ffi::query_desktop_state(session_id)
 }
 
+/// 在当前已解锁的用户桌面会话中以普通用户命令方式拉起 GUI 程序（如 Chrome/Edge），
+/// 兼容普通交互会话与 Session 0 Windows SYSTEM 服务模式。
+pub fn launch_desktop_program(exe: &Path, args: &[&str]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_ffi::launch_desktop_program(exe, args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args);
+        Err("E_CAP_UNSUPPORTED".into())
+    }
+}
+
 /// 为 Windows 命名管道构造允许 SYSTEM、管理员组及所有交互会话用户读写（禁止创建新管道实例）的安全描述符，并创建服务端实例。
 #[cfg(windows)]
 pub fn create_windows_pipe_server(
@@ -837,5 +851,97 @@ mod win_ffi {
         cmd.spawn()
             .map(HelperChild::Std)
             .map_err(|e| format!("spawn helper in current session failed: {e}"))
+    }
+
+    /// 在活跃交互桌面会话中以普通用户身份拉起指定程序（不提权，保留用户浏览器配置与登录态）。
+    pub fn launch_desktop_program(exe: &Path, args: &[&str]) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        if current_process_session_id().unwrap_or(0) > 0 {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(args).creation_flags(CREATE_NEW_PROCESS_GROUP);
+            if let Some(dir) = exe.parent() {
+                cmd.current_dir(dir);
+            }
+            cmd.spawn().map_err(|_| "E_BROWSER_LAUNCH_FAILED".to_owned())?;
+            return Ok(());
+        }
+
+        let Some((_sid, user_token, desktop_state)) = find_interactive_session() else {
+            return Err("E_BROWSER_DESKTOP_LOCKED".into());
+        };
+        if desktop_state != "unlocked" {
+            return Err("E_BROWSER_DESKTOP_LOCKED".into());
+        }
+
+        // 复制非提权主令牌，确保 Chrome 以桌面登录用户的普通权限和个人配置目录运行。
+        let primary_holder = unsafe {
+            let mut primary: isize = 0;
+            let ok = DuplicateTokenEx(
+                user_token.raw(),
+                MAXIMUM_ALLOWED,
+                std::ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut primary,
+            );
+            (ok != 0 && primary != 0).then_some(OwnedHandle(primary))
+        };
+        let token = primary_holder
+            .as_ref()
+            .map(OwnedHandle::raw)
+            .unwrap_or_else(|| user_token.raw());
+
+        let exe_str = exe.to_string_lossy();
+        let cwd_str = exe
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_string_lossy();
+        let mut cmd_str = quote_arg(&exe_str);
+        for arg in args {
+            cmd_str.push(' ');
+            cmd_str.push_str(&quote_arg(arg));
+        }
+        let exe_wide = to_wide_null(&exe_str);
+        let cwd_wide = to_wide_null(&cwd_str);
+        let mut cmd_wide = to_wide_null(&cmd_str);
+        let mut desktop_wide = to_wide_null(r"winsta0\default");
+
+        unsafe {
+            let mut env_block: *mut core::ffi::c_void = std::ptr::null_mut();
+            if CreateEnvironmentBlock(&mut env_block, token, 0) == 0 {
+                return Err("E_BROWSER_LAUNCH_FAILED".into());
+            }
+            let mut si: WinStartupInfoW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<WinStartupInfoW>() as u32;
+            si.desktop = desktop_wide.as_mut_ptr();
+            let mut pi: WinProcessInformation = std::mem::zeroed();
+            let flags = CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB | NORMAL_PRIORITY_CLASS;
+            let ok = CreateProcessAsUserW(
+                token,
+                exe_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                flags,
+                env_block,
+                cwd_wide.as_ptr(),
+                &si,
+                &mut pi,
+            );
+            DestroyEnvironmentBlock(env_block);
+            if ok == 0 {
+                return Err("E_BROWSER_LAUNCH_FAILED".into());
+            }
+            if pi.thread != 0 {
+                CloseHandle(pi.thread);
+            }
+            if pi.process != 0 {
+                CloseHandle(pi.process);
+            }
+        }
+        Ok(())
     }
 }

@@ -18,6 +18,9 @@ chrome.alarms.onAlarm.addListener(alarm => {
 });
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
+chrome.tabs.onCreated.addListener(() => { if (!native && !uninstalling) connect(); });
+chrome.tabs.onActivated.addListener(() => { if (!native && !uninstalling) connect(); });
+chrome.windows.onFocusChanged.addListener(() => { if (!native && !uninstalling) connect(); });
 chrome.tabs.onRemoved.addListener(tabId => selectedFrames.delete(tabId));
 chrome.webNavigation.onCommitted.addListener(({tabId, frameId}) => {
   if (frameId === 0 || selectedFrames.get(tabId) === frameId) selectedFrames.delete(tabId);
@@ -33,8 +36,8 @@ chrome.runtime.onMessage.addListener((message, sender) => {
 
 async function ensureAlarm() {
   const alarm = await chrome.alarms.get(heartbeat);
-  if (!native && !uninstalling && alarm?.periodInMinutes !== 3) {
-    await chrome.alarms.create(heartbeat, {periodInMinutes: 3});
+  if (!native && !uninstalling && alarm?.periodInMinutes !== 1) {
+    await chrome.alarms.create(heartbeat, {periodInMinutes: 1});
   }
 }
 
@@ -42,7 +45,7 @@ function scheduleReconnect() {
   void ensureAlarm();
   clearTimeout(reconnectTimer);
   reconnectTimer = setTimeout(connect, reconnectDelay);
-  reconnectDelay = Math.min(reconnectDelay * 2, 60000);
+  reconnectDelay = Math.min(reconnectDelay * 2, 10000);
 }
 
 function setPingInterval(port, interval) {
@@ -364,8 +367,41 @@ async function inspectTab(tab, context, args) {
 
 async function switchFrame(tabId, parentId, args, context) {
   const frames = await allFrames(tabId);
-  const children = new Set(frames.filter(frame => frame.parentFrameId === parentId).map(frame => frame.frameId));
+  const hasLocator = args.gh_id != null || Boolean(args.xpath || args.selector || args.text);
+
+  // 支持直接按 frame_id 切换（无需元素探针，自动按需补注入 content-script 并校验 DOM 通道可用）。
+  if (!hasLocator && args.frame_id !== undefined) {
+    const targetId = Number(args.frame_id);
+    if (targetId === 0) {
+      selectedFrames.delete(tabId);
+      context.frameId = 0;
+      return {tab_id: tabId, frame_id: 0, parent_frame_id: -1, url: frames.find(f => f.frameId === 0)?.url?.slice(0, 512) ?? ""};
+    }
+    const targetFrame = frames.find(frame => frame.frameId === targetId);
+    if (!targetFrame) throw new Error("找不到指定的 iframe (frame_id=" + targetId + ")");
+    await sendDOM(tabId, targetFrame.frameId, "Chrome.GetUrl", {}, context.signal, targetFrame.documentId);
+    selectedFrames.set(tabId, targetFrame.frameId);
+    context.frameId = targetFrame.frameId;
+    return {
+      tab_id: tabId,
+      frame_id: targetFrame.frameId,
+      parent_frame_id: targetFrame.parentFrameId,
+      url: targetFrame.url?.slice(0, 512) ?? ""
+    };
+  }
+
+  const childFrames = frames.filter(frame => frame.parentFrameId === parentId);
+  const children = new Set(childFrames.map(frame => frame.frameId));
   if (!children.size) throw new Error("当前文档下没有 iframe");
+
+  // 握手前先对直接子 iframe 幂等补注入 content-script（已注入的会瞬间跳过，受限跨域兄弟 frame 失败不影响目标 frame）。
+  await Promise.allSettled(childFrames.map(frame => chrome.scripting.executeScript({
+    target: frame.documentId ? {tabId, documentIds: [frame.documentId]} : {tabId, frameIds: [frame.frameId]},
+    files: ["content-script.js"],
+    injectImmediately: true
+  })));
+  context.signal.throwIfAborted();
+
   const id = crypto.randomUUID();
   let resolve;
   const accepted = new Promise(set => { resolve = set; });
@@ -373,12 +409,19 @@ async function switchFrame(tabId, parentId, args, context) {
   const timer = new AbortController();
   const signal = AbortSignal.any([timer.signal, context.signal]);
   try {
-    await sendDOM(tabId, parentId, "Chrome.SwitchToFrame", {...args, probe: id}, signal);
-    const frameId = await Promise.race([accepted, sleep(Math.min(args.timeout_ms ?? 2000, 5000), signal)
+    const parentFrame = frames.find(frame => frame.frameId === parentId);
+    await sendDOM(tabId, parentId, "Chrome.SwitchToFrame", {...args, probe: id}, signal, parentFrame?.documentId);
+    const frameId = await Promise.race([accepted, sleep(Math.min(args.timeout_ms ?? 2500, 5000), signal)
       .then(() => { throw new Error("所选 iframe 未建立 DOM 通道"); })]);
     selectedFrames.set(tabId, frameId);
     context.frameId = frameId;
-    return {tab_id: tabId, frame_id: frameId};
+    const matched = frames.find(frame => frame.frameId === frameId);
+    return {
+      tab_id: tabId,
+      frame_id: frameId,
+      parent_frame_id: matched?.parentFrameId ?? parentId,
+      url: matched?.url?.slice(0, 512) ?? ""
+    };
   } finally {
     probes.delete(id);
     timer.abort();
@@ -461,7 +504,9 @@ async function evaluate(tabId, frameId, data) {
 const batchCodes = {
   open: "Chrome.OpenUrl", navigate: "Chrome.OpenUrl", activate: "Chrome.SwitchTab", close: "Chrome.CloseTab", reload: "Chrome.Refresh",
   back: "Chrome.GoBack", forward: "Chrome.GoForward", inspect: "Chrome.InspectDOM", list_frames: "Chrome.ListFrames",
-  click: "Chrome.Click", click_link: "Chrome.ClickByLinkText", fill: "Chrome.SetValue", select: "Chrome.SetSelect",
+  click: "Chrome.Click", double_click: "Chrome.DoubleClick", right_click: "Chrome.RightClick",
+  click_link: "Chrome.ClickByLinkText", fill: "Chrome.SetValue", clear: "Chrome.Clear",
+  press_key: "Chrome.PressKey", select: "Chrome.SetSelect",
   check: "Chrome.setRadioCheckBox", hover: "Chrome.Hover", focus: "Chrome.Focus",
   scroll: "Chrome.ScrollPage", scroll_to_view: "Chrome.ScrollToView",
   wait: "Chrome.Wait", switch_frame: "Chrome.SwitchToFrame", switch_top_frame: "Chrome.SwitchToTopFrame",
@@ -526,6 +571,8 @@ async function execute(code, args, context) {
     case "Chrome.ListFrames": return (await allFrames(tab.id)).map(item =>
       ({frame_id: item.frameId, parent_frame_id: item.parentFrameId, url: item.url, document_id: item.documentId}));
     case "Chrome.InspectDOM": return inspectTab(tab, context, args);
+    case "Chrome.ReadPage":
+      return {...await sendDOM(tab.id, frame, code, args, context.signal), tab_id: tab.id, frame_id: frame};
     case "Chrome.SwitchToFrame": return switchFrame(tab.id, frame, args, context);
     case "Chrome.SwitchToTopFrame":
       selectedFrames.delete(tab.id);

@@ -3,8 +3,8 @@
 use super::{error, valid_name, Entry, MAX_ENTRIES};
 use std::io::{self, ErrorKind};
 use std::process::Stdio;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 const STATUS: u8 = 101;
 const HANDLE: u8 = 102;
@@ -99,9 +99,9 @@ impl Reply {
 }
 
 pub struct Client {
-    _child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    child: Option<Child>,
+    input: Box<dyn AsyncWrite + Send + Unpin>,
+    output: Box<dyn AsyncRead + Send + Unpin>,
     id: u32,
     atomic_rename: bool,
 }
@@ -116,16 +116,20 @@ impl Client {
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         let mut child = command.spawn()?;
+        let input = child.stdin.take().ok_or_else(|| error("无法打开 SFTP 输入。"))?;
+        let output = child.stdout.take().ok_or_else(|| error("无法打开 SFTP 输出。"))?;
+        Self::start(Some(child), input, output).await
+    }
+
+    pub(super) async fn start(
+        child: Option<Child>,
+        input: impl AsyncWrite + Send + Unpin + 'static,
+        output: impl AsyncRead + Send + Unpin + 'static,
+    ) -> io::Result<Self> {
         let mut client = Self {
-            input: child
-                .stdin
-                .take()
-                .ok_or_else(|| error("无法打开 SFTP 输入。"))?,
-            output: child
-                .stdout
-                .take()
-                .ok_or_else(|| error("无法打开 SFTP 输出。"))?,
-            _child: child,
+            child,
+            input: Box::new(input),
+            output: Box::new(output),
             id: 0,
             atomic_rename: false,
         };
@@ -147,7 +151,7 @@ impl Client {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        self._child.try_wait().ok().flatten().is_none()
+        self.child.as_mut().map_or(true, |child| matches!(child.try_wait(), Ok(None)))
     }
 
     async fn receive(&mut self) -> io::Result<Reply> {

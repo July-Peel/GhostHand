@@ -91,7 +91,7 @@ export const deviceTerminalPath = (id: string, shell?: string) =>
 export const deviceMusicPath = (id: string) => `/devices/${encodeURIComponent(id)}/music`
 export const settingsPath = (section: SettingsSection = 'model') => `/settings/${section}`
 
-type NavigationGuard = () => boolean
+type NavigationGuard = (nextRoute: ParsedRoute) => boolean
 
 type RouterContextValue = {
   pathname: string
@@ -115,9 +115,10 @@ export function RouterProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onPopState = () => {
+      const nextRoute = parseRoute(window.location.pathname)
       // 浏览器前进/后退时同样触发未保存表单守卫，拒绝离开则恢复原地址（W2 修复）。
       for (const guard of guards) {
-        if (!guard()) {
+        if (!guard(nextRoute)) {
           const prev = locRef.current
           window.history.pushState(null, '', prev.pathname + prev.search)
           return
@@ -130,12 +131,13 @@ export function RouterProvider({ children }: { children: ReactNode }) {
   }, [guards])
 
   const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
-    for (const guard of guards) {
-      if (!guard()) return
-    }
     const url = new URL(to, window.location.origin)
-    const next = url.pathname + url.search
     if (url.pathname === window.location.pathname && url.search === window.location.search) return
+    const nextRoute = parseRoute(url.pathname)
+    for (const guard of guards) {
+      if (!guard(nextRoute)) return
+    }
+    const next = url.pathname + url.search
     if (options?.replace) window.history.replaceState(null, '', next)
     else window.history.pushState(null, '', next)
     setLoc({ pathname: url.pathname, search: url.search })
