@@ -11,11 +11,11 @@ import {
   PasswordInput,
   Stack,
   Text,
-  TextInput,
   Title,
 } from '@mantine/core'
-import { AlertCircle, CheckCircle2, Lock, User } from 'lucide-react'
-import { api, errorText } from '../api'
+import { AlertCircle, CheckCircle2, Lock } from 'lucide-react'
+import { NewPasswordFields, validateNewPassword } from '../security'
+import { api, ApiError, errorText } from '../api'
 import type { Session } from '../api'
 import { Brand, ColorSchemeToggle } from '../main'
 
@@ -26,17 +26,31 @@ export function LoginPage({
   onLogin: (session: Session) => void
   notice?: string
 }) {
-  const [username, setUsername] = useState('')
+  const [upgrade, setUpgrade] = useState(false)
+  const [next, setNext] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [error, setError] = useState('')
   const [password, setPassword] = useState('')
 
   const mutation = useMutation({
-    mutationFn: () => api.login(username.trim(), password),
+    mutationFn: () => api.login(password, upgrade ? next : undefined),
+    gcTime: 0,
+    onError: problem => {
+      if (problem instanceof ApiError && problem.status === 409) {
+        setUpgrade(true)
+      } else {
+        setError(errorText(problem))
+      }
+    },
     onSuccess: session => onLogin(session),
   })
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (mutation.isPending || !username.trim() || !password) return
+    if (mutation.isPending || !password) return
+    const issue = upgrade ? validateNewPassword(next, confirm) : ''
+    setError(issue)
+    if (issue) return
     mutation.mutate()
   }
 
@@ -52,7 +66,7 @@ export function LoginPage({
           <Stack gap="lg">
             <Stack gap={4}>
               <Title order={3}>登录 GhostHand</Title>
-              <Text size="sm" c="dimmed">输入管理员凭据进入工作台</Text>
+              <Text size="sm" c="dimmed">{upgrade ? '原密码需要更新，修改后原有会话和 MCP 令牌将失效。' : '输入访问密码进入工作台'}</Text>
             </Stack>
 
             {notice && (
@@ -63,37 +77,34 @@ export function LoginPage({
 
             <form onSubmit={handleSubmit}>
               <Stack gap="md">
-                <TextInput
-                  label="用户名"
-                  placeholder="admin"
-                  leftSection={<User size={16} />}
-                  autoComplete="username"
-                  maxLength={64}
-                  required
-                  value={username}
-                  onChange={e => setUsername(e.currentTarget.value)}
-                  disabled={mutation.isPending}
-                />
                 <PasswordInput
-                  label="密码"
+                  label={upgrade ? '原密码' : '访问密码'}
+                  name="password"
+                  autoFocus
                   placeholder="请输入密码"
                   leftSection={<Lock size={16} />}
                   autoComplete="current-password"
                   maxLength={256}
                   required
                   value={password}
-                  onChange={e => setPassword(e.currentTarget.value)}
+                  onChange={e => {
+                    setPassword(e.currentTarget.value)
+                    setError('')
+                    if (upgrade) { setUpgrade(false); setNext(''); setConfirm('') }
+                  }}
                   disabled={mutation.isPending}
                 />
 
-                {mutation.isError && (
+                {upgrade && <NewPasswordFields password={next} confirm={confirm} disabled={mutation.isPending}
+                  onPassword={setNext} onConfirm={setConfirm} />}
+                {error && (
                   <Alert color="red" icon={<AlertCircle size={16} />} variant="light">
-                    {errorText(mutation.error)}
+                    {error}
                   </Alert>
                 )}
 
                 <Button type="submit" fullWidth size="md" loading={mutation.isPending} mt={4}>
-                  登录
+                  {upgrade ? '更新密码并登录' : '登录'}
                 </Button>
               </Stack>
             </form>

@@ -18,7 +18,7 @@ async fn relay_requires_confirmation_of_the_current_observation() {
         .unwrap();
     let login: Value = http
         .post(format!("{base}/login"))
-        .json(&json!({"username":"admin","password":"test-admin-password-123"}))
+        .json(&json!({"password": "Test-admin-password-123!"}))
         .send()
         .await
         .unwrap()

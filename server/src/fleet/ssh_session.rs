@@ -3,7 +3,7 @@
 use std::fs;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use gh_protocol::{
@@ -16,7 +16,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 use tokio::process::Command;
 
-use crate::fleet::ssh::{disconnect_ssh_device, PendingHostKey, SshError};
+use crate::fleet::ssh::{persist_ssh_disconnect, PendingHostKey, SshError};
 use crate::fleet::ssh_session_models::{
     DirectSftpEntry, DirectSshLaunchContext, ServerSshTempDir, SshCredentialRow,
     SshReconnectOutcome, SshSessionManager, SshSessionRecord, SshTransportMode,
@@ -28,6 +28,26 @@ impl Drop for ServerSshTempDir {
     fn drop(&mut self) {
         // Do not follow replacement symlinks to overwrite arbitrary files.
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A tool or file request remains active until completion, error or cancellation.
+pub(crate) struct SshOperation<'a> {
+    manager: &'a SshSessionManager,
+    device_id: &'a str,
+    generation: u64,
+}
+
+impl Drop for SshOperation<'_> {
+    fn drop(&mut self) {
+        let mut map = self.manager.sessions.write().expect("ssh sessions lock");
+        if let Some(rec) = map
+            .get_mut(self.device_id)
+            .filter(|r| r.generation == self.generation)
+        {
+            rec.in_flight -= 1;
+            rec.last_activity = Instant::now();
+        }
     }
 }
 
@@ -56,19 +76,48 @@ impl SshSessionManager {
         self.next_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub(crate) async fn begin_operation<'a>(
+        &'a self,
+        device_id: &'a str,
+        generation: u64,
+    ) -> Option<SshOperation<'a>> {
+        // Serialize admission with the final idle check, never the operation itself.
+        let _lock = self.lock_device(device_id).await;
+        let mut map = self.sessions.write().expect("ssh sessions lock");
+        let rec = map.get_mut(device_id)?;
+        if rec.generation != generation || rec.phase != SshSessionPhase::Ready {
+            return None;
+        }
+        rec.in_flight += 1;
+        Some(SshOperation {
+            manager: self,
+            device_id,
+            generation,
+        })
+    }
+
+    /// Only opening a terminal and sending nonempty input count as terminal activity.
+    pub(crate) async fn terminal_activity(&self, device_id: &str, generation: u64) -> bool {
+        self.begin_operation(device_id, generation).await.is_some()
+    }
+
     /// 登记或覆盖一条活跃 SSH 会话记录。
     pub fn insert(&self, record: SshSessionRecord) {
         let mut map = self.sessions.write().expect("ssh sessions lock");
         if !map.get(&record.device_id).is_some_and(|old| old.generation >= record.generation) {
             self.evict_sftp(&record.device_id);
-            map.insert(record.device_id.clone(), record);
+            if let Some(old) = map.insert(record.device_id.clone(), record) {
+                old.cancelled.cancel();
+            }
         }
     }
 
     pub(crate) fn remove_generation(&self, device_id: &str, generation: u64) {
         let mut map = self.sessions.write().expect("ssh sessions lock");
         if map.get(device_id).is_some_and(|rec| rec.generation == generation) {
-            map.remove(device_id);
+            if let Some(old) = map.remove(device_id) {
+                old.cancelled.cancel();
+            }
             self.evict_sftp(device_id);
         }
     }
@@ -79,6 +128,7 @@ impl SshSessionManager {
             let retire = matches!(&rec.mode, SshTransportMode::HostAgent { host_agent_id, host_conn_gen, .. }
                 if host_agent_id == host && *host_conn_gen == conn_gen);
             if retire {
+                rec.cancelled.cancel();
                 removed_ids.push(id.clone());
             }
             !retire
@@ -91,10 +141,12 @@ impl SshSessionManager {
     /// 移除并返回指定设备的 SSH 会话记录。
     pub fn remove(&self, device_id: &str) -> Option<SshSessionRecord> {
         self.evict_sftp(device_id);
-        self.sessions
+        let record = self.sessions
             .write()
             .expect("ssh sessions lock")
-            .remove(device_id)
+            .remove(device_id)?;
+        record.cancelled.cancel();
+        Some(record)
     }
 
     pub(crate) fn evict_sftp(&self, device_id: &str) {
@@ -237,6 +289,9 @@ impl SshSessionManager {
         // Keep the generation locked through commit. A failed commit must
         // never publish a Ready phase to readers of the in-memory registry.
         tx.commit()?;
+        if ready && rec.phase != Phase::Ready {
+            rec.last_activity = Instant::now();
+        }
         rec.phase = phase;
         if phase == Phase::AwaitingHostKey {
             // Keep the observation in memory only, just like a direct connection.
@@ -251,7 +306,9 @@ impl SshSessionManager {
 
     /// 清空全部内存 SSH 会话（停服或批量回收时调用）。
     pub fn clear_all(&self) {
-        self.sessions.write().expect("ssh sessions lock").clear();
+        for (_, rec) in self.sessions.write().expect("ssh sessions lock").drain() {
+            rec.cancelled.cancel();
+        }
         let drained: Vec<_> = self
             .sftp_sessions
             .write()
@@ -548,6 +605,9 @@ pub(super) async fn connect_locked(
             os_version: String::new(),
             arch: String::new(),
             connected_at: now,
+            last_activity: Instant::now(),
+            in_flight: 0,
+            cancelled: Default::default(),
         });
         if let Err(err) = host_peer
             .send_zero_seq(MessageType::SshConnect, &connect_payload)
@@ -592,6 +652,9 @@ pub(super) async fn connect_locked(
             host: host.clone(), port, username: username.clone(), auth_kind: auth_kind.clone(),
             known_host_line: known_host_line.clone(), mode: SshTransportMode::Direct,
             host_key_fp: observed_fp.clone(), os_version: String::new(), arch: String::new(), connected_at: now,
+            last_activity: Instant::now(),
+            in_flight: 0,
+            cancelled: Default::default(),
         });
         persist_ssh_error(state, device_id, E_SSH_HOST_KEY_UNCONFIRMED, actor).await?;
         return Ok(SshReconnectOutcome { device_id: device_id.to_owned(), generation, mode: "direct".into(), conn_state: "offline".into(), phase: SshSessionPhase::AwaitingHostKey.as_str().into(), host_key_fp: observed_fp, os_version: String::new(), arch: String::new(), message: "首次发现 SSH 主机指纹，等待管理员确认。".into() });
@@ -644,6 +707,9 @@ pub(super) async fn connect_locked(
         os_version: os_version.clone(),
         arch: arch.clone(),
         connected_at: now,
+        last_activity: Instant::now(),
+        in_flight: 0,
+        cancelled: Default::default(),
     });
     state.events.device_changed(device_id.to_owned());
 
@@ -676,7 +742,15 @@ pub(crate) async fn disconnect_ssh_session_report(
     user_id: i64,
 ) -> Result<(bool, Option<bool>), SshError> {
     let _operation=state.ssh_sessions.lock_device(device_id).await;
-    let changed = disconnect_ssh_device(&state.stores.main, device_id, user_id).await?;
+    disconnect_locked(state, device_id, Some(user_id)).await
+}
+
+pub(super) async fn disconnect_locked(
+    state: &AppState,
+    device_id: &str,
+    actor: Option<i64>,
+) -> Result<(bool, Option<bool>), SshError> {
+    let changed = persist_ssh_disconnect(&state.stores.main, device_id, actor).await?;
     let relay_queued = retire_ssh_transport(state, device_id).await;
     if changed {
         state.events.device_changed(device_id.to_owned());

@@ -85,12 +85,14 @@ impl IntoResponse for ApiError {
 impl From<AuthError> for ApiError {
     fn from(err: AuthError) -> Self {
         match err {
-            AuthError::Credentials => Self::unauthorized("用户名或密码错误。"),
+            AuthError::Credentials => Self::unauthorized("密码错误。"),
             AuthError::Session => Self::unauthorized("登录会话已过期。"),
-            AuthError::RateLimit => Self {
+            AuthError::CurrentPassword => Self::forbidden(err.to_string()),
+            AuthError::UpgradeRequired => Self::conflict(err.to_string()),
+            AuthError::RateLimit(seconds) => Self {
                 status: StatusCode::TOO_MANY_REQUESTS,
-                message: "登录尝试过于频繁，请稍后再试。".into(),
-                retry_after: Some(60),
+                message: err.to_string(),
+                retry_after: Some(seconds),
             },
             AuthError::PasswordPolicy | AuthError::SamePassword => Self::bad_request(err.to_string()),
             AuthError::Bootstrap(m) => Self::internal(m),

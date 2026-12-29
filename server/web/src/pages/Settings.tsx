@@ -29,6 +29,7 @@ import { notifications } from '@mantine/notifications'
 import { Activity, Bot, Check, Copy, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from '../api'
 import type { Session, SystemSettings } from '../api'
+import { NewPasswordFields, SecurityEvents, validateNewPassword } from '../security'
 import { AudioSettings } from '../audio-settings'
 import { ProbePresetSettings } from '../components/probe/ProbePresetSettings'
 import { settingsPath, useRouter } from '../app/router'
@@ -37,7 +38,7 @@ import type { SettingsSection } from '../app/router'
 const SECTIONS: { value: SettingsSection; label: string; icon: React.ReactNode }[] = [
   { value: 'model', label: '模型', icon: <Bot size={14} /> },
   { value: 'storage', label: 'WebDAV', icon: <HardDrive size={14} /> },
-  { value: 'account', label: '账号与外观', icon: <KeyRound size={14} /> },
+  { value: 'security', label: '安全与外观', icon: <KeyRound size={14} /> },
   { value: 'mcp', label: 'MCP', icon: <Plug size={14} /> },
   { value: 'audio', label: '音频', icon: <Music2 size={14} /> },
   { value: 'probe', label: '探针库', icon: <Activity size={14} /> },
@@ -91,11 +92,13 @@ export function SettingsPage({
           </Box>
 
           <Card padding="md">
-            {section === 'account' && (
+            {section === 'security' && (
               <Stack gap="lg">
                 <AppearanceSection />
                 <Divider />
                 <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
+                <Divider />
+                <SecurityEvents />
               </Stack>
             )}
             {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
@@ -228,8 +231,9 @@ function PasswordForm({ token, onChanged, onDirty }: { token: string; onChanged:
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
-    if (nextPw !== confirmPw) {
-      setError('两次输入的新密码不一致。')
+    const issue = validateNewPassword(nextPw, confirmPw)
+    if (issue) {
+      setError(issue)
       return
     }
     setPending(true)
@@ -250,8 +254,9 @@ function PasswordForm({ token, onChanged, onDirty }: { token: string; onChanged:
       <Stack gap="sm" maw={420}>
         <Text fw={600} size="sm">修改密码</Text>
         <PasswordInput label="当前密码" autoComplete="current-password" maxLength={256} required disabled={pending} value={current} onChange={e => { setCurrent(e.currentTarget.value); onDirty(true) }} />
-        <PasswordInput label="新密码（至少 12 位）" autoComplete="new-password" minLength={12} maxLength={256} required disabled={pending} value={nextPw} onChange={e => { setNextPw(e.currentTarget.value); onDirty(true) }} />
-        <PasswordInput label="确认新密码" autoComplete="new-password" minLength={12} maxLength={256} required disabled={pending} value={confirmPw} onChange={e => { setConfirmPw(e.currentTarget.value); onDirty(true) }} />
+        <NewPasswordFields password={nextPw} confirm={confirmPw} disabled={pending}
+          onPassword={value => { setNextPw(value); onDirty(true) }} onConfirm={value => { setConfirmPw(value); onDirty(true) }} />
+        <Text size="xs" c="dimmed">修改后，所有浏览器会话和 MCP 令牌将失效。</Text>
         {error && <Alert color="red" variant="light">{error}</Alert>}
         <Group justify="flex-start">
           <Button type="submit" loading={pending}>修改密码</Button>

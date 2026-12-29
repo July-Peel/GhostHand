@@ -9,7 +9,7 @@ pub const DEFAULT_JSON_LIMIT: usize = 16 << 10;
 pub const MAX_CHAT_IMAGE_SIZE: usize = crate::workbench::attachments::MAX_IMAGE;
 pub const MAX_MUSIC_JSON_LIMIT: usize = 6 * gh_protocol::MAX_MUSIC_SCRIPT + (32 << 10);
 
-const CSP_HEADER: &str = "default-src 'self'; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+const CSP_HEADER: &str = "default-src 'self'; media-src 'self' blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-src 'none'; script-src-attr 'none'; frame-ancestors 'none'; form-action 'self'";
 
 pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
@@ -21,6 +21,10 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Resp
     headers.insert(
         "content-security-policy",
         HeaderValue::from_static(CSP_HEADER),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("camera=(), geolocation=(), payment=(), usb=()"),
     );
     if is_api {
         headers.insert("cache-control", HeaderValue::from_static("no-store"));

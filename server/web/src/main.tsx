@@ -27,6 +27,7 @@ import './styles.css'
 import { api, errorText, sessionKey } from './api'
 import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
 import { WorkspaceShell } from './app/WorkspaceShell'
+import { SessionSecurity } from './security'
 import { LoginPage } from './pages/Login'
 import { useDraftsStore } from './state/drafts'
 import { useOverviewStore } from './state/overview'
@@ -131,13 +132,16 @@ function App() {
   }
 
   return (
-    <WorkspaceShell
-      session={session.data}
-      onPasswordChanged={() => {
-        setLoginNotice('密码已更新，请重新登录。')
-        window.dispatchEvent(new Event('ghosthand:unauthorized'))
-      }}
-    />
+    <>
+      <SessionSecurity key={session.data.csrf_token} csrf={session.data.csrf_token} />
+      <WorkspaceShell
+        session={session.data}
+        onPasswordChanged={() => {
+          setLoginNotice('密码已更新，请重新登录。')
+          window.dispatchEvent(new Event('ghosthand:unauthorized'))
+        }}
+      />
+    </>
   )
 }
 

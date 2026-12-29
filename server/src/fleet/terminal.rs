@@ -119,6 +119,12 @@ pub async fn relay_terminal_websocket_for(
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // 1. 下发 `terminal.open`（seq=0）给在线节点（代理 SSH 时携带目标设备 ID 与连接代）。
+    if !target_device_id.is_empty()
+        && !state.ssh_sessions.terminal_activity(&target_device_id, generation).await
+    {
+        peer.remove_terminal(&session_id);
+        return;
+    }
     let open_frame = TerminalFrame {
         session_id: session_id.clone(),
         target_device_id: target_device_id.clone(),
@@ -219,6 +225,11 @@ pub async fn relay_terminal_websocket_for(
                             break;
                         }
                         if !cmd.data.is_empty() {
+                            if !target_device_id.is_empty()
+                                && !state.ssh_sessions.terminal_activity(&target_device_id, generation).await
+                            {
+                                break;
+                            }
                             let frame = TerminalFrame {
                                 session_id: session_id.clone(),
                                 target_device_id: target_device_id.clone(),
@@ -290,6 +301,9 @@ pub async fn relay_direct_ssh_terminal_websocket(
     session_token: String,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
+    if !state.ssh_sessions.terminal_activity(&device_id, generation).await {
+        return;
+    }
     let ctx = match crate::fleet::prepare_direct_ssh_context(&state, &device_id, generation).await {
         Ok(c) => c,
         Err(err) => {
@@ -425,7 +439,6 @@ pub async fn relay_direct_ssh_terminal_websocket(
 
     loop {
         tokio::select! {
-            biased;
             chunk = out_rx.recv() => {
                 match chunk {
                     Some(data) => {
@@ -483,6 +496,9 @@ pub async fn relay_direct_ssh_terminal_websocket(
                             break;
                         }
                         if !cmd.data.is_empty() {
+                            if !state.ssh_sessions.terminal_activity(&device_id, generation).await {
+                                break;
+                            }
                             if let Some(ref mut writer) = stdin {
                                 if writer.write_all(cmd.data.as_bytes()).await.is_err()
                                     || writer.flush().await.is_err()

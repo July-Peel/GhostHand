@@ -10,7 +10,7 @@ use thiserror::Error;
 use crate::db::legacy::{
     LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES, MAIN_LEGACY_VERSION, MAIN_TARGET_VERSION,
     MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V17_MIGRATION, MAIN_V18_MIGRATION,
-    MAIN_V18_NEW_TABLES, MAIN_V19_MIGRATION, MAIN_V20_MIGRATION, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION,
+    MAIN_V18_NEW_TABLES, MAIN_V19_MIGRATION, MAIN_V20_MIGRATION, MAIN_V21_MIGRATION, METRICS_TARGET_VERSION, METRICS_V1_MIGRATION,
     METRICS_V1_TABLES,
 };
 
@@ -24,7 +24,7 @@ pub enum MigrateError {
     LockBusy(String),
     #[error("unexpected journal mode `{0}`, expected `wal`")]
     InvalidJournalMode(String),
-    #[error("database schema version {0} is unsupported (expected 0, 15, 16, 17, 18, 19, or 20)")]
+    #[error("database schema version {0} is unsupported (expected 0, 15, 16, 17, 18, 19, 20, or 21)")]
     UnsupportedMainVersion(i32),
     #[error("legacy schema version {0} (< 15) must first be upgraded to v15 on a backup before migrating to 2.0")]
     LegacyVersionNeedsV15First(i32),
@@ -168,6 +168,9 @@ pub fn verify_main_schema(conn: &Connection, version: i32) -> Result<(), Migrate
     if version >= 20 {
         scripts.push(MAIN_V20_MIGRATION);
     }
+    if version >= 21 {
+        scripts.push(MAIN_V21_MIGRATION);
+    }
     verify_manifest(conn, &scripts)
 }
 
@@ -261,6 +264,12 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     }
     if version < 20 {
         tx.execute_batch(MAIN_V20_MIGRATION)?;
+    }
+    if version < 21 {
+        if tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))? > 1 {
+            return Err(MigrateError::SchemaMismatch(vec!["single administrator required; multiple users found".into()]));
+        }
+        tx.execute_batch(MAIN_V21_MIGRATION)?;
     }
     verify_critical_columns(&tx)?;
     check_foreign_keys(&tx)?;

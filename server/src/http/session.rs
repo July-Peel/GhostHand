@@ -57,7 +57,7 @@ impl FromRequestParts<AppState> for AuthSession {
             .ok_or_else(|| ApiError::unauthorized("请先登录。"))?;
         let session = state.auth.verify_session(&token).await?;
 
-        if matches!(parts.method, Method::POST | Method::DELETE) {
+        if !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS) {
             let csrf = parts
                 .headers
                 .get("x-csrf-token")
@@ -71,9 +71,55 @@ impl FromRequestParts<AppState> for AuthSession {
     }
 }
 
+/// Check freshness before any sensitive handler can produce a side effect.
+pub struct RecentSession(pub SessionInfo);
+
+#[async_trait]
+impl FromRequestParts<AppState> for RecentSession {
+    type Rejection = ApiError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthSession(session) = AuthSession::from_request_parts(parts, state).await?;
+        let now = gh_protocol::now_unix_ms();
+        if !(0..crate::auth::RECENT_MS).contains(&(now.saturating_sub(session.verified_at))) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::PRECONDITION_REQUIRED,
+                "请再次验证访问密码。",
+            ));
+        }
+        let user_id = session.user_id;
+        let ip = parts
+            .extensions
+            .get::<super::security::Client>()
+            .map(|c| c.ip.clone());
+        let route = parts
+            .extensions
+            .get::<axum::extract::MatchedPath>()
+            .map(|p| p.as_str().to_owned());
+        let detail =
+            serde_json::json!({"ip":ip,"route":route,"method":parts.method.as_str()}).to_string();
+        state
+            .stores
+            .main
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+                VALUES(?1,'security.access',?2,?3)",
+                    rusqlite::params![user_id, detail, now],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(Self(session))
+    }
+}
+
 /// MCP authentication accepting either `Authorization: Bearer <token>` or valid Web session cookie.
 pub struct McpAuth {
     pub user_id: i64,
+    pub session: Option<SessionInfo>,
 }
 
 #[async_trait]
@@ -99,12 +145,16 @@ impl FromRequestParts<AppState> for McpAuth {
                 .verify_mcp_bearer(bearer)
                 .await
                 .map_err(|_| ApiError::unauthorized("MCP 访问令牌无效。"))?;
-            return Ok(McpAuth { user_id });
+            return Ok(McpAuth {
+                user_id,
+                session: None,
+            });
         }
 
         let AuthSession(session) = AuthSession::from_request_parts(parts, state).await?;
         Ok(McpAuth {
             user_id: session.user_id,
+            session: Some(session),
         })
     }
 }

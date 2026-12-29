@@ -49,9 +49,12 @@ impl RunningServer {
 }
 
 /// Initialize stores, keys, auth, runtime registries, and return `(AppState, axum::Router)`.
-pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), String> {
+pub async fn init_app(mut config: ServerConfig) -> Result<(AppState, axum::Router), String> {
     if config.read_only_verify {
         return Err("只读核验请使用 verify-db，禁止启动可写服务。".into());
+    }
+    if config.secure_origin && config.trusted_proxies.is_empty() {
+        tracing::warn!("Web and MCP access require GH_TRUSTED_PROXIES when GH_PUBLIC_URL uses HTTPS");
     }
     crate::auth::keys::preflight_keys(&config.data_dir, config.node_key_env.as_deref())
         .map_err(|e| format!("validate data directory keys: {e}"))?;
@@ -64,22 +67,13 @@ pub async fn init_app(config: ServerConfig) -> Result<(AppState, axum::Router), 
             .map_err(|e| format!("load agent keys: {e}"))?,
     );
 
-    let auth = Arc::new(AuthService::new(stores.main.clone()));
-    if let Some(generated) = auth
-        .bootstrap(
-            &config.admin_user,
-            &config.admin_password,
-            !config.secure_origin,
-        )
+    let auth = Arc::new(
+        AuthService::new(stores.main.clone(), config.password_blocklist.as_deref())
+            .map_err(|e| format!("password blocklist: {e}"))?,
+    );
+    auth.bootstrap(&std::mem::take(&mut config.admin_password))
         .await
-        .map_err(|e| format!("bootstrap admin: {e}"))?
-    {
-        tracing::info!(
-            username = %config.admin_user,
-            password = %generated,
-            "generated local administrator credentials"
-        );
-    }
+        .map_err(|e| format!("bootstrap admin: {e}"))?;
     run_startup_recovery(&stores.main)
         .await
         .map_err(|e| format!("startup recovery: {e}"))?;
@@ -185,6 +179,9 @@ pub async fn spawn_server(config: ServerConfig) -> Result<RunningServer, String>
                     maint_state.probe_live.refresh_windows(&maint_state).await;
                 },
                 _ = tick.tick() => {
+                    if let Err(err) = maint_state.auth.expire_sessions().await {
+                        tracing::warn!(error = %err, "session cleanup failed");
+                    }
                     if let Err(err) = maint_state.music_requests.maintain().await {
                         tracing::warn!(error = %err, "music request maintenance failed");
                     }

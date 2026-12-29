@@ -56,7 +56,7 @@ async fn authenticated_pairing_rotates_qr_and_enrolls_android() {
     assert!(unauth.status().is_client_error());
     let login: Value = client
         .post(format!("{base}/api/login"))
-        .json(&json!({"username":"admin","password":"test-admin-password-123"}))
+        .json(&json!({"password": "Test-admin-password-123!"}))
         .send()
         .await
         .unwrap()

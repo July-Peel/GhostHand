@@ -8,6 +8,7 @@ pub mod legacy_models;
 pub mod legacy_routes;
 pub mod limits;
 pub mod router;
+mod security;
 pub mod session;
 pub mod sse;
 pub mod static_web;

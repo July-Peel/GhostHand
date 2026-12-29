@@ -1,11 +1,14 @@
-//! Authentication, sessions, cookies, CSRF, and key management compatible with Go GhostHand v1.
+//! Administrator authentication, session cookies, CSRF, and key management.
 
 pub mod cookies;
 pub mod csrf;
 pub mod keys;
+mod password;
+mod throttle;
 pub mod users;
 
 pub use cookies::*;
 pub use csrf::*;
 pub use keys::*;
+pub use password::*;
 pub use users::*;

@@ -1,4 +1,4 @@
-import { post, request, requestError } from './api'
+import { post, request, requestError, verifyAccess } from './api'
 
 export type Pairing = {
   server: string; key: string; fingerprint: string; managed_by_env: boolean; qr_png: string
@@ -160,7 +160,7 @@ type RDPConfig = { clear: true } | {
   keep_system_awake: boolean
 }
 
-const uploadInstallerFile = async <Name extends string>(platform: string, name: Name, file: File, csrf: string, onProgress: (percent: number) => void) => {
+const uploadInstallerFile = async <Name extends string>(platform: string, name: Name, file: File, csrf: string, onProgress: (percent: number) => void, retry = true): Promise<InstallerFile<Name>> => {
   if (file.size > 256 * 1024 * 1024) throw new Error('单个二进制文件不能超过 256 MiB。')
   const path = '/api/pairing/' + platform + '/files/' + encodeURIComponent(name)
   return new Promise<InstallerFile<Name>>((resolve, reject) => {
@@ -174,7 +174,12 @@ const uploadInstallerFile = async <Name extends string>(platform: string, name: 
       if (xhr.status >= 200 && xhr.status < 300 && body?.name === name && typeof body.size === 'number') {
         resolve({ name, size: body.size })
       }
-      else reject(requestError(path, xhr.status, body))
+      else if (xhr.status === 428 && retry) {
+        resolve(verifyAccess().then(ok => {
+          if (!ok) throw new Error('已取消验证。')
+          return uploadInstallerFile(platform, name, file, csrf, onProgress, false)
+        }))
+      } else reject(requestError(path, xhr.status, body))
     }
     xhr.onerror = () => reject(requestError(path, xhr.status, null))
     xhr.open('POST', path)
@@ -213,28 +218,7 @@ export const agentAPI = {
     normalizeInstallerFiles<WindowsInstallerName>(await request<unknown>('/api/pairing/windows/files', { signal })),
   uploadWindowsInstallerFile: async (name: WindowsInstallerName, file: File, csrf: string, onProgress: (percent: number) => void) => {
     if (file.name.toLowerCase() !== name.toLowerCase()) throw new Error(`请选择 ${name}。`)
-    if (file.size > 256 * 1024 * 1024) throw new Error('单个 EXE 不能超过 256 MiB。')
-    const path = '/api/pairing/windows/files/' + encodeURIComponent(name)
-    return new Promise<WindowsInstallerFile>((resolve, reject) => {
-      const xhr = new XMLHttpRequest()
-      xhr.upload.onprogress = ({ loaded }) => {
-        if (file.size > 0) onProgress(Math.min(100, Math.floor(loaded / file.size * 100)))
-      }
-      xhr.upload.onload = () => onProgress(100)
-      xhr.onload = () => {
-        const body = xhr.response as (Partial<WindowsInstallerFile> & { error?: string }) | null
-        if (xhr.status >= 200 && xhr.status < 300 && body?.name === name && typeof body.size === 'number') {
-          resolve({ name, size: body.size })
-        }
-        else reject(requestError(path, xhr.status, body))
-      }
-      xhr.onerror = () => reject(requestError(path, xhr.status, null))
-      xhr.open('POST', path)
-      xhr.responseType = 'json'
-      xhr.setRequestHeader('Content-Type', 'application/octet-stream')
-      xhr.setRequestHeader('X-CSRF-Token', csrf)
-      xhr.send(file)
-    })
+    return uploadInstallerFile('windows', name, file, csrf, onProgress)
   },
   linuxInstallerFiles: async (signal: AbortSignal) =>
     normalizeInstallerFiles<LinuxInstallerName>(await request<unknown>('/api/pairing/linux/files', { signal })),

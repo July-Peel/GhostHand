@@ -18,7 +18,7 @@ pub fn is_registered_spa_route(path: &str) -> bool {
     if parts.len() == 2 && parts[0] == "settings" {
         return matches!(
             parts[1],
-            "model" | "storage" | "account" | "mcp" | "audio" | "probe"
+            "model" | "storage" | "security" | "account" | "mcp" | "audio" | "probe"
         );
     }
     if parts.len() == 2 && parts[0] == "devices" && !parts[1].is_empty() {
@@ -72,7 +72,7 @@ pub fn serve_static_request(
     if path == "api" || path.starts_with("api/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let pwa = matches!(path, "manifest.webmanifest" | "sw.js" | "icon.svg");
+    let pwa = matches!(path, "manifest.webmanifest" | "sw.js" | "icon.svg" | "theme-init.js");
     let is_asset = path.starts_with("assets/");
     let is_spa = !pwa && !is_asset && is_registered_spa_route(path);
 

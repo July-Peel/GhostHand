@@ -31,7 +31,7 @@ use crate::http::legacy_models::{
     PushMusicSourcesRequest, TtsSynthesizeRequest, UpdateMusicSourceRequest,
     UpdateRdpConfigRequest, UpdateSshConfigRequest,
 };
-use crate::http::session::{AppState, AuthSession, McpAuth};
+use crate::http::session::{AppState, AuthSession, McpAuth, RecentSession};
 use crate::integrations::handle_mcp_jsonrpc;
 use crate::music::load_effective_tts_config;
 use crate::workbench::attachments;
@@ -246,7 +246,7 @@ async fn post_llm_models(
 
 /// 处理 `GET /api/mcp` 流式会话订阅。
 pub async fn get_mcp_stream(
-    McpAuth { user_id }: McpAuth,
+    McpAuth { user_id, session }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
 ) -> Result<Response, ApiError> {
@@ -259,7 +259,13 @@ pub async fn get_mcp_stream(
     let init = stream::once(async { Ok::<_, Infallible>(Event::default().comment("ready")) });
     let messages = tokio_stream::wrappers::ReceiverStream::new(rx)
         .map(|data| Ok(Event::default().event("message").data(data)));
-    let mut response = Sse::new(init.chain(messages))
+    let mut response = Sse::new(init.chain(messages).take_until(async move {
+        if let Some(session) = session {
+            super::router::session_ended(state, session).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response();
     response.headers_mut().insert(
@@ -274,7 +280,7 @@ pub async fn get_mcp_stream(
 
 /// 处理 `DELETE /api/mcp` 结束当前 MCP 会话。
 pub async fn delete_mcp_session(
-    McpAuth { user_id }: McpAuth,
+    McpAuth { user_id, .. }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
     headers: HeaderMap,
@@ -295,7 +301,7 @@ pub async fn delete_mcp_session(
 
 /// 处理旧版 `GET /api/mcp/sse` SSE 入口并下发 `endpoint` 事件。
 async fn get_mcp_sse(
-    McpAuth { user_id }: McpAuth,
+    McpAuth { user_id, session }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
 ) -> Result<Response, ApiError> {
@@ -314,7 +320,13 @@ async fn get_mcp_sse(
     });
     let messages = tokio_stream::wrappers::ReceiverStream::new(rx)
         .map(|data| Ok(Event::default().event("message").data(data)));
-    let mut response = Sse::new(init.chain(messages))
+    let mut response = Sse::new(init.chain(messages).take_until(async move {
+        if let Some(session) = session {
+            super::router::session_ended(state, session).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response();
     response
@@ -324,7 +336,7 @@ async fn get_mcp_sse(
 }
 
 async fn post_mcp_message(
-    McpAuth { user_id }: McpAuth,
+    McpAuth { user_id, .. }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
     Json(body): Json<Value>,
@@ -616,7 +628,7 @@ async fn get_pairing_windows_files(
 
 /// 上传 Windows 配对安装包文件（校验 AMD64 PE32+ 格式并返回 201 Created）。
 async fn post_pairing_windows_file(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
@@ -647,7 +659,7 @@ async fn get_pairing_linux_files(
 
 /// 上传 Linux 配对安装包文件（校验 64 位 ELF 格式并返回 201 Created）。
 async fn post_pairing_linux_file(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
@@ -678,7 +690,7 @@ async fn get_pairing_android_files(
 
 /// 上传 Android 配对安装包文件（区分 ARM64 ELF、APK 与模块 ZIP，返回 201 Created）。
 async fn post_pairing_android_file(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
     body: Bytes,
@@ -938,10 +950,16 @@ async fn get_device_terminal_ws(
             Ok(ws
                 .max_frame_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
                 .max_message_size(gh_protocol::MAX_TERMINAL_FRAME_SIZE)
-                .on_upgrade(move |socket| {
-                    relay_direct_ssh_terminal_websocket(
-                        socket, st, target_id, generation, cols, rows, token,
-                    )
+                .on_upgrade(move |socket| async move {
+                    // Dropping the terminal future also kills its OpenSSH child, even
+                    // when the browser is blocked and cannot drain terminal output.
+                    tokio::select! {
+                        biased;
+                        _ = ssh_rec.cancelled.cancelled() => {}
+                        _ = relay_direct_ssh_terminal_websocket(
+                            socket, st, target_id, generation, cols, rows, token,
+                        ) => {}
+                    }
                 }))
         }
     }
@@ -1159,7 +1177,7 @@ async fn get_device_rdp(
 
 /// 保存设备 RDP 凭据与解锁策略（校验安全来源、改密清零失败锁定、同步下发 `desktop_policy`）。
 async fn post_device_rdp_config(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(device): AxumPath<String>,
@@ -1577,7 +1595,7 @@ async fn post_agent_log_upload(
 
 /// 更新已存在 SSH 设备的连接参数（校验宿主节点归属、主机/端口变更清空旧指纹并写审计日志）。
 async fn post_device_ssh_config(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     AxumPath(device): AxumPath<String>,
     Json(input): Json<UpdateSshConfigRequest>,

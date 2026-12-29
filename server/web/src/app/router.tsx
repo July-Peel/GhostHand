@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
-export type SettingsSection = 'model' | 'storage' | 'account' | 'mcp' | 'audio' | 'probe'
+export type SettingsSection = 'model' | 'storage' | 'security' | 'mcp' | 'audio' | 'probe'
 
 export type ParsedRoute =
   | { kind: 'overview' }
@@ -17,7 +17,7 @@ export type ParsedRoute =
   | { kind: 'not_found'; path: string }
 
 const VALID_SETTINGS_SECTIONS: ReadonlySet<string> = new Set([
-  'model', 'storage', 'account', 'mcp', 'audio', 'probe',
+  'model', 'storage', 'security', 'mcp', 'audio', 'probe',
 ])
 
 function safeDecode(segment: string): string | null {
@@ -33,6 +33,7 @@ export function parseRoute(pathname: string): ParsedRoute {
   if (clean === '/') return { kind: 'overview' }
   if (clean === '/chat') return { kind: 'free_chat' }
   if (clean === '/devices/new') return { kind: 'pairing' }
+  if (clean === '/settings/account') return { kind: 'settings', section: 'security' }
   if (clean === '/settings') return { kind: 'settings', section: 'model' }
 
   const parts = clean.slice(1).split('/')

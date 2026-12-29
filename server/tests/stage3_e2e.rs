@@ -1,5 +1,5 @@
 //! Stage 3 End-to-End Integration Tests:
-//! 1. Fresh v0 -> v16 and Legacy Go v15 -> v16 migration (34 main tables, 4 metrics tables, idempotent restart).
+//! 1. Fresh and legacy migration to the current schema (35 main tables, 4 metrics tables, idempotent restart).
 //! 2. Simulated Agent pairing + WSS `hello` (`tcping_v1`) + Web target CRUD + `probe.configure` push
 //!    + `probe.applied` + Stage 1 fixed-case `probe.tcp_result` ingestion + duplicate frame dedup
 //!    + full server restart + re-auth + history query assertions.
@@ -10,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use ghosthand_server::config::ServerConfig;
 use ghosthand_server::db::{
     inspect_health, verify_readonly_data_dir, LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES,
-    MAIN_TARGET_VERSION, MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, METRICS_V1_TABLES,
+    MAIN_TARGET_VERSION, MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V18_NEW_TABLES, METRICS_V1_TABLES,
 };
 use ghosthand_server::spawn_server;
 use gh_protocol::{
@@ -61,7 +61,7 @@ async fn legacy_v15_upgrades_cleanly_to_v16_preserving_data_and_restarts_idempot
     assert!(health.metrics_ready);
     assert_eq!(
         health.main_table_counts.len(),
-        LEGACY_V15_TABLES.len() + MAIN_V16_NEW_TABLES.len()
+        LEGACY_V15_TABLES.len() + MAIN_V16_NEW_TABLES.len() + MAIN_V18_NEW_TABLES.len()
     );
     assert!(health.main_table_counts["devices"] >= 1);
     srv.stop().await;
@@ -102,7 +102,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     // 1. Login as admin and obtain CSRF token.
     let login_resp: Value = client
         .post(format!("{base}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap()
@@ -121,9 +121,9 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
             "token": device_token,
             "name": "模拟探针节点",
             "group": "联调",
-            "platform": "linux",
+            "platform": "windows",
             "arch": "amd64",
-            "os_version": "Debian 12"
+            "os_version": "Windows 11"
         }))
         .send()
         .await
@@ -142,14 +142,14 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     let hello = HelloPayload {
         music_sources_hash: String::new(),
         tts_config_hash: String::new(),
-        music_engine_ready: false,
+        music_engine_ready: true,
         music_verify_ready: false,
         music_verify_max_script_size: 0,
         device_id: device_id.clone(),
         token: device_token.clone(),
         agent_version: "2.0.0-sim".into(),
         core_sha256: String::new(),
-        platform: Platform::Linux,
+        platform: Platform::Windows,
         last_ack: 0,
         fresh: true,
         caps_hash: "m5-tasks-v2-linux-uninstall-update".into(),
@@ -228,10 +228,18 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     );
 
     // Receive `probe.configure` containing `target_id` and reply with `probe.applied`.
-    let cfg_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
-    let cfg_env: Envelope = serde_json::from_str(&cfg_txt).unwrap();
-    assert_eq!(cfg_env.msg_type, MessageType::ProbeConfigure);
-    let cfg_payload: ProbeConfigurePayload = cfg_env.parse_payload().unwrap();
+    // An audio-capable peer may receive other initial sync frames before the probe update.
+    let cfg_payload: ProbeConfigurePayload = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = ws.next().await.unwrap().unwrap();
+            if !frame.is_text() { continue; }
+            let env: Envelope = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if env.msg_type == MessageType::ProbeConfigure {
+                let payload: ProbeConfigurePayload = env.parse_payload().unwrap();
+                if payload.revision >= 2 { break payload; }
+            }
+        }
+    }).await.unwrap();
     assert_eq!(cfg_payload.revision, 2);
     assert_eq!(cfg_payload.targets.len(), 1);
 
@@ -312,6 +320,12 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     assert_eq!(ssh_probe_status.as_u16(), 422);
 
     // 7. Test 2.0 music request idempotency (202 on create, 409 on same key with different params).
+    // Seed the capability normally published by a Windows Core after hello.
+    let audio_device = device_id.clone();
+    srv.state.stores.main.write(move |tx| {
+        tx.execute(r#"UPDATE devices SET mcp_tools='[{"name":"music.search"}]' WHERE id=?1"#, [audio_device])?;
+        Ok(())
+    }).await.unwrap();
     let m1 = client
         .post(format!("{base}/api/devices/{device_id}/music/requests"))
         .header("X-CSRF-Token", &csrf)
@@ -445,7 +459,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
     let client2 = reqwest::Client::builder().cookie_store(true).build().unwrap();
     let _ = client2
         .post(format!("{base2}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap();
@@ -490,7 +504,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
     // 1. 管理员登录并配对一台旧版 Go Linux Agent（不声明 probe_versions）。
     let login_resp: Value = client
         .post(format!("{base}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap()
@@ -852,7 +866,7 @@ async fn llm_max_brain_steps_upgrades_from_v16_defaults_to_188_and_persists_via_
     let client = reqwest::Client::builder().cookie_store(true).build().unwrap();
     let login_resp: Value = client
         .post(format!("{base}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap()
@@ -979,7 +993,7 @@ async fn retired_probe_targets_purge_history_and_disappear_from_device_page() {
     // 1. Admin login & pair a probe-capable agent.
     let login_resp: Value = client
         .post(format!("{base}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap()
@@ -1328,7 +1342,7 @@ async fn retired_probe_targets_purge_history_and_disappear_from_device_page() {
     let client2 = reqwest::Client::builder().cookie_store(true).build().unwrap();
     let _ = client2
         .post(format!("{base2}/api/login"))
-        .json(&json!({ "username": "admin", "password": "test-admin-password-123" }))
+        .json(&json!({ "password": "Test-admin-password-123!" }))
         .send()
         .await
         .unwrap();

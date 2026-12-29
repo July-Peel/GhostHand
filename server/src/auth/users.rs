@@ -1,34 +1,40 @@
-//! User authentication, Argon2id password verification (Go-compatible), session lifecycle,
-//! rate limiting, and MCP Bearer token management.
+//! Password-only authentication for one administrator. The legacy user ID remains
+//! the owner of existing records. No client input selects an identity.
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-use argon2::{Algorithm, Argon2, Params, Version};
-use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use base64::Engine;
 use gh_protocol::{now_unix_ms, sha256_hex};
-use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
-use subtle::ConstantTimeEq;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
+use super::password::{
+    check_password, encode_password, random_token, valid_password, LEGACY_PREFIX,
+};
+use super::throttle::Attempts;
 use crate::db::{DbError, SqliteStore};
 
-pub const SESSION_TTL_SECS: i64 = 24 * 3600;
-const HASH_PREFIX: &str = "$argon2id$v=19$m=19456,t=2,p=1$";
+pub const SESSION_TTL_SECS: i64 = 8 * 3600;
+const IDLE_MS: i64 = 15 * 60_000;
+pub const RECENT_MS: i64 = 5 * 60_000;
 
 #[derive(Debug, Error)]
 pub enum AuthError {
-    #[error("用户名或密码错误。")]
+    #[error("密码错误。")]
     Credentials,
+    #[error("当前密码错误。")]
+    CurrentPassword,
     #[error("登录会话已过期。")]
     Session,
-    #[error("登录尝试过于频繁，请稍后再试。")]
-    RateLimit,
-    #[error("新密码长度须为 12–256 个字符。")]
+    #[error("尝试过于频繁，请在 {0} 秒后重试。")]
+    RateLimit(u64),
+    #[error(
+        "请使用 12–128 位密码，包含大小写英文字母、数字和英文特殊符号，避开常见或已泄露的密码。"
+    )]
     PasswordPolicy,
+    #[error("当前密码不符合安全要求，请先更新密码。")]
+    UpgradeRequired,
     #[error("新密码不能与当前密码相同。")]
     SamePassword,
     #[error("配置错误：{0}")]
@@ -37,270 +43,369 @@ pub enum AuthError {
     Db(#[from] DbError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionInfo {
     pub user_id: i64,
-    pub username: String,
     pub expires_at_ms: i64,
+    pub verified_at: i64,
     pub token: String,
-}
-
-struct RateEntry {
-    until: Instant,
-    count: u32,
 }
 
 pub struct AuthService {
     main: SqliteStore,
-    attempts: Mutex<HashMap<String, RateEntry>>,
+    attempts: Mutex<Attempts>,
+    hash_slots: Arc<Semaphore>,
+    blocked: HashSet<String>,
 }
 
 impl AuthService {
-    pub fn new(main: SqliteStore) -> Self {
-        Self {
-            main,
-            attempts: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Create initial administrator once if `users` is empty (mirrors Go `auth.Bootstrap`).
-    pub async fn bootstrap(
-        &self,
-        username: &str,
-        password: &str,
-        allow_generate_local: bool,
-    ) -> Result<Option<String>, AuthError> {
-        let exists: bool = self
-            .main
-            .read(|conn| {
-                conn.query_row("SELECT EXISTS(SELECT 1 FROM users)", [], |r| r.get::<_, i64>(0))
-                    .map(|v| v != 0)
-            })
-            .await?;
-        if exists {
-            return Ok(None);
-        }
-        let user_chars = username.chars().count();
-        if user_chars == 0 || user_chars > 64 {
-            return Err(AuthError::Bootstrap(
-                "GH_ADMIN_USER must be 1–64 characters".into(),
-            ));
-        }
-        let mut generated = None;
-        let effective_password = if password.is_empty() && allow_generate_local {
-            let pwd = random_token(24);
-            generated = Some(pwd.clone());
-            pwd
-        } else {
-            password.to_owned()
-        };
-        if !valid_password(&effective_password) {
-            return Err(AuthError::Bootstrap(
-                "GH_ADMIN_PASSWORD must be at least 12 characters and at most 256 bytes".into(),
-            ));
-        }
-
-        let stored = encode_password(&effective_password);
-        let uname = username.to_owned();
-        let now = now_unix_ms();
-        self.main
-            .write(move |tx| {
-                tx.execute(
-                    "INSERT INTO users(username, password_hash, created_at)
-                     SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM users)",
-                    params![uname, stored, now],
-                )?;
-                Ok(())
-            })
-            .await?;
-        Ok(generated)
-    }
-
-    pub async fn login(
-        &self,
-        username: &str,
-        password: &str,
-        ip: &str,
-        user_agent: &str,
-    ) -> Result<SessionInfo, AuthError> {
-        if !self.allow_attempt(ip) {
-            return Err(AuthError::RateLimit);
-        }
-
-        let uname = username.to_owned();
-        let row: Option<(i64, String, String)> = self
-            .main
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT id, username, password_hash FROM users WHERE username = ?1",
-                    params![uname],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-            })
-            .await?;
-
-        let (user_id, db_username, stored_hash) = match row {
-            Some(r) => r,
-            None => {
-                // Run dummy hash for timing resistance.
-                let _ = check_password(password, "");
-                return Err(AuthError::Credentials);
-            }
-        };
-
-        if !check_password(password, &stored_hash) {
-            return Err(AuthError::Credentials);
-        }
-
-        let token = random_token(32);
-        let token_digest = sha256_hex(token.as_bytes());
-        let now = now_unix_ms();
-        let expires_at = now + SESSION_TTL_SECS * 1000;
-        let ip_owned = ip.to_owned();
-        let ua_owned = user_agent.chars().take(512).collect::<String>();
-
-        self.main
-            .write(move |tx| {
-                tx.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])?;
-                tx.execute(
-                    "INSERT INTO sessions(id, user_id, expires_at, ip, ua) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![token_digest, user_id, expires_at, ip_owned, ua_owned],
-                )?;
-                tx.execute(
-                    "UPDATE users SET last_login_at = ?1 WHERE id = ?2",
-                    params![now, user_id],
-                )?;
-                tx.execute(
-                    "INSERT INTO audit_logs(user_id, action, created_at) VALUES (?1, 'auth.login', ?2)",
-                    params![user_id, now],
-                )?;
-                Ok(())
-            })
-            .await?;
-
-        self.release_attempt(ip);
-        Ok(SessionInfo {
-            user_id,
-            username: db_username,
-            expires_at_ms: expires_at,
-            token,
-        })
-    }
-
-    pub async fn verify_session(&self, token: &str) -> Result<SessionInfo, AuthError> {
-        if token.len() != 43 {
-            return Err(AuthError::Session);
-        }
-        let token_digest = sha256_hex(token.as_bytes());
-        let now = now_unix_ms();
-        let row: Option<(i64, String, i64)> = self
-            .main
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT u.id, u.username, s.expires_at
-                     FROM sessions s JOIN users u ON u.id = s.user_id
-                     WHERE s.id = ?1 AND s.expires_at > ?2",
-                    params![token_digest, now],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-            })
-            .await?;
-
-        let Some((user_id, username, expires_at_ms)) = row else {
-            return Err(AuthError::Session);
-        };
-        Ok(SessionInfo {
-            user_id,
-            username,
-            expires_at_ms,
-            token: token.to_owned(),
-        })
-    }
-
-    pub async fn logout(&self, session: &SessionInfo) -> Result<(), AuthError> {
-        let token_digest = sha256_hex(session.token.as_bytes());
-        let user_id = session.user_id;
-        let now = now_unix_ms();
-        self.main
-            .write(move |tx| {
-                let deleted = tx.execute("DELETE FROM sessions WHERE id = ?1", params![token_digest])?;
-                if deleted > 0 {
-                    tx.execute(
-                        "INSERT INTO audit_logs(user_id, action, created_at) VALUES (?1, 'auth.logout', ?2)",
-                        params![user_id, now],
-                    )?;
+    pub fn new(main: SqliteStore, blocklist: Option<&std::path::Path>) -> std::io::Result<Self> {
+        let mut blocked = HashSet::new();
+        if let Some(path) = blocklist {
+            use std::io::{BufRead, BufReader};
+            for line in BufReader::new(std::fs::File::open(path)?).lines() {
+                let digest = line?;
+                if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "expected one SHA-256 digest per line",
+                    ));
                 }
+                blocked.insert(digest.to_ascii_lowercase());
+            }
+        }
+        Ok(Self {
+            main,
+            attempts: Mutex::new(Attempts::default()),
+            hash_slots: Arc::new(Semaphore::new(2)),
+            blocked,
+        })
+    }
+
+    fn allowed(&self, password: &str) -> bool {
+        valid_password(password) && !self.blocked.contains(&sha256_hex(password.as_bytes()))
+    }
+
+    // Keep the permit inside the blocking job even if the request is cancelled.
+    async fn hash_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, AuthError> {
+        let slot = self
+            .hash_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::RateLimit(2))?;
+        Ok(tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work()
+        })
+        .await
+        .map_err(DbError::from)?)
+    }
+
+    pub async fn bootstrap(&self, password: &str) -> Result<(), AuthError> {
+        let count = self
+            .main
+            .read(|db| db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0)))
+            .await?;
+        match count {
+            0 => (),
+            1 => return Ok(()),
+            _ => {
+                return Err(AuthError::Bootstrap(
+                    "检测到多个管理员，已停止启动以避免错误合并身份。".into(),
+                ))
+            }
+        }
+        if !self.allowed(password) {
+            return Err(AuthError::Bootstrap(format!(
+                "首次启动请设置 GH_ADMIN_PASSWORD 或 GH_ADMIN_PASSWORD_FILE。{}",
+                AuthError::PasswordPolicy
+            )));
+        }
+        let password = password.to_owned();
+        let hash = self.hash_job(move || encode_password(&password)).await?;
+        self.main
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO users(username,password_hash,created_at)
+                SELECT '',?1,?2 WHERE NOT EXISTS (SELECT 1 FROM users)",
+                    params![hash, now_unix_ms()],
+                )?;
                 Ok(())
             })
             .await?;
         Ok(())
     }
 
-    pub async fn change_password(
+    async fn authenticate(
         &self,
-        session: &SessionInfo,
-        current: &str,
-        new_password: &str,
-    ) -> Result<(), AuthError> {
-        if !valid_password(new_password) {
-            return Err(AuthError::PasswordPolicy);
-        }
-        let limit_key = format!("password:{}", session.user_id);
-        if !self.allow_attempt(&limit_key) {
-            return Err(AuthError::RateLimit);
-        }
-
-        let user_id = session.user_id;
-        let stored: Option<String> = self
+        password: &str,
+        ip: &str,
+        ua: &str,
+    ) -> Result<(i64, String), AuthError> {
+        let attempt = self
+            .attempts
+            .lock()
+            .expect("login attempts")
+            .reserve(ip, Instant::now())
+            .map_err(AuthError::RateLimit)?;
+        let (id, hash) = self
             .main
-            .read(move |conn| {
-                conn.query_row(
-                    "SELECT password_hash FROM users WHERE id = ?1",
-                    params![user_id],
-                    |r| r.get(0),
+            .read(|db| {
+                db.query_row(
+                    "SELECT id, password_hash FROM users WHERE (SELECT COUNT(*) FROM users)=1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()
+            })
+            .await?
+            .ok_or(AuthError::Credentials)?;
+        let candidate = password.to_owned();
+        let stored = hash.clone();
+        if password.is_empty()
+            || password.len() > 512
+            || !self
+                .hash_job(move || check_password(&candidate, &stored))
+                .await?
+        {
+            let limited = attempt >= 4;
+            if limited {
+                tracing::warn!(ip, attempt, "administrator password retries throttled");
+            }
+            let action = if limited {
+                "auth.throttled"
+            } else {
+                "auth.failed"
+            };
+            let detail = serde_json::json!({
+                "ip": ip, "ua": ua.chars().take(256).collect::<String>(), "attempt": attempt
+            })
+            .to_string();
+            self.main.write(move |tx| {
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id,action,detail_json,created_at) VALUES(?1,?2,?3,?4)",
+                    params![id, action, detail, now_unix_ms()],
+                )?;
+                Ok(())
+            }).await?;
+            return Err(AuthError::Credentials);
+        }
+        self.attempts.lock().expect("login attempts").success(ip);
+        Ok((id, hash))
+    }
+
+    pub async fn login(
+        &self,
+        password: &str,
+        replacement: Option<&str>,
+        ip: &str,
+        ua: &str,
+    ) -> Result<SessionInfo, AuthError> {
+        let (id, old) = self.authenticate(password, ip, ua).await?;
+        let must_change = !self.allowed(password);
+        let new_hash = if must_change {
+            let next = replacement.ok_or(AuthError::UpgradeRequired)?;
+            if !self.allowed(next) {
+                return Err(AuthError::PasswordPolicy);
+            }
+            let next = next.to_owned();
+            Some(self.hash_job(move || encode_password(&next)).await?)
+        } else if replacement.is_some() {
+            return Err(AuthError::SamePassword);
+        } else if old.starts_with(LEGACY_PREFIX) {
+            let pw = password.to_owned();
+            Some(self.hash_job(move || encode_password(&pw)).await?)
+        } else {
+            None
+        };
+
+        let token = random_token(32);
+        let digest = sha256_hex(token.as_bytes());
+        let now = now_unix_ms();
+        let expires = now + SESSION_TTL_SECS * 1000;
+        let ip = ip.to_owned();
+        let ua: String = ua.chars().take(256).collect();
+        let saved = self
+            .main
+            .write(move |tx| {
+                // Compare again under the writer lock so a concurrent password change wins.
+                if tx.execute(
+                    "UPDATE users SET last_login_at=?1,password_hash=COALESCE(?2,password_hash)
+                WHERE id=?3 AND password_hash=?4",
+                    params![now, new_hash, id, old],
+                )? == 0
+                {
+                    return Ok(false);
+                }
+                if must_change {
+                    revoke_after_change(tx, id, now)?;
+                }
+                tx.execute(
+                    "INSERT INTO sessions(id,user_id,expires_at,ip,ua,last_activity,verified_at)
+                        VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                    params![digest, id, expires, ip, ua, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+                VALUES (?1,'auth.login',json_object('ip',?2,'ua',?3),?4)",
+                    params![id, ip, ua, now],
+                )?;
+                Ok(true)
+            })
+            .await?;
+        if !saved {
+            return Err(AuthError::Credentials);
+        }
+        Ok(SessionInfo {
+            user_id: id,
+            expires_at_ms: expires,
+            verified_at: now,
+            token,
+        })
+    }
+
+    /// Passive verification, including SSE, WebSocket checks and background refresh, never renews idle time.
+    pub async fn verify_session(&self, token: &str) -> Result<SessionInfo, AuthError> {
+        if token.len() != 43 {
+            return Err(AuthError::Session);
+        }
+        let digest = sha256_hex(token.as_bytes());
+        let row = self
+            .main
+            .read(move |db| {
+                let now = now_unix_ms();
+                db.query_row(
+                    "SELECT user_id,expires_at,verified_at FROM sessions
+                WHERE id=?1 AND expires_at>?2 AND last_activity>?3",
+                    params![digest, now, now - IDLE_MS],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
             })
             .await?;
-        let Some(stored_hash) = stored else {
+        let (user_id, expires_at_ms, verified_at) = row.ok_or(AuthError::Session)?;
+        Ok(SessionInfo {
+            user_id,
+            expires_at_ms,
+            verified_at,
+            token: token.to_owned(),
+        })
+    }
+
+    pub async fn activity(&self, session: &SessionInfo) -> Result<(), AuthError> {
+        let digest = sha256_hex(session.token.as_bytes());
+        let changed=self.main.write(move|tx|{
+            let now=now_unix_ms();
+            tx.execute("UPDATE sessions SET last_activity=?1 WHERE id=?2 AND expires_at>?1 AND last_activity>?3",
+                params![now,digest,now-IDLE_MS])
+        }).await?;
+        if changed == 0 {
             return Err(AuthError::Session);
+        }
+        Ok(())
+    }
+
+    pub async fn expire_sessions(&self) -> Result<(), AuthError> {
+        self.main
+            .write(|tx| {
+                let now = now_unix_ms();
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+                SELECT user_id,'auth.expired',json_object('ip',ip),?1 FROM sessions
+                WHERE expires_at<=?1 OR last_activity<=?2",
+                    params![now, now - IDLE_MS],
+                )?;
+                tx.execute(
+                    "DELETE FROM sessions WHERE expires_at<=?1 OR last_activity<=?2",
+                    params![now, now - IDLE_MS],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn logout(&self, session: &SessionInfo) -> Result<(), AuthError> {
+        let digest = sha256_hex(session.token.as_bytes());
+        self.main
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+                SELECT user_id,'auth.logout',json_object('ip',ip),?1 FROM sessions WHERE id=?2",
+                    params![now_unix_ms(), digest],
+                )?;
+                tx.execute("DELETE FROM sessions WHERE id=?1", [digest])?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn confirm_password(
+        &self,
+        session: &SessionInfo,
+        current: &str,
+        replacement: Option<&str>,
+        ip: &str,
+        ua: &str,
+    ) -> Result<(), AuthError> {
+        let (id, old) = self
+            .authenticate(current, ip, ua)
+            .await
+            .map_err(|e| match e {
+                AuthError::Credentials => AuthError::CurrentPassword,
+                other => other,
+            })?;
+        if id != session.user_id {
+            return Err(AuthError::Session);
+        }
+        let new_hash = if let Some(next) = replacement {
+            if !self.allowed(next) {
+                return Err(AuthError::PasswordPolicy);
+            }
+            if current == next {
+                return Err(AuthError::SamePassword);
+            }
+            let next = next.to_owned();
+            Some(self.hash_job(move || encode_password(&next)).await?)
+        } else {
+            None
         };
-        if current.is_empty() || current.len() > 256 || !check_password(current, &stored_hash) {
-            return Err(AuthError::Credentials);
-        }
-        if current == new_password {
-            self.release_attempt(&limit_key);
-            return Err(AuthError::SamePassword);
-        }
-
-        let new_hash = encode_password(new_password);
-        let token_digest = sha256_hex(session.token.as_bytes());
-        let now = now_unix_ms();
-
+        let digest = sha256_hex(session.token.as_bytes());
+        let ip = ip.to_owned();
         let updated = self
             .main
             .write(move |tx| {
-                let count = tx.execute(
-                    "UPDATE users SET password_hash = ?1 WHERE id = ?2 AND password_hash = ?3
-                     AND EXISTS (SELECT 1 FROM sessions WHERE id = ?4 AND user_id = users.id AND expires_at > ?5)",
-                    params![new_hash, user_id, stored_hash, token_digest, now],
+                let now = now_unix_ms();
+                let live = tx.execute(
+                    "UPDATE sessions SET verified_at=?1,last_activity=?1
+                 WHERE id=?2 AND user_id=?3 AND expires_at>?1 AND last_activity>?4
+                 AND EXISTS(SELECT 1 FROM users WHERE id=?3 AND password_hash=?5)",
+                    params![now, digest, id, now - IDLE_MS, old],
                 )?;
-                if count > 0 {
-                    tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
-                    tx.execute("DELETE FROM mcp_credentials WHERE user_id = ?1", params![user_id])?;
+                if live == 0 {
+                    return Ok(false);
+                }
+                if let Some(hash) = new_hash {
                     tx.execute(
-                        "INSERT INTO audit_logs(user_id, action, created_at) VALUES (?1, 'auth.password_change', ?2)",
-                        params![user_id, now],
+                        "UPDATE users SET password_hash=?1 WHERE id=?2",
+                        params![hash, id],
+                    )?;
+                    revoke_after_change(tx, id, now)?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
+                     VALUES(?1,'auth.reauthenticated',json_object('ip',?2),?3)",
+                        params![id, ip, now],
                     )?;
                 }
-                Ok(count)
+                Ok(true)
             })
             .await?;
-
-        self.release_attempt(&limit_key);
-        if updated == 0 {
+        if !updated {
             return Err(AuthError::Session);
         }
         Ok(())
@@ -321,12 +426,18 @@ impl AuthService {
         Ok(created.unwrap_or(0))
     }
 
-    pub async fn issue_mcp_token(&self, user_id: i64) -> Result<(i64, String), AuthError> {
+    pub async fn issue_mcp_token(&self, session: &SessionInfo) -> Result<(i64, String), AuthError> {
+        let user_id = session.user_id;
+        let digest = sha256_hex(session.token.as_bytes());
         let raw_token = random_token(32);
         let token_hash = sha256_hex(raw_token.as_bytes());
         let now = now_unix_ms();
-        self.main
+        let issued = self.main
             .write(move |tx| {
+                let live = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND user_id=?2
+                    AND expires_at>?3 AND last_activity>?4 AND verified_at>?5)",
+                    params![digest,user_id,now,now-IDLE_MS,now-RECENT_MS], |r|r.get::<_,bool>(0))?;
+                if !live { return Ok(false); }
                 tx.execute(
                     "INSERT INTO mcp_credentials(user_id, token_hash, created_at)
                      VALUES (?1, ?2, ?3)
@@ -337,9 +448,12 @@ impl AuthService {
                     "INSERT INTO audit_logs(user_id, action, created_at) VALUES (?1, 'mcp.token_issue', ?2)",
                     params![user_id, now],
                 )?;
-                Ok(())
+                Ok(true)
             })
             .await?;
+        if !issued {
+            return Err(AuthError::Session);
+        }
         Ok((now, raw_token))
     }
 
@@ -376,99 +490,14 @@ impl AuthService {
             .await?;
         uid.ok_or(AuthError::Session)
     }
-
-    fn allow_attempt(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let mut map = self.attempts.lock().expect("attempts lock");
-        map.retain(|_, v| v.until > now);
-        let entry = map.entry(key.to_owned()).or_insert(RateEntry {
-            until: now + Duration::from_secs(60),
-            count: 0,
-        });
-        if entry.count >= 5 {
-            return false;
-        }
-        entry.count += 1;
-        true
-    }
-
-    fn release_attempt(&self, key: &str) {
-        let mut map = self.attempts.lock().expect("attempts lock");
-        if let Some(entry) = map.get_mut(key) {
-            if entry.count <= 1 {
-                map.remove(key);
-            } else {
-                entry.count -= 1;
-            }
-        }
-    }
 }
 
-pub fn valid_password(password: &str) -> bool {
-    password.chars().count() >= 12 && password.len() <= 256
-}
-
-pub fn encode_password(password: &str) -> String {
-    let mut salt = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut salt);
-    let key = argon2id_key(password, &salt);
-    format!(
-        "{HASH_PREFIX}{}${}",
-        STANDARD_NO_PAD.encode(salt),
-        STANDARD_NO_PAD.encode(key)
-    )
-}
-
-pub fn check_password(password: &str, stored: &str) -> bool {
-    let mut salt = [0u8; 16];
-    let mut expected = [0u8; 32];
-    let mut valid = false;
-
-    if let Some(rest) = stored.strip_prefix(HASH_PREFIX) {
-        if let Some((salt_part, hash_part)) = rest.split_once('$') {
-            if let (Ok(ds), Ok(dh)) = (
-                STANDARD_NO_PAD.decode(salt_part),
-                STANDARD_NO_PAD.decode(hash_part),
-            ) {
-                if ds.len() == 16 && dh.len() == 32 {
-                    salt.copy_from_slice(&ds);
-                    expected.copy_from_slice(&dh);
-                    valid = true;
-                }
-            }
-        }
-    }
-
-    let computed = argon2id_key(password, &salt);
-    let matches = bool::from(computed.ct_eq(&expected));
-    valid && matches
-}
-
-fn argon2id_key(password: &str, salt: &[u8; 16]) -> [u8; 32] {
-    let params = Params::new(19_456, 2, 1, Some(32)).expect("valid argon2id params");
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; 32];
-    argon
-        .hash_password_into(password.as_bytes(), salt, &mut out)
-        .expect("argon2id hashing");
-    out
-}
-
-pub fn random_token(num_bytes: usize) -> String {
-    let mut b = vec![0u8; num_bytes];
-    rand::thread_rng().fill_bytes(&mut b);
-    URL_SAFE_NO_PAD.encode(b)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn argon2id_format_matches_go_prefix_and_verifies() {
-        let encoded = encode_password("super-secure-pass-123");
-        assert!(encoded.starts_with(HASH_PREFIX));
-        assert!(check_password("super-secure-pass-123", &encoded));
-        assert!(!check_password("wrong-password-12345", &encoded));
-    }
+fn revoke_after_change(tx: &rusqlite::Transaction<'_>, id: i64, now: i64) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM sessions WHERE user_id=?1", [id])?;
+    tx.execute("DELETE FROM mcp_credentials WHERE user_id=?1", [id])?;
+    tx.execute(
+        "INSERT INTO audit_logs(user_id,action,created_at) VALUES(?1,'auth.password_change',?2)",
+        params![id, now],
+    )?;
+    Ok(())
 }

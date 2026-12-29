@@ -238,7 +238,7 @@ export function WorkspaceShell({
       {
         id: 'nav-settings',
         label: '系统设置',
-        description: '模型、存储、账号、MCP、音频与探针',
+        description: '模型、存储、安全、MCP、音频与探针',
         leftSection: <Settings size={16} />,
         onClick: () => goTo(settingsPath('model')),
       },
@@ -569,15 +569,18 @@ export function WorkspaceShell({
                     color="gray"
                     size="xs"
                     px="xs"
+                    aria-label="管理菜单"
                     leftSection={<User size={15} />}
                   >
                     <Text size="xs" fw={500} truncate maw={88} visibleFrom="xs">
-                      {session.username}
+                      管理
                     </Text>
                   </Button>
                 </Menu.Target>
                 <Menu.Dropdown>
-                  <Menu.Label>{session.username}</Menu.Label>
+                  <Menu.Item leftSection={<User size={14} />} onClick={() => goTo(settingsPath('security'))}>
+                    安全与外观
+                  </Menu.Item>
                   <Menu.Item leftSection={<Settings size={14} />} onClick={() => goTo(settingsPath('model'))}>
                     系统设置
                   </Menu.Item>

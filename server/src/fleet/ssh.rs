@@ -219,7 +219,20 @@ pub async fn disconnect_ssh_device(
     device_id: &str,
     user_id: i64,
 ) -> Result<bool, SshError> {
+    persist_ssh_disconnect(main, device_id, Some(user_id)).await
+}
+
+pub(super) async fn persist_ssh_disconnect(
+    main: &SqliteStore,
+    device_id: &str,
+    actor: Option<i64>,
+) -> Result<bool, SshError> {
     let dev = device_id.to_owned();
+    let detail = if actor.is_some() {
+        "{}"
+    } else {
+        r#"{"reason":"idle_timeout"}"#
+    };
     let now = now_unix_ms();
     let changed = main
         .write(move |tx| {
@@ -236,8 +249,8 @@ pub async fn disconnect_ssh_device(
             )?;
             tx.execute(
                 "INSERT INTO audit_logs(user_id, device_id, action, detail_json, created_at)
-                 VALUES (?1, ?2, 'ssh.disconnect', '{}', ?3)",
-                params![user_id, dev, now],
+                 VALUES (?1, ?2, 'ssh.disconnect', ?3, ?4)",
+                params![actor, dev, detail, now],
             )?;
             crate::workbench::events::record_change_in_tx(tx, &dev)?;
             Ok(true)

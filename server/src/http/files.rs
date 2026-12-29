@@ -47,6 +47,11 @@ pub(super) async fn files(
             .filter(|s| s.phase == SshSessionPhase::Ready && !s.host_key_fp.is_empty())
             .ok_or_else(|| ApiError::conflict("请先连接 SSH 并确认主机指纹。"))?;
         let generation = session.generation;
+        let _activity = state
+            .ssh_sessions
+            .begin_operation(&device, generation)
+            .await
+            .ok_or_else(|| ApiError::conflict("SSH 连接已变更，请重新连接。"))?;
         let result = match session.mode {
             SshTransportMode::Direct => {
                 static CONNECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);

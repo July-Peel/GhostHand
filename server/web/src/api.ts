@@ -1,4 +1,4 @@
-export type Session = { username: string; csrf_token: string; expires_at: number }
+export type Session = { csrf_token: string; expires_at: number }
 export type SystemSettings = {
   webdav: { url: string; username: string; password: string }
   llm: { base_url: string; model: string; api_key: string; instructions: string; default_instructions: string; compact_threshold: number; max_brain_steps: number }
@@ -187,8 +187,25 @@ export function requestError(path: string, status: number, body: { error?: strin
   return new ApiError(status, body?.error ?? fallback)
 }
 
+let pendingVerification: Promise<boolean> | undefined
+
+export function verifyAccess() {
+  if (!pendingVerification) {
+    pendingVerification = new Promise<boolean>(resolve => {
+      const handled = !window.dispatchEvent(new CustomEvent('ghosthand:verify', { cancelable: true, detail: resolve }))
+      if (!handled) resolve(false)
+    }).finally(() => { pendingVerification = undefined })
+  }
+  return pendingVerification
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, init)
+  let response = await fetch(path, init)
+  // The server issues 428 only before the protected handler runs.
+  if (response.status === 428 && path !== '/api/session/verify' && !init?.signal?.aborted) {
+    if (!await verifyAccess()) throw new ApiError(428, '已取消验证，本次操作未执行。')
+    response = await fetch(path, init)
+  }
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { error?: string } | null
     throw requestError(path, response.status, body)
@@ -224,7 +241,11 @@ export const api = {
       throw error
     }
   },
-  login: (username: string, password: string) => request<Session>('/api/login', post({ username, password })),
+  login: (password: string, new_password?: string) => request<Session>('/api/login', post({ password, new_password })),
+  activity: (csrf: string) => request<void>('/api/session/activity', post({}, csrf)),
+  verify: (password: string, csrf: string) => request<void>('/api/session/verify', post({ password }, csrf)),
+  securityEvents: (signal: AbortSignal) =>
+    request<{ action: string; time: number; ip?: string; ua?: string; route?: string }[]>('/api/security/events', { signal }),
   logout: (csrf: string) => request<void>('/api/logout', post({}, csrf)),
   settings: (signal: AbortSignal) => request<SystemSettings>('/api/settings', { signal }),
   mcpTokenStatus: (signal: AbortSignal) => request<{ created_at: number }>('/api/settings/mcp', { signal }),

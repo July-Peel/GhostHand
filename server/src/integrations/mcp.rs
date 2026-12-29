@@ -1399,6 +1399,11 @@ pub(crate) async fn dispatch_device_mcp_tool(
         {
             return Err("SSH 会话尚未通过主机身份核验。".into());
         }
+        let _activity = state
+            .ssh_sessions
+            .begin_operation(device_id, expected_generation)
+            .await
+            .ok_or_else(|| "SSH 连接已变更，请重新连接。".to_owned())?;
         match ssh_rec.mode {
             crate::fleet::SshTransportMode::Direct => {
                 let res = crate::fleet::execute_direct_ssh_tool(

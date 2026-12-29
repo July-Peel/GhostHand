@@ -8,7 +8,7 @@ use axum::extract::{
     ConnectInfo, FromRequest, Multipart, Path, Query, Request, State, WebSocketUpgrade,
 };
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
-use axum::middleware;
+use axum::{middleware, Extension};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::BroadcastStream;
 
+use super::security::{self, Client};
 use crate::agents::{
     build_pairing_info, clear_device_operations, delete_device, get_connection_history,
     queue_operation, redeem_pairing, rename_device, restore_device, revoke_device, DeviceOpError,
@@ -33,7 +34,7 @@ use crate::fleet::{
 };
 use crate::http::errors::ApiError;
 use crate::http::limits::security_headers_middleware;
-use crate::http::session::{AppState, AuthSession, McpAuth};
+use crate::http::session::{AppState, AuthSession, McpAuth, RecentSession};
 use crate::http::sse::CoreSseEvent;
 use crate::http::static_web::serve_static_request;
 use crate::integrations::{
@@ -66,12 +67,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/api/health/db", get(db_health))
         // Auth
-        .route("/api/login", post(login))
+        .route("/api/login", post(login).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/api/session/activity", post(security::activity))
+        .route("/api/session/verify", post(security::reauthenticate).layer(axum::extract::DefaultBodyLimit::max(4096)))
+        .route("/api/security/events", get(security::audit))
         .route("/api/session", get(get_session))
         .route("/api/logout", post(logout))
         // Settings & MCP
         .route("/api/settings", get(get_settings))
-        .route("/api/settings/password", post(change_password))
+        .route("/api/settings/password", post(change_password).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .route("/api/settings/webdav", post(save_webdav))
         .route("/api/settings/llm", post(save_llm))
         .route(
@@ -217,6 +221,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::http::legacy_routes::build_legacy_v1_router())
         // SPA static fallback
         .fallback(static_fallback)
+        .layer(middleware::from_fn_with_state(state.clone(), security::protect))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -244,40 +249,30 @@ async fn db_health(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LoginInput {
-    username: String,
     password: String,
+    new_password: Option<String>,
 }
 
 async fn login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Extension(client): Extension<Client>,
     Json(input): Json<LoginInput>,
 ) -> Result<Response, ApiError> {
-    let username = input.username.trim();
-    if username.is_empty()
-        || username.chars().count() > 64
-        || input.password.is_empty()
-        || input.password.len() > 256
-    {
-        return Err(ApiError::bad_request("请填写有效的用户名和密码。"));
+    let session = state.auth.login(
+        &input.password,
+        input.new_password.as_deref(),
+        &client.ip,
+        &client.ua,
+    ).await?;
+    if input.new_password.is_some() {
+        state.mcp_streams.close_user(session.user_id).await;
     }
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .unwrap_or("127.0.0.1")
-        .trim();
-    let ua = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let session = state.auth.login(username, &input.password, ip, ua).await?;
     let secure = is_https_request(&headers, state.config.secure_origin);
     let cookie = build_set_cookie(&session.token, SESSION_TTL_SECS, secure);
     let body = Json(json!({
-        "username": session.username,
         "csrf_token": derive_csrf(&session.token),
         "expires_at": session.expires_at_ms
     }));
@@ -290,7 +285,6 @@ async fn login(
 
 async fn get_session(AuthSession(session): AuthSession) -> Json<Value> {
     Json(json!({
-        "username": session.username,
         "csrf_token": derive_csrf(&session.token),
         "expires_at": session.expires_at_ms
     }))
@@ -313,7 +307,7 @@ async fn logout(
 }
 
 async fn get_settings(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let dto = read_system_settings(&state.stores.main, &state.cipher).await?;
@@ -329,18 +323,25 @@ struct ChangePasswordInput {
 async fn change_password(
     AuthSession(session): AuthSession,
     State(state): State<AppState>,
+    Extension(client): Extension<Client>,
+    headers: HeaderMap,
     Json(input): Json<ChangePasswordInput>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     state
         .auth
-        .change_password(&session, &input.current_password, &input.new_password)
+        .confirm_password(&session, &input.current_password, Some(&input.new_password), &client.ip, &client.ua)
         .await?;
     state.mcp_streams.close_user(session.user_id).await;
-    Ok(StatusCode::NO_CONTENT)
+    let secure = is_https_request(&headers, state.config.secure_origin);
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&build_set_cookie("", -1, secure)) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    Ok(response)
 }
 
 async fn save_webdav(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Json(input): Json<SaveWebDavInput>,
 ) -> Result<StatusCode, ApiError> {
@@ -351,7 +352,7 @@ async fn save_webdav(
 }
 
 async fn save_llm(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Json(input): Json<SaveLlmInput>,
 ) -> Result<StatusCode, ApiError> {
@@ -375,13 +376,13 @@ struct McpTokenAction {
 }
 
 async fn change_mcp_token(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Json(input): Json<McpTokenAction>,
 ) -> Result<Json<Value>, ApiError> {
     match input.action.as_str() {
         "issue" => {
-            let (created_at, token) = state.auth.issue_mcp_token(session.user_id).await?;
+            let (created_at, token) = state.auth.issue_mcp_token(&session).await?;
             state.mcp_streams.close_user(session.user_id).await;
             Ok(Json(json!({ "created_at": created_at, "token": token })))
         }
@@ -395,7 +396,7 @@ async fn change_mcp_token(
 }
 
 async fn mcp_http(
-    McpAuth { user_id }: McpAuth,
+    McpAuth { user_id, .. }: McpAuth,
     State(state): State<AppState>,
     Query(query): Query<crate::integrations::McpQuery>,
     headers: HeaderMap,
@@ -424,7 +425,7 @@ async fn mcp_http(
     }
 }
 
-async fn session_ended(state: AppState, session: crate::auth::SessionInfo) {
+pub(super) async fn session_ended(state: AppState, session: crate::auth::SessionInfo) {
     loop {
         let left = session.expires_at_ms.saturating_sub(now_unix_ms());
         if left <= 0 {
@@ -845,7 +846,7 @@ async fn probes_live_sse(
 }
 
 async fn get_pairing(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Json<Value> {
@@ -855,7 +856,7 @@ async fn get_pairing(
 }
 
 async fn rotate_pairing(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
@@ -993,7 +994,7 @@ struct PolicyInput {
 }
 
 async fn post_device_policy(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
     Json(input): Json<PolicyInput>,
@@ -1070,7 +1071,7 @@ async fn post_clear_device_operations(
 }
 
 async fn post_revoke_device(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -1087,7 +1088,7 @@ async fn post_revoke_device(
 }
 
 async fn post_restore_device(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -1099,7 +1100,7 @@ async fn post_restore_device(
 }
 
 async fn post_delete_device(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -1122,7 +1123,7 @@ async fn post_delete_device(
 }
 
 async fn post_create_ssh(
-    AuthSession(_): AuthSession,
+    RecentSession(_): RecentSession,
     State(state): State<AppState>,
     Json(input): Json<CreateSshInput>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1166,7 +1167,7 @@ async fn get_device_ssh(
 }
 
 async fn confirm_device_ssh_key(
-    AuthSession(session): AuthSession,
+    RecentSession(session): RecentSession,
     State(state): State<AppState>,
     Path(device): Path<String>,
     Json(pending): Json<crate::fleet::PendingHostKey>,

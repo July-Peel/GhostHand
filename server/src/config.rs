@@ -12,18 +12,24 @@ pub enum ConfigError {
     InvalidPublicUrl,
     #[error("GH_TLS_FINGERPRINT must be a 64-char hex SHA-256 fingerprint for an HTTPS origin")]
     InvalidTlsFingerprint,
+    #[error("invalid IP address in {0}")]
+    InvalidAddress(&'static str),
+    #[error("configure exactly one bootstrap password source and check file permissions")]
+    PasswordSource,
     #[error("invalid boolean environment variable `{name}`: `{value}`")]
     InvalidBool { name: &'static str, value: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub listen_addr: String,
     pub public_origin: String,
     pub secure_origin: bool,
     pub data_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
-    pub admin_user: String,
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    pub admin_ips: Vec<std::net::IpAddr>,
+    pub password_blocklist: Option<PathBuf>,
     pub admin_password: String,
     pub tls_fingerprint: String,
     pub demo_devices: bool,
@@ -49,8 +55,17 @@ impl ServerConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
-        let admin_user = env_or("GH_ADMIN_USER", "admin").trim().to_owned();
-        let admin_password = env_or("GH_ADMIN_PASSWORD", "");
+        let mut admin_password = env_or("GH_ADMIN_PASSWORD", "");
+        let file = env_or("GH_ADMIN_PASSWORD_FILE", "");
+        if !file.is_empty() {
+            if !admin_password.is_empty() {
+                return Err(ConfigError::PasswordSource);
+            }
+            admin_password = std::fs::read_to_string(file)
+                .map_err(|_| ConfigError::PasswordSource)?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned();
+        }
         let demo_devices = parse_bool_env("GH_DEMO_DEVICES", true)?;
         let behind_cloudflare = parse_bool_env("GH_BEHIND_CLOUDFLARE", false)?;
         let probe_allow_private = parse_bool_env("GH_PROBE_ALLOW_PRIVATE", false)?;
@@ -76,7 +91,11 @@ impl ServerConfig {
             secure_origin,
             data_dir,
             web_dir,
-            admin_user,
+            trusted_proxies: ip_list("GH_TRUSTED_PROXIES")?,
+            admin_ips: ip_list("GH_ADMIN_IPS")?,
+            password_blocklist: env::var_os("GH_PASSWORD_BLOCKLIST_FILE")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
             admin_password,
             tls_fingerprint: fingerprint,
             demo_devices,
@@ -95,8 +114,10 @@ impl ServerConfig {
             secure_origin: false,
             data_dir,
             web_dir: None,
-            admin_user: "admin".to_owned(),
-            admin_password: "test-admin-password-123".to_owned(),
+            trusted_proxies: vec![],
+            admin_ips: vec![],
+            password_blocklist: None,
+            admin_password: "Test-admin-password-123!".to_owned(),
             tls_fingerprint: String::new(),
             demo_devices: false,
             behind_cloudflare: false,
@@ -105,6 +126,19 @@ impl ServerConfig {
             read_only_verify: false,
         }
     }
+}
+
+fn ip_list(name: &'static str) -> Result<Vec<std::net::IpAddr>, ConfigError> {
+    env_or(name, "")
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<std::net::IpAddr>()
+                .map(|ip| ip.to_canonical())
+                .map_err(|_| ConfigError::InvalidAddress(name))
+        })
+        .collect()
 }
 
 fn env_or(key: &str, default: &str) -> String {

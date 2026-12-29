@@ -15,6 +15,8 @@ export function runRouteTests() {
   assert.deepEqual(parseRoute('/chat'), { kind: 'free_chat' })
   assert.deepEqual(parseRoute('/settings'), { kind: 'settings', section: 'model' })
   assert.deepEqual(parseRoute('/settings/audio'), { kind: 'settings', section: 'audio' })
+  assert.deepEqual(parseRoute('/settings/security'), { kind: 'settings', section: 'security' })
+  assert.deepEqual(parseRoute('/settings/account'), { kind: 'settings', section: 'security' })
   assert.equal(parseRoute('/devices/new/chat').kind, 'not_found')
   assert.equal(parseRoute('/api/unknown').kind, 'not_found')
 

@@ -52,6 +52,10 @@ pub struct SshSessionRecord {
     pub arch: String,
     /// 建立连接的 Unix 毫秒时间戳。
     pub connected_at: i64,
+    /// 空闲时间使用单调时钟，只统计本代连接的实际操作。
+    pub(crate) last_activity: Instant,
+    pub(crate) in_flight: usize,
+    pub(crate) cancelled: tokio_util::sync::CancellationToken,
 }
 
 /// SSH 重连 API 与 MCP `ssh_connect` 工具返回的结果模型。
