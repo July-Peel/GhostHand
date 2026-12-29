@@ -579,7 +579,7 @@ export function DeviceOperations({ device, session }: { device: Device; session:
                     <Badge size="xs" color={stateColor}>
                       {op.kind === 'agent.uninstall' && op.state === 'succeeded' ? '已接管清理' : operationStates[op.state]}
                     </Badge>
-                    {op.detail && (op.state === 'failed' || op.state === 'unknown' || op.kind === 'agent.update') && (
+                    {op.detail && (op.state === 'failed' || op.state === 'unknown' || op.kind === 'agent.update' || op.kind === 'android.apk_update') && (
                       <Text size="xs" c="dimmed">{op.detail}</Text>
                     )}
                   </Group>

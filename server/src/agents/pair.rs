@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::auth::AgentKeys;
 use crate::db::{DbError, SqliteStore};
 
-pub(crate) const LINUX_UPDATE_RECONNECT: &str = "等待节点重新连接并核对 Core 摘要。";
+pub(crate) const CORE_UPDATE_RECONNECT: &str = "等待节点重新连接并核对 Core 摘要。";
 
 #[derive(Debug, Error)]
 pub enum PairError {
@@ -193,20 +193,20 @@ pub async fn redeem_pairing(
                     .map_err(DbError::Sqlite)?;
                 crate::fleet::retire_host_devices(tx, &dev_id, now).map_err(DbError::Sqlite)?;
                 crate::workbench::tasks::retire_device_tasks(tx, &dev_id, now).map_err(DbError::Sqlite)?;
-                // Legacy Linux Core restarts without a staging receipt. Keep the operation
-                // until hello matches the running image, or the normal trial timeout expires.
-                if platform == "linux" {
+                // Linux and Android re-enroll on restart. A lost staging receipt
+                // must not discard the operation before Hello can match its digest.
+                if platform == "linux" || platform == "android" {
                     tx.execute("UPDATE device_operations SET detail=?2
                         WHERE device_id=?1 AND state='queued' AND kind='agent.update'
                           AND detail='' AND release_id IS NOT NULL",
-                        params![dev_id, LINUX_UPDATE_RECONNECT]).map_err(DbError::Sqlite)?;
+                        params![dev_id, CORE_UPDATE_RECONNECT]).map_err(DbError::Sqlite)?;
                 }
                 tx.execute("UPDATE device_operations SET state='unknown',finished_at=?1,
                     detail='设备已重新配对，旧操作未收到最终回执。',ticket_hash=NULL,ticket_expiry=NULL
                     WHERE device_id=?2 AND state='queued'
                       AND NOT (kind='agent.update' AND (detail LIKE 'stage=staged:%' OR detail=?3))
                       AND NOT (kind='agent.rollback' AND detail LIKE 'stage=rollback_requested:%')",
-                    params![now,dev_id,LINUX_UPDATE_RECONNECT]).map_err(DbError::Sqlite)?;
+                    params![now,dev_id,CORE_UPDATE_RECONNECT]).map_err(DbError::Sqlite)?;
                 tx.execute(
                     "UPDATE device_sessions SET disconnected_at=?1, reason='repaired'
                      WHERE device_id=?2 AND disconnected_at IS NULL", params![now, dev_id],

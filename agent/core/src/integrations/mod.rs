@@ -1,5 +1,6 @@
 //! External Core integrations: signed binary updates, terminal sessions, SSH guard, and browser status.
 
+mod android_update;
 pub mod browser;
 pub mod browser_bridge;
 pub mod browser_models;

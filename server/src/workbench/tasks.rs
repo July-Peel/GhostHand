@@ -409,7 +409,7 @@ pub(crate) fn sweep_in_tx(
            AND created_at<=?2-1500000 RETURNING device_id,id,kind",
     )?;
     let trials = expired_trials
-        .query_map(params![crate::agents::hub::TRIAL_TIMEOUT, now, crate::agents::pair::LINUX_UPDATE_RECONNECT], |r| {
+        .query_map(params![crate::agents::hub::TRIAL_TIMEOUT, now, crate::agents::pair::CORE_UPDATE_RECONNECT], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

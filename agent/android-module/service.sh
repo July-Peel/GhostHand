@@ -10,32 +10,83 @@ export HOME="$GH_DIR" TMPDIR="$GH_DIR/tmp" SHELL=/system/bin/sh
 trial_file=$GH_RUN/core-trial
 previous=$GH_CORE.prev
 
+valid_stage() {
+    op=${stage##*-}
+    [ "${#op}" = 26 ] || return 1
+    case "$op" in *[!0123456789ABCDEFGHJKMNPQRSTVWXYZ]*) return 1 ;; esac
+    [ "$stage" = "$GH_DIR/bin/.ghosthand-core-update-$op" ] &&
+        [ -d "$stage" ] && [ ! -L "$stage" ] &&
+        [ -f "$stage/expected" ] && [ ! -L "$stage/expected" ]
+}
+
 if [ "$1" = "--apply-update" ]; then
     stage=$2
-    case "$stage" in "$GH_DIR/bin/.ghosthand-core-update-"*) ;; *) exit 1 ;; esac
-    case "$stage" in *'..'*|*'/.'*'/.'*) exit 1 ;; esac
-    [ "$(dirname "$stage")" = "$GH_DIR/bin" ] || exit 1
-    [ -d "$stage" ] && [ -f "$stage/ghosthand-core" ] && [ -f "$stage/expected" ] || exit 1
-    core_pid && [ "$gh_pid" = "$3" ] || exit 1
-    [ ! -e "$trial_file" ] || exit 1
+    valid_stage && [ -f "$stage/ghosthand-core" ] && [ ! -L "$stage/ghosthand-core" ] || exit 1
+    service_pid && core_pid && [ "$gh_pid" = "$3" ] || exit 1
+    [ ! -e "$trial_file" ] && [ ! -e "$stage/ready" ] || exit 1
     actual=$(sha256sum "$stage/ghosthand-core") || exit 1
-    [ "${actual%% *}" = "$(cat "$stage/expected")" ] || exit 1
+    target=${actual%% *}
+    [ "$target" = "$(cat "$stage/expected")" ] || exit 1
     [ "$("$stage/ghosthand-core" --check-core-update android)" = core-binary ] || exit 1
+    old=$(sha256sum "$GH_CORE") || exit 1
+    running=$(sha256sum "/proc/$3/exe") || exit 1
+    [ "${running%% *}" = "${old%% *}" ] && [ "$target" != "${old%% *}" ] || exit 1
     cp "$GH_CORE" "$previous.new" &&
         chmod 0700 "$previous.new" &&
         mv -f "$previous.new" "$previous" || exit 1
-    printf '%s\n' "$stage" > "$trial_file.new" &&
+    printf '%s %s %s\n' "$op" "$target" "${old%% *}" > "$GH_RUN/core-record.new" &&
+        mv -f "$GH_RUN/core-record.new" "$GH_RUN/core-record" &&
+        rm -f "$GH_RUN/core-rollback" || exit 1
+    printf '%s\n' "$(( $(date +%s) + 300 ))" > "$stage/deadline" &&
+        printf '%s\n' "$stage" > "$trial_file.new" &&
         mv -f "$trial_file.new" "$trial_file" || exit 1
     if ! mv -f "$stage/ghosthand-core" "$GH_CORE"; then
         rm -f "$trial_file"
         exit 1
     fi
     log_line "Core update staged"
+    [ "$4" = "--defer-restart" ] && exit 0
     kill -TERM "$3" || exit 1
-    # Keep the updater alive until the old Core receives its shutdown signal.
-    sleep 2
     exit 0
 fi
+
+# Also called synchronously before starting each child. A candidate that
+# immediately crashes must not outrun the timeout watcher on every restart.
+settle_trial() {
+    [ -s "$trial_file" ] || return 0
+    read -r stage < "$trial_file" && valid_stage || return 1
+    read -r record_id target fallback < "$GH_RUN/core-record" || return 1
+    [ "$record_id" = "$op" ] && [ "$target" = "$(cat "$stage/expected")" ] || return 1
+    read -r deadline < "$stage/deadline" || deadline=0
+    case "$deadline" in ''|*[!0-9]*) deadline=0 ;; esac
+    if [ ! -f "$stage/ready" ]; then
+        [ "$(date +%s)" -ge "$deadline" ] || return 0
+        # Race the Core's exclusive empty-file creation. Only one can win.
+        ln "$stage/expected" "$stage/ready" 2>/dev/null || [ -f "$stage/ready" ] || return 1
+    fi
+    [ ! -L "$stage/ready" ] || return 1
+    if [ ! -s "$stage/ready" ]; then
+        log_line "Core update accepted"
+    else
+        actual=$(sha256sum "$GH_CORE") || return 1
+        if [ "${actual%% *}" = "$target" ]; then
+            saved=$(sha256sum "$previous") || return 1
+            [ "${saved%% *}" = "$fallback" ] || return 1
+            log_line "Core update timed out, rolling back"
+            mv -f "$previous" "$GH_CORE" || return 1
+        elif [ "${actual%% *}" != "$fallback" ]; then
+            log_line "Core trial superseded by a different installation"
+            rm -f "$trial_file"
+            return 0
+        fi
+        printf '%s\n' "$op" > "$GH_RUN/core-rollback.new" &&
+            mv -f "$GH_RUN/core-rollback.new" "$GH_RUN/core-rollback" || return 1
+        rollback=1
+    fi
+    rm -f "$trial_file" || return 1
+    rm -f "$stage/ready" "$stage/deadline" "$stage/expected"
+    rmdir "$stage" 2>/dev/null || :
+}
 
 mkdir -p "$GH_RUN" "$GH_DIR/logs" "$GH_DIR/tmp" || exit 1
 lock=$GH_RUN/service.lock
@@ -78,32 +129,19 @@ done
 attempt=0
 while [ ! -f "$MODDIR/disable" ] && [ ! -f "$MODDIR/remove" ]; do
     rotate_log
+    settle_trial || log_line "Unable to settle Core trial"
     started=$(date +%s)
     "$GH_CORE" --service --config "$GH_DIR/config.json" </dev/null >>"$GH_LOG" 2>&1 &
     core_child=$!
     printf '%s\n' "$core_child" > "$GH_RUN/core.pid"
     if [ -s "$trial_file" ]; then
         (
-            read -r stage < "$trial_file" || exit 1
-            case "$stage" in "$GH_DIR/bin/.ghosthand-core-update-"*) ;; *) exit 1 ;; esac
-            [ "$(dirname "$stage")" = "$GH_DIR/bin" ] || exit 1
-            [ -s "$stage/deadline" ] || printf '%s\n' "$(( $(date +%s) + 300 ))" > "$stage/deadline"
-            read -r deadline < "$stage/deadline"
-            while [ ! -f "$stage/ready" ] && [ "$(date +%s)" -lt "$deadline" ]; do sleep 1; done
-            if [ -f "$stage/ready" ]; then
-                log_line "Core update accepted"
-            elif [ -f "$previous" ]; then
-                actual=$(sha256sum "$GH_CORE") || exit 1
-                if [ "${actual%% *}" = "$(cat "$stage/expected")" ]; then
-                    log_line "Core update timed out, rolling back"
-                    mv -f "$previous" "$GH_CORE" || exit 1
-                    rollback=1
-                else
-                    log_line "Core trial superseded by a different installation"
-                fi
-            fi
-            rm -f "$trial_file"
-            rm -rf "$stage"
+            rollback=0
+            while [ -s "$trial_file" ]; do
+                settle_trial || { log_line "Core trial check failed"; exit 1; }
+                [ -s "$trial_file" ] || break
+                sleep 1
+            done
             if [ "$rollback" = 1 ]; then kill -TERM "$core_child" 2>/dev/null; fi
         ) &
         watch_child=$!

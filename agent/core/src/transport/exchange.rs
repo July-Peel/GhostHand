@@ -483,6 +483,9 @@ async fn run_single_connection_inner(
     if let Some(token) = rotated_token.as_ref() { session_config.token.clone_from(token); }
     let cfg = &session_config;
     journal.welcomed = true;
+    if platform == Platform::Android {
+        crate::platform::android::release_wake_lock("ghosthand_reconnect");
+    }
     journal.ack_from_peer(welcome.last_ack);
     // 握手成功后原子写入健康确认信号供 Launcher 试用观察期确认生效。
     let healthy = cfg.service_mode && !cfg.server.is_empty() && !cfg.token.is_empty()
@@ -588,7 +591,7 @@ async fn run_single_connection_inner(
         android,
     );
     let mut pong_deadline: Option<tokio::time::Instant> = None;
-    let mut hb_wake_lock: Option<crate::platform::android::AndroidHeartbeatWakeGuard> = None;
+    let mut hb_wake_lock = crate::platform::android::AndroidHeartbeatWakeGuard::default();
     let route_wake = Arc::new(tokio::sync::Notify::new());
     let (route_stop_tx, route_stop_rx) = watch::channel(false);
     let _route_monitor = if android {
@@ -601,6 +604,7 @@ async fn run_single_connection_inner(
     };
 
     // 5. 主收包分发循环。
+    let mut task_wake = super::task_wake::TaskWake::new(android);
     let mut graceful_shutdown = false;
     let mut needs_re_enroll = false;
     let mut music_requests = tokio::task::JoinSet::<()>::new();
@@ -608,6 +612,12 @@ async fn run_single_connection_inner(
     let mut core_ops =
         tokio::task::JoinSet::<(String, String, crate::integrations::CoreOpDecision)>::new();
     let loop_reason: String = loop {
+        // Only actual work counts. An assigned task can spend minutes waiting for a user.
+        task_wake.sync(
+            !pending.is_empty() || !upload_tasks.is_empty(),
+            journal.next_out_seq,
+            journal.outbound_ack,
+        );
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -617,6 +627,8 @@ async fn run_single_connection_inner(
                 }
             }
             _ = outbound.failed() => break "outbound queue interrupted".into(),
+            _ = task_wake.timer() => continue,
+            _ = hb_wake_lock.release_after_pong() => continue,
             Ok((instance, control)) = controls.recv(), if has_overlay => {
                 let snap = ctx.native_helper.snapshot();
                 if instance != snap.instance_id || snap.helper_state != "ready" { continue; }
@@ -647,6 +659,8 @@ async fn run_single_connection_inner(
             result = &mut check_update, if checking_update => {
                 checking_update = false;
                 if let Some(outcome) = result {
+                    task_wake.begin();
+                    if android { crate::platform::android::release_wake_lock("ghosthand_trial"); }
                     if send_reply(journal, &outbound, MessageType::AgentUpdateResult, &outcome, true).await.is_err() {
                         break "update receipt delivery interrupted".into();
                     }
@@ -654,6 +668,7 @@ async fn run_single_connection_inner(
             }
             Some(_) = file_requests.join_next(), if !file_requests.is_empty() => {}
             Some(done) = detached_rx.recv() => {
+                task_wake.begin();
                 let DetachedOpOutcome {
                     op_id,
                     kind_label,
@@ -974,6 +989,7 @@ async fn run_single_connection_inner(
                 }
             }
             _ = route_wake.notified(), if android => {
+                hb_wake_lock.begin(android);
                 // Network link/route switched (e.g. Wi-Fi <-> cellular): send an immediate Ping
                 // to verify or fail fast on a dead socket instead of waiting for heartbeat timeout.
                 let latest_power = session::battery();
@@ -989,13 +1005,13 @@ async fn run_single_connection_inner(
                 ) {
                     env.ack = journal.peer_ack;
                     if let Ok(raw) = serde_json::to_string(&env) {
-                        hb_wake_lock = Some(crate::platform::android::AndroidHeartbeatWakeGuard::acquire(android));
                         let _ = outbound.send_control(raw).await;
                         pong_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
                     }
                 }
             }
             _ = ping_ticker.tick() => {
+                hb_wake_lock.begin(android);
                 let latest_power = session::battery();
                 let snap = ctx.native_helper.snapshot();
                 hb_policy.screen_off = android && snap.desktop_state == "screen_off";
@@ -1018,7 +1034,6 @@ async fn run_single_connection_inner(
                 ) {
                     env.ack = journal.peer_ack;
                     if let Ok(raw) = serde_json::to_string(&env) {
-                        hb_wake_lock = Some(crate::platform::android::AndroidHeartbeatWakeGuard::acquire(android));
                         let _ = outbound.send_control(raw).await;
                         pong_deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
                     }
@@ -1044,10 +1059,10 @@ async fn run_single_connection_inner(
                 if env.validate().is_err() {
                     continue;
                 }
-                if env.msg_type == MessageType::Pong {
-                    hb_wake_lock = None;
-                    if pong_deadline.take().is_some()
-                        && hb_policy.screen_off && !hb_policy.charging {
+                if env.msg_type == MessageType::Pong && pong_deadline.take().is_some() {
+                    let idle = hb_policy.screen_off && !hb_policy.charging;
+                    hb_wake_lock.pong(idle);
+                    if idle {
                         stable = stable.saturating_add(1);
                     }
                 }
@@ -1064,6 +1079,13 @@ async fn run_single_connection_inner(
                     continue;
                 }
 
+                // Acquire before acknowledging a task or scheduling its first step.
+                // This lease is independent of the ping/pong wake lock.
+                if matches!(env.msg_type, MessageType::TaskAssign | MessageType::McpToolCall
+                    | MessageType::TaskResume | MessageType::TaskCancel
+                    | MessageType::AgentUpdate | MessageType::AndroidApkUpdate) {
+                    task_wake.begin();
+                }
                 match env.msg_type {
                     MessageType::Ping => {
                         if let Ok(mut pong) = Envelope::new(MessageType::Pong, &serde_json::json!({ "ts": now_unix_ms() })) {
@@ -1704,14 +1726,14 @@ async fn run_single_connection_inner(
                             let op_platform = platform.clone();
                             let native = Arc::clone(&ctx.native_helper);
                             tokio::spawn(async move {
-                                let decision = crate::integrations::handle_core_operation(
+                                let update = crate::integrations::handle_core_operation(
                                     &op_cfg,
                                     &op_platform,
                                     &native,
                                     kind,
                                     op,
-                                )
-                                .await;
+                                );
+                                let decision = super::task_wake::with_update_wake(android, update).await;
                                 active.store(false, std::sync::atomic::Ordering::Release);
                                 let _ = tx.send(DetachedOpOutcome {
                                     op_id,
@@ -1757,6 +1779,11 @@ async fn run_single_connection_inner(
 
     // 6. 断连强制清理：停表、关闭全部终端子进程、清理 SSH 代理会话、清队列、中止写任务。
     let _ = route_stop_tx.send(true);
+    // Only a previously authenticated session gets one reconnect window.
+    // Failed connection attempts cannot renew it indefinitely.
+    if android && !graceful_shutdown && !needs_re_enroll {
+        let _ = crate::platform::android::acquire_wake_lock("ghosthand_reconnect", Duration::from_secs(30));
+    }
     drop(hb_wake_lock);
     drop(bar);
     if android { ctx.native_helper.online.send_replace(false); }

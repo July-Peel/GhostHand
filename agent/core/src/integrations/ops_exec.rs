@@ -100,9 +100,18 @@ pub async fn execute_agent_update(
     op: &Operation,
 ) -> Result<String, String> {
     let release = verify_signed_release(cfg, op, platform, gh_protocol::CORE_UPDATE_COMPONENT)?;
+    if *platform == Platform::Android {
+        if !cfg.service_mode {
+            return Err("Android Core 必须由模块服务托管才能升级".into());
+        }
+        if crate::transport::current_core_sha256() == release.sha256 {
+            return Ok("stage=confirmed: 当前运行的 Android Core 已与目标摘要一致。".into());
+        }
+    }
     let bytes = download_and_verify_release_bytes(cfg, release).await?;
 
     match platform {
+        Platform::Android => super::android_update::stage_core(&op.id, &release.sha256, &bytes).await,
         Platform::Windows => {
             let root = resolve_launcher_root();
             let versions_path = root.join("runtime").join("versions.json");
@@ -163,48 +172,22 @@ pub async fn execute_agent_update(
     }
 }
 
-/// 验证签名、下载并校验 Android APK 升级包后，经原生 IPC 交由 Android 客户端触发安装流程。
+/// Core 持有下载数据和运维回执，APK 被系统替换时无需依赖其 IPC 连接。
 pub async fn execute_android_apk_update(
     cfg: &CoreConfig,
     platform: &Platform,
-    native: &Arc<NativeHelperBridge>,
     op: &Operation,
 ) -> Result<String, String> {
     if !matches!(platform, Platform::Android) {
         return Err("仅 Android 节点支持 APK 升级操作".into());
     }
     let release = verify_signed_release(cfg, op, platform, gh_protocol::ANDROID_APK_UPDATE_COMPONENT)?;
-    if native.snapshot().helper_state != "ready" {
-        return Err("Android 原生客户端 IPC 尚未就绪，无法移交 APK 安装".into());
+    let installed = super::android_update::installed_apk().await?;
+    if installed == release.sha256 {
+        return super::android_update::apk_receipt(&release.sha256).await;
     }
     let bytes = download_and_verify_release_bytes(cfg, release).await?;
-    let update_dir = cfg.audio_root.join("updates");
-    fs::create_dir_all(&update_dir).map_err(|e| format!("创建 APK 暂存目录失败：{e}"))?;
-    let apk_path = update_dir.join(format!("{}.apk", release.id));
-    atomic_write_file(&apk_path, &bytes)?;
-
-    let reply = native
-        .call_method(
-            "apk.update",
-            json!({
-                "operation_id": op.id,
-                "release_id": release.id,
-                "version": release.version,
-                "sha256": release.sha256,
-                "path": apk_path.to_string_lossy(),
-            }),
-            Duration::from_secs(60),
-        )
-        .await?;
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(true);
-    if !ok {
-        return Err(reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("Android 客户端拒绝或取消了 APK 安装")
-            .to_owned());
-    }
-    Ok(format!("已验证并移交 Android APK 升级包 {}", release.version))
+    super::android_update::install_apk(&bytes, &release.sha256).await
 }
 
 /// 执行版本回滚：Windows 切换 Launcher `versions.json` 至已确认 `previous` 版本；Linux 原子恢复 `.previous` 备份二进制。
@@ -326,6 +309,11 @@ pub async fn confirmed_core_outcome(
     fresh: bool,
 ) -> Option<gh_protocol::OperationOutcome> {
     let matched = gh_protocol::is_valid_ulid(expected);
+    if *platform == Platform::Android {
+        return super::android_update::confirm_core(
+            Path::new(crate::platform::android::ANDROID_DIR), expected, running_sha256, fresh,
+        );
+    }
     if *platform == Platform::Linux && matched {
         let exe = std::env::current_exe().ok()?;
         if let Err(err) = mark_linux_update_ready(exe.parent()?, expected, running_sha256) {
@@ -978,7 +966,7 @@ fn write_core_versions(path: &Path, state: &CoreVersionsState) -> Result<(), Str
 }
 
 /// 通过同目录唯一临时文件与重命名原子落盘普通文件。
-fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
     }

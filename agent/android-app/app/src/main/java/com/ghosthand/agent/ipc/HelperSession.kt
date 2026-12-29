@@ -299,7 +299,21 @@ internal class HelperSession(
         calls.values.filter { it.task == task }.forEach { it.job.cancel() }
     }
 
+    private fun screenInteractive() =
+        requireNotNull(context.getSystemService(PowerManager::class.java)).isInteractive
+
     private fun refreshTaskOverlay() {
+        // Keep task state and notification controls. ACTION_SCREEN_ON restores the
+        // latest step, without allocating full-screen surfaces while asleep.
+        if (!screenInteractive()) {
+            if (taskOverlay != null) {
+                taskOverlay?.remove()
+                taskOverlay = null
+                overlayContext = null
+                if (currentTask == null) audio.taskVisible(false)
+            }
+            return
+        }
         val task = currentTask ?: return
         for (target in OverlayWindowHost.candidates(context)) {
             if (target !== overlayContext) {
@@ -335,7 +349,7 @@ internal class HelperSession(
         if (task != null) {
             audio.taskVisible(true)
             refreshTaskOverlay()
-            if (newTask && taskOverlay == null) {
+            if (newTask && taskOverlay == null && screenInteractive()) {
                 scope.launch {
                     if (OverlayPermission.ensure(context) && !closed) refreshTaskOverlay()
                 }

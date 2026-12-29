@@ -69,11 +69,14 @@ pub async fn handle_core_operation(
             Err(err) => fail_decision(op.id, reply_kind, err),
         },
         MessageType::AgentUpdate => match execute_agent_update(cfg, platform, &op).await {
-            Ok(detail) => ok_decision(op.id, reply_kind, detail, true),
+            Ok(detail) => {
+                let restart = detail.starts_with("stage=staged:");
+                ok_decision(op.id, reply_kind, detail, restart)
+            }
             Err(err) => fail_decision(op.id, reply_kind, err),
         },
         MessageType::AndroidApkUpdate => {
-            match execute_android_apk_update(cfg, platform, native, &op).await {
+            match execute_android_apk_update(cfg, platform, &op).await {
                 Ok(detail) => ok_decision(op.id, reply_kind, detail, false),
                 Err(err) => fail_decision(op.id, reply_kind, err),
             }

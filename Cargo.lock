@@ -1460,7 +1460,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-core"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "axum",
  "base64 0.22.1",

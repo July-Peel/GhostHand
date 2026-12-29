@@ -6,6 +6,7 @@ pub mod exchange;
 pub mod heartbeat;
 pub mod journal;
 pub mod queue;
+mod task_wake;
 pub mod tls;
 pub mod tls_models;
 

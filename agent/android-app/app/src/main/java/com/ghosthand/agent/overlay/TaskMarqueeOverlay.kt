@@ -1,8 +1,5 @@
 package com.ghosthand.agent.overlay
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -16,7 +13,7 @@ import kotlinx.serialization.json.JsonObject
 
 internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     private val context get() = host.context
-    private var border: TaskEdgeBorderView? = null
+    private var border: EdgeBorderView? = null
     private var banner: LinearLayout? = null
     private var controls: LinearLayout? = null
     private var dot: TextView? = null
@@ -25,13 +22,11 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     private var toggle: TextView? = null
     private var stop: TextView? = null
     private var captureHidden = false
-    private var fading: ValueAnimator? = null
-    private var opacity = 1f
+    private var completion: Runnable? = null
     val hasWindows get() = banner != null || border != null || controls != null
 
     fun show(task: JsonObject, onAction: (String) -> Unit) {
-        cancelFade()
-        opacity = 1f
+        cancelCompletion()
         try {
             if (banner == null) create()
             val state = task.string("state")
@@ -45,16 +40,16 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
                 "cancelling" -> "正在终止"
                 else -> "AI 任务"
             }
-            badge?.text = when {
+            val badgeText = when {
                 paused || cancelling || state == "waiting_user" -> heading
                 step > 0 && total > 0 -> "$step/$total 步"
                 step > 0 -> "第 $step 步"
                 else -> heading
             }
+            if (badge?.text?.toString() != badgeText) badge?.text = badgeText
             title?.apply {
                 val name = task.string("step_name").ifBlank { task.string("title") }
                 if (text.toString() != name) text = name
-                isSelected = !paused
             }
             toggle?.apply {
                 text = if (paused) "继续" else "暂停"
@@ -65,7 +60,7 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
                 isEnabled = !cancelling
                 setOnClickListener { onAction("cancel") }
             }
-            border?.setState(state)
+            setState(state)
             applyVisibility()
         } catch (failure: RuntimeException) {
             host.warn(failure)
@@ -74,9 +69,10 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     }
 
     private fun create() {
-        val edge = TaskEdgeBorderView(context) { color, pulse ->
-            dot?.setTextColor(color)
-            dot?.alpha = pulse
+        // The task can be a long-running shell command. Draw only on state changes.
+        val edge = EdgeBorderView(context).apply {
+            rotationMillis = 0L
+            pulseMillis = 0L
         }
         border = edge
         host.add(edge, host.layout(-1, -1, false, Gravity.TOP or Gravity.START, fullscreen = true))
@@ -91,9 +87,7 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
                 maxWidth = dp(67)
             }
             title = label(13f).apply {
-                ellipsize = TextUtils.TruncateAt.MARQUEE
-                marqueeRepeatLimit = -1
-                setHorizontallyScrolling(true)
+                ellipsize = TextUtils.TruncateAt.END
             }
             addView(dot, LinearLayout.LayoutParams(dp(19), -2))
             addView(badge, LinearLayout.LayoutParams(-2, -2))
@@ -117,39 +111,23 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     }
 
     fun complete(onEnd: () -> Unit) {
-        cancelFade()
-        if (banner == null) {
+        cancelCompletion()
+        val panel = banner
+        if (panel == null) {
             onEnd()
             return
         }
         badge?.text = "已完成"
-        title?.isSelected = false
         toggle?.isEnabled = false
         stop?.isEnabled = false
-        border?.setState("completed")
-        val animation = ValueAnimator.ofFloat(opacity, 0f).apply {
-            duration = 600L
-            addUpdateListener {
-                opacity = it.animatedValue as Float
-                applyVisibility()
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                private var cancelled = false
-
-                override fun onAnimationCancel(animation: Animator) {
-                    cancelled = true
-                }
-
-                override fun onAnimationEnd(animation: Animator) {
-                    if (cancelled || fading !== animation) return
-                    fading = null
-                    remove()
-                    onEnd()
-                }
-            })
+        setState("completed")
+        val finish = Runnable {
+            completion = null
+            remove()
+            onEnd()
         }
-        fading = animation
-        animation.start()
+        completion = finish
+        if (!panel.postDelayed(finish, 600L)) finish.run()
     }
 
     fun setCaptureHidden(hidden: Boolean) {
@@ -158,7 +136,7 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     }
 
     fun remove() {
-        cancelFade()
+        cancelCompletion()
         host.remove(border)
         host.remove(banner)
         host.remove(controls)
@@ -170,13 +148,11 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
         title = null
         toggle = null
         stop = null
-        opacity = 1f
     }
 
-    private fun cancelFade() {
-        val animation = fading
-        fading = null
-        animation?.cancel()
+    private fun cancelCompletion() {
+        completion?.let { banner?.removeCallbacks(it) }
+        completion = null
     }
 
     private fun applyVisibility() {
@@ -184,9 +160,7 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
             window ?: continue
             val visibility = if (captureHidden) View.INVISIBLE else View.VISIBLE
             if (window.visibility != visibility) window.visibility = visibility
-            window.alpha = opacity
         }
-        if (!captureHidden) border?.invalidate()
     }
 
     private fun label(size: Float) = TextView(context).apply {
@@ -203,37 +177,16 @@ internal class TaskMarqueeOverlay(private val host: OverlayWindowHost) {
     }
 
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density + 0.5f).toInt()
-}
 
-private class TaskEdgeBorderView(
-    context: android.content.Context,
-    private val updateDot: (Int, Float) -> Unit,
-) : EdgeBorderView(context) {
-    fun setState(state: String) {
-        colors = when (state) {
+    private fun setState(state: String) {
+        val colors = when (state) {
             "waiting_user" -> 0xfff59e0b.toInt() to 0xffef4444.toInt()
             "cancelling" -> 0xffef4444.toInt() to 0xffef4444.toInt()
             "paused" -> 0xffd5a851.toInt() to 0xff64748b.toInt()
             "completed" -> 0xff34d399.toInt() to 0xff34d399.toInt()
             else -> 0xff38bdf8.toInt() to 0xff8b5cf6.toInt()
         }
-        rotationMillis = when (state) {
-            "paused", "cancelling", "completed" -> 0
-            else -> 2300
-        }
-        pulseMillis = when (state) {
-            "paused", "completed" -> 0
-            "cancelling" -> 430
-            "waiting_user" -> 820
-            else -> 2200
-        }
-        invalidate()
-    }
-
-    override fun onDraw(canvas: android.graphics.Canvas) {
-        super.onDraw(canvas)
-        val now = android.os.SystemClock.elapsedRealtime()
-        val pulse = if (pulseMillis > 0) 0.75 + 0.25 * kotlin.math.sin((now % pulseMillis) * (2 * Math.PI / pulseMillis)) else 1.0
-        updateDot(colors.first, pulse.toFloat())
+        border?.colors = colors
+        if (dot?.currentTextColor != colors.first) dot?.setTextColor(colors.first)
     }
 }

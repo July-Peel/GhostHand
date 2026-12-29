@@ -444,19 +444,32 @@ pub(crate) fn release_wake_lock(name: &str) {
     let _ = std::fs::write("/sys/power/wake_unlock", name.as_bytes());
 }
 
-/// Scoped heartbeat wake lock held while an Android `Ping` -> `Pong` exchange is in flight
-/// so `s2idle` cannot suspend the device before the reply is processed.
+/// Hold across power sampling, Ping/Pong and the first queued task after Pong.
+#[derive(Default)]
 pub(crate) struct AndroidHeartbeatWakeGuard {
     active: bool,
+    release_at: Option<tokio::time::Instant>,
 }
 
 impl AndroidHeartbeatWakeGuard {
-    pub(crate) fn acquire(android: bool) -> Self {
-        if !android || ANDROID_ALARM_FALLBACK.load(Ordering::Relaxed) {
-            return Self { active: false };
+    pub(crate) fn begin(&mut self, android: bool) {
+        if android {
+            self.release_at = None;
+            self.active |= acquire_wake_lock("ghosthand_hb", Duration::from_secs(15)).is_ok();
         }
-        let active = acquire_wake_lock("ghosthand_hb", Duration::from_secs(15)).is_ok();
-        Self { active }
+    }
+
+    pub(crate) fn pong(&mut self, idle: bool) {
+        if self.active {
+            self.release_at = Some(tokio::time::Instant::now() +
+                if idle { Duration::from_secs(2) } else { Duration::ZERO });
+        }
+    }
+
+    pub(crate) async fn release_after_pong(&mut self) {
+        let Some(at) = self.release_at else { return std::future::pending().await };
+        tokio::time::sleep_until(at).await;
+        *self = Self::default();
     }
 }
 
