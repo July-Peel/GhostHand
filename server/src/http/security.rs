@@ -66,6 +66,27 @@ pub(super) async fn protect(
         .map(|c| c.0.ip().to_canonical())
         .ok_or_else(|| ApiError::forbidden("缺少连接来源。"))?;
     let trusted = config.trusted_proxies.contains(&peer);
+    // Match the socket peer before removing untrusted forwarding headers. Only
+    // non-browser MCP clients can opt into this path. McpAuth verifies the token.
+    let direct_mcp =
+        request.uri().path() == "/api/mcp" && !trusted && config.mcp_http_ips.contains(&peer);
+    if direct_mcp {
+        let headers = request.headers();
+        if headers.contains_key(header::ORIGIN)
+            || headers.contains_key(header::COOKIE)
+            || headers.keys().any(|key| {
+                matches!(key.as_str(), "forwarded" | "cf-connecting-ip" | "x-real-ip")
+                    || key.as_str().starts_with("x-forwarded-")
+            })
+        {
+            return Err(ApiError::forbidden("MCP 内网直连不接受浏览器或代理请求。"));
+        }
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+            || super::agent_auth::extract_bearer_token(headers).is_none()
+        {
+            return Err(ApiError::unauthorized("MCP 内网直连需要访问令牌。"));
+        }
+    }
     if !trusted {
         for name in ["x-forwarded-for", "cf-connecting-ip", "x-forwarded-proto"] {
             request.headers_mut().remove(name);
@@ -91,12 +112,13 @@ pub(super) async fn protect(
             && headers
                 .get("x-forwarded-proto")
                 .is_some_and(|v| v == "https");
-        if (!peer.is_loopback() || trusted || config.secure_origin)
+        if !direct_mcp
+            && (!peer.is_loopback() || trusted || config.secure_origin)
             && !(https && config.secure_origin)
         {
             return Err(ApiError::forbidden("远程管理需要 HTTPS 和可信反向代理。"));
         }
-        let expected = if config.public_origin.is_empty() {
+        let expected = if config.public_origin.is_empty() && !direct_mcp {
             let host = headers
                 .get(header::HOST)
                 .and_then(|h| h.to_str().ok())

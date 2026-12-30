@@ -14,6 +14,8 @@ pub enum ConfigError {
     InvalidTlsFingerprint,
     #[error("invalid IP address in {0}")]
     InvalidAddress(&'static str),
+    #[error("GH_MCP_HTTP_IPS requires private or loopback IPs distinct from GH_TRUSTED_PROXIES")]
+    InvalidMcpPeer,
     #[error("configure exactly one bootstrap password source and check file permissions")]
     PasswordSource,
     #[error("invalid boolean environment variable `{name}`: `{value}`")]
@@ -28,6 +30,7 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
+    pub mcp_http_ips: Vec<std::net::IpAddr>,
     pub admin_ips: Vec<std::net::IpAddr>,
     pub password_blocklist: Option<PathBuf>,
     pub admin_password: String,
@@ -85,13 +88,17 @@ impl ServerConfig {
             }
         }
 
+        let trusted_proxies = ip_list("GH_TRUSTED_PROXIES")?;
+        let mcp_http_ips = ip_list("GH_MCP_HTTP_IPS")?;
+        validate_mcp_peers(&mcp_http_ips, &trusted_proxies)?;
         Ok(Self {
             listen_addr,
             public_origin,
             secure_origin,
             data_dir,
             web_dir,
-            trusted_proxies: ip_list("GH_TRUSTED_PROXIES")?,
+            trusted_proxies,
+            mcp_http_ips,
             admin_ips: ip_list("GH_ADMIN_IPS")?,
             password_blocklist: env::var_os("GH_PASSWORD_BLOCKLIST_FILE")
                 .filter(|v| !v.is_empty())
@@ -115,6 +122,7 @@ impl ServerConfig {
             data_dir,
             web_dir: None,
             trusted_proxies: vec![],
+            mcp_http_ips: vec![],
             admin_ips: vec![],
             password_blocklist: None,
             admin_password: "Test-admin-password-123!".to_owned(),
@@ -126,6 +134,22 @@ impl ServerConfig {
             read_only_verify: false,
         }
     }
+}
+
+fn validate_mcp_peers(
+    peers: &[std::net::IpAddr],
+    proxies: &[std::net::IpAddr],
+) -> Result<(), ConfigError> {
+    for ip in peers {
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private(),
+            std::net::IpAddr::V6(v6) => v6.is_unique_local(),
+        };
+        if proxies.contains(ip) || !(private || ip.is_loopback()) {
+            return Err(ConfigError::InvalidMcpPeer);
+        }
+    }
+    Ok(())
 }
 
 fn ip_list(name: &'static str) -> Result<Vec<std::net::IpAddr>, ConfigError> {
@@ -182,4 +206,27 @@ pub fn parse_public_origin(raw: &str) -> Result<(String, bool), ConfigError> {
         None => format!("{scheme}://{host}"),
     };
     Ok((origin, scheme == "https"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_http_peers_are_private_and_separate_from_proxies() {
+        let proxies = ["10.66.0.1".parse().unwrap()];
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "10.66.0.3",
+            "172.20.0.2",
+            "192.168.1.1",
+            "fd00::2",
+        ] {
+            assert!(validate_mcp_peers(&[addr.parse().unwrap()], &proxies).is_ok());
+        }
+        for addr in ["0.0.0.0", "::", "10.66.0.1", "203.0.113.1", "2001:db8::1"] {
+            assert!(validate_mcp_peers(&[addr.parse().unwrap()], &proxies).is_err());
+        }
+    }
 }

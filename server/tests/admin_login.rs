@@ -302,6 +302,123 @@ async fn reverse_proxy_enforces_https_origin_and_allowed_addresses() {
 }
 
 #[tokio::test]
+async fn direct_mcp_only_accepts_bearer_clients_from_the_configured_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ServerConfig::for_test(dir.path().into());
+    config.public_origin = "https://controller.example".into();
+    config.secure_origin = true;
+    config.trusted_proxies = vec!["10.66.0.1".parse().unwrap()];
+    config.mcp_http_ips = vec!["127.0.0.1".parse().unwrap()];
+    config.admin_password = PASSWORD.into();
+    let srv = spawn_server(config).await.unwrap();
+    let auth = &srv.state.auth;
+    let session = auth
+        .login(PASSWORD, None, "127.0.0.1", "test")
+        .await
+        .unwrap();
+    let (_, token) = auth.issue_mcp_token(&session).await.unwrap();
+    let client = Client::new();
+    let base = format!("http://{}/api", srv.local_addr);
+    let url = format!("{base}/mcp");
+    let ping = || {
+        client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+    };
+
+    let reply: Value = ping()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply["result"], json!({}));
+    let stream = client.get(&url).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(stream.status(), 200);
+    let close = client
+        .delete(&url)
+        .bearer_auth(&token)
+        .header("mcp-session-id", &stream.headers()["mcp-session-id"]);
+    assert_eq!(close.send().await.unwrap().status(), 204);
+    drop(stream);
+
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth("invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let cookie = format!("__Host-ghosthand={}", session.token);
+    assert_eq!(
+        client
+            .get(&url)
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for (name, value) in [
+        ("Origin", "https://controller.example"),
+        ("X-Forwarded-For", "127.0.0.1"),
+        ("X-Forwarded-Proto", "https"),
+        ("Forwarded", "for=127.0.0.1"),
+    ] {
+        assert_eq!(
+            ping().header(name, value).send().await.unwrap().status(),
+            403
+        );
+    }
+    for route in ["login", "settings/mcp", "session", "mcp/sse"] {
+        let r = client
+            .post(format!("{base}/{route}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{route}");
+    }
+    auth.revoke_mcp_token(session.user_id).await.unwrap();
+    assert_eq!(ping().send().await.unwrap().status(), 401);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn direct_mcp_requires_both_peer_and_admin_allowlists() {
+    for (peers, admins) in [
+        (vec![], vec![]),
+        (vec!["10.66.0.3"], vec![]),
+        (vec!["127.0.0.1"], vec!["10.66.0.3"]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ServerConfig::for_test(dir.path().into());
+        config.public_origin = "https://controller.example".into();
+        config.secure_origin = true;
+        config.mcp_http_ips = peers.iter().map(|ip| ip.parse().unwrap()).collect();
+        config.admin_ips = admins.iter().map(|ip| ip.parse().unwrap()).collect();
+        let srv = spawn_server(config).await.unwrap();
+        let r = Client::new()
+            .get(format!("http://{}/api/mcp", srv.local_addr))
+            .bearer_auth("invalid")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        srv.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn bootstrap_fails_closed_for_missing_or_blocked_password() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = ServerConfig::for_test(dir.path().into());
