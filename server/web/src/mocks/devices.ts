@@ -179,7 +179,7 @@ export function getMockDevicesResponse(): {
         platform: 'linux',
         arch: 'amd64',
         os_version: 'Ubuntu 24.04 LTS',
-        group: 'SSH 集群',
+        group: 'SSH 节点',
         conn_state: 'online',
         helper_state: 'none',
         desktop_state: 'headless',

@@ -1,7 +1,7 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Hand, Moon, Sun } from 'lucide-react'
+import { Moon, Sun } from 'lucide-react'
 import './styles.css'
 import { api, errorText, sessionKey } from './api'
 import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
@@ -24,12 +24,10 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false 
 
 export function Brand({ compact = false }: { compact?: boolean }) {
   const { brandTitle } = useMaofanTheme()
+  const monogram = Array.from(brandTitle.trim())[0]?.toUpperCase() || 'G'
   return (
     <span className="mf-brand-wrap" title={brandTitle}>
-      {!compact && <span className="mf-brand-name">{brandTitle}</span>}
-      <span className="mf-brand-pill" aria-hidden="true">
-        <Hand size={compact ? 16 : 13} strokeWidth={2.2} />
-      </span>
+      <span className="mf-brand-name">{compact ? monogram : brandTitle}</span>
     </span>
   )
 }

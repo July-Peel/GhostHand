@@ -51,6 +51,7 @@ export function DeviceRail({
   mobile?: boolean
 }) {
   const { sidebarCollapsed, toggleSidebar } = useMaofanTheme()
+  const collapsed = !mobile && sidebarCollapsed
   const sortedDevices = useMemo(
     () => [...devices].sort((a, b) => deviceRailPriority(a) - deviceRailPriority(b)),
     [devices],
@@ -60,27 +61,31 @@ export function DeviceRail({
   return (
     <aside className={mobile ? 'flex flex-col h-full p-4 bg-[var(--mf-card)]' : 'mf-sidebar'}>
       <button type="button" className="mf-brand" onClick={onSelectOverview} aria-label="返回设备总览">
-        <Brand compact={!mobile && sidebarCollapsed} />
+        <Brand compact={collapsed} />
       </button>
 
-      <div className="flex flex-col gap-0.5 flex-none">
+      <div className={`flex flex-col flex-none ${collapsed ? 'items-center gap-1' : 'gap-0.5'}`}>
         <button
           type="button"
           className={`mf-nav-item ${isOverview ? 'is-active' : ''}`}
           title="设备总览"
           onClick={onSelectOverview}
         >
-          <LayoutGrid size={17} className="flex-none" />
-          <span className="mf-nav-label truncate flex-1">设备总览</span>
-          <span
-            className="mf-nav-meta text-[11px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums"
-            style={{
-              background: isOverview ? 'rgba(255,255,255,0.18)' : 'var(--mf-ok-bg)',
-              color: isOverview ? 'var(--mf-primary-fg)' : 'var(--mf-ok-fg)',
-            }}
-          >
-            {onlineCount}/{devices.length}
-          </span>
+          <LayoutGrid size={18} className="flex-none" />
+          {!collapsed && (
+            <>
+              <span className="mf-nav-label truncate flex-1">设备总览</span>
+              <span
+                className="mf-nav-meta text-[11px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums"
+                style={{
+                  background: isOverview ? 'rgba(255,255,255,0.18)' : 'var(--mf-ok-bg)',
+                  color: isOverview ? 'var(--mf-primary-fg)' : 'var(--mf-ok-fg)',
+                }}
+              >
+                {onlineCount}/{devices.length}
+              </span>
+            </>
+          )}
         </button>
 
         {freeChatEnabled && (
@@ -90,8 +95,8 @@ export function DeviceRail({
             title="随意闲聊"
             onClick={onSelectFreeChat}
           >
-            <Bot size={17} className="flex-none" />
-            <span className="mf-nav-label truncate flex-1">随意闲聊</span>
+            <Bot size={18} className="flex-none" />
+            {!collapsed && <span className="mf-nav-label truncate flex-1">随意闲聊</span>}
           </button>
         )}
 
@@ -101,26 +106,34 @@ export function DeviceRail({
           title="快速跳转 (Ctrl+K)"
           onClick={onOpenSearch}
         >
-          <Search size={17} className="flex-none" />
-          <span className="mf-nav-label truncate flex-1">快速搜索</span>
-          <kbd
-            className="mf-nav-meta text-[10px] px-1.5 py-0.5 rounded border"
-            style={{ borderColor: 'var(--mf-border)', color: 'var(--mf-muted)', background: 'var(--mf-card-subtle)' }}
-          >
-            ⌘K
-          </kbd>
+          <Search size={18} className="flex-none" />
+          {!collapsed && (
+            <>
+              <span className="mf-nav-label truncate flex-1">快速搜索</span>
+              <kbd
+                className="mf-nav-meta text-[10px] px-1.5 py-0.5 rounded border"
+                style={{ borderColor: 'var(--mf-border)', color: 'var(--mf-muted)', background: 'var(--mf-card-subtle)' }}
+              >
+                ⌘K
+              </kbd>
+            </>
+          )}
         </button>
       </div>
 
-      <div
-        className="mf-sidebar-section-label mt-3 mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between"
-        style={{ color: 'var(--mf-muted)' }}
-      >
-        <span>设备列表</span>
-        <span className="tabular-nums">{devices.length}</span>
-      </div>
+      {collapsed ? (
+        <div className="my-2.5 mx-2 border-t flex-none" style={{ borderColor: 'var(--mf-border)' }} />
+      ) : (
+        <div
+          className="mf-sidebar-section-label mt-3 mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between flex-none"
+          style={{ color: 'var(--mf-muted)' }}
+        >
+          <span>设备列表</span>
+          <span className="tabular-nums">{devices.length}</span>
+        </div>
+      )}
 
-      <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+      <div className={`mf-rail-scroll flex-1 min-h-0 overflow-y-auto flex flex-col ${collapsed ? 'items-center gap-1' : 'gap-0.5 pr-0.5'}`}>
         {sortedDevices.map(device => {
           const active = activeDeviceId === device.id
           return (
@@ -141,39 +154,44 @@ export function DeviceRail({
                   }}
                 />
               </span>
-              <span className="mf-nav-label min-w-0 flex-1 flex flex-col leading-tight">
-                <span className="truncate text-[13px] font-medium">{device.name}</span>
-                <span
-                  className="truncate text-[11px]"
-                  style={{ color: active ? 'rgba(255,255,255,0.7)' : 'var(--mf-muted)' }}
-                >
-                  {device.os_version || device.arch || '节点'}
+              {!collapsed && (
+                <span className="mf-nav-label min-w-0 flex-1 flex flex-col leading-tight">
+                  <span className="truncate text-[13px] font-medium">{device.name}</span>
+                  <span
+                    className="truncate text-[11px]"
+                    style={{ color: active ? 'rgba(255,255,255,0.7)' : 'var(--mf-muted)' }}
+                  >
+                    {device.os_version || device.arch || '设备'}
+                  </span>
                 </span>
-              </span>
+              )}
             </button>
           )
         })}
       </div>
 
-      <div className="pt-2 mt-2 border-t flex flex-col gap-0.5 flex-none" style={{ borderColor: 'var(--mf-border)' }}>
+      <div
+        className={`pt-2.5 mt-2 border-t flex flex-col flex-none ${collapsed ? 'items-center gap-1' : 'gap-0.5'}`}
+        style={{ borderColor: 'var(--mf-border)' }}
+      >
         <button
           type="button"
           className={`mf-nav-item ${isPairing ? 'is-active' : ''}`}
           title="添加设备"
           onClick={onSelectPairing}
         >
-          <Plus size={17} className="flex-none" />
-          <span className="mf-nav-label truncate flex-1">添加设备</span>
+          <Plus size={18} className="flex-none" />
+          {!collapsed && <span className="mf-nav-label truncate flex-1">添加设备</span>}
         </button>
 
         <button
           type="button"
           className={`mf-nav-item ${settingsActive ? 'is-active' : ''}`}
-          title="系统与主题设置"
+          title="系统与主题"
           onClick={onSelectSettings}
         >
-          <Settings size={17} className="flex-none" />
-          <span className="mf-nav-label truncate flex-1">系统与主题</span>
+          <Settings size={18} className="flex-none" />
+          {!collapsed && <span className="mf-nav-label truncate flex-1">系统与主题</span>}
         </button>
 
         <button
@@ -184,8 +202,8 @@ export function DeviceRail({
           onClick={onLogout}
           style={{ color: 'var(--mf-muted)' }}
         >
-          <LogOut size={16} className="flex-none" />
-          <span className="mf-nav-label truncate flex-1">退出登录</span>
+          <LogOut size={17} className="flex-none" />
+          {!collapsed && <span className="mf-nav-label truncate flex-1">退出登录</span>}
         </button>
       </div>
 

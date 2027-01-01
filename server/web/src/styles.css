@@ -716,9 +716,8 @@ html[data-density="compact"] .mf-table tbody td {
 .mf-brand-wrap {
   position: relative;
   display: inline-flex;
-  align-items: flex-start;
+  align-items: center;
   max-width: 100%;
-  padding-right: 28px;
 }
 
 .mf-brand-name {
@@ -788,39 +787,74 @@ html[data-density="compact"] .mf-table tbody td {
   gap: 8px;
 }
 
+.mf-rail-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--mf-border-strong) transparent;
+}
+
+.mf-rail-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+
+.mf-rail-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mf-rail-scroll::-webkit-scrollbar-thumb {
+  background: var(--mf-border-strong);
+  border-radius: 999px;
+}
+
 @media (min-width: 801px) {
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar {
     width: 68px;
     padding: 16px 10px 14px;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand {
-    padding: 4px 0 16px;
+    padding: 4px 0 14px;
+    margin-bottom: 10px;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-wrap {
     padding-right: 0;
   }
-  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-name,
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-label,
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar-section-label,
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-meta {
-    display: none;
+    display: none !important;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-pill {
     position: static;
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-item {
+    width: 42px;
+    height: 42px;
+    min-height: 42px;
     justify-content: center;
-    padding: 9px 0;
+    padding: 0;
+    margin: 0;
     gap: 0;
+    border-radius: 12px;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-rail-scroll {
+    scrollbar-width: none;
+    padding-right: 0;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-rail-scroll::-webkit-scrollbar {
+    display: none;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar-foot {
     flex-direction: column;
     align-items: center;
+    gap: 8px;
   }
   html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-mode-btn:not(.is-active) {
-    display: none;
+    display: none !important;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-mode-btn.is-active {
+    width: 30px;
+    height: 30px;
   }
 }
 

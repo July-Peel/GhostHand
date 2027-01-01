@@ -56,12 +56,14 @@ export function LoginPage({
 
       <main className="mf-login-stage">
         <section className="mf-login-card">
-          <div className="flex items-start justify-between gap-3 mb-6">
+          <div className="flex items-center justify-between gap-3 mb-6">
             <div className="flex flex-col gap-1 min-w-0">
               <Brand />
-              <span className="text-[12.5px] font-medium" style={{ color: 'var(--mf-muted)' }}>
-                {upgrade ? '原密码需要升级，完成后将重置旧会话' : 'AI 远程设备控制与探针工作台'}
-              </span>
+              {upgrade && (
+                <span className="text-[12.5px] font-medium" style={{ color: 'var(--mf-muted)' }}>
+                  原密码需要升级，完成后将重置旧会话
+                </span>
+              )}
             </div>
             <ColorSchemeToggle />
           </div>
@@ -114,21 +116,16 @@ export function LoginPage({
               />
             )}
 
-            <label className="flex items-start gap-2.5 cursor-pointer select-none">
+            <label className="flex items-center gap-2 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={remember}
                 disabled={mutation.isPending}
                 onChange={e => setRemember(e.currentTarget.checked)}
-                className="mt-0.5 h-4 w-4 accent-[#2c2f34] rounded"
+                className="h-4 w-4 accent-[#2c2f34] rounded"
               />
-              <span className="flex flex-col">
-                <span className="text-[13px] font-medium" style={{ color: 'var(--mf-ink)' }}>
-                  保持登录（30 天）
-                </span>
-                <span className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>
-                  关闭标签页后无需重新登录，高危操作仍需二次验证
-                </span>
+              <span className="text-[13px] font-medium" style={{ color: 'var(--mf-ink)' }}>
+                保持登录（30 天）
               </span>
             </label>
 
@@ -140,7 +137,7 @@ export function LoginPage({
               rightIcon={<ArrowRight size={15} />}
               className="w-full mt-1"
             >
-              {upgrade ? '更新密码并登录' : '登录工作台'}
+              {upgrade ? '更新密码并登录' : '登录'}
             </MfButton>
           </form>
 

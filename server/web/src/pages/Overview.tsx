@@ -264,8 +264,8 @@ export function OverviewPage({
             {devices.length === 0
               ? '尚未接入设备节点'
               : onlineCount > 0
-                ? `集群运行正常 · ${onlineCount}/${devices.length} 台设备在线`
-                : `所有节点当前离线（共 ${devices.length} 台）`}
+                ? `运行正常 · ${onlineCount}/${devices.length} 台设备在线`
+                : `所有设备当前离线（共 ${devices.length} 台）`}
           </span>
           {sleepingCount > 0 && (
             <>
@@ -285,7 +285,7 @@ export function OverviewPage({
 
         {/* Maofan 4-Column KPI Metric Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
-          <div className="mf-card flex flex-col justify-between min-h-[112px]">
+          <div className="mf-card flex flex-col justify-between min-h-[104px]">
             <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
               <Server size={15} style={{ color: 'var(--mf-muted)' }} />
               <span>在线设备</span>
@@ -300,35 +300,33 @@ export function OverviewPage({
             <MfProgress value={onlinePct} tone={onlineCount > 0 ? 'ok' : 'danger'} />
           </div>
 
-          <div className="mf-card flex flex-col justify-between min-h-[112px]">
+          <div className="mf-card flex flex-col justify-between min-h-[104px]">
             <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
               <ArrowDown size={15} style={{ color: 'var(--mf-down)' }} />
-              <span>集群下行速率</span>
+              <span>下行速率</span>
               <span className="ml-auto text-[11px] font-normal" style={{ color: 'var(--mf-muted)' }}>实时</span>
             </div>
-            <div className="flex items-baseline gap-1.5 my-1">
+            <div className="flex items-baseline gap-1.5 mt-auto">
               <span className="text-[24px] font-bold leading-none tracking-[-0.5px]" style={{ color: 'var(--mf-down)' }}>
                 {formatRateBps(fleetStats.totalRx)}
               </span>
             </div>
-            <div className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>汇总全部已开启主机探针节点</div>
           </div>
 
-          <div className="mf-card flex flex-col justify-between min-h-[112px]">
+          <div className="mf-card flex flex-col justify-between min-h-[104px]">
             <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
               <ArrowUp size={15} style={{ color: 'var(--mf-up)' }} />
-              <span>集群上行速率</span>
+              <span>上行速率</span>
               <span className="ml-auto text-[11px] font-normal" style={{ color: 'var(--mf-muted)' }}>实时</span>
             </div>
-            <div className="flex items-baseline gap-1.5 my-1">
+            <div className="flex items-baseline gap-1.5 mt-auto">
               <span className="text-[24px] font-bold leading-none tracking-[-0.5px]" style={{ color: 'var(--mf-up)' }}>
                 {formatRateBps(fleetStats.totalTx)}
               </span>
             </div>
-            <div className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>出站流量总速率</div>
           </div>
 
-          <div className="mf-card flex flex-col justify-between min-h-[112px]">
+          <div className="mf-card flex flex-col justify-between min-h-[104px]">
             <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
               {fleetStats.avgCpu !== null ? <Cpu size={15} style={{ color: 'var(--mf-accent)' }} /> : <Activity size={15} style={{ color: 'var(--mf-accent)' }} />}
               <span>平均 CPU 负载</span>
@@ -394,9 +392,8 @@ export function OverviewPage({
 
         {!loading && !error && devices.length === 0 && (
           <div className="mf-card flex flex-col items-center gap-3 py-12 text-center">
-            <div className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>暂无设备节点</div>
-            <div className="text-[12.5px]" style={{ color: 'var(--mf-muted)' }}>配对 Windows、Linux、Android 或添加 SSH 服务器即可开始管理</div>
-            <MfButton variant="primary" leftIcon={<Plus size={15} />} onClick={onAddDevice}>添加第一台设备</MfButton>
+            <div className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>暂无设备</div>
+            <MfButton variant="primary" leftIcon={<Plus size={15} />} onClick={onAddDevice}>添加设备</MfButton>
           </div>
         )}
 

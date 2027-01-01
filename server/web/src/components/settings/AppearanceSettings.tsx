@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Moon, Palette, RotateCcw, ShieldAlert, Sliders, Sun, Monitor, Trash2, Upload } from 'lucide-react'
+import { Check, Moon, Palette, RotateCcw, Sliders, Sun, Monitor, Trash2, Upload } from 'lucide-react'
 import { errorText } from '../../api'
 import { themeRuntimeKey, themesApi, themesListKey } from '../../sdk/themes'
 import type { ThemeConfigField, ThemeSummary } from '../../sdk/themes'
@@ -95,12 +95,7 @@ export function AppearanceSettings({ csrf }: { csrf: string }) {
     <div className="flex flex-col gap-6">
       {/* Color Scheme Mode */}
       <div className="flex items-center justify-between gap-4 flex-wrap pb-5 border-b" style={{ borderColor: 'var(--mf-border)' }}>
-        <div>
-          <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>深浅色模式</div>
-          <div className="text-[12.5px] mt-0.5" style={{ color: 'var(--mf-muted)' }}>
-            默认跟随系统自动切换，也可手动固定为浅色或深色
-          </div>
-        </div>
+        <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>深浅色模式</div>
         <MfSegmented
           value={colorScheme}
           onChange={setColorScheme}
@@ -114,14 +109,9 @@ export function AppearanceSettings({ csrf }: { csrf: string }) {
 
       {/* Theme Pack Management Header */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div>
-          <div className="flex items-center gap-2">
-            <Palette size={16} style={{ color: 'var(--mf-accent)' }} />
-            <span className="text-[15px] font-semibold" style={{ color: 'var(--mf-ink)' }}>UI 主题包管理</span>
-          </div>
-          <div className="text-[12.5px] mt-0.5" style={{ color: 'var(--mf-muted)' }}>
-            支持上传 `.zip` / `.tar.gz` 独立前端主题包并热切换，也可直接挂载到服务端 `themes/` 目录
-          </div>
+        <div className="flex items-center gap-2">
+          <Palette size={16} style={{ color: 'var(--mf-accent)' }} />
+          <span className="text-[15px] font-semibold" style={{ color: 'var(--mf-ink)' }}>UI 主题包</span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -139,20 +129,10 @@ export function AppearanceSettings({ csrf }: { csrf: string }) {
             loading={installMutation.isPending}
             onClick={() => fileInputRef.current?.click()}
           >
-            导入主题包 (.zip / .tar.gz)
+            导入主题包
           </MfButton>
         </div>
       </div>
-
-      <MfAlert tone="info" icon={<ShieldAlert size={15} />}>
-        <div>
-          <strong>防自锁安全提示：</strong>切换第三方主题包或旧版 Mantine 主题包后，如果遇到页面异常或该主题不含主题管理入口，可随时访问{' '}
-          <a href="/_recovery" className="underline font-semibold" style={{ color: 'inherit' }}>/_recovery</a>{' '}
-          或{' '}
-          <a href="/_builtin/settings/appearance" className="underline font-semibold" style={{ color: 'inherit' }}>/_builtin/settings/appearance</a>{' '}
-          一键回退至内置 Maofan 主题。
-        </div>
-      </MfAlert>
 
       {listQuery.isPending && (
         <div className="flex justify-center py-8"><MfSpinner size={20} /></div>
