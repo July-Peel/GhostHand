@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
-import { Badge, Group, Modal, Text, ThemeIcon, Tooltip } from '@mantine/core'
 import { BatteryCharging, Bot, Monitor, Server, Smartphone } from 'lucide-react'
 import type { Device } from './api'
+import { MfBadge, MfModal } from './ui/Primitives'
 
 export const connections: Record<Device['conn_state'], string> = {
   online: '在线',
@@ -10,11 +10,18 @@ export const connections: Record<Device['conn_state'], string> = {
   offline: '离线',
 }
 
+export const connectionTones: Record<Device['conn_state'], 'ok' | 'warn' | 'info' | 'muted'> = {
+  online: 'ok',
+  unstable: 'warn',
+  sleeping: 'info',
+  offline: 'muted',
+}
+
 export const connectionColors: Record<Device['conn_state'], string> = {
-  online: 'teal',
-  unstable: 'yellow',
-  sleeping: 'blue',
-  offline: 'gray',
+  online: '#25b865',
+  unstable: '#f0b429',
+  sleeping: '#18a3ba',
+  offline: '#98a2b3',
 }
 
 export const desktops: Record<Device['desktop_state'], string> = {
@@ -32,42 +39,53 @@ export const helpers: Record<Device['helper_state'], string> = {
   none: '无需执行器',
 }
 
-export function platformColor(platform: Device['platform']): string {
+export function platformTone(platform: Device['platform']): { bg: string; fg: string } {
   switch (platform) {
-    case 'windows': return 'blue'
-    case 'android': return 'teal'
-    case 'linux': return 'indigo'
-    case 'chat': return 'violet'
+    case 'windows':
+      return { bg: 'var(--mf-info-bg)', fg: 'var(--mf-info-fg)' }
+    case 'android':
+      return { bg: 'var(--mf-ok-bg)', fg: 'var(--mf-ok-fg)' }
+    case 'linux':
+      return { bg: 'var(--mf-warn-bg)', fg: 'var(--mf-warn-fg)' }
+    case 'chat':
+      return { bg: 'var(--mf-muted-bg)', fg: 'var(--mf-ink)' }
   }
 }
 
 export function DeviceIcon({ device, size = 'md' }: { device: Pick<Device, 'platform'>; size?: 'sm' | 'md' | 'lg' }) {
   const Icon = { windows: Monitor, android: Smartphone, linux: Server, chat: Bot }[device.platform]
-  const iconSize = size === 'sm' ? 14 : size === 'lg' ? 20 : 16
+  const box = size === 'sm' ? 26 : size === 'lg' ? 40 : 32
+  const iconSize = size === 'sm' ? 14 : size === 'lg' ? 19 : 16
+  const tone = platformTone(device.platform)
   return (
-    <ThemeIcon size={size} radius="md" variant="light" color={platformColor(device.platform)}>
+    <span
+      className="inline-flex flex-none items-center justify-center rounded-[10px]"
+      style={{ width: box, height: box, background: tone.bg, color: tone.fg }}
+    >
       <Icon size={iconSize} aria-hidden="true" />
-    </ThemeIcon>
+    </span>
   )
 }
 
 export function Connection({ state }: { state: Device['conn_state'] }) {
   return (
-    <Badge size="xs" variant="dot" color={connectionColors[state]}>
+    <MfBadge tone={connectionTones[state]} size="sm" dot>
       {connections[state]}
-    </Badge>
+    </MfBadge>
   )
 }
 
 export function Battery({ device }: { device: Pick<Device, 'battery_pct' | 'charging'> }) {
   if (device.battery_pct === null) return null
   return (
-    <Tooltip label={device.charging ? '充电中' : '电量'}>
-      <Group gap={3} wrap="nowrap" className="tabular-nums">
-        {device.charging && <BatteryCharging size={13} color="var(--mantine-color-teal-6)" />}
-        <Text size="xs" c="dimmed" fw={500}>{device.battery_pct}%</Text>
-      </Group>
-    </Tooltip>
+    <span
+      title={device.charging ? '充电中' : '电量'}
+      className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums"
+      style={{ color: 'var(--mf-muted)' }}
+    >
+      {device.charging && <BatteryCharging size={13} style={{ color: 'var(--mf-ok-fg)' }} />}
+      <span>{device.battery_pct}%</span>
+    </span>
   )
 }
 
@@ -76,11 +94,13 @@ export function Panel({ title, close, children, size = 'lg' }: {
   className?: string
   close: () => void
   children: ReactNode
-  size?: string | number
+  size?: 'sm' | 'md' | 'lg' | 'xl' | string | number
 }) {
+  const mapped: 'sm' | 'md' | 'lg' | 'xl' =
+    size === 'sm' || size === 'md' || size === 'lg' || size === 'xl' ? size : 'lg'
   return (
-    <Modal opened onClose={close} title={title} size={size}>
+    <MfModal opened onClose={close} title={title} size={mapped}>
       {children}
-    </Modal>
+    </MfModal>
   )
 }

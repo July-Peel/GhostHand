@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Alert, Button, Group, Loader, Modal, PasswordInput, Stack, Table, Text } from '@mantine/core'
+import { RefreshCw, Sparkles } from 'lucide-react'
 import { api, errorText } from './api'
+import { MfAlert, MfButton, MfModal, MfPasswordInput, MfSpinner } from './ui/Primitives'
 
 const passwordHint = '12–128 位，包含大小写英文字母、数字和英文特殊符号。'
 
@@ -18,7 +19,6 @@ export function validateNewPassword(value: string, confirm: string) {
 }
 
 function generatePassword() {
-  // 64 characters, so each six-bit index is equally likely.
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@'
   for (;;) {
     const bytes = crypto.getRandomValues(new Uint8Array(24))
@@ -31,22 +31,49 @@ export function NewPasswordFields({ password, confirm, onPassword, onConfirm, di
   password: string; confirm: string; onPassword: (v: string) => void; onConfirm: (v: string) => void; disabled: boolean
 }) {
   const [generated, setGenerated] = useState(false)
-  return <>
-    <PasswordInput label="新密码" description={passwordHint} autoComplete="new-password" minLength={12}
-      required disabled={disabled} value={password}
-      onChange={e => { setGenerated(false); onPassword(e.currentTarget.value) }} />
-    <PasswordInput label="确认新密码" autoComplete="new-password" minLength={12}
-      required disabled={disabled} value={confirm} onChange={e => onConfirm(e.currentTarget.value)} />
-    <Group gap="xs">
-      <Button type="button" size="compact-sm" variant="light" disabled={disabled} onClick={() => {
-        const value = generatePassword()
-        onPassword(value)
-        onConfirm(value)
-        setGenerated(true)
-      }}>生成随机密码</Button>
-      {generated && <Text size="xs" c="dimmed">请先查看并保存新密码。</Text>}
-    </Group>
-  </>
+  return (
+    <div className="flex flex-col gap-3">
+      <MfPasswordInput
+        label="新密码"
+        description={passwordHint}
+        autoComplete="new-password"
+        minLength={12}
+        required
+        disabled={disabled}
+        value={password}
+        onChange={e => { setGenerated(false); onPassword(e.currentTarget.value) }}
+      />
+      <MfPasswordInput
+        label="确认新密码"
+        autoComplete="new-password"
+        minLength={12}
+        required
+        disabled={disabled}
+        value={confirm}
+        onChange={e => onConfirm(e.currentTarget.value)}
+      />
+      <div className="flex items-center gap-2.5 flex-wrap">
+        <MfButton
+          size="sm"
+          leftIcon={<Sparkles size={13} />}
+          disabled={disabled}
+          onClick={() => {
+            const value = generatePassword()
+            onPassword(value)
+            onConfirm(value)
+            setGenerated(true)
+          }}
+        >
+          生成随机密码
+        </MfButton>
+        {generated && (
+          <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+            请先查看并保存新密码。
+          </span>
+        )}
+      </div>
+    </div>
+  )
 }
 
 export function SessionSecurity({ csrf }: { csrf: string }) {
@@ -71,7 +98,6 @@ export function SessionSecurity({ csrf }: { csrf: string }) {
   }, [])
 
   useEffect(() => {
-    // Background requests never extend a session. Coalesce real input, including a trailing event.
     let last = 0
     let timer: number | undefined
     function send() {
@@ -114,31 +140,44 @@ export function SessionSecurity({ csrf }: { csrf: string }) {
     setOpened(false)
   }
 
-  return <Modal title="确认访问密码" opened={opened} onClose={() => !busy && finish(false)} centered size="sm">
-    <form onSubmit={async e => {
-      e.preventDefault()
-      if (!password || busy) return
-      setBusy(true)
-      try {
-        await api.verify(password, csrf)
-        finish(true)
-      } catch (problem) {
-        setError(errorText(problem))
-      } finally {
-        setBusy(false)
-      }
-    }}>
-      <Stack gap="sm">
-        <Text size="sm" c="dimmed">此操作需要验证身份。验证后 5 分钟内无需重复输入。</Text>
-        <PasswordInput label="访问密码" data-autofocus autoComplete="current-password" required
-          disabled={busy} value={password} onChange={e => setPassword(e.currentTarget.value)} error={error} />
-        <Group justify="flex-end">
-          <Button type="button" variant="default" disabled={busy} onClick={() => finish(false)}>取消</Button>
-          <Button type="submit" loading={busy}>验证并继续</Button>
-        </Group>
-      </Stack>
-    </form>
-  </Modal>
+  return (
+    <MfModal title="确认访问密码" opened={opened} onClose={() => !busy && finish(false)} size="sm">
+      <form
+        className="flex flex-col gap-3.5"
+        onSubmit={async e => {
+          e.preventDefault()
+          if (!password || busy) return
+          setBusy(true)
+          try {
+            await api.verify(password, csrf)
+            finish(true)
+          } catch (problem) {
+            setError(errorText(problem))
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        <p className="m-0 text-[13px]" style={{ color: 'var(--mf-muted)' }}>
+          此操作需要验证管理员身份。验证后 5 分钟内无需重复输入。
+        </p>
+        <MfPasswordInput
+          label="访问密码"
+          autoFocus
+          autoComplete="current-password"
+          required
+          disabled={busy}
+          value={password}
+          onChange={e => setPassword(e.currentTarget.value)}
+          error={error}
+        />
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <MfButton disabled={busy} onClick={() => finish(false)}>取消</MfButton>
+          <MfButton type="submit" variant="primary" loading={busy}>验证并继续</MfButton>
+        </div>
+      </form>
+    </MfModal>
+  )
 }
 
 const labels: Record<string, string> = {
@@ -151,30 +190,53 @@ const labels: Record<string, string> = {
 
 export function SecurityEvents() {
   const events = useQuery({ queryKey: ['security-events'], queryFn: ({ signal }) => api.securityEvents(signal), gcTime: 0 })
-  return <Stack gap="sm">
-    <Group justify="space-between">
-      <Text fw={600} size="sm">安全日志 · 最近 100 条</Text>
-      <Button size="compact-sm" variant="subtle" loading={events.isFetching} onClick={() => void events.refetch()}>刷新</Button>
-    </Group>
-    {events.isPending && <Loader size="xs" />}
-    {events.isError && <Alert color="red">{errorText(events.error)}</Alert>}
-    <Table.ScrollContainer minWidth={560} maxHeight={390}>
-      <Table stickyHeader verticalSpacing="xs">
-        <Table.Thead><Table.Tr><Table.Th>时间</Table.Th><Table.Th>事件</Table.Th><Table.Th>来源</Table.Th></Table.Tr></Table.Thead>
-        <Table.Tbody>{events.data?.map((row, i) => <Table.Tr key={i}>
-          <Table.Td><Text size="xs">{new Date(row.time).toLocaleString()}</Text></Table.Td>
-          <Table.Td>
-            <Text size="sm" c={['auth.failed', 'auth.throttled'].includes(row.action) ? 'red' : undefined}>
-              {labels[row.action] ?? row.action}
-            </Text>
-            {row.route && <Text size="xs" c="dimmed">{row.route}</Text>}
-          </Table.Td>
-          <Table.Td maw={230}>
-            <Text size="xs">{row.ip || '—'}</Text>
-            {row.ua && <Text size="xs" lineClamp={2} c="dimmed" title={row.ua}>{row.ua}</Text>}
-          </Table.Td>
-        </Table.Tr>)}</Table.Tbody>
-      </Table>
-    </Table.ScrollContainer>
-  </Stack>
+  return (
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>安全日志 · 最近 100 条</span>
+        <MfButton size="sm" variant="ghost" leftIcon={<RefreshCw size={13} />} loading={events.isFetching} onClick={() => void events.refetch()}>
+          刷新
+        </MfButton>
+      </div>
+      {events.isPending && <MfSpinner size={16} />}
+      {events.isError && <MfAlert tone="danger">{errorText(events.error)}</MfAlert>}
+      <div className="overflow-x-auto max-h-[380px] overflow-y-auto rounded-[12px] border" style={{ borderColor: 'var(--mf-border)' }}>
+        <table className="mf-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>事件</th>
+              <th>来源</th>
+            </tr>
+          </thead>
+          <tbody>
+            {events.data?.map((row, i) => {
+              const isDanger = ['auth.failed', 'auth.throttled'].includes(row.action)
+              return (
+                <tr key={i}>
+                  <td className="whitespace-nowrap text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+                    {new Date(row.time).toLocaleString()}
+                  </td>
+                  <td>
+                    <div className="font-medium text-[13px]" style={{ color: isDanger ? 'var(--mf-danger-fg)' : 'var(--mf-ink)' }}>
+                      {labels[row.action] ?? row.action}
+                    </div>
+                    {row.route && <div className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>{row.route}</div>}
+                  </td>
+                  <td className="max-w-[240px]">
+                    <div className="text-[12px] font-medium">{row.ip || '—'}</div>
+                    {row.ua && (
+                      <div className="text-[11px] truncate" style={{ color: 'var(--mf-muted)' }} title={row.ua}>
+                        {row.ua}
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
 }

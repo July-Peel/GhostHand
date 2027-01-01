@@ -1,32 +1,7 @@
-import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
-import {
-  ActionIcon,
-  Badge,
-  Box,
-  Button,
-  Center,
-  Checkbox,
-  FileButton,
-  Group,
-  Loader,
-  Menu,
-  Modal,
-  Paper,
-  Progress,
-  ScrollArea,
-  Stack,
-  Switch,
-  Table,
-  Text,
-  TextInput,
-  Tooltip,
-  UnstyledButton,
-} from '@mantine/core'
-import { useDebouncedValue } from '@mantine/hooks'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
+import { createPortal } from 'react-dom'
+import { useQuery } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowLeft,
@@ -66,11 +41,23 @@ import { useRouter } from '../app/router'
 import { DeviceFiles, fileSize, join, pageSize, parent } from '../services/files'
 import type { FileEntry, SortKey, TextDocument, TransferProgress } from '../services/files'
 import { droppedItems } from '../services/file-drop'
+import {
+  MfBadge,
+  MfButton,
+  MfInput,
+  MfModal,
+  MfProgress,
+  MfSpinner,
+  MfSwitch,
+} from '../ui/Primitives'
+import { notifications } from '../ui/Toast'
 import './files.css'
 
 const FileCodeEditor = lazy(() => import('../components/devices/FileCodeEditor'))
 
+type MenuAnchor = { x: number; y: number; alignRight?: boolean }
 type ContextMenuState = { x: number; y: number; entry?: FileEntry }
+type RowMenuState = { anchor: MenuAnchor; entry: FileEntry }
 type MenuAction = {
   label: string
   icon: LucideIcon
@@ -87,6 +74,14 @@ type InputDialog = {
   name: string
   confirmLabel?: string
   confirm: (name: string, signal: AbortSignal) => Promise<unknown>
+}
+type ConfirmDialogState = {
+  title: string
+  body: string
+  confirmLabel: string
+  cancelLabel: string
+  danger?: boolean
+  onConfirm: () => void
 }
 
 const kinds: Record<FileEntry['kind'], string> = {
@@ -105,6 +100,147 @@ const icons: Record<FileEntry['kind'], LucideIcon> = {
 }
 const message = (err: unknown) => err instanceof Error ? err.message : '文件操作失败。'
 
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebounced(value), delayMs)
+    return () => window.clearTimeout(timer)
+  }, [value, delayMs])
+  return debounced
+}
+
+function MfCheckbox({
+  checked,
+  indeterminate = false,
+  disabled = false,
+  ariaLabel,
+  onChange,
+}: {
+  checked: boolean
+  indeterminate?: boolean
+  disabled?: boolean
+  ariaLabel: string
+  onChange: (checked: boolean) => void
+}) {
+  const ref = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate
+  }, [indeterminate])
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      aria-label={ariaLabel}
+      checked={checked}
+      disabled={disabled}
+      onChange={e => onChange(e.currentTarget.checked)}
+      className="w-3.5 h-3.5 cursor-pointer align-middle disabled:cursor-not-allowed disabled:opacity-50"
+      style={{ accentColor: 'var(--mf-accent)' }}
+    />
+  )
+}
+
+function FloatingMenu({
+  anchor,
+  items,
+  onClose,
+}: {
+  anchor: MenuAnchor | null
+  items: MenuAction[]
+  onClose: () => void
+}) {
+  const menuRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+
+  useLayoutEffect(() => {
+    if (!anchor) {
+      setPos(null)
+      return
+    }
+    const el = menuRef.current
+    const margin = 8
+    const width = el?.offsetWidth ?? 196
+    const height = el?.offsetHeight ?? 240
+    let left = anchor.alignRight ? anchor.x - width : anchor.x
+    let top = anchor.y
+    if (left + width > window.innerWidth - margin) {
+      left = Math.max(margin, window.innerWidth - width - margin)
+    }
+    if (left < margin) left = margin
+    if (top + height > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - height - margin)
+    }
+    if (top < margin) top = margin
+    setPos({ left, top })
+  }, [anchor, items.length])
+
+  useEffect(() => {
+    if (!anchor) return
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null
+      if (menuRef.current && target && menuRef.current.contains(target)) return
+      if (target instanceof Element && target.closest('[data-files-menu-trigger]')) return
+      onClose()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    const onViewportChange = (e: Event) => {
+      if (e.type === 'scroll' && menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return
+      onClose()
+    }
+    window.addEventListener('mousedown', onMouseDown, true)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', onViewportChange)
+    window.addEventListener('scroll', onViewportChange, true)
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown, true)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', onViewportChange)
+      window.removeEventListener('scroll', onViewportChange, true)
+    }
+  }, [anchor, onClose])
+
+  if (!anchor) return null
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      className="gh-files-menu"
+      style={{
+        left: pos?.left ?? anchor.x,
+        top: pos?.top ?? anchor.y,
+        visibility: pos ? 'visible' : 'hidden',
+      }}
+      onContextMenu={e => e.preventDefault()}
+    >
+      {items.map(item => {
+        const Icon = item.icon
+        return (
+          <Fragment key={item.label}>
+            {item.dividerBefore && <div className="gh-files-menu-divider" role="separator" />}
+            <button
+              type="button"
+              role="menuitem"
+              className={`gh-files-menu-item ${item.danger ? 'is-danger' : ''}`}
+              disabled={item.disabled}
+              onClick={() => {
+                onClose()
+                item.action()
+              }}
+            >
+              <Icon size={15} className="shrink-0" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          </Fragment>
+        )
+      })}
+    </div>,
+    document.body,
+  )
+}
+
 function TransferPanel({
   transfer,
   onCancel,
@@ -122,50 +258,64 @@ function TransferPanel({
     : phase === '提交' ? '正在提交文件' : phase === '打包' ? '正在打包'
     : done ? (direction === '上传' ? '上传完成' : '已交给浏览器保存') : '正在' + direction
   return (
-    <Box
-      px="sm"
-      py="xs"
-      style={{ flexShrink: 0, borderTop: '1px solid var(--mantine-color-default-border)' }}
+    <div
+      className="px-3 py-2 shrink-0 border-t"
+      style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
     >
-      <Stack gap={5}>
-        <Group gap="xs" wrap="nowrap">
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center gap-2 flex-nowrap">
           <Icon
             size={16}
-            style={{ flexShrink: 0 }}
-            color={done ? 'var(--mantine-color-teal-6)' : 'var(--mantine-color-blue-5)'}
+            className="shrink-0"
+            style={{ color: done ? 'var(--mf-ok-fg)' : 'var(--mf-accent)' }}
           />
-          <Text size="xs" fw={600} style={{ flexShrink: 0 }}>{description}</Text>
-          <Text size="xs" c="dimmed" flex={1} miw={0} truncate="start" title={path}>{path}</Text>
-          {!scanning && <Text size="xs" fw={600} className="tabular-nums">{percent}%</Text>}
+          <span className="text-[12px] font-semibold shrink-0" style={{ color: 'var(--mf-ink)' }}>
+            {description}
+          </span>
+          <span
+            className="text-[12px] flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap"
+            style={{ color: 'var(--mf-muted)', direction: 'rtl', textAlign: 'left' }}
+            title={path}
+          >
+            <span style={{ unicodeBidi: 'plaintext' }}>{path}</span>
+          </span>
+          {!scanning && (
+            <span className="text-[12px] font-semibold tabular-nums shrink-0" style={{ color: 'var(--mf-ink)' }}>
+              {percent}%
+            </span>
+          )}
           {!done && onCancel && (
-            <Button
-              size="compact-xs"
-              variant="subtle"
-              color="red"
-              leftSection={<X size={13} />}
+            <MfButton
+              size="xs"
+              variant="danger"
+              leftIcon={<X size={13} />}
               onClick={onCancel}
             >
               取消
-            </Button>
+            </MfButton>
           )}
-        </Group>
+        </div>
         {scanning ? (
-          <Progress aria-label={description} size="sm" value={100} striped animated />
+          <div className="mf-bar-track" role="progressbar" aria-label={description}>
+            <div className="mf-bar-fill gh-files-scan-bar" style={{ width: '100%' }} />
+          </div>
         ) : (
-          <Progress aria-label={direction + '进度'} size="sm" color={done ? 'teal' : 'blue'} value={percent} />
+          <div role="progressbar" aria-label={direction + '进度'} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+            <MfProgress value={percent} tone={done ? 'ok' : 'accent'} />
+          </div>
         )}
-        <Group justify="space-between" gap={4}>
-          <Text size="xs" c="dimmed">
+        <div className="flex items-center justify-between gap-2 text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+          <span>
             {scanning ? '已找到 ' + count + ' 个文件' : count ? index + ' / ' + count + ' 个文件' : '空目录'}
-          </Text>
+          </span>
           {!scanning && (
-            <Text size="xs" c="dimmed" className="tabular-nums">
+            <span className="tabular-nums">
               {fileSize(bytes)} / {fileSize(total)}
-            </Text>
+            </span>
           )}
-        </Group>
-      </Stack>
-    </Box>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -185,10 +335,15 @@ function SortHeader({
   const active = sortBy === column
   const Icon = !active ? ArrowUpDown : sortDesc ? ArrowDown : ArrowUp
   return (
-    <UnstyledButton onClick={() => onToggle(column)} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-      <Text span size="xs" fw={600} c={active ? undefined : 'dimmed'}>{label}</Text>
+    <button
+      type="button"
+      onClick={() => onToggle(column)}
+      className="inline-flex items-center gap-1 border-0 bg-transparent p-0 cursor-pointer text-[12px] font-semibold"
+      style={{ color: active ? 'var(--mf-ink)' : 'var(--mf-muted)' }}
+    >
+      <span>{label}</span>
       <Icon size={12} style={{ opacity: active ? 1 : 0.45 }} />
-    </UnstyledButton>
+    </button>
   )
 }
 
@@ -216,7 +371,7 @@ export function FilesPage({
   const [address, setAddress] = useState(dir)
   const [offset, setOffset] = useState(0)
   const [filterText, setFilterText] = useState('')
-  const [debouncedFilter] = useDebouncedValue(filterText, 250)
+  const debouncedFilter = useDebouncedValue(filterText, 250)
   const [sortBy, setSortBy] = useState<SortKey>('name')
   const [sortDesc, setSortDesc] = useState(false)
   const [overwriteUpload, setOverwriteUpload] = useState(false)
@@ -224,7 +379,10 @@ export function FilesPage({
   const [selected, setSelected] = useState<string[]>([])
   const [clipboard, setClipboard] = useState<ClipboardState | null>(null)
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null)
+  const [createMenuAnchor, setCreateMenuAnchor] = useState<MenuAnchor | null>(null)
   const [dialog, setDialog] = useState<InputDialog | null>(null)
+  const [confirmModal, setConfirmModal] = useState<ConfirmDialogState | null>(null)
   const [doc, setDoc] = useState<TextDocument | null>(null)
   const [busy, setBusy] = useState('')
   const [transfer, setTransfer] = useState<TransferProgress | null>(null)
@@ -233,7 +391,6 @@ export function FilesPage({
   const active = useRef<AbortController | null>(null)
   const folderInput = useRef<HTMLInputElement>(null)
   const uploadDir = useRef('')
-  const resetFileButton = useRef<() => void>(null)
 
   const listing = useQuery({
     queryKey: ['device-files', device.id, dir, offset, debouncedFilter, sortBy, sortDesc],
@@ -303,12 +460,22 @@ export function FilesPage({
     if (listing.data && offset && offset >= total) setOffset(Math.max(0, offset - pageSize))
   }, [listing.data, total, offset])
   useEffect(() => {
-    if (!online) setContextMenu(null)
+    if (!online) {
+      setContextMenu(null)
+      setRowMenu(null)
+      setCreateMenuAnchor(null)
+    }
   }, [online])
+
+  function closeAllMenus() {
+    setContextMenu(null)
+    setRowMenu(null)
+    setCreateMenuAnchor(null)
+  }
 
   function go(path: string, index?: number) {
     if (busy) return
-    setContextMenu(null)
+    closeAllMenus()
     setSelected([])
     setFilterText('')
     setAddress(path)
@@ -436,16 +603,12 @@ export function FilesPage({
     const pathLabel = single
       ? join(dir, single.name) + (single.kind === 'dir' ? ' 及其全部内容' : '')
       : `${deletable.length} 个项目（含子目录内容）`
-    modals.openConfirmModal({
+    setConfirmModal({
       title: '永久删除',
-      centered: true,
-      children: (
-        <Text size="sm" style={{ overflowWrap: 'anywhere' }}>
-          确定从「{device.name}」永久删除 {pathLabel}？此操作无法撤销。
-        </Text>
-      ),
-      labels: { confirm: '永久删除', cancel: '取消' },
-      confirmProps: { color: 'red' },
+      body: `确定从「${device.name}」永久删除 ${pathLabel}？此操作无法撤销。`,
+      confirmLabel: '永久删除',
+      cancelLabel: '取消',
+      danger: true,
       onConfirm: () => {
         void run('删除', async signal => {
           for (const item of deletable) {
@@ -521,7 +684,7 @@ export function FilesPage({
   function dropError(destination: string) {
     if (!online) return '设备离线，无法上传'
     if (busy || active.current) return '请等待当前操作完成'
-    if (dialog || doc) return '请先关闭弹窗'
+    if (dialog || doc || confirmModal) return '请先关闭弹窗'
     if (!listing.isSuccess) return '请先打开可用目录'
     if (!destination) return '请拖到目标磁盘上'
     return ''
@@ -532,7 +695,7 @@ export function FilesPage({
     event.preventDefault()
     const destination = destinationAt(event)
     event.dataTransfer.dropEffect = dropError(destination) ? 'none' : 'copy'
-    setContextMenu(null)
+    closeAllMenus()
     setDropTarget(destination)
   }
 
@@ -679,6 +842,8 @@ export function FilesPage({
 
   function showContextMenu(x: number, y: number, entry?: FileEntry) {
     if (busy || !online || !listing.data) return
+    setRowMenu(null)
+    setCreateMenuAnchor(null)
     if (entry && !selectedSet.has(entry.name)) {
       setSelected([entry.name])
     }
@@ -691,12 +856,12 @@ export function FilesPage({
       setDoc(null)
       return
     }
-    modals.openConfirmModal({
+    setConfirmModal({
       title: '放弃未保存的修改',
-      centered: true,
-      children: <Text size="sm">当前文件有未保存的修改，确定关闭并放弃这些改动？</Text>,
-      labels: { confirm: '放弃修改', cancel: '继续编辑' },
-      confirmProps: { color: 'red' },
+      body: '当前文件有未保存的修改，确定关闭并放弃这些改动？',
+      confirmLabel: '放弃修改',
+      cancelLabel: '继续编辑',
+      danger: true,
       onConfirm: () => setDoc(null),
     })
   }
@@ -721,24 +886,27 @@ export function FilesPage({
   }
 
   const navBtn = (label: string, Icon: LucideIcon, action: () => void, disabled = false) => (
-    <Tooltip label={label} openDelay={400}>
-      <ActionIcon
-        size="sm"
-        variant="subtle"
-        color="gray"
-        aria-label={label}
-        onClick={action}
-        disabled={disabled || !!busy}
-      >
-        <Icon size={16} />
-      </ActionIcon>
-    </Tooltip>
+    <button
+      type="button"
+      className="mf-icon-btn sm ghost"
+      title={label}
+      aria-label={label}
+      onClick={action}
+      disabled={disabled || !!busy}
+    >
+      <Icon size={16} />
+    </button>
   )
 
   const canWriteHere = Boolean(online && dir && listing.isSuccess && !busy)
 
+  const createMenuItems: MenuAction[] = [
+    { label: '新建文件', icon: FilePlus, action: () => openNewFileDialog(dir) },
+    { label: '新建文件夹', icon: FolderPlus, action: () => openNewFolderDialog(dir) },
+  ]
+
   return (
-    <Box
+    <div
       className="gh-files"
       data-dragging={dropTarget !== null}
       onDragEnter={dragOver}
@@ -751,215 +919,213 @@ export function FilesPage({
       }}
     >
       {dropTarget !== null && (
-        <Paper className="gh-files-drop" shadow="md" withBorder p="xs" role="status">
-          <Group wrap="nowrap" gap="xs">
-            <Upload size={17} style={{ flexShrink: 0 }} />
-            <Text size="sm" fw={600} truncate="start">
-              {dropError(dropTarget) || `松开即可上传到 ${dropTarget}${overwriteUpload ? '（覆盖同名）' : ''}`}
-            </Text>
-          </Group>
-        </Paper>
+        <div className="gh-files-drop" role="status">
+          <div className="flex items-center gap-2 flex-nowrap">
+            <Upload size={17} className="shrink-0" style={{ color: 'var(--mf-accent)' }} />
+            <span
+              className="text-[13px] font-semibold overflow-hidden text-ellipsis whitespace-nowrap"
+              style={{ direction: 'rtl', textAlign: 'left' }}
+            >
+              <span style={{ unicodeBidi: 'plaintext' }}>
+                {dropError(dropTarget) || `松开即可上传到 ${dropTarget}${overwriteUpload ? '（覆盖同名）' : ''}`}
+              </span>
+            </span>
+          </div>
+        </div>
       )}
 
       {/* 导航与路径栏 */}
-      <Group gap={6} px="sm" pt="xs" pb={6} wrap="nowrap">
+      <div className="flex items-center gap-1.5 px-3 pt-2 pb-1.5 flex-nowrap shrink-0">
         {navBtn('后退', ArrowLeft, () => go(history.paths[history.index - 1], history.index - 1), history.index === 0)}
         {navBtn('前进', ArrowRight, () => go(history.paths[history.index + 1], history.index + 1), history.index === history.paths.length - 1)}
         {navBtn('上一级', ArrowUp, () => go(parent(dir)), dir === root)}
         {navBtn(windows ? '所有磁盘' : '根目录', Home, () => go(root))}
-        <TextInput
-          flex={1}
-          miw={64}
-          size="xs"
-          aria-label="文件路径"
-          placeholder={windows ? '此电脑 · 所有磁盘' : '/'}
-          value={address}
-          onChange={event => setAddress(event.currentTarget.value)}
-          onKeyDown={event => {
-            if (event.key === 'Enter') goAddress()
-            if (event.key === 'Escape') setAddress(dir)
-          }}
-        />
+        <div className="flex-1 min-w-[64px]">
+          <MfInput
+            className="!min-h-[30px] !py-1 !text-[12.5px]"
+            aria-label="文件路径"
+            placeholder={windows ? '此电脑 · 所有磁盘' : '/'}
+            value={address}
+            onChange={event => setAddress(event.currentTarget.value)}
+            onKeyDown={event => {
+              if (event.key === 'Enter') goAddress()
+              if (event.key === 'Escape') setAddress(dir)
+            }}
+          />
+        </div>
         {navBtn('刷新', RefreshCw, () => void listing.refetch(), !online || listing.isFetching)}
         {canSplit && onToggleSplit && (
-          <Button
-            size="compact-xs"
-            variant={splitActive ? 'light' : 'default'}
-            leftSection={<Terminal size={13} />}
+          <MfButton
+            size="xs"
+            variant={splitActive ? 'primary' : 'default'}
+            leftIcon={<Terminal size={13} />}
             disabled={!online && !splitActive}
             onClick={onToggleSplit}
-            style={{ flexShrink: 0 }}
+            className="shrink-0"
           >
             {splitActive ? '退出分屏' : '分屏终端'}
-          </Button>
+          </MfButton>
         )}
-      </Group>
+      </div>
 
       {/* 工具操作栏 + 目录内筛选 */}
-      <Group
-        gap="xs"
-        px="sm"
-        pb="xs"
-        justify="space-between"
-        wrap="wrap"
-        style={{ borderBottom: '1px solid var(--mantine-color-default-border)' }}
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2 shrink-0 border-b"
+        style={{ borderColor: 'var(--mf-border)' }}
       >
-        <Group gap="xs" wrap="wrap">
-          <FileButton
-            resetRef={resetFileButton}
-            multiple
-            onChange={files => {
-              if (files.length && dir) uploadFiles(files, dir)
-              resetFileButton.current?.()
-            }}
+        <div className="flex flex-wrap items-center gap-2">
+          <MfButton
+            size="xs"
+            variant="accent"
+            leftIcon={<Upload size={14} />}
+            disabled={!canWriteHere}
+            onClick={() => chooseUpload(dir, false)}
           >
-            {props => (
-              <Button
-                {...props}
-                size="compact-xs"
-                variant="light"
-                leftSection={<Upload size={14} />}
-                disabled={!canWriteHere}
-              >
-                上传文件
-              </Button>
-            )}
-          </FileButton>
-          <Button
-            size="compact-xs"
+            上传文件
+          </MfButton>
+          <MfButton
+            size="xs"
             variant="default"
-            leftSection={<FolderUp size={14} />}
+            leftIcon={<FolderUp size={14} />}
             disabled={!canWriteHere}
             onClick={() => chooseUpload(dir, true)}
           >
             上传文件夹
-          </Button>
-          <Menu position="bottom-start" shadow="md" width={160}>
-            <Menu.Target>
-              <Button
-                size="compact-xs"
-                variant="default"
-                leftSection={<Plus size={14} />}
-                disabled={!canWriteHere}
-              >
-                新建
-              </Button>
-            </Menu.Target>
-            <Menu.Dropdown>
-              <Menu.Item leftSection={<FilePlus size={15} />} onClick={() => openNewFileDialog(dir)}>
-                新建文件
-              </Menu.Item>
-              <Menu.Item leftSection={<FolderPlus size={15} />} onClick={() => openNewFolderDialog(dir)}>
-                新建文件夹
-              </Menu.Item>
-            </Menu.Dropdown>
-          </Menu>
-          <Switch
+          </MfButton>
+          <MfButton
             size="xs"
-            label="覆盖同名"
-            checked={overwriteUpload}
-            onChange={event => setOverwriteUpload(event.currentTarget.checked)}
-            disabled={!!busy}
-          />
-        </Group>
+            variant="default"
+            leftIcon={<Plus size={14} />}
+            disabled={!canWriteHere}
+            data-files-menu-trigger="create"
+            onClick={event => {
+              const rect = event.currentTarget.getBoundingClientRect()
+              setContextMenu(null)
+              setRowMenu(null)
+              setCreateMenuAnchor(prev => prev ? null : { x: rect.left, y: rect.bottom + 4 })
+            }}
+          >
+            新建
+          </MfButton>
+          <div className="inline-flex items-center gap-1.5 pl-0.5">
+            <MfSwitch
+              checked={overwriteUpload}
+              onChange={setOverwriteUpload}
+              disabled={!!busy}
+              ariaLabel="覆盖同名"
+            />
+            <span
+              className="text-[12px] select-none cursor-pointer"
+              style={{ color: 'var(--mf-ink)', opacity: busy ? 0.55 : 1 }}
+              onClick={() => !busy && setOverwriteUpload(prev => !prev)}
+            >
+              覆盖同名
+            </span>
+          </div>
+        </div>
 
-        <TextInput
-          size="xs"
-          w={{ base: '100%', sm: 220 }}
-          aria-label="筛选当前目录"
-          placeholder="筛选当前目录..."
-          leftSection={<Search size={14} />}
-          rightSection={filterText ? (
-            <ActionIcon size="xs" variant="subtle" color="gray" aria-label="清除筛选" onClick={() => setFilterText('')}>
-              <X size={12} />
-            </ActionIcon>
-          ) : null}
-          value={filterText}
-          onChange={event => setFilterText(event.currentTarget.value)}
-          disabled={!online || !dir}
-        />
-      </Group>
+        <div className="w-full sm:w-[220px]">
+          <MfInput
+            className="!min-h-[30px] !py-1 !text-[12.5px]"
+            aria-label="筛选当前目录"
+            placeholder="筛选当前目录..."
+            leftIcon={<Search size={14} />}
+            rightSection={filterText ? (
+              <button
+                type="button"
+                className="mf-icon-btn sm ghost !w-5 !h-5"
+                aria-label="清除筛选"
+                onClick={() => setFilterText('')}
+              >
+                <X size={12} />
+              </button>
+            ) : undefined}
+            value={filterText}
+            onChange={event => setFilterText(event.currentTarget.value)}
+            disabled={!online || !dir}
+          />
+        </div>
+      </div>
 
       {/* 剪贴板条 */}
       {clipboard && (
-        <Group
-          gap="xs"
-          wrap="nowrap"
-          px="sm"
-          py={6}
+        <div
+          className="flex items-center gap-2 flex-nowrap px-3 py-1.5 shrink-0 border-b"
           style={{
-            background: 'var(--mantine-color-blue-light)',
-            borderBottom: '1px solid var(--mantine-color-default-border)',
+            background: 'var(--mf-info-bg)',
+            borderColor: 'var(--mf-border)',
           }}
         >
-          <Text size="xs" c="blue" flex={1} truncate>
+          <span className="text-[12px] flex-1 truncate" style={{ color: 'var(--mf-info-fg)' }}>
             待{clipboard.op === 'copy' ? '复制' : '移动'}
             {clipboard.items.length === 1
               ? `「${clipboard.items[0].name}」`
               : ` ${clipboard.items.length} 个项目`}
             ，切换到目标目录后点击粘贴
-          </Text>
-          <Button size="compact-xs" variant="filled" leftSection={<ClipboardPaste size={13} />} onClick={() => paste(dir)} disabled={!canWriteHere}>
+          </span>
+          <MfButton
+            size="xs"
+            variant="primary"
+            leftIcon={<ClipboardPaste size={13} />}
+            onClick={() => paste(dir)}
+            disabled={!canWriteHere}
+          >
             粘贴到此目录
-          </Button>
+          </MfButton>
           {navBtn('清空剪贴板', X, () => setClipboard(null))}
-        </Group>
+        </div>
       )}
 
       {/* 批量操作栏 */}
       {selectedEntries.length > 0 && dir && (
-        <Group
-          gap="xs"
-          wrap="wrap"
-          px="sm"
-          py={6}
-          style={{ borderBottom: '1px solid var(--mantine-color-default-border)' }}
+        <div
+          className="flex flex-wrap items-center gap-2 px-3 py-1.5 shrink-0 border-b"
+          style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card-subtle)' }}
         >
-          <Badge size="sm" variant="light">{selectedEntries.length} 项已选</Badge>
-          <Button
-            size="compact-xs"
-            variant="light"
-            leftSection={<Download size={13} />}
+          <MfBadge size="sm" tone="info">{selectedEntries.length} 项已选</MfBadge>
+          <MfButton
+            size="xs"
+            variant="accent"
+            leftIcon={<Download size={13} />}
             disabled={!!busy || !selectedEntries.some(i => i.kind === 'file' || i.kind === 'dir')}
             onClick={() => downloadEntries(selectedEntries)}
           >
             下载
-          </Button>
-          <Button
-            size="compact-xs"
+          </MfButton>
+          <MfButton
+            size="xs"
             variant="default"
-            leftSection={<Copy size={13} />}
+            leftIcon={<Copy size={13} />}
             disabled={!!busy || !selectedEntries.every(i => i.kind === 'file' || i.kind === 'dir')}
             onClick={() => stageClipboard('copy', selectedEntries)}
           >
             复制
-          </Button>
-          <Button
-            size="compact-xs"
+          </MfButton>
+          <MfButton
+            size="xs"
             variant="default"
-            leftSection={<Scissors size={13} />}
+            leftIcon={<Scissors size={13} />}
             disabled={!!busy}
             onClick={() => stageClipboard('move', selectedEntries)}
           >
             移动
-          </Button>
-          <Button
-            size="compact-xs"
-            variant="light"
-            color="red"
-            leftSection={<Trash2 size={13} />}
+          </MfButton>
+          <MfButton
+            size="xs"
+            variant="danger"
+            leftIcon={<Trash2 size={13} />}
             disabled={!!busy}
             onClick={() => confirmDelete(selectedEntries)}
           >
             删除
-          </Button>
-          <Button size="compact-xs" variant="subtle" color="gray" onClick={() => setSelected([])}>
+          </MfButton>
+          <MfButton size="xs" variant="ghost" onClick={() => setSelected([])}>
             取消选择
-          </Button>
-        </Group>
+          </MfButton>
+        </div>
       )}
 
-      {/* 文件夹上传专用隐藏选择器 */}
+      {/* 文件与文件夹上传隐藏选择器 */}
       <input
         type="file"
         multiple
@@ -971,68 +1137,72 @@ export function FilesPage({
         }}
       />
 
-      {/* 文件列表主体（Mantine ScrollArea + Table） */}
-      <ScrollArea
-        style={{ flex: 1, minHeight: 0 }}
+      {/* 文件列表主体 */}
+      <div
+        className="flex-1 min-h-0 overflow-auto"
         onContextMenu={event => {
           event.preventDefault()
           showContextMenu(event.clientX, event.clientY)
         }}
       >
         {!online ? (
-          <Center h={240}><Text size="sm" c="dimmed">设备离线或不可用</Text></Center>
+          <div className="flex items-center justify-center h-[240px]">
+            <span className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>设备离线或不可用</span>
+          </div>
         ) : listing.isPending ? (
-          <Center h={240}><Loader size="sm" /></Center>
+          <div className="flex items-center justify-center h-[240px]">
+            <MfSpinner size={20} />
+          </div>
         ) : listing.isError ? (
-          <Center h={240}><Text c="red" size="sm">{message(listing.error)}</Text></Center>
+          <div className="flex items-center justify-center h-[240px] px-4 text-center">
+            <span className="text-[13px]" style={{ color: 'var(--mf-danger-fg)' }}>{message(listing.error)}</span>
+          </div>
         ) : (
           <>
-            <Table stickyHeader highlightOnHover layout="fixed" verticalSpacing={6} horizontalSpacing="sm" fz="xs">
-              <Table.Thead>
-                <Table.Tr>
-                  <Table.Th w={36}>
+            <table className="mf-table gh-files-table table-fixed">
+              <thead>
+                <tr>
+                  <th style={{ width: 36 }}>
                     {dir && (
-                      <Checkbox
-                        size="xs"
-                        aria-label="全选当前页"
+                      <MfCheckbox
+                        ariaLabel="全选当前页"
                         checked={allSelected}
                         indeterminate={someSelected}
                         disabled={selectableEntries.length === 0 || !!busy}
-                        onChange={event => {
-                          if (event.currentTarget.checked) setSelected(selectableEntries.map(i => i.name))
+                        onChange={checked => {
+                          if (checked) setSelected(selectableEntries.map(i => i.name))
                           else setSelected([])
                         }}
                       />
                     )}
-                  </Table.Th>
-                  <Table.Th>
+                  </th>
+                  <th>
                     <SortHeader label="名称" column="name" sortBy={sortBy} sortDesc={sortDesc} onToggle={toggleSort} />
-                  </Table.Th>
-                  <Table.Th w={84} visibleFrom="sm">
+                  </th>
+                  <th className="hidden sm:table-cell" style={{ width: 84 }}>
                     <SortHeader label="类型" column="kind" sortBy={sortBy} sortDesc={sortDesc} onToggle={toggleSort} />
-                  </Table.Th>
-                  <Table.Th w={105}>
+                  </th>
+                  <th style={{ width: 105 }}>
                     <SortHeader label="大小" column="size" sortBy={sortBy} sortDesc={sortDesc} onToggle={toggleSort} />
-                  </Table.Th>
-                  <Table.Th w={175} visibleFrom="sm">
+                  </th>
+                  <th className="hidden sm:table-cell" style={{ width: 175 }}>
                     <SortHeader label="修改时间" column="modified" sortBy={sortBy} sortDesc={sortDesc} onToggle={toggleSort} />
-                  </Table.Th>
-                  <Table.Th w={40} />
-                </Table.Tr>
-              </Table.Thead>
-              <Table.Tbody>
+                  </th>
+                  <th style={{ width: 42 }} />
+                </tr>
+              </thead>
+              <tbody>
                 {entries.map(entry => {
                   const Icon = icons[entry.kind]
                   const target = entry.kind === 'dir' || entry.kind === 'drive' ? join(dir, entry.name) : undefined
                   const isSelected = selectedSet.has(entry.name)
                   const isDropActive = Boolean(target && target === dropTarget && !dropError(dropTarget))
-                  const rowActions = buildActions(entry)
                   return (
-                    <Table.Tr
+                    <tr
                       key={entry.name}
-                      bg={isSelected ? 'var(--mantine-color-blue-light)' : undefined}
+                      data-selected={isSelected ? 'true' : undefined}
                       data-drop-path={target}
-                      data-drop-active={isDropActive}
+                      data-drop-active={isDropActive ? 'true' : undefined}
                       tabIndex={0}
                       style={{ cursor: 'default', userSelect: 'none' }}
                       onDoubleClick={() => !busy && open(entry)}
@@ -1051,176 +1221,187 @@ export function FilesPage({
                         showContextMenu(event.clientX, event.clientY, entry)
                       }}
                     >
-                      <Table.Td onClick={event => event.stopPropagation()}>
+                      <td onClick={event => event.stopPropagation()}>
                         {entry.kind !== 'drive' && (
-                          <Checkbox
-                            size="xs"
-                            aria-label={`选择 ${entry.name}`}
+                          <MfCheckbox
+                            ariaLabel={`选择 ${entry.name}`}
                             checked={isSelected}
                             disabled={!!busy}
-                            onChange={event => toggleCheckbox(entry, event.currentTarget.checked)}
+                            onChange={checked => toggleCheckbox(entry, checked)}
                           />
                         )}
-                      </Table.Td>
-                      <Table.Td style={{ maxWidth: 0 }}>
-                        <Group gap={8} wrap="nowrap">
+                      </td>
+                      <td style={{ maxWidth: 0 }}>
+                        <div className="flex items-center gap-2 flex-nowrap min-w-0">
                           <Icon
                             size={16}
-                            style={{ flexShrink: 0 }}
-                            color={entry.kind === 'dir' ? 'var(--mantine-color-yellow-6)' : 'var(--mantine-color-blue-5)'}
+                            className="shrink-0"
+                            style={{ color: entry.kind === 'dir' ? 'var(--mf-warn)' : 'var(--mf-accent)' }}
                           />
-                          <Text size="sm" truncate title={entry.name} className="gh-files-name-text">
+                          <span
+                            className="text-[13px] truncate gh-files-name-text"
+                            title={entry.name}
+                            style={{ color: 'var(--mf-ink)' }}
+                          >
                             {entry.name}
-                          </Text>
-                        </Group>
-                      </Table.Td>
-                      <Table.Td visibleFrom="sm" c="dimmed">{kinds[entry.kind]}</Table.Td>
-                      <Table.Td c="dimmed" className="tabular-nums">
+                          </span>
+                        </div>
+                      </td>
+                      <td className="hidden sm:table-cell" style={{ color: 'var(--mf-muted)' }}>
+                        {kinds[entry.kind]}
+                      </td>
+                      <td className="tabular-nums" style={{ color: 'var(--mf-muted)' }}>
                         {entry.kind === 'file' ? fileSize(entry.size) : '—'}
-                      </Table.Td>
-                      <Table.Td visibleFrom="sm" c="dimmed" className="tabular-nums">
+                      </td>
+                      <td className="hidden sm:table-cell tabular-nums" style={{ color: 'var(--mf-muted)' }}>
                         {entry.modified ? new Date(entry.modified).toLocaleString() : '—'}
-                      </Table.Td>
-                      <Table.Td onClick={event => event.stopPropagation()}>
-                        <Menu position="bottom-end" withinPortal shadow="md" width={190}>
-                          <Menu.Target>
-                            <ActionIcon size="sm" variant="subtle" color="gray" aria-label="更多操作" disabled={!!busy}>
-                              <Ellipsis size={16} />
-                            </ActionIcon>
-                          </Menu.Target>
-                          <Menu.Dropdown>
-                            {rowActions.map(item => (
-                              <Fragment key={item.label}>
-                                {item.dividerBefore && <Menu.Divider />}
-                                <Menu.Item
-                                  leftSection={<item.icon size={15} />}
-                                  color={item.danger ? 'red' : undefined}
-                                  disabled={item.disabled}
-                                  onClick={item.action}
-                                >
-                                  {item.label}
-                                </Menu.Item>
-                              </Fragment>
-                            ))}
-                          </Menu.Dropdown>
-                        </Menu>
-                      </Table.Td>
-                    </Table.Tr>
+                      </td>
+                      <td onClick={event => event.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="mf-icon-btn sm ghost"
+                          aria-label="更多操作"
+                          disabled={!!busy}
+                          data-files-menu-trigger="row"
+                          onClick={event => {
+                            const rect = event.currentTarget.getBoundingClientRect()
+                            setContextMenu(null)
+                            setCreateMenuAnchor(null)
+                            setRowMenu(prev =>
+                              prev?.entry.name === entry.name
+                                ? null
+                                : { anchor: { x: rect.right, y: rect.bottom + 4, alignRight: true }, entry },
+                            )
+                          }}
+                        >
+                          <Ellipsis size={16} />
+                        </button>
+                      </td>
+                    </tr>
                   )
                 })}
-              </Table.Tbody>
-            </Table>
+              </tbody>
+            </table>
             {!total && (
-              <Center h={180}>
-                <Text size="sm" c="dimmed">
+              <div className="flex items-center justify-center h-[180px] px-4 text-center">
+                <span className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>
                   {debouncedFilter ? '没有匹配筛选条件的项目' : dir ? '拖入文件或文件夹上传，也可右键或点击上方工具栏操作' : '未发现磁盘'}
-                </Text>
-              </Center>
+                </span>
+              </div>
             )}
           </>
         )}
-      </ScrollArea>
+      </div>
 
       {/* 传输进度条 */}
       {transfer && !doc && <TransferPanel transfer={transfer} onCancel={busy ? cancelActive : undefined} />}
 
       {/* 底栏 */}
-      <Group
-        gap="xs"
-        wrap="nowrap"
-        px="sm"
-        py={6}
-        style={{ borderTop: '1px solid var(--mantine-color-default-border)', flexShrink: 0 }}
+      <div
+        className="flex items-center gap-2 flex-nowrap px-3 py-1.5 shrink-0 border-t"
+        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
       >
-        <Badge size="sm" variant="light">{device.ssh_managed ? 'SFTP' : 'Agent'}</Badge>
-        {(busy || listing.isFetching) && <Loader size={13} />}
-        <Text size="xs" c="dimmed" flex={1} truncate>
+        <MfBadge size="sm" tone="muted">{device.ssh_managed ? 'SFTP' : 'Agent'}</MfBadge>
+        {(busy || listing.isFetching) && <MfSpinner size={13} />}
+        <span className="text-[12px] flex-1 truncate" style={{ color: 'var(--mf-muted)' }}>
           {busy || `${total} 项 · 双击打开，右键操作，支持多选与拖入上传`}
-        </Text>
+        </span>
         {total > pageSize && (
           <>
             {navBtn('上一页', ChevronLeft, () => setOffset(offset - pageSize), offset === 0)}
-            <Text size="xs" className="tabular-nums">{offset / pageSize + 1} / {Math.ceil(total / pageSize)}</Text>
+            <span className="text-[12px] tabular-nums" style={{ color: 'var(--mf-ink)' }}>
+              {offset / pageSize + 1} / {Math.ceil(total / pageSize)}
+            </span>
             {navBtn('下一页', ChevronRight, () => setOffset(offset + pageSize), offset + pageSize >= total)}
           </>
         )}
-      </Group>
+      </div>
 
-      {/* 右键菜单（Mantine v9 原生 Menu） */}
-      <Menu
-        opened={!!contextMenu}
-        onChange={opened => { if (!opened) setContextMenu(null) }}
-        position="bottom-start"
-        withinPortal
-        shadow="md"
-        width={200}
+      {/* 工具栏「新建」下拉菜单 */}
+      <FloatingMenu
+        anchor={createMenuAnchor}
+        items={createMenuItems}
+        onClose={() => setCreateMenuAnchor(null)}
+      />
+
+      {/* 行操作下拉菜单 */}
+      <FloatingMenu
+        anchor={rowMenu?.anchor ?? null}
+        items={rowMenu ? buildActions(rowMenu.entry) : []}
+        onClose={() => setRowMenu(null)}
+      />
+
+      {/* 右键菜单 */}
+      <FloatingMenu
+        anchor={contextMenu ? { x: contextMenu.x, y: contextMenu.y } : null}
+        items={contextMenu ? buildActions(contextMenu.entry) : []}
+        onClose={() => setContextMenu(null)}
+      />
+
+      {/* 确认弹窗（删除 / 放弃未保存修改） */}
+      <MfModal
+        opened={!!confirmModal}
+        onClose={() => setConfirmModal(null)}
+        title={confirmModal?.title}
+        size="sm"
       >
-        <Menu.Target>
-          <Box
-            style={{
-              position: 'fixed',
-              left: contextMenu?.x ?? 0,
-              top: contextMenu?.y ?? 0,
-              width: 1,
-              height: 1,
-              pointerEvents: 'none',
-            }}
-          />
-        </Menu.Target>
-        <Menu.Dropdown onContextMenu={event => event.preventDefault()}>
-          {contextMenu && buildActions(contextMenu.entry).map(item => (
-            <Fragment key={item.label}>
-              {item.dividerBefore && <Menu.Divider />}
-              <Menu.Item
-                leftSection={<item.icon size={15} />}
-                color={item.danger ? 'red' : undefined}
-                disabled={item.disabled}
+        {confirmModal && (
+          <div className="flex flex-col gap-4">
+            <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)', overflowWrap: 'anywhere' }}>
+              {confirmModal.body}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <MfButton variant="default" onClick={() => setConfirmModal(null)}>
+                {confirmModal.cancelLabel}
+              </MfButton>
+              <MfButton
+                variant={confirmModal.danger ? 'danger-solid' : 'primary'}
                 onClick={() => {
-                  setContextMenu(null)
-                  item.action()
+                  const fn = confirmModal.onConfirm
+                  setConfirmModal(null)
+                  fn()
                 }}
               >
-                {item.label}
-              </Menu.Item>
-            </Fragment>
-          ))}
-        </Menu.Dropdown>
-      </Menu>
+                {confirmModal.confirmLabel}
+              </MfButton>
+            </div>
+          </div>
+        )}
+      </MfModal>
 
       {/* 输入类弹窗（重命名 / 新建文件 / 新建文件夹 / 同目录复制副本名） */}
-      <Modal opened={!!dialog} onClose={() => !busy && setDialog(null)} title={dialog?.title} centered>
+      <MfModal opened={!!dialog} onClose={() => !busy && setDialog(null)} title={dialog?.title} size="sm">
         {dialog && (
           <form
+            className="flex flex-col gap-4"
             onSubmit={event => {
               event.preventDefault()
               void run(dialog.title, signal => dialog.confirm(dialog.name.trim(), signal), { refresh: true })
             }}
           >
-            <Stack>
-              <TextInput
-                label={dialog.prompt}
-                required
-                data-autofocus
-                value={dialog.name}
-                disabled={!!busy}
-                onChange={event => setDialog({ ...dialog, name: event.currentTarget.value })}
-              />
-              <Group justify="flex-end">
-                <Button variant="default" disabled={!!busy} onClick={() => setDialog(null)}>取消</Button>
-                <Button type="submit" loading={!!busy} disabled={!online || !dialog.name.trim()}>
-                  {dialog.confirmLabel ?? '确定'}
-                </Button>
-              </Group>
-            </Stack>
+            <MfInput
+              label={dialog.prompt}
+              required
+              autoFocus
+              value={dialog.name}
+              disabled={!!busy}
+              onChange={event => setDialog({ ...dialog, name: event.currentTarget.value })}
+            />
+            <div className="flex items-center justify-end gap-2">
+              <MfButton variant="default" disabled={!!busy} onClick={() => setDialog(null)}>取消</MfButton>
+              <MfButton type="submit" variant="primary" loading={!!busy} disabled={!online || !dialog.name.trim()}>
+                {dialog.confirmLabel ?? '确定'}
+              </MfButton>
+            </div>
           </form>
         )}
-      </Modal>
+      </MfModal>
 
       {/* 代码高亮文本编辑器弹窗（Ctrl+S 保存不关闭） */}
-      <Modal opened={!!doc} onClose={closeText} size="85%" title="文本编辑器" centered>
+      <MfModal opened={!!doc} onClose={closeText} size="xl" title="文本编辑器">
         {doc && (
-          <Stack
-            gap="sm"
+          <div
+            className="flex flex-col gap-3"
             onKeyDownCapture={event => {
               if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
                 event.preventDefault()
@@ -1229,36 +1410,37 @@ export function FilesPage({
               }
             }}
           >
-            <Suspense fallback={<Center h="58vh"><Loader size="sm" /></Center>}>
+            <Suspense fallback={<div className="flex items-center justify-center h-[58vh]"><MfSpinner size={20} /></div>}>
               <FileCodeEditor key={doc.path} doc={doc} setDoc={setDoc} readOnly={!!busy} />
             </Suspense>
             {transfer && <TransferPanel transfer={transfer} onCancel={busy ? cancelActive : undefined} />}
-            <Group justify="space-between" wrap="wrap" gap="xs">
-              <Group gap="xs">
-                <Badge size="xs" variant="light" color={doc.encoding === 'gb18030' ? 'orange' : 'gray'}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <MfBadge size="sm" tone={doc.encoding === 'gb18030' ? 'warn' : 'muted'}>
                   {doc.encoding.toUpperCase()}{doc.bom ? ' BOM' : ''}
-                </Badge>
-                <Badge size="xs" variant="outline" color="gray">
+                </MfBadge>
+                <MfBadge size="sm" tone="muted">
                   {doc.breaks !== null ? '混合换行' : doc.eol === '\r\n' ? 'CRLF' : doc.eol === '\r' ? 'CR' : 'LF'}
-                </Badge>
-                {dirty && <Badge size="xs" variant="dot" color="orange">未保存</Badge>}
-              </Group>
-              <Group gap="xs">
-                <Button variant="default" onClick={closeText} disabled={!!busy}>关闭</Button>
-                <Button
-                  leftSection={<Check size={15} />}
+                </MfBadge>
+                {dirty && <MfBadge size="sm" tone="warn" dot>未保存</MfBadge>}
+              </div>
+              <div className="flex items-center gap-2">
+                <MfButton variant="default" onClick={closeText} disabled={!!busy}>关闭</MfButton>
+                <MfButton
+                  variant="primary"
+                  leftIcon={<Check size={15} />}
                   disabled={!dirty || !online}
                   loading={!!busy}
                   title="保存 (Ctrl+S / ⌘S)"
                   onClick={saveText}
                 >
                   保存
-                </Button>
-              </Group>
-            </Group>
-          </Stack>
+                </MfButton>
+              </div>
+            </div>
+          </div>
         )}
-      </Modal>
-    </Box>
+      </MfModal>
+    </div>
   )
 }

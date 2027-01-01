@@ -241,7 +241,8 @@ export const api = {
       throw error
     }
   },
-  login: (password: string, new_password?: string) => request<Session>('/api/login', post({ password, new_password })),
+  login: (password: string, new_password?: string, remember = false) =>
+    request<Session>('/api/login', post({ password, new_password, remember })),
   activity: (csrf: string) => request<void>('/api/session/activity', post({}, csrf)),
   verify: (password: string, csrf: string) => request<void>('/api/session/verify', post({ password }, csrf)),
   securityEvents: (signal: AbortSignal) =>

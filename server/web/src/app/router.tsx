@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
-export type SettingsSection = 'model' | 'storage' | 'security' | 'mcp' | 'audio' | 'probe'
+export type SettingsSection = 'appearance' | 'model' | 'storage' | 'security' | 'mcp' | 'audio' | 'probe'
 
 export type ParsedRoute =
   | { kind: 'overview' }
@@ -17,7 +17,7 @@ export type ParsedRoute =
   | { kind: 'not_found'; path: string }
 
 const VALID_SETTINGS_SECTIONS: ReadonlySet<string> = new Set([
-  'model', 'storage', 'security', 'mcp', 'audio', 'probe',
+  'appearance', 'model', 'storage', 'security', 'mcp', 'audio', 'probe',
 ])
 
 function safeDecode(segment: string): string | null {
@@ -34,7 +34,7 @@ export function parseRoute(pathname: string): ParsedRoute {
   if (clean === '/chat') return { kind: 'free_chat' }
   if (clean === '/devices/new') return { kind: 'pairing' }
   if (clean === '/settings/account') return { kind: 'settings', section: 'security' }
-  if (clean === '/settings') return { kind: 'settings', section: 'model' }
+  if (clean === '/settings') return { kind: 'settings', section: 'appearance' }
 
   const parts = clean.slice(1).split('/')
   if (parts[0] === 'settings' && parts.length === 2) {
@@ -90,7 +90,7 @@ export const deviceProbePath = (id: string, query?: { tab?: 'host' | 'latency'; 
 export const deviceTerminalPath = (id: string, shell?: string) =>
   `/devices/${encodeURIComponent(id)}/terminal` + (shell ? `?shell=${encodeURIComponent(shell)}` : '')
 export const deviceMusicPath = (id: string) => `/devices/${encodeURIComponent(id)}/music`
-export const settingsPath = (section: SettingsSection = 'model') => `/settings/${section}`
+export const settingsPath = (section: SettingsSection = 'appearance') => `/settings/${section}`
 
 type NavigationGuard = (nextRoute: ParsedRoute) => boolean
 

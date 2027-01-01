@@ -28,6 +28,8 @@ pub struct ServerConfig {
     pub public_origin: String,
     pub secure_origin: bool,
     pub data_dir: PathBuf,
+    pub themes_dir: PathBuf,
+    pub force_default_theme: bool,
     pub web_dir: Option<PathBuf>,
     pub trusted_proxies: Vec<std::net::IpAddr>,
     pub mcp_http_ips: Vec<std::net::IpAddr>,
@@ -54,6 +56,12 @@ impl ServerConfig {
 
         let (public_origin, secure_origin) = parse_public_origin(&env_or("GH_PUBLIC_URL", ""))?;
         let data_dir = PathBuf::from(env_or("GH_DATA_DIR", "data"));
+        let themes_dir = env::var("GH_THEMES_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("themes"));
+        let force_default_theme = parse_bool_env("GH_FORCE_DEFAULT_THEME", false)?;
         let web_dir = env::var("GH_WEB_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -96,6 +104,8 @@ impl ServerConfig {
             public_origin,
             secure_origin,
             data_dir,
+            themes_dir,
+            force_default_theme,
             web_dir,
             trusted_proxies,
             mcp_http_ips,
@@ -115,11 +125,14 @@ impl ServerConfig {
 
     /// Construct a deterministic test config rooted at `data_dir`.
     pub fn for_test(data_dir: PathBuf) -> Self {
+        let themes_dir = data_dir.join("themes");
         Self {
             listen_addr: "127.0.0.1:0".to_owned(),
             public_origin: String::new(),
             secure_origin: false,
             data_dir,
+            themes_dir,
+            force_default_theme: false,
             web_dir: None,
             trusted_proxies: vec![],
             mcp_http_ips: vec![],

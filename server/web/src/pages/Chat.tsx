@@ -1,4 +1,3 @@
-import { Box } from '@mantine/core'
 import type { Command, Device, Session } from '../api'
 import { FREE_CHAT_ID } from '../api'
 import { Conversation } from '../conversation'
@@ -21,7 +20,7 @@ export function ChatPage({
   const isFreeChat = device.id === FREE_CHAT_ID
 
   return (
-    <Box h="100%" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+    <div className="flex h-full min-h-0 flex-col">
       <Conversation
         key={device.id}
         device={device}
@@ -35,6 +34,6 @@ export function ChatPage({
         onOpenMusic={isFreeChat ? undefined : () => navigate(deviceMusicPath(device.id))}
         onOpenTerminal={isFreeChat ? undefined : shell => navigate(deviceTerminalPath(device.id, shell))}
       />
-    </Box>
+    </div>
   )
 }

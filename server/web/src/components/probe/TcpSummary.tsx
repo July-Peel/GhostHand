@@ -1,27 +1,33 @@
-import { Paper, SimpleGrid, Stack, Text } from '@mantine/core'
 import type { TcpWindowStats } from '../../services/probes'
 import { formatLatencyMs, formatRatePct, TCP_OUTCOME_LABELS } from '../../services/probes'
 
 const timeFmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 
 function KpiCard({ label, value, sub, tone }: { label: string; value: string; sub: string; tone?: 'danger' | 'warn' }) {
+  const borderColor = tone === 'danger'
+    ? 'var(--mf-danger)'
+    : tone === 'warn'
+      ? 'var(--mf-warn)'
+      : 'var(--mf-border)'
+  const valueColor = tone === 'danger'
+    ? 'var(--mf-danger-fg)'
+    : tone === 'warn'
+      ? 'var(--mf-warn-fg)'
+      : 'var(--mf-ink)'
+
   return (
-    <Paper
-      withBorder
-      p="xs"
-      radius="sm"
-      style={{
-        borderColor: tone === 'danger' ? 'var(--mantine-color-red-5)' : tone === 'warn' ? 'var(--mantine-color-yellow-5)' : undefined,
-      }}
+    <div
+      className="mf-card-subtle flex flex-col gap-0.5"
+      style={{ borderColor, padding: '10px 13px' }}
     >
-      <Stack gap={2}>
-        <Text size="xs" c="dimmed">{label}</Text>
-        <Text size="md" fw={700} className="tabular-nums" c={tone === 'danger' ? 'red' : tone === 'warn' ? 'yellow' : undefined}>
-          {value}
-        </Text>
-        <Text size="11px" c="dimmed" truncate className="tabular-nums">{sub}</Text>
-      </Stack>
-    </Paper>
+      <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>{label}</div>
+      <div className="text-[16px] font-bold tabular-nums leading-snug" style={{ color: valueColor }}>
+        {value}
+      </div>
+      <div className="text-[11px] truncate tabular-nums" style={{ color: 'var(--mf-muted)' }}>
+        {sub}
+      </div>
+    </div>
   )
 }
 
@@ -37,7 +43,7 @@ export function TcpSummary({
   const latestFail = stats.latest_outcome !== null && stats.latest_outcome !== 'ok'
 
   return (
-    <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="xs">
+    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
       <KpiCard
         label="当前延迟"
         value={
@@ -79,6 +85,6 @@ export function TcpSummary({
         value={`${stats.dns_error_n} / ${stats.local_error_n}`}
         sub={stats.effective_interval_ms ? `周期 ${Math.round(stats.effective_interval_ms / 1000)}s` : '—'}
       />
-    </SimpleGrid>
+    </div>
   )
 }

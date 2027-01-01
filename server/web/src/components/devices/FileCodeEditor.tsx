@@ -1,6 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
-import { Alert, Group, Paper, Select, Text, useComputedColorScheme } from '@mantine/core'
 import { AlertCircle, Info } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import CodeMirror from '@uiw/react-codemirror'
@@ -13,10 +12,13 @@ import { EditorView, keymap } from '@codemirror/view'
 import type { ViewUpdate } from '@codemirror/view'
 import { breakCode } from '../../services/files'
 import type { TextDocument } from '../../services/files'
+import { useMaofanTheme } from '../../theme'
+import { MfAlert, MfSelect } from '../../ui/Primitives'
 
 const plain = '纯文本'
 const compose = 'Docker Compose (YAML)'
 const choices = [plain, compose, ...new Set(languages.map(item => item.name).sort())]
+const languageOptions = choices.map(item => ({ value: item, label: item }))
 const setup: BasicSetupOptions = {
   indentOnInput: false,
   closeBrackets: false,
@@ -83,7 +85,8 @@ type Props = {
 }
 
 export default function FileCodeEditor({ doc, setDoc, readOnly }: Props) {
-  const theme = useComputedColorScheme('light', { getInitialValueInEffect: true })
+  const { resolvedDark } = useMaofanTheme()
+  const theme = resolvedDark ? 'dark' : 'light'
   const [language, setLanguage] = useState(() => languageFor(doc.path))
   const grammarName = language === compose ? 'YAML' : language
   const description = languages.find(item => item.name === grammarName)
@@ -118,37 +121,68 @@ export default function FileCodeEditor({ doc, setDoc, readOnly }: Props) {
     return doc.breaks !== null ? [{ value: 'mixed', label: '混合换行' }, ...base] : base
   }, [doc.breaks])
 
-  function changeEol(value: string | null) {
+  function changeEol(value: string) {
     if (!value || value === 'mixed') return
     const nextEol = value === 'crlf' ? '\r\n' : value === 'cr' ? '\r' : '\n'
     setDoc(current => current && { ...current, eol: nextEol, breaks: null })
   }
 
-  return <>
-    <Group gap="xs" wrap="wrap">
-      <Text size="xs" c="dimmed" truncate="start" flex={1} miw={140} title={doc.path}>{doc.path}</Text>
-      <Group gap="xs" wrap="nowrap">
-        <Select size="xs" w={144} aria-label="换行符格式" allowDeselect={false}
-          data={eolData} value={eolValue} onChange={changeEol} disabled={readOnly} />
-        <Select size="xs" w={196} aria-label="语法高亮语言" searchable allowDeselect={false}
-          data={choices} value={language} onChange={value => setLanguage(value ?? plain)}
-          disabled={readOnly} nothingFoundMessage="未找到语言" />
-      </Group>
-    </Group>
-    {doc.encoding === 'gb18030' && (
-      <Alert variant="light" color="blue" py={6} px="sm" icon={<Info size={15} />}>
-        <Text size="xs">检测到原文件为 GBK/GB18030 编码，保存时将统一转换为 UTF-8。</Text>
-      </Alert>
-    )}
-    {grammar.isError && (
-      <Alert variant="light" color="orange" py={6} px="sm" icon={<AlertCircle size={15} />}>
-        <Text size="xs">语言包加载失败，仍可按纯文本编辑和保存。</Text>
-      </Alert>
-    )}
-    <Paper withBorder radius="sm" style={{ overflow: 'hidden' }}>
-      <CodeMirror value={doc.text} onChange={change} extensions={extensions} theme={theme}
-        height="58vh" basicSetup={setup} indentWithTab={false} readOnly={readOnly} editable={!readOnly}
-        autoFocus />
-    </Paper>
-  </>
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <div
+          className="text-[12px] flex-1 min-w-[140px] overflow-hidden text-ellipsis whitespace-nowrap"
+          style={{ color: 'var(--mf-muted)', direction: 'rtl', textAlign: 'left' }}
+          title={doc.path}
+        >
+          <span style={{ unicodeBidi: 'plaintext' }}>{doc.path}</span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 flex-nowrap">
+          <MfSelect
+            className="!min-h-[30px] !py-1 !text-[12px] !w-[144px]"
+            aria-label="换行符格式"
+            options={eolData}
+            value={eolValue}
+            onChange={e => changeEol(e.currentTarget.value)}
+            disabled={readOnly}
+          />
+          <MfSelect
+            className="!min-h-[30px] !py-1 !text-[12px] !w-[196px]"
+            aria-label="语法高亮语言"
+            options={languageOptions}
+            value={language}
+            onChange={e => setLanguage(e.currentTarget.value || plain)}
+            disabled={readOnly}
+          />
+        </div>
+      </div>
+      {doc.encoding === 'gb18030' && (
+        <MfAlert tone="info" icon={<Info size={15} />} className="!py-1.5 !px-3 !text-[12px]">
+          检测到原文件为 GBK/GB18030 编码，保存时将统一转换为 UTF-8。
+        </MfAlert>
+      )}
+      {grammar.isError && (
+        <MfAlert tone="warn" icon={<AlertCircle size={15} />} className="!py-1.5 !px-3 !text-[12px]">
+          语言包加载失败，仍可按纯文本编辑和保存。
+        </MfAlert>
+      )}
+      <div
+        className="overflow-hidden rounded-[10px] border"
+        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
+      >
+        <CodeMirror
+          value={doc.text}
+          onChange={change}
+          extensions={extensions}
+          theme={theme}
+          height="58vh"
+          basicSetup={setup}
+          indentWithTab={false}
+          readOnly={readOnly}
+          editable={!readOnly}
+          autoFocus
+        />
+      </div>
+    </>
+  )
 }

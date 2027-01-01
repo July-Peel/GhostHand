@@ -1,44 +1,32 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Alert,
-  Box,
-  Button,
-  Card,
-  Center,
-  Container,
-  CopyButton,
-  Divider,
-  Group,
-  Loader,
-  NumberInput,
-  PasswordInput,
-  SegmentedControl,
-  Select,
-  SimpleGrid,
-  Stack,
-  Tabs,
-  Text,
-  Textarea,
-  TextInput,
-  Title,
-  useMantineColorScheme,
-} from '@mantine/core'
-import { notifications } from '@mantine/notifications'
-import { Activity, Bot, Check, Copy, HardDrive, KeyRound, Music2, Plug } from 'lucide-react'
+import { Activity, Bot, HardDrive, KeyRound, Music2, Palette, Plug } from 'lucide-react'
 import { api, devicesKey, errorText, settingsKey } from '../api'
 import type { Session, SystemSettings } from '../api'
 import { NewPasswordFields, SecurityEvents, validateNewPassword } from '../security'
 import { AudioSettings } from '../audio-settings'
 import { ProbePresetSettings } from '../components/probe/ProbePresetSettings'
+import { AppearanceSettings } from '../components/settings/AppearanceSettings'
 import { settingsPath, useRouter } from '../app/router'
 import type { SettingsSection } from '../app/router'
+import { notifications } from '../ui/Toast'
+import {
+  MfAlert,
+  MfButton,
+  MfCopyButton,
+  MfInput,
+  MfPasswordInput,
+  MfSelect,
+  MfSpinner,
+  MfTextarea,
+} from '../ui/Primitives'
 
 const SECTIONS: { value: SettingsSection; label: string; icon: React.ReactNode }[] = [
+  { value: 'appearance', label: '外观与主题', icon: <Palette size={14} /> },
   { value: 'model', label: '模型', icon: <Bot size={14} /> },
   { value: 'storage', label: 'WebDAV', icon: <HardDrive size={14} /> },
-  { value: 'security', label: '安全与外观', icon: <KeyRound size={14} /> },
+  { value: 'security', label: '安全', icon: <KeyRound size={14} /> },
   { value: 'mcp', label: 'MCP', icon: <Plug size={14} /> },
   { value: 'audio', label: '音频', icon: <Music2 size={14} /> },
   { value: 'probe', label: '探针库', icon: <Activity size={14} /> },
@@ -76,81 +64,70 @@ export function SettingsPage({
   })
 
   return (
-    <Container size="md" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
-      <Stack gap="md">
-        <Title order={3}>系统设置</Title>
+    <div className="mx-auto max-w-[1040px] px-4 sm:px-7 py-5 sm:py-6 flex flex-col gap-4">
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="m-0 text-[20px] font-bold tracking-[-0.3px]" style={{ color: 'var(--mf-ink)' }}>
+          系统设置
+        </h1>
+      </div>
 
-        <Tabs value={section} onChange={v => v && navigate(settingsPath(v as SettingsSection))}>
-          <Box style={{ overflowX: 'auto' }} mb="md">
-            <Tabs.List style={{ flexWrap: 'nowrap' }}>
-              {SECTIONS.map(item => (
-                <Tabs.Tab key={item.value} value={item.value} leftSection={item.icon}>
-                  {item.label}
-                </Tabs.Tab>
-              ))}
-            </Tabs.List>
-          </Box>
+      {/* Maofan Capsule Tabs */}
+      <div className="overflow-x-auto pb-1">
+        <div className="mf-tabs" role="tablist">
+          {SECTIONS.map(item => (
+            <button
+              key={item.value}
+              type="button"
+              role="tab"
+              aria-selected={section === item.value}
+              className={`mf-tab-btn ${section === item.value ? 'is-active' : ''}`}
+              onClick={() => navigate(settingsPath(item.value))}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
 
-          <Card padding="md">
-            {section === 'security' && (
-              <Stack gap="lg">
-                <AppearanceSection />
-                <Divider />
-                <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
-                <Divider />
-                <SecurityEvents />
-              </Stack>
-            )}
-            {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
-            {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}
-            {section === 'probe' && (
-              <ProbePresetSettings
-                csrf={session.csrf_token}
-                onDirty={setDirty}
-                onToggleMock={onToggleMock}
-              />
-            )}
-            {(section === 'storage' || section === 'model') && !query.data && (
-              query.isPending ? (
-                <Center py="xl"><Loader size="sm" /></Center>
-              ) : (
-                <Alert color="red" variant="light">
-                  <Group justify="space-between">
-                    <Text size="sm">{errorText(query.error)}</Text>
-                    <Button size="compact-xs" variant="subtle" onClick={() => void query.refetch()}>重试</Button>
-                  </Group>
-                </Alert>
-              )
-            )}
-            {section === 'storage' && query.data && (
-              <WebDAVForm initial={query.data.webdav} token={session.csrf_token} onDirty={setDirty} />
-            )}
-            {section === 'model' && query.data && (
-              <ModelForm initial={query.data.llm} token={session.csrf_token} onDirty={setDirty} />
-            )}
-          </Card>
-        </Tabs>
-      </Stack>
-    </Container>
-  )
-}
-
-function AppearanceSection() {
-  const { colorScheme, setColorScheme } = useMantineColorScheme()
-  return (
-    <Stack gap="xs">
-      <Text fw={600} size="sm">界面主题</Text>
-      <SegmentedControl
-        w="fit-content"
-        value={colorScheme}
-        onChange={v => setColorScheme(v as 'light' | 'dark' | 'auto')}
-        data={[
-          { value: 'light', label: '浅色' },
-          { value: 'dark', label: '深色' },
-          { value: 'auto', label: '跟随系统' },
-        ]}
-      />
-    </Stack>
+      <div className="mf-card">
+        {section === 'appearance' && <AppearanceSettings csrf={session.csrf_token} />}
+        {section === 'security' && (
+          <div className="flex flex-col gap-6">
+            <PasswordForm token={session.csrf_token} onChanged={onPasswordChanged} onDirty={setDirty} />
+            <hr className="border-0 border-t m-0" style={{ borderColor: 'var(--mf-border)' }} />
+            <SecurityEvents />
+          </div>
+        )}
+        {section === 'mcp' && <MCPForm csrf={session.csrf_token} />}
+        {section === 'audio' && <AudioSettings csrf={session.csrf_token} onDirty={setDirty} />}
+        {section === 'probe' && (
+          <ProbePresetSettings
+            csrf={session.csrf_token}
+            onDirty={setDirty}
+            onToggleMock={onToggleMock}
+          />
+        )}
+        {(section === 'storage' || section === 'model') && !query.data && (
+          query.isPending ? (
+            <div className="flex justify-center py-10"><MfSpinner size={20} /></div>
+          ) : (
+            <MfAlert tone="danger">
+              <div className="flex items-center justify-between gap-2">
+                <span>{errorText(query.error)}</span>
+                <MfButton size="xs" onClick={() => void query.refetch()}>重试</MfButton>
+              </div>
+            </MfAlert>
+          )
+        )}
+        {section === 'storage' && query.data && (
+          <WebDAVForm initial={query.data.webdav} token={session.csrf_token} onDirty={setDirty} />
+        )}
+        {section === 'model' && query.data && (
+          <ModelForm initial={query.data.llm} token={session.csrf_token} onDirty={setDirty} />
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -173,51 +150,56 @@ function MCPForm({ csrf }: { csrf: string }) {
   const endpoint = new URL('/api/mcp', window.location.origin).href
 
   return (
-    <Stack gap="sm">
-      <Text fw={600} size="sm">MCP 访问令牌</Text>
-      <Group gap="xs" align="flex-end" wrap="nowrap">
-        <TextInput label="Endpoint" readOnly value={endpoint} flex={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }} />
-        <CopyButton value={endpoint}>
-          {({ copied, copy }) => (
-            <Button variant="default" leftSection={copied ? <Check size={14} /> : <Copy size={14} />} onClick={copy}>
-              {copied ? '已复制' : '复制'}
-            </Button>
-          )}
-        </CopyButton>
-      </Group>
+    <div className="flex flex-col gap-3.5 max-w-[640px]">
+      <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>MCP 访问令牌</div>
+      <div className="flex items-end gap-2">
+        <div className="flex-1 min-w-0">
+          <MfInput label="Endpoint" readOnly value={endpoint} style={{ fontFamily: 'var(--mf-mono)' }} />
+        </div>
+        <MfCopyButton value={endpoint} />
+      </div>
 
-      {status.isPending && <Loader size="xs" />}
-      {status.isError && <Alert color="red" variant="light">{errorText(status.error)}</Alert>}
+      {status.isPending && <MfSpinner size={16} />}
+      {status.isError && <MfAlert tone="danger">{errorText(status.error)}</MfAlert>}
       {status.isSuccess && (
-        <Text size="xs" c="dimmed">{active ? '令牌已启用' : '尚未生成令牌'}</Text>
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+          {active ? '令牌已启用' : '尚未生成令牌'}
+        </div>
       )}
 
       {issued && (
-        <Group gap="xs" align="flex-end" wrap="nowrap">
-          <TextInput label="新令牌（仅显示一次）" readOnly value={issued} flex={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }} />
-          <CopyButton value={issued}>
-            {({ copied, copy }) => (
-              <Button variant="light" leftSection={copied ? <Check size={14} /> : <Copy size={14} />} onClick={copy}>
-                {copied ? '已复制' : '复制'}
-              </Button>
-            )}
-          </CopyButton>
-        </Group>
+        <div className="flex items-end gap-2">
+          <div className="flex-1 min-w-0">
+            <MfInput label="新令牌（仅显示一次）" readOnly value={issued} style={{ fontFamily: 'var(--mf-mono)' }} />
+          </div>
+          <MfCopyButton value={issued} variant="primary" />
+        </div>
       )}
 
-      {change.isError && <Alert color="red" variant="light">{errorText(change.error)}</Alert>}
+      {change.isError && <MfAlert tone="danger">{errorText(change.error)}</MfAlert>}
 
-      <Group gap="xs">
-        <Button size="sm" loading={change.isPending && change.variables === 'issue'} disabled={!status.isSuccess} onClick={() => change.mutate('issue')}>
+      <div className="flex items-center gap-2 pt-1">
+        <MfButton
+          variant="primary"
+          size="sm"
+          loading={change.isPending && change.variables === 'issue'}
+          disabled={!status.isSuccess}
+          onClick={() => change.mutate('issue')}
+        >
           {active ? '重新生成' : '生成令牌'}
-        </Button>
+        </MfButton>
         {active && (
-          <Button size="sm" variant="light" color="red" loading={change.isPending && change.variables === 'revoke'} onClick={() => change.mutate('revoke')}>
+          <MfButton
+            variant="danger"
+            size="sm"
+            loading={change.isPending && change.variables === 'revoke'}
+            onClick={() => change.mutate('revoke')}
+          >
             撤销
-          </Button>
+          </MfButton>
         )}
-      </Group>
-    </Stack>
+      </div>
+    </div>
   )
 }
 
@@ -250,18 +232,31 @@ function PasswordForm({ token, onChanged, onDirty }: { token: string; onChanged:
   }
 
   return (
-    <form onSubmit={submit}>
-      <Stack gap="sm" maw={420}>
-        <Text fw={600} size="sm">修改密码</Text>
-        <PasswordInput label="当前密码" autoComplete="current-password" maxLength={256} required disabled={pending} value={current} onChange={e => { setCurrent(e.currentTarget.value); onDirty(true) }} />
-        <NewPasswordFields password={nextPw} confirm={confirmPw} disabled={pending}
-          onPassword={value => { setNextPw(value); onDirty(true) }} onConfirm={value => { setConfirmPw(value); onDirty(true) }} />
-        <Text size="xs" c="dimmed">修改后，所有浏览器会话和 MCP 令牌将失效。</Text>
-        {error && <Alert color="red" variant="light">{error}</Alert>}
-        <Group justify="flex-start">
-          <Button type="submit" loading={pending}>修改密码</Button>
-        </Group>
-      </Stack>
+    <form onSubmit={submit} className="flex flex-col gap-3.5 max-w-[440px]">
+      <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>修改访问密码</div>
+      <MfPasswordInput
+        label="当前密码"
+        autoComplete="current-password"
+        maxLength={256}
+        required
+        disabled={pending}
+        value={current}
+        onChange={e => { setCurrent(e.currentTarget.value); onDirty(true) }}
+      />
+      <NewPasswordFields
+        password={nextPw}
+        confirm={confirmPw}
+        disabled={pending}
+        onPassword={value => { setNextPw(value); onDirty(true) }}
+        onConfirm={value => { setConfirmPw(value); onDirty(true) }}
+      />
+      <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+        修改后，所有浏览器会话和 MCP 令牌将失效。
+      </div>
+      {error && <MfAlert tone="danger">{error}</MfAlert>}
+      <div>
+        <MfButton type="submit" variant="primary" loading={pending}>修改密码</MfButton>
+      </div>
     </form>
   )
 }
@@ -294,17 +289,15 @@ function WebDAVForm({ initial, token, onDirty }: { initial: SystemSettings['webd
   }
 
   return (
-    <form onSubmit={submit}>
-      <Stack gap="sm" maw={520}>
-        <Text fw={600} size="sm">WebDAV 存储</Text>
-        <TextInput label="WebDAV 地址" type="url" value={url} disabled={pending} placeholder="https://nas.example.com/dav/" maxLength={2048} onChange={e => { setURL(e.currentTarget.value); onDirty(true) }} />
-        <TextInput label="用户名" value={username} disabled={pending} autoComplete="off" maxLength={256} onChange={e => { setUsername(e.currentTarget.value); onDirty(true) }} />
-        <TextInput label="密码" value={password} disabled={pending} autoComplete="off" maxLength={4096} onChange={e => { setPassword(e.currentTarget.value); onDirty(true) }} />
-        {error && <Alert color="red" variant="light">{error}</Alert>}
-        <Group justify="flex-start">
-          <Button type="submit" loading={pending}>保存</Button>
-        </Group>
-      </Stack>
+    <form onSubmit={submit} className="flex flex-col gap-3.5 max-w-[540px]">
+      <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>WebDAV 存储</div>
+      <MfInput label="WebDAV 地址" type="url" value={url} disabled={pending} placeholder="https://nas.example.com/dav/" maxLength={2048} onChange={e => { setURL(e.currentTarget.value); onDirty(true) }} />
+      <MfInput label="用户名" value={username} disabled={pending} autoComplete="off" maxLength={256} onChange={e => { setUsername(e.currentTarget.value); onDirty(true) }} />
+      <MfInput label="密码" value={password} disabled={pending} autoComplete="off" maxLength={4096} onChange={e => { setPassword(e.currentTarget.value); onDirty(true) }} />
+      {error && <MfAlert tone="danger">{error}</MfAlert>}
+      <div>
+        <MfButton type="submit" variant="primary" loading={pending}>保存</MfButton>
+      </div>
     </form>
   )
 }
@@ -315,8 +308,8 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
   const [key, setKey] = useState(initial.api_key)
   const [model, setModel] = useState(initial.model)
   const [instructions, setInstructions] = useState(initial.instructions)
-  const [compactThreshold, setCompactThreshold] = useState<number | string>(initial.compact_threshold)
-  const [maxBrainSteps, setMaxBrainSteps] = useState<number | string>(initial.max_brain_steps ?? 188)
+  const [compactThreshold, setCompactThreshold] = useState(String(initial.compact_threshold))
+  const [maxBrainSteps, setMaxBrainSteps] = useState(String(initial.max_brain_steps ?? 188))
   const [models, setModels] = useState<string[] | null>(null)
   const [pending, setPending] = useState<'list' | 'save' | null>(null)
   const [error, setError] = useState('')
@@ -377,48 +370,50 @@ function ModelForm({ initial, token, onDirty }: { initial: SystemSettings['llm']
     : model ? [{ value: model, label: model }] : []
 
   return (
-    <form onSubmit={submit}>
-      <Stack gap="sm">
-        <Text fw={600} size="sm">OpenAI Responses 接口</Text>
-        <TextInput label="API Base URL" type="url" placeholder="https://api.openai.com/v1" disabled={pending !== null} maxLength={2048} value={url} onChange={e => { setURL(e.currentTarget.value); setModels(null); onDirty(true) }} />
-        <TextInput label="API Key" autoComplete="off" disabled={pending !== null} maxLength={4096} value={key} onChange={e => { setKey(e.currentTarget.value); setModels(null); onDirty(true) }} />
-        <Group align="flex-end" gap="xs" wrap="nowrap">
-          <Select
-            flex={1}
+    <form onSubmit={submit} className="flex flex-col gap-3.5">
+      <div className="text-[14.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>OpenAI Responses 接口</div>
+      <MfInput label="API Base URL" type="url" placeholder="https://api.openai.com/v1" disabled={pending !== null} maxLength={2048} value={url} onChange={e => { setURL(e.currentTarget.value); setModels(null); onDirty(true) }} />
+      <MfInput label="API Key" autoComplete="off" disabled={pending !== null} maxLength={4096} value={key} onChange={e => { setKey(e.currentTarget.value); setModels(null); onDirty(true) }} />
+      <div className="flex items-end gap-2">
+        <div className="flex-1 min-w-0">
+          <MfSelect
             label="模型"
-            searchable
             placeholder={models ? '选择模型' : '先获取模型列表'}
-            data={modelOptions}
-            value={model || null}
+            options={modelOptions}
+            value={model}
             disabled={pending !== null}
-            onChange={v => { setModel(v ?? ''); onDirty(true) }}
+            onChange={e => { setModel(e.currentTarget.value); onDirty(true) }}
           />
-          <Button variant="default" loading={pending === 'list'} disabled={!url.trim() || pending !== null} onClick={() => void fetchModels()}>
-            获取模型
-          </Button>
-        </Group>
+        </div>
+        <MfButton loading={pending === 'list'} disabled={!url.trim() || pending !== null} onClick={() => void fetchModels()}>
+          获取模型
+        </MfButton>
+      </div>
 
-        <Stack gap={4}>
-          <Group justify="space-between">
-            <Text size="sm" fw={500}>系统提示词</Text>
-            <Button size="compact-xs" variant="subtle" onClick={() => { setInstructions(initial.default_instructions); onDirty(true) }}>
-              恢复默认
-            </Button>
-          </Group>
-          <Textarea minRows={6} maxRows={14} autosize maxLength={16000} disabled={pending !== null} value={instructions} onChange={e => { setInstructions(e.currentTarget.value); onDirty(true) }} />
-        </Stack>
+      <MfTextarea
+        label="系统提示词"
+        rows={6}
+        maxLength={16000}
+        disabled={pending !== null}
+        value={instructions}
+        onChange={e => { setInstructions(e.currentTarget.value); onDirty(true) }}
+        rightAction={
+          <MfButton size="xs" variant="ghost" onClick={() => { setInstructions(initial.default_instructions); onDirty(true) }}>
+            恢复默认
+          </MfButton>
+        }
+      />
 
-        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-          <NumberInput label="自动压缩阈值 (Tokens)" min={0} max={200000} disabled={pending !== null} value={compactThreshold} onChange={v => { setCompactThreshold(v); onDirty(true) }} />
-          <NumberInput label="最大推理步数" min={1} max={999} disabled={pending !== null} value={maxBrainSteps} onChange={v => { setMaxBrainSteps(v); onDirty(true) }} />
-        </SimpleGrid>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <MfInput label="自动压缩阈值 (Tokens)" type="number" min={0} max={200000} disabled={pending !== null} value={compactThreshold} onChange={e => { setCompactThreshold(e.currentTarget.value); onDirty(true) }} />
+        <MfInput label="最大推理步数" type="number" min={1} max={999} disabled={pending !== null} value={maxBrainSteps} onChange={e => { setMaxBrainSteps(e.currentTarget.value); onDirty(true) }} />
+      </div>
 
-        {error && <Alert color="red" variant="light">{error}</Alert>}
+      {error && <MfAlert tone="danger">{error}</MfAlert>}
 
-        <Group justify="flex-start">
-          <Button type="submit" loading={pending === 'save'} disabled={pending !== null}>保存</Button>
-        </Group>
-      </Stack>
+      <div>
+        <MfButton type="submit" variant="primary" loading={pending === 'save'} disabled={pending !== null}>保存</MfButton>
+      </div>
     </form>
   )
 }

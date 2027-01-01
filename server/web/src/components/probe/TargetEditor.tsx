@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { Alert, Button, Checkbox, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Text, TextInput } from '@mantine/core'
 import type { ProbeFamily, ProbeTarget, ProbeTargetMutationInput } from '../../services/probes'
+import { MfAlert, MfButton, MfInput, MfSelect, MfSwitch } from '../../ui/Primitives'
 
 export function TargetEditor({
   initial,
@@ -20,10 +20,10 @@ export function TargetEditor({
 }) {
   const [label, setLabel] = useState(initial?.label ?? '')
   const [host, setHost] = useState(initial?.host ?? '')
-  const [port, setPort] = useState<number | string>(initial?.port ?? 443)
+  const [port, setPort] = useState<string>(String(initial?.port ?? 443))
   const [family, setFamily] = useState<ProbeFamily>(initial?.family ?? 'auto')
-  const [intervalSec, setIntervalSec] = useState<number | string>(Math.round((initial?.interval_ms ?? 15000) / 1000))
-  const [timeoutMs, setTimeoutMs] = useState<number | string>(initial?.timeout_ms ?? 2000)
+  const [intervalSec, setIntervalSec] = useState<string>(String(Math.round((initial?.interval_ms ?? 15000) / 1000)))
+  const [timeoutMs, setTimeoutMs] = useState<string>(String(initial?.timeout_ms ?? 2000))
   const [enabled, setEnabled] = useState(initial?.enabled ?? true)
   const [fieldError, setFieldError] = useState('')
 
@@ -79,43 +79,98 @@ export function TargetEditor({
   }
 
   return (
-    <Paper withBorder p="md" radius="md">
-      <form onSubmit={handleSubmit}>
-        <Stack gap="sm">
-          <Group justify="space-between">
-            <Text fw={600} size="sm">{initial ? `编辑目标：${initial.label}` : '自定义 TCPing 目标'}</Text>
-            <Button variant="subtle" size="compact-xs" color="gray" disabled={pending} onClick={onCancel}>收起</Button>
-          </Group>
+    <div className="mf-card-subtle">
+      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+            {initial ? `编辑目标：${initial.label}` : '自定义 TCPing 目标'}
+          </div>
+          <MfButton size="xs" variant="ghost" disabled={pending} onClick={onCancel}>
+            收起
+          </MfButton>
+        </div>
 
-          <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
-            <TextInput size="xs" label="别名" placeholder="广州联通" maxLength={80} required value={label} onChange={e => setLabel(e.currentTarget.value)} />
-            <TextInput size="xs" label="域名 / IP" placeholder="223.5.5.5" maxLength={253} required value={host} onChange={e => setHost(e.currentTarget.value)} />
-            <NumberInput size="xs" label="TCP 端口" min={1} max={65535} required value={port} onChange={setPort} />
-            <Select
-              size="xs"
-              label="地址族"
-              value={family}
-              onChange={v => v && setFamily(v as ProbeFamily)}
-              data={[
-                { value: 'auto', label: '自动' },
-                { value: 'ipv4', label: 'IPv4' },
-                { value: 'ipv6', label: 'IPv6' },
-              ]}
-            />
-            <NumberInput size="xs" label="周期 (秒)" min={5} max={3600} required value={intervalSec} onChange={setIntervalSec} />
-            <NumberInput size="xs" label="超时 (ms)" min={250} max={10000} required value={timeoutMs} onChange={setTimeoutMs} />
-          </SimpleGrid>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <MfInput
+            label="别名"
+            placeholder="广州联通"
+            maxLength={80}
+            required
+            value={label}
+            onChange={e => setLabel(e.currentTarget.value)}
+          />
+          <MfInput
+            label="域名 / IP"
+            placeholder="223.5.5.5"
+            maxLength={253}
+            required
+            value={host}
+            onChange={e => setHost(e.currentTarget.value)}
+          />
+          <MfInput
+            type="number"
+            label="TCP 端口"
+            min={1}
+            max={65535}
+            required
+            value={port}
+            onChange={e => setPort(e.currentTarget.value)}
+          />
+          <MfSelect
+            label="地址族"
+            value={family}
+            onChange={e => setFamily(e.currentTarget.value as ProbeFamily)}
+            options={[
+              { value: 'auto', label: '自动' },
+              { value: 'ipv4', label: 'IPv4' },
+              { value: 'ipv6', label: 'IPv6' },
+            ]}
+          />
+          <MfInput
+            type="number"
+            label="周期 (秒)"
+            min={5}
+            max={3600}
+            required
+            value={intervalSec}
+            onChange={e => setIntervalSec(e.currentTarget.value)}
+          />
+          <MfInput
+            type="number"
+            label="超时 (ms)"
+            min={250}
+            max={10000}
+            required
+            value={timeoutMs}
+            onChange={e => setTimeoutMs(e.currentTarget.value)}
+          />
+        </div>
 
-          <Checkbox size="xs" label="保存后立即启用" checked={enabled} onChange={e => setEnabled(e.currentTarget.checked)} />
-          {willRetire && <Alert color="yellow" variant="light" py={6}><Text size="xs">修改地址/端口/地址族/超时将重建目标，原目标的历史记录会被清空。</Text></Alert>}
-          {(fieldError || error) && <Alert color="red" variant="light" py={6}><Text size="xs">{fieldError || error}</Text></Alert>}
+        <div className="flex items-center gap-2.5 pt-0.5">
+          <MfSwitch checked={enabled} onChange={setEnabled} ariaLabel="保存后立即启用" />
+          <span className="text-[12.5px]" style={{ color: 'var(--mf-ink)' }}>保存后立即启用</span>
+        </div>
 
-          <Group justify="flex-end" gap="xs">
-            <Button size="xs" variant="default" disabled={pending} onClick={onCancel}>取消</Button>
-            <Button size="xs" type="submit" loading={pending}>{initial ? '保存修改' : '添加目标'}</Button>
-          </Group>
-        </Stack>
+        {willRetire && (
+          <MfAlert tone="warn">
+            修改地址/端口/地址族/超时将重建目标，原目标的历史记录会被清空。
+          </MfAlert>
+        )}
+        {(fieldError || error) && (
+          <MfAlert tone="danger">
+            {fieldError || error}
+          </MfAlert>
+        )}
+
+        <div className="flex items-center justify-end gap-2">
+          <MfButton size="sm" disabled={pending} onClick={onCancel}>
+            取消
+          </MfButton>
+          <MfButton size="sm" variant="primary" type="submit" loading={pending}>
+            {initial ? '保存修改' : '添加目标'}
+          </MfButton>
+        </div>
       </form>
-    </Paper>
+    </div>
   )
 }

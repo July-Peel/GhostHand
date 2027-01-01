@@ -1,28 +1,7 @@
 import { StrictMode, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  ActionIcon,
-  Button,
-  Center,
-  Group,
-  Loader,
-  MantineProvider,
-  Stack,
-  Text,
-  ThemeIcon,
-  Tooltip,
-  useComputedColorScheme,
-  useMantineColorScheme,
-} from '@mantine/core'
-import { ModalsProvider } from '@mantine/modals'
-import { Notifications } from '@mantine/notifications'
 import { Hand, Moon, Sun } from 'lucide-react'
-import '@mantine/core/styles.css'
-import '@mantine/notifications/styles.css'
-import '@mantine/spotlight/styles.css'
-import '@mantine/charts/styles.css'
-import '@mantine/dropzone/styles.css'
 import './styles.css'
 import { api, errorText, sessionKey } from './api'
 import { RouterProvider, sanitizeRedirectTarget, useRouter } from './app/router'
@@ -33,7 +12,9 @@ import { useDraftsStore } from './state/drafts'
 import { useOverviewStore } from './state/overview'
 import { usePlayerStore } from './state/player'
 import { useProbeStore } from './state/probeStore'
-import { colorSchemeManager, theme } from './theme'
+import { MaofanThemeProvider, useMaofanTheme } from './theme'
+import { MfButton, MfSpinner } from './ui/Primitives'
+import { ToastViewport } from './ui/Toast'
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   void navigator.serviceWorker.register('/sw.js').catch(error => console.warn('GhostHand PWA', error))
@@ -41,37 +22,42 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
-export function Brand() {
+export function Brand({ compact = false }: { compact?: boolean }) {
+  const { brandTitle } = useMaofanTheme()
   return (
-    <Group gap={8} wrap="nowrap">
-      <ThemeIcon size={30} radius="md" variant="gradient" gradient={{ from: 'indigo', to: 'violet', deg: 135 }}>
-        <Hand size={16} aria-hidden="true" />
-      </ThemeIcon>
-      <Text fw={700} size="md" style={{ letterSpacing: '-0.02em' }}>
-        GhostHand
-      </Text>
-    </Group>
+    <span className="mf-brand-wrap" title={brandTitle}>
+      {!compact && <span className="mf-brand-name">{brandTitle}</span>}
+      <span className="mf-brand-pill" aria-hidden="true">
+        <Hand size={compact ? 16 : 13} strokeWidth={2.2} />
+      </span>
+    </span>
   )
 }
 
 export function ColorSchemeToggle() {
-  const { setColorScheme } = useMantineColorScheme()
-  const computed = useComputedColorScheme('light', { getInitialValueInEffect: true })
-  const isDark = computed === 'dark'
+  const { resolvedDark, setColorScheme } = useMaofanTheme()
 
   return (
-    <Tooltip label={isDark ? '浅色模式' : '深色模式'}>
-      <ActionIcon
-        variant="subtle"
-        color="gray"
-        size="lg"
-        radius="md"
-        aria-label={isDark ? '切换浅色模式' : '切换深色模式'}
-        onClick={() => setColorScheme(isDark ? 'light' : 'dark')}
+    <div className="mf-mode-switch" role="group" aria-label="深浅模式切换">
+      <button
+        type="button"
+        className={`mf-mode-btn ${!resolvedDark ? 'is-active' : ''}`}
+        title="浅色模式"
+        aria-label="浅色模式"
+        onClick={() => setColorScheme('light')}
       >
-        {isDark ? <Sun size={18} /> : <Moon size={18} />}
-      </ActionIcon>
-    </Tooltip>
+        <Sun size={14} />
+      </button>
+      <button
+        type="button"
+        className={`mf-mode-btn ${resolvedDark ? 'is-active' : ''}`}
+        title="深色模式"
+        aria-label="深色模式"
+        onClick={() => setColorScheme('dark')}
+      >
+        <Moon size={14} />
+      </button>
+    </div>
   )
 }
 
@@ -98,23 +84,21 @@ function App() {
 
   if (session.isPending) {
     return (
-      <Center h="100dvh">
-        <Group gap="sm">
-          <Loader size="sm" />
-          <Text size="sm" c="dimmed">正在加载工作台</Text>
-        </Group>
-      </Center>
+      <div className="flex h-[100dvh] items-center justify-center gap-2.5" style={{ background: 'var(--mf-bg)' }}>
+        <MfSpinner size={18} />
+        <span className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>正在加载工作台…</span>
+      </div>
     )
   }
 
   if (session.isError && session.data === undefined) {
     return (
-      <Center h="100dvh" p="md">
-        <Stack align="center" gap="sm">
-          <Text c="red" size="sm" role="alert">{errorText(session.error)}</Text>
-          <Button variant="default" size="sm" onClick={() => void session.refetch()}>重试</Button>
-        </Stack>
-      </Center>
+      <div className="flex h-[100dvh] flex-col items-center justify-center gap-3 p-6" style={{ background: 'var(--mf-bg)' }}>
+        <div className="text-[13.5px] font-medium" role="alert" style={{ color: 'var(--mf-danger-fg)' }}>
+          {errorText(session.error)}
+        </div>
+        <MfButton size="sm" onClick={() => void session.refetch()}>重试</MfButton>
+      </div>
     )
   }
 
@@ -147,15 +131,13 @@ function App() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <MantineProvider theme={theme} defaultColorScheme="auto" colorSchemeManager={colorSchemeManager}>
-      <ModalsProvider labels={{ confirm: '确认', cancel: '取消' }}>
-        <Notifications position="top-right" autoClose={3200} />
-        <QueryClientProvider client={queryClient}>
-          <RouterProvider>
-            <App />
-          </RouterProvider>
-        </QueryClientProvider>
-      </ModalsProvider>
-    </MantineProvider>
+    <QueryClientProvider client={queryClient}>
+      <MaofanThemeProvider>
+        <ToastViewport />
+        <RouterProvider>
+          <App />
+        </RouterProvider>
+      </MaofanThemeProvider>
+    </QueryClientProvider>
   </StrictMode>,
 )

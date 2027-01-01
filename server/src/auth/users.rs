@@ -16,6 +16,8 @@ use super::throttle::Attempts;
 use crate::db::{DbError, SqliteStore};
 
 pub const SESSION_TTL_SECS: i64 = 8 * 3600;
+pub const REMEMBER_SESSION_TTL_SECS: i64 = 30 * 24 * 3600;
+const REMEMBER_REFRESH_THRESHOLD_MS: i64 = 15 * 24 * 3600 * 1000;
 const IDLE_MS: i64 = 15 * 60_000;
 pub const RECENT_MS: i64 = 5 * 60_000;
 
@@ -48,6 +50,7 @@ pub struct SessionInfo {
     pub user_id: i64,
     pub expires_at_ms: i64,
     pub verified_at: i64,
+    pub persistent: bool,
     pub token: String,
 }
 
@@ -201,6 +204,7 @@ impl AuthService {
         &self,
         password: &str,
         replacement: Option<&str>,
+        remember: bool,
         ip: &str,
         ua: &str,
     ) -> Result<SessionInfo, AuthError> {
@@ -225,7 +229,13 @@ impl AuthService {
         let token = random_token(32);
         let digest = sha256_hex(token.as_bytes());
         let now = now_unix_ms();
-        let expires = now + SESSION_TTL_SECS * 1000;
+        let ttl_secs = if remember {
+            REMEMBER_SESSION_TTL_SECS
+        } else {
+            SESSION_TTL_SECS
+        };
+        let expires = now + ttl_secs * 1000;
+        let persistent = i32::from(remember);
         let ip = ip.to_owned();
         let ua: String = ua.chars().take(256).collect();
         let saved = self
@@ -244,14 +254,14 @@ impl AuthService {
                     revoke_after_change(tx, id, now)?;
                 }
                 tx.execute(
-                    "INSERT INTO sessions(id,user_id,expires_at,ip,ua,last_activity,verified_at)
-                        VALUES (?1,?2,?3,?4,?5,?6,?6)",
-                    params![digest, id, expires, ip, ua, now],
+                    "INSERT INTO sessions(id,user_id,expires_at,ip,ua,last_activity,verified_at,persistent)
+                        VALUES (?1,?2,?3,?4,?5,?6,?6,?7)",
+                    params![digest, id, expires, ip, ua, now, persistent],
                 )?;
                 tx.execute(
                     "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
-                VALUES (?1,'auth.login',json_object('ip',?2,'ua',?3),?4)",
-                    params![id, ip, ua, now],
+                VALUES (?1,'auth.login',json_object('ip',?2,'ua',?3,'remember',?4),?5)",
+                    params![id, ip, ua, remember, now],
                 )?;
                 Ok(true)
             })
@@ -263,6 +273,7 @@ impl AuthService {
             user_id: id,
             expires_at_ms: expires,
             verified_at: now,
+            persistent: remember,
             token,
         })
     }
@@ -278,34 +289,58 @@ impl AuthService {
             .read(move |db| {
                 let now = now_unix_ms();
                 db.query_row(
-                    "SELECT user_id,expires_at,verified_at FROM sessions
-                WHERE id=?1 AND expires_at>?2 AND last_activity>?3",
+                    "SELECT user_id,expires_at,verified_at,persistent FROM sessions
+                WHERE id=?1 AND expires_at>?2 AND (persistent=1 OR last_activity>?3)",
                     params![digest, now, now - IDLE_MS],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0)),
                 )
                 .optional()
             })
             .await?;
-        let (user_id, expires_at_ms, verified_at) = row.ok_or(AuthError::Session)?;
+        let (user_id, expires_at_ms, verified_at, persistent) = row.ok_or(AuthError::Session)?;
         Ok(SessionInfo {
             user_id,
             expires_at_ms,
             verified_at,
+            persistent,
             token: token.to_owned(),
         })
     }
 
-    pub async fn activity(&self, session: &SessionInfo) -> Result<(), AuthError> {
+    /// Record real user activity. For persistent sessions nearing the halfway mark,
+    /// slides `expires_at` forward and returns `Ok(true)` so the caller can refresh `Set-Cookie`.
+    pub async fn activity(&self, session: &SessionInfo) -> Result<bool, AuthError> {
         let digest = sha256_hex(session.token.as_bytes());
-        let changed=self.main.write(move|tx|{
-            let now=now_unix_ms();
-            tx.execute("UPDATE sessions SET last_activity=?1 WHERE id=?2 AND expires_at>?1 AND last_activity>?3",
-                params![now,digest,now-IDLE_MS])
-        }).await?;
-        if changed == 0 {
-            return Err(AuthError::Session);
-        }
-        Ok(())
+        let extended = self
+            .main
+            .write(move |tx| {
+                let now = now_unix_ms();
+                let current: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT persistent, expires_at FROM sessions
+                     WHERE id=?1 AND expires_at>?2 AND (persistent=1 OR last_activity>?3)",
+                        params![digest, now, now - IDLE_MS],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((persistent, expires_at)) = current else {
+                    return Ok(None);
+                };
+                let should_extend =
+                    persistent == 1 && expires_at < now + REMEMBER_REFRESH_THRESHOLD_MS;
+                let new_expires = if should_extend {
+                    now + REMEMBER_SESSION_TTL_SECS * 1000
+                } else {
+                    expires_at
+                };
+                tx.execute(
+                    "UPDATE sessions SET last_activity=?1, expires_at=?2 WHERE id=?3",
+                    params![now, new_expires, digest],
+                )?;
+                Ok(Some(should_extend))
+            })
+            .await?;
+        extended.ok_or(AuthError::Session)
     }
 
     pub async fn expire_sessions(&self) -> Result<(), AuthError> {
@@ -315,11 +350,11 @@ impl AuthService {
                 tx.execute(
                     "INSERT INTO audit_logs(user_id,action,detail_json,created_at)
                 SELECT user_id,'auth.expired',json_object('ip',ip),?1 FROM sessions
-                WHERE expires_at<=?1 OR last_activity<=?2",
+                WHERE expires_at<=?1 OR (persistent=0 AND last_activity<=?2)",
                     params![now, now - IDLE_MS],
                 )?;
                 tx.execute(
-                    "DELETE FROM sessions WHERE expires_at<=?1 OR last_activity<=?2",
+                    "DELETE FROM sessions WHERE expires_at<=?1 OR (persistent=0 AND last_activity<=?2)",
                     params![now, now - IDLE_MS],
                 )?;
                 Ok(())
@@ -382,7 +417,7 @@ impl AuthService {
                 let now = now_unix_ms();
                 let live = tx.execute(
                     "UPDATE sessions SET verified_at=?1,last_activity=?1
-                 WHERE id=?2 AND user_id=?3 AND expires_at>?1 AND last_activity>?4
+                 WHERE id=?2 AND user_id=?3 AND expires_at>?1 AND (persistent=1 OR last_activity>?4)
                  AND EXISTS(SELECT 1 FROM users WHERE id=?3 AND password_hash=?5)",
                     params![now, digest, id, now - IDLE_MS, old],
                 )?;
@@ -435,7 +470,7 @@ impl AuthService {
         let issued = self.main
             .write(move |tx| {
                 let live = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND user_id=?2
-                    AND expires_at>?3 AND last_activity>?4 AND verified_at>?5)",
+                    AND expires_at>?3 AND (persistent=1 OR last_activity>?4) AND verified_at>?5)",
                     params![digest,user_id,now,now-IDLE_MS,now-RECENT_MS], |r|r.get::<_,bool>(0))?;
                 if !live { return Ok(false); }
                 tx.execute(

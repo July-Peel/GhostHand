@@ -1,40 +1,26 @@
 import { useRef, useState } from 'react'
+import type { DragEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Alert,
-  Anchor,
-  Badge,
-  Button,
-  Card,
-  Code,
-  Container,
-  CopyButton,
-  FileButton,
-  Group,
-  Image,
-  NumberInput,
-  Paper,
-  PasswordInput,
-  Progress,
-  Select,
-  SimpleGrid,
-  Stack,
-  Tabs,
-  Text,
-  Textarea,
-  TextInput,
-  Title,
-} from '@mantine/core'
-import { Dropzone } from '@mantine/dropzone'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
-import { AlertCircle, Check, Copy, Download, RefreshCw, Upload } from 'lucide-react'
+import { AlertCircle, Download, RefreshCw, Upload, X } from 'lucide-react'
 import { agentAPI, androidInstallerNames, linuxInstallerNames, windowsInstallerNames } from '../agent-api'
 import type { AndroidInstallerFile, InstallerFile, LinuxInstallerFile, SSHAuthKind, WindowsInstallerFile } from '../agent-api'
 import { devicesKey, errorText, FREE_CHAT_ID } from '../api'
 import type { Device, Session } from '../api'
 import { connections } from '../device-ui'
 import { deviceDetailPath, useRouter } from '../app/router'
+import {
+  MfAlert,
+  MfBadge,
+  MfButton,
+  MfCopyButton,
+  MfInput,
+  MfModal,
+  MfPasswordInput,
+  MfProgress,
+  MfSelect,
+  MfTextarea,
+} from '../ui/Primitives'
+import { notifications } from '../ui/Toast'
 
 const pairingPlatforms = ['Windows', 'Linux', 'Android', 'SSH'] as const
 const platformLabels: Record<Device['platform'], string> = { windows: 'Windows', linux: 'Linux', android: 'Android', chat: '闲聊' }
@@ -46,6 +32,104 @@ function installerUploadKey(kind: 'windows' | 'linux' | 'android', name: string)
   return `${kind}:${name}`
 }
 
+function DropZone({
+  label,
+  multiple = true,
+  onDropFiles,
+}: {
+  label: string
+  multiple?: boolean
+  onDropFiles: (files: File[]) => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  const [dragging, setDragging] = useState(false)
+
+  function handleDragOver(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault()
+    setDragging(true)
+  }
+
+  function handleDragLeave(e: DragEvent<HTMLDivElement>) {
+    if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
+      setDragging(false)
+    }
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault()
+    setDragging(false)
+    const files = Array.from(e.dataTransfer.files)
+    if (files.length > 0) onDropFiles(multiple ? files : files.slice(0, 1))
+  }
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={() => inputRef.current?.click()}
+      onKeyDown={e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          inputRef.current?.click()
+        }
+      }}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="flex cursor-pointer items-center justify-center gap-2 rounded-[12px] border-2 border-dashed px-4 py-6 text-center transition-colors"
+      style={{
+        borderColor: dragging ? 'var(--mf-accent)' : 'var(--mf-border-strong)',
+        background: dragging ? 'var(--mf-info-bg)' : 'var(--mf-card-subtle)',
+        color: dragging ? 'var(--mf-info-fg)' : 'var(--mf-muted)',
+      }}
+    >
+      <input
+        ref={inputRef}
+        type="file"
+        multiple={multiple}
+        className="hidden"
+        onChange={e => {
+          const files = e.currentTarget.files ? Array.from(e.currentTarget.files) : []
+          e.currentTarget.value = ''
+          if (files.length > 0) onDropFiles(files)
+        }}
+      />
+      <Upload size={18} />
+      <span className="text-[13px] font-medium">{label}</span>
+    </div>
+  )
+}
+
+function FilePickButton({
+  accept,
+  label,
+  onSelect,
+}: {
+  accept?: string
+  label: string
+  onSelect: (file: File) => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  return (
+    <>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={accept}
+        className="hidden"
+        onChange={e => {
+          const file = e.currentTarget.files?.[0]
+          e.currentTarget.value = ''
+          if (file) onSelect(file)
+        }}
+      />
+      <MfButton size="xs" onClick={() => inputRef.current?.click()}>
+        {label}
+      </MfButton>
+    </>
+  )
+}
+
 export function PairingPage({ session, devices }: { session: Session; devices: Device[] }) {
   const { navigate } = useRouter()
   const client = useQueryClient()
@@ -53,6 +137,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
   const [uploadError, setUploadError] = useState('')
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({})
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({})
+  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false)
   const inFlightRef = useRef<Set<string>>(new Set())
 
   const pairing = useQuery({ queryKey: ['pairing'], queryFn: ({ signal }) => agentAPI.getPairing(signal), gcTime: 0 })
@@ -76,7 +161,7 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
   const [sshName, setSSHName] = useState('')
   const [sshGroup, setSSHGroup] = useState('')
   const [sshHost, setSSHHost] = useState('')
-  const [sshPort, setSSHPort] = useState<number | string>(22)
+  const [sshPort, setSSHPort] = useState<string>('22')
   const [sshUsername, setSSHUsername] = useState('root')
   const [sshAuthKind, setSSHAuthKind] = useState<SSHAuthKind>('password')
   const [sshSecret, setSSHSecret] = useState('')
@@ -205,41 +290,49 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
     const rowError = rowErrors[key]
 
     return (
-      <Paper key={name} withBorder p="xs" radius="sm">
-        <Stack gap={6}>
-          <Group justify="space-between" wrap="wrap" gap="xs">
-            <Group gap="xs">
-              <Text size="sm" fw={500} ff="monospace">{name}</Text>
-              <Badge size="xs" color={saved ? 'teal' : 'gray'}>
+      <div key={name} className="mf-card-subtle !py-2.5 !px-3">
+        <div className="flex flex-col gap-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                className="text-[13px] font-medium truncate"
+                style={{ color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+              >
+                {name}
+              </span>
+              <MfBadge size="sm" tone={saved ? 'ok' : 'muted'}>
                 {saved ? `${(saved.size / (1024 * 1024)).toFixed(1)} MiB` : statusLoaded ? '未上传' : '—'}
-              </Badge>
-            </Group>
-            <Group gap="xs">
+              </MfBadge>
+            </div>
+            <div className="flex items-center gap-2">
               {saved && downloadURL && (
-                <Anchor href={downloadURL} download size="xs">
-                  <Group gap={3}><Download size={13} />下载</Group>
-                </Anchor>
+                <a
+                  href={downloadURL}
+                  download
+                  className="inline-flex items-center gap-1 text-[12px] font-medium hover:underline"
+                  style={{ color: 'var(--mf-accent)' }}
+                >
+                  <Download size={13} />
+                  下载
+                </a>
               )}
               {uploading ? (
-                <Badge size="sm" color="indigo">{pct === 100 ? '保存中…' : `${pct}%`}</Badge>
+                <MfBadge size="sm" tone="info">{pct === 100 ? '保存中…' : `${pct}%`}</MfBadge>
               ) : (
-                <FileButton
+                <FilePickButton
                   accept={accept}
-                  onChange={file => { if (file) void handleUpload(kind, name, file) }}
-                >
-                  {props => (
-                    <Button {...props} variant="default" size="compact-xs">
-                      {saved ? '替换' : '上传'}
-                    </Button>
-                  )}
-                </FileButton>
+                  label={saved ? '替换' : '上传'}
+                  onSelect={file => { void handleUpload(kind, name, file) }}
+                />
               )}
-            </Group>
-          </Group>
-          {uploading && <Progress value={pct} size="xs" animated />}
-          {rowError && <Text size="xs" c="red">{rowError}</Text>}
-        </Stack>
-      </Paper>
+            </div>
+          </div>
+          {uploading && <MfProgress value={pct} tone="accent" />}
+          {rowError && (
+            <div className="text-[12px]" style={{ color: 'var(--mf-danger-fg)' }}>{rowError}</div>
+          )}
+        </div>
+      </div>
     )
   }
 
@@ -247,258 +340,380 @@ export function PairingPage({ session, devices }: { session: Session; devices: D
   const winReady = winFiles.isSuccess && windowsInstallerNames.every(n => winFiles.data.some(f => f.name === n))
   const linuxReady = linuxFiles.isSuccess && linuxInstallerNames.every(n => linuxFiles.data.some(f => f.name === n))
 
-  function confirmRotateKey() {
-    modals.openConfirmModal({
-      title: '重置接入密钥',
-      children: <Text size="sm">旧密钥将无法用于新设备接入。</Text>,
-      labels: { confirm: '确认重置', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => rotate.mutate(),
-    })
-  }
-
   return (
-    <Container size="md" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
-      <Stack gap="md">
-        <Title order={3}>添加设备</Title>
-
-        <Tabs value={platform} onChange={v => v && setPlatform(v as typeof pairingPlatforms[number])}>
-          <Tabs.List mb="md">
+    <div className="mx-auto w-full max-w-[920px] px-3 py-4 sm:px-5 sm:py-6">
+      <div className="flex flex-col gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="m-0 text-[19px] font-bold" style={{ color: 'var(--mf-ink)' }}>添加设备</h2>
+          <div className="mf-tabs overflow-x-auto" role="tablist" aria-label="设备平台">
             {pairingPlatforms.map(name => (
-              <Tabs.Tab key={name} value={name}>{name}</Tabs.Tab>
+              <button
+                key={name}
+                type="button"
+                role="tab"
+                aria-selected={platform === name}
+                className={`mf-tab-btn ${platform === name ? 'is-active' : ''}`}
+                onClick={() => setPlatform(name)}
+              >
+                {name}
+              </button>
             ))}
-          </Tabs.List>
+          </div>
+        </div>
 
-          {uploadError && (
-            <Alert mb="md" color="red" icon={<AlertCircle size={15} />} withCloseButton onClose={() => setUploadError('')}>
-              {uploadError}
-            </Alert>
-          )}
+        {uploadError && (
+          <MfAlert tone="danger" icon={<AlertCircle size={15} />}>
+            <div className="flex items-start justify-between gap-2">
+              <span>{uploadError}</span>
+              <button
+                type="button"
+                className="mf-icon-btn sm ghost flex-none"
+                aria-label="关闭提示"
+                onClick={() => setUploadError('')}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </MfAlert>
+        )}
 
-          <Tabs.Panel value="Windows">
-            <Stack gap="md">
-              <Card padding="md">
-                <Stack gap="sm">
-                  <Dropzone onDrop={files => void handleZoneDrop('windows', files)} multiple>
-                    <Group justify="center" gap="xs" py="sm" style={{ pointerEvents: 'none' }}>
-                      <Upload size={18} color="var(--mantine-color-dimmed)" />
-                      <Text size="sm" c="dimmed">拖拽或点击上传 Windows 安装文件 (.exe)</Text>
-                    </Group>
-                  </Dropzone>
-                  <Stack gap="xs">
-                    {windowsInstallerNames.map(name => renderInstallerRow({
-                      kind: 'windows',
-                      name,
-                      saved: winFiles.data?.find(f => f.name === name),
-                      statusLoaded: winFiles.isSuccess,
-                      accept: '.exe',
-                    }))}
-                  </Stack>
-                  {winReady && details?.windows_install_command ? (
-                    <Stack gap={6} mt="xs">
-                      <Group justify="space-between">
-                        <Text size="sm" fw={500}>PowerShell 安装命令</Text>
-                        <CopyButton value={details.windows_install_command}>
-                          {({ copied, copy }) => (
-                            <Button size="compact-xs" variant="light" leftSection={copied ? <Check size={13} /> : <Copy size={13} />} onClick={copy}>
-                              {copied ? '已复制' : '复制'}
-                            </Button>
-                          )}
-                        </CopyButton>
-                      </Group>
-                      <Code block>{details.windows_install_command}</Code>
-                    </Stack>
+        {platform === 'Windows' && (
+          <div className="mf-card">
+            <div className="flex flex-col gap-3">
+              <DropZone
+                label="拖拽或点击上传 Windows 安装文件 (.exe)"
+                multiple
+                onDropFiles={files => void handleZoneDrop('windows', files)}
+              />
+              <div className="flex flex-col gap-2">
+                {windowsInstallerNames.map(name => renderInstallerRow({
+                  kind: 'windows',
+                  name,
+                  saved: winFiles.data?.find(f => f.name === name),
+                  statusLoaded: winFiles.isSuccess,
+                  accept: '.exe',
+                }))}
+              </div>
+              {winReady && details?.windows_install_command ? (
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+                      PowerShell 安装命令
+                    </span>
+                    <MfCopyButton value={details.windows_install_command} size="xs" />
+                  </div>
+                  <pre
+                    className="m-0 overflow-x-auto rounded-[10px] border p-3 text-[12px] leading-relaxed"
+                    style={{
+                      background: 'var(--mf-card-subtle)',
+                      borderColor: 'var(--mf-border)',
+                      color: 'var(--mf-ink)',
+                      fontFamily: 'var(--mf-mono)',
+                    }}
+                  >
+                    {details.windows_install_command}
+                  </pre>
+                </div>
+              ) : (
+                <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+                  上传全部 3 个文件且服务端为 HTTPS 时自动生成安装命令
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {platform === 'Linux' && (
+          <div className="mf-card">
+            <div className="flex flex-col gap-3">
+              <DropZone
+                label="拖拽或点击上传 Linux ghosthand-core"
+                multiple={false}
+                onDropFiles={files => void handleZoneDrop('linux', files)}
+              />
+              <div className="flex flex-col gap-2">
+                {linuxInstallerNames.map(name => renderInstallerRow({
+                  kind: 'linux',
+                  name,
+                  saved: linuxFiles.data?.find(f => f.name === name),
+                  statusLoaded: linuxFiles.isSuccess,
+                }))}
+              </div>
+              {linuxReady && details?.linux_install_command && (
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+                      Linux 安装命令
+                    </span>
+                    <MfCopyButton value={details.linux_install_command} size="xs" />
+                  </div>
+                  <pre
+                    className="m-0 overflow-x-auto rounded-[10px] border p-3 text-[12px] leading-relaxed"
+                    style={{
+                      background: 'var(--mf-card-subtle)',
+                      borderColor: 'var(--mf-border)',
+                      color: 'var(--mf-ink)',
+                      fontFamily: 'var(--mf-mono)',
+                    }}
+                  >
+                    {details.linux_install_command}
+                  </pre>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {platform === 'Android' && (
+          <div className="mf-card">
+            <div className="flex flex-col gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <DropZone
+                  label="上传 APK / 模块 ZIP / Core"
+                  multiple
+                  onDropFiles={files => void handleZoneDrop('android', files)}
+                />
+
+                <div className="mf-card-subtle flex items-center">
+                  {pairing.isPending || rotate.isPending ? (
+                    <div className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>获取二维码…</div>
+                  ) : details?.qr_png ? (
+                    <div className="flex items-center gap-4 min-w-0">
+                      <img
+                        src={'data:image/png;base64,' + details.qr_png}
+                        alt="Android 接入二维码"
+                        className="h-[128px] w-[128px] flex-none rounded-[10px] bg-white p-1"
+                      />
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <div className="text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>扫码接入</div>
+                        <code
+                          className="break-all rounded-[6px] px-1.5 py-0.5 text-[11.5px]"
+                          style={{
+                            background: 'var(--mf-card)',
+                            color: 'var(--mf-muted)',
+                            fontFamily: 'var(--mf-mono)',
+                          }}
+                        >
+                          {details.server}
+                        </code>
+                      </div>
+                    </div>
                   ) : (
-                    <Text size="xs" c="dimmed">上传全部 3 个文件且服务端为 HTTPS 时自动生成安装命令</Text>
+                    <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+                      {details?.server.startsWith('https://') ? '二维码暂不可用' : '需配置 HTTPS 地址以启用扫码'}
+                    </div>
                   )}
-                </Stack>
-              </Card>
-            </Stack>
-          </Tabs.Panel>
+                </div>
+              </div>
 
-          <Tabs.Panel value="Linux">
-            <Card padding="md">
-              <Stack gap="sm">
-                <Dropzone onDrop={files => void handleZoneDrop('linux', files)} multiple={false}>
-                  <Group justify="center" gap="xs" py="sm" style={{ pointerEvents: 'none' }}>
-                    <Upload size={18} color="var(--mantine-color-dimmed)" />
-                    <Text size="sm" c="dimmed">拖拽或点击上传 Linux ghosthand-core</Text>
-                  </Group>
-                </Dropzone>
-                <Stack gap="xs">
-                  {linuxInstallerNames.map(name => renderInstallerRow({
-                    kind: 'linux',
-                    name,
-                    saved: linuxFiles.data?.find(f => f.name === name),
-                    statusLoaded: linuxFiles.isSuccess,
-                  }))}
-                </Stack>
-                {linuxReady && details?.linux_install_command && (
-                  <Stack gap={6} mt="xs">
-                    <Group justify="space-between">
-                      <Text size="sm" fw={500}>Linux 安装命令</Text>
-                      <CopyButton value={details.linux_install_command}>
-                        {({ copied, copy }) => (
-                          <Button size="compact-xs" variant="light" leftSection={copied ? <Check size={13} /> : <Copy size={13} />} onClick={copy}>
-                            {copied ? '已复制' : '复制'}
-                          </Button>
-                        )}
-                      </CopyButton>
-                    </Group>
-                    <Code block>{details.linux_install_command}</Code>
-                  </Stack>
-                )}
-              </Stack>
-            </Card>
-          </Tabs.Panel>
+              <div className="flex flex-col gap-2">
+                {androidInstallerNames.map(name => renderInstallerRow({
+                  kind: 'android',
+                  name,
+                  saved: androidFiles.data?.find(f => f.name === name),
+                  statusLoaded: androidFiles.isSuccess,
+                  downloadURL: agentAPI.androidInstallerURL(name),
+                }))}
+              </div>
+            </div>
+          </div>
+        )}
 
-          <Tabs.Panel value="Android">
-            <Card padding="md">
-              <Stack gap="md">
-                <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="md">
-                  <Dropzone onDrop={files => void handleZoneDrop('android', files)} multiple>
-                    <Group justify="center" gap="xs" py="md" style={{ pointerEvents: 'none' }}>
-                      <Upload size={18} color="var(--mantine-color-dimmed)" />
-                      <Text size="sm" c="dimmed">上传 APK / 模块 ZIP / Core</Text>
-                    </Group>
-                  </Dropzone>
-
-                  <Paper withBorder p="sm" radius="sm">
-                    {pairing.isPending || rotate.isPending ? (
-                      <Text size="sm" c="dimmed">获取二维码…</Text>
-                    ) : details?.qr_png ? (
-                      <Group wrap="nowrap" align="center" gap="md">
-                        <Image
-                          src={'data:image/png;base64,' + details.qr_png}
-                          alt="Android 接入二维码"
-                          w={128}
-                          h={128}
-                          radius="sm"
-                        />
-                        <Stack gap={4} miw={0}>
-                          <Text size="sm" fw={600}>扫码接入</Text>
-                          <Code fz="xs" style={{ wordBreak: 'break-all' }}>{details.server}</Code>
-                        </Stack>
-                      </Group>
-                    ) : (
-                      <Text size="xs" c="dimmed">
-                        {details?.server.startsWith('https://') ? '二维码暂不可用' : '需配置 HTTPS 地址以启用扫码'}
-                      </Text>
-                    )}
-                  </Paper>
-                </SimpleGrid>
-
-                <Stack gap="xs">
-                  {androidInstallerNames.map(name => renderInstallerRow({
-                    kind: 'android',
-                    name,
-                    saved: androidFiles.data?.find(f => f.name === name),
-                    statusLoaded: androidFiles.isSuccess,
-                    downloadURL: agentAPI.androidInstallerURL(name),
-                  }))}
-                </Stack>
-              </Stack>
-            </Card>
-          </Tabs.Panel>
-
-          <Tabs.Panel value="SSH">
-            <Card padding="md">
-              <form onSubmit={e => { e.preventDefault(); if (!createSSH.isPending) createSSH.mutate() }}>
-                <Stack gap="sm">
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                    <TextInput label="设备名称" placeholder="内网编译机" maxLength={80} required value={sshName} onChange={e => setSSHName(e.currentTarget.value)} />
-                    <TextInput label="分组" placeholder="选填" maxLength={80} value={sshGroup} onChange={e => setSSHGroup(e.currentTarget.value)} />
-                  </SimpleGrid>
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                    <TextInput label="主机地址" placeholder="192.168.1.50" maxLength={255} required value={sshHost} onChange={e => setSSHHost(e.currentTarget.value)} />
-                    <NumberInput label="端口" min={1} max={65535} value={sshPort} onChange={setSSHPort} required />
-                  </SimpleGrid>
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                    <TextInput label="用户名" required value={sshUsername} onChange={e => setSSHUsername(e.currentTarget.value)} />
-                    <Select
-                      label="认证方式"
-                      value={sshAuthKind}
-                      onChange={v => v && setSSHAuthKind(v as SSHAuthKind)}
-                      data={[
-                        { value: 'password', label: '密码' },
-                        { value: 'private_key', label: 'SSH 私钥' },
-                      ]}
-                    />
-                  </SimpleGrid>
-                  {sshAuthKind === 'password' ? (
-                    <PasswordInput label="密码" autoComplete="new-password" required value={sshSecret} onChange={e => setSSHSecret(e.currentTarget.value)} />
-                  ) : (
-                    <Textarea label="SSH 私钥" minRows={4} autosize required value={sshSecret} onChange={e => setSSHSecret(e.currentTarget.value)} />
-                  )}
-                  <Select
-                    label="发起节点"
-                    value={sshHostAgentID}
-                    onChange={v => setSSHHostAgentID(v ?? '')}
-                    data={[
-                      { value: '', label: '服务端直连' },
-                      ...hostAgents.map(agent => ({
-                        value: agent.id,
-                        label: `${agent.name}（${connections[agent.conn_state]} · ${platformLabels[agent.platform]}）`,
-                      })),
+        {platform === 'SSH' && (
+          <div className="mf-card">
+            <form onSubmit={e => { e.preventDefault(); if (!createSSH.isPending) createSSH.mutate() }}>
+              <div className="flex flex-col gap-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <MfInput
+                    label="设备名称"
+                    placeholder="内网编译机"
+                    maxLength={80}
+                    required
+                    value={sshName}
+                    onChange={e => setSSHName(e.currentTarget.value)}
+                  />
+                  <MfInput
+                    label="分组"
+                    placeholder="选填"
+                    maxLength={80}
+                    value={sshGroup}
+                    onChange={e => setSSHGroup(e.currentTarget.value)}
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <MfInput
+                    label="主机地址"
+                    placeholder="192.168.1.50"
+                    maxLength={255}
+                    required
+                    value={sshHost}
+                    onChange={e => setSSHHost(e.currentTarget.value)}
+                  />
+                  <MfInput
+                    type="number"
+                    label="端口"
+                    min={1}
+                    max={65535}
+                    value={sshPort}
+                    onChange={e => setSSHPort(e.currentTarget.value)}
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <MfInput
+                    label="用户名"
+                    required
+                    value={sshUsername}
+                    onChange={e => setSSHUsername(e.currentTarget.value)}
+                  />
+                  <MfSelect
+                    label="认证方式"
+                    value={sshAuthKind}
+                    onChange={e => setSSHAuthKind(e.currentTarget.value as SSHAuthKind)}
+                    options={[
+                      { value: 'password', label: '密码' },
+                      { value: 'private_key', label: 'SSH 私钥' },
                     ]}
                   />
-                  {createSSH.isError && (
-                    <Alert color="red" icon={<AlertCircle size={15} />} variant="light">{errorText(createSSH.error)}</Alert>
-                  )}
-                  <Group justify="flex-end">
-                    <Button
-                      type="submit"
-                      loading={createSSH.isPending}
-                      disabled={!sshName.trim() || !sshHost.trim() || !sshUsername.trim() || !sshSecret}
-                    >
-                      添加 SSH 设备
-                    </Button>
-                  </Group>
-                </Stack>
-              </form>
-            </Card>
-          </Tabs.Panel>
-        </Tabs>
+                </div>
+                {sshAuthKind === 'password' ? (
+                  <MfPasswordInput
+                    label="密码"
+                    autoComplete="new-password"
+                    required
+                    value={sshSecret}
+                    onChange={e => setSSHSecret(e.currentTarget.value)}
+                  />
+                ) : (
+                  <MfTextarea
+                    label="SSH 私钥"
+                    rows={4}
+                    required
+                    value={sshSecret}
+                    onChange={e => setSSHSecret(e.currentTarget.value)}
+                  />
+                )}
+                <MfSelect
+                  label="发起节点"
+                  value={sshHostAgentID}
+                  onChange={e => setSSHHostAgentID(e.currentTarget.value)}
+                  options={[
+                    { value: '', label: '服务端直连' },
+                    ...hostAgents.map(agent => ({
+                      value: agent.id,
+                      label: `${agent.name}（${connections[agent.conn_state]} · ${platformLabels[agent.platform]}）`,
+                    })),
+                  ]}
+                />
+                {createSSH.isError && (
+                  <MfAlert tone="danger" icon={<AlertCircle size={15} />}>
+                    {errorText(createSSH.error)}
+                  </MfAlert>
+                )}
+                <div className="flex justify-end pt-1">
+                  <MfButton
+                    type="submit"
+                    variant="primary"
+                    loading={createSSH.isPending}
+                    disabled={!sshName.trim() || !sshHost.trim() || !sshUsername.trim() || !sshSecret}
+                  >
+                    添加 SSH 设备
+                  </MfButton>
+                </div>
+              </div>
+            </form>
+          </div>
+        )}
 
         {platform !== 'SSH' && details && (
-          <Card padding="md">
-            <Stack gap="sm">
-              <Group justify="space-between" align="center" wrap="wrap">
-                <Text size="sm" fw={600}>接入密钥</Text>
+          <div className="mf-card">
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>接入密钥</span>
                 {!details.managed_by_env && (
-                  <Button
-                    size="compact-xs"
-                    variant="subtle"
-                    color="red"
-                    leftSection={<RefreshCw size={13} />}
+                  <MfButton
+                    size="xs"
+                    variant="danger"
+                    leftIcon={<RefreshCw size={13} />}
                     loading={rotate.isPending}
-                    onClick={confirmRotateKey}
+                    onClick={() => setRotateConfirmOpen(true)}
                   >
                     重置
-                  </Button>
+                  </MfButton>
                 )}
-              </Group>
-              <Group gap="xs" wrap="nowrap">
-                <TextInput value={details.key} readOnly flex={1} styles={{ input: { fontFamily: 'var(--mantine-font-family-monospace)' } }} />
-                <CopyButton value={details.key}>
-                  {({ copied, copy }) => (
-                    <Button variant="default" leftSection={copied ? <Check size={14} /> : <Copy size={14} />} onClick={copy}>
-                      {copied ? '已复制' : '复制'}
-                    </Button>
-                  )}
-                </CopyButton>
-              </Group>
-              {rotate.isError && <Alert color="red" variant="light">{errorText(rotate.error)}</Alert>}
-              <Group gap="md" wrap="wrap">
-                <Group gap={6}><Text size="xs" c="dimmed">地址</Text><Code fz="xs">{details.server}</Code></Group>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <MfInput
+                    value={details.key}
+                    readOnly
+                    style={{ fontFamily: 'var(--mf-mono)' }}
+                  />
+                </div>
+                <MfCopyButton value={details.key} />
+              </div>
+              {rotate.isError && <MfAlert tone="danger">{errorText(rotate.error)}</MfAlert>}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px]">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span style={{ color: 'var(--mf-muted)' }}>地址</span>
+                  <code
+                    className="rounded-[6px] px-1.5 py-0.5 break-all"
+                    style={{
+                      background: 'var(--mf-card-subtle)',
+                      color: 'var(--mf-ink)',
+                      fontFamily: 'var(--mf-mono)',
+                    }}
+                  >
+                    {details.server}
+                  </code>
+                </div>
                 {details.fingerprint && (
-                  <Group gap={6}><Text size="xs" c="dimmed">指纹</Text><Code fz="xs">{details.fingerprint}</Code></Group>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span style={{ color: 'var(--mf-muted)' }}>指纹</span>
+                    <code
+                      className="rounded-[6px] px-1.5 py-0.5 break-all"
+                      style={{
+                        background: 'var(--mf-card-subtle)',
+                        color: 'var(--mf-ink)',
+                        fontFamily: 'var(--mf-mono)',
+                      }}
+                    >
+                      {details.fingerprint}
+                    </code>
+                  </div>
                 )}
-              </Group>
-            </Stack>
-          </Card>
+              </div>
+            </div>
+          </div>
         )}
-      </Stack>
-    </Container>
+      </div>
+
+      <MfModal
+        opened={rotateConfirmOpen}
+        onClose={() => setRotateConfirmOpen(false)}
+        title="重置接入密钥"
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            旧密钥将无法用于新设备接入。
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setRotateConfirmOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="danger-solid"
+              loading={rotate.isPending}
+              onClick={() => {
+                setRotateConfirmOpen(false)
+                rotate.mutate()
+              }}
+            >
+              确认重置
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }

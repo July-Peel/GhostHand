@@ -1,7 +1,7 @@
 {
   "name": "ghosthand-workbench",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,14 +13,6 @@
     "@codemirror/language-data": "^6.5.2",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.5",
-    "@mantine/charts": "^9.9.2",
-    "@mantine/core": "^9.9.2",
-    "@mantine/dropzone": "^9.9.2",
-    "@mantine/form": "^9.9.2",
-    "@mantine/hooks": "^9.9.2",
-    "@mantine/modals": "^9.9.2",
-    "@mantine/notifications": "^9.9.2",
-    "@mantine/spotlight": "^9.9.2",
     "@tanstack/react-query": "^5.90.0",
     "@uiw/react-codemirror": "^4.25.15",
     "lucide-react": "0.511.0",
@@ -33,9 +25,11 @@
     "zustand": "5.0.8"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.1.11",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "5.1.1",
+    "tailwindcss": "^4.1.11",
     "typescript": "~5.9.3",
     "vite": "^7.3.1"
   }

@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
-import { ActionIcon, Button, Group, SegmentedControl, Text } from '@mantine/core'
 import { Terminal, X } from 'lucide-react'
+import { MfButton } from './ui/Primitives'
 import { CellAttribute, clamp, CURSOR_COLOR, DEFAULT_BACKGROUND, SELECTION_COLOR, TerminalBuffer } from './terminal-buffer'
 import type { TerminalCell, TerminalFrame, TerminalPosition } from './terminal-buffer'
 import { TerminalEditor } from './terminal-editor'
@@ -676,29 +676,70 @@ export function TerminalSurface({
       aria-labelledby={headingID}
       onClick={event => { if (event.target === event.currentTarget) input.current?.focus({ preventScroll: true }) }}
     >
-      <Group justify="space-between" px="sm" py={6} wrap="nowrap" style={{ borderBottom: '1px solid #262a34' }}>
-        <Group gap={6} wrap="nowrap" miw={0}>
-          <Terminal size={14} aria-hidden="true" />
-          <Text id={headingID} size="xs" fw={600} truncate title={title || deviceName} c="#e4e7ec">
+      <div
+        className="flex items-center justify-between gap-2 px-3 py-1.5 flex-nowrap"
+        style={{ borderBottom: '1px solid #262a34' }}
+      >
+        <div className="flex items-center gap-1.5 flex-nowrap min-w-0">
+          <Terminal size={14} aria-hidden="true" className="shrink-0" style={{ color: '#98a2b3' }} />
+          <span
+            id={headingID}
+            className="text-[12px] font-semibold truncate"
+            title={title || deviceName}
+            style={{ color: '#e4e7ec' }}
+          >
             {terminalShellNames[shell]} · {deviceName}
-          </Text>
-        </Group>
-        <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
-          <SegmentedControl
-            size="xs"
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 flex-nowrap shrink-0">
+          <div
+            role="tablist"
             aria-label="终端输入方式"
-            value={mode}
-            disabled={status.state !== 'connected'}
-            onChange={value => controls.current?.changeMode(value as InputMode)}
-            data={[{ value: 'live', label: '实时交互' }, { value: 'local', label: '本地编辑' }]}
-          />
+            className="inline-flex items-center p-0.5 rounded-[8px] border gap-0.5"
+            style={{
+              background: '#181b22',
+              borderColor: '#2c313b',
+              opacity: status.state !== 'connected' ? 0.5 : 1,
+            }}
+          >
+            {([
+              { value: 'live', label: '实时交互' },
+              { value: 'local', label: '本地编辑' },
+            ] as const).map(opt => {
+              const active = mode === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  disabled={status.state !== 'connected'}
+                  onClick={() => controls.current?.changeMode(opt.value)}
+                  className="px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium border-0 cursor-pointer transition-colors disabled:cursor-not-allowed"
+                  style={{
+                    background: active ? '#3a3f4a' : 'transparent',
+                    color: active ? '#f4f6f9' : '#98a2b3',
+                  }}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
           {onClose && (
-            <ActionIcon variant="subtle" color="gray" size="xs" title="关闭终端" aria-label="关闭终端" onClick={onClose}>
+            <button
+              type="button"
+              className="mf-icon-btn sm ghost"
+              title="关闭终端"
+              aria-label="关闭终端"
+              onClick={onClose}
+              style={{ color: '#98a2b3' }}
+            >
               <X size={15} />
-            </ActionIcon>
+            </button>
           )}
-        </Group>
-      </Group>
+        </div>
+      </div>
       <div className="gh-terminal-viewport">
         <div ref={surface} className="gh-terminal-surface">
           <canvas ref={canvas} aria-hidden="true" />
@@ -706,22 +747,35 @@ export function TerminalSurface({
         </div>
         <div ref={scrollbar} className="gh-terminal-scrollbar" aria-hidden="true"><div ref={scrollTrack} /></div>
       </div>
-      <Group px="sm" py={4} gap="xs" wrap="nowrap" mih={34} style={{ borderTop: '1px solid #262a34' }}>
-        <Text
+      <div
+        className="flex items-center gap-2 px-3 py-1 flex-nowrap min-h-[34px]"
+        style={{ borderTop: '1px solid #262a34' }}
+      >
+        <span
           role="status"
-          size="xs"
-          truncate
+          className="text-[12px] truncate"
           title={statusText}
-          c={status.state === 'connected' ? 'teal.4' : status.state === 'connecting' ? 'yellow.4' : 'dimmed'}
+          style={{
+            color: status.state === 'connected'
+              ? '#52dc8b'
+              : status.state === 'connecting'
+                ? '#f5cd64'
+                : '#98a2b3',
+          }}
         >
           {statusText}
-        </Text>
+        </span>
         {mode === 'local' && phase === 'waiting' && status.state === 'connected' && (
-          <Button size="compact-xs" variant="subtle" color="teal" onClick={() => controls.current?.changeMode('local')}>
+          <MfButton
+            size="xs"
+            variant="ghost"
+            onClick={() => controls.current?.changeMode('local')}
+            style={{ color: '#52dc8b' }}
+          >
             恢复本地编辑
-          </Button>
+          </MfButton>
         )}
-      </Group>
+      </div>
     </div>
   )
 }

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Badge, Box, Button, Center, Group, SegmentedControl, Text } from '@mantine/core'
 import { FolderOpen, RefreshCw, Terminal } from 'lucide-react'
 import type { Device } from '../api'
 import { TerminalSurface, terminalShellNames } from '../terminal-modal'
 import type { TerminalShell, TerminalStatus } from '../terminal-modal'
 import { useRouter } from '../app/router'
+import { MfBadge, MfButton, MfSegmented } from '../ui/Primitives'
 
 export function TerminalPage({
   device,
@@ -39,68 +39,66 @@ export function TerminalPage({
     })
   }, [online, status.state, device.id, device.name, registerGuard])
 
-  const badgeColor = !online ? 'gray' : status.state === 'connected' ? 'teal' : status.state === 'connecting' ? 'yellow' : 'gray'
+  const badgeTone = !online ? 'muted' : status.state === 'connected' ? 'ok' : status.state === 'connecting' ? 'warn' : 'muted'
   const badgeText = !online ? '离线' : status.state === 'connected' ? '已连接' : status.state === 'connecting' ? '连接中' : '已断开'
 
   return (
-    <Box h="100%" style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-      <Group
-        px="md"
-        py="xs"
-        justify="space-between"
-        wrap="wrap"
-        gap="xs"
-        style={{ borderBottom: '1px solid var(--mantine-color-default-border)', flexShrink: 0 }}
+    <div className="h-full flex flex-col min-h-0">
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 shrink-0 border-b"
+        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
       >
-        <Group gap="xs">
-          <Terminal size={16} />
-          <Text fw={600} size="sm">{device.name}</Text>
-          <Badge size="xs" variant="dot" color={badgeColor}>{badgeText}</Badge>
-        </Group>
+        <div className="flex items-center gap-2 min-w-0">
+          <Terminal size={16} className="shrink-0" style={{ color: 'var(--mf-ink)' }} />
+          <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--mf-ink)' }}>
+            {device.name}
+          </span>
+          <MfBadge size="sm" tone={badgeTone} dot>
+            {badgeText}
+          </MfBadge>
+        </div>
 
-        <Group gap="xs">
+        <div className="flex items-center gap-2 flex-wrap">
           {allowedShells.length > 1 && (
-            <SegmentedControl
-              size="xs"
+            <MfSegmented
               value={shell}
-              onChange={val => {
-                const next = val as TerminalShell
+              onChange={next => {
                 setShell(next)
                 setSearchParams(p => { p.set('shell', next) }, true)
                 setSessionKey(k => k + 1)
               }}
-              data={allowedShells.map(item => ({ value: item, label: terminalShellNames[item] }))}
+              options={allowedShells.map(item => ({ value: item, label: terminalShellNames[item] }))}
             />
           )}
           {canSplit && onToggleSplit && (
-            <Button
+            <MfButton
               size="xs"
-              variant={splitActive ? 'light' : 'default'}
-              leftSection={<FolderOpen size={13} />}
+              variant={splitActive ? 'primary' : 'default'}
+              leftIcon={<FolderOpen size={13} />}
               disabled={!online && !splitActive}
               onClick={onToggleSplit}
             >
               {splitActive ? '退出分屏' : '分屏文件'}
-            </Button>
+            </MfButton>
           )}
-          <Button
+          <MfButton
             size="xs"
             variant="default"
-            leftSection={<RefreshCw size={13} />}
+            leftIcon={<RefreshCw size={13} />}
             disabled={!online}
             onClick={() => setSessionKey(k => k + 1)}
           >
             重连
-          </Button>
-        </Group>
-      </Group>
+          </MfButton>
+        </div>
+      </div>
 
       {!online ? (
-        <Center flex={1}>
-          <Text size="sm" c="dimmed">设备离线，无法连接终端</Text>
-        </Center>
+        <div className="flex-1 flex items-center justify-center">
+          <span className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>设备离线，无法连接终端</span>
+        </div>
       ) : (
-        <Box flex={1} p={{ base: 'xs', sm: 'sm' }} style={{ minHeight: 0 }}>
+        <div className="flex-1 min-h-0 p-2 sm:p-3">
           <TerminalSurface
             key={`${device.id}:${shell}:${sessionKey}`}
             deviceID={device.id}
@@ -108,8 +106,8 @@ export function TerminalPage({
             shell={shell}
             onStatusChange={handleStatus}
           />
-        </Box>
+        </div>
       )}
-    </Box>
+    </div>
   )
 }

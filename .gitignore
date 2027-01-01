@@ -16,6 +16,8 @@
 **/dist/
 **/node_modules/
 *.exe
+*.zip
+!server/assets/FreeRDP.zip
 
 # Windows Helper (.NET / Visual Studio / Installer)
 agent/helper-windows/.vs/

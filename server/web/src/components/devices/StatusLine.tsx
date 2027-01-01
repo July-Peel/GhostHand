@@ -1,7 +1,7 @@
-import { Badge, Group, Loader, Text } from '@mantine/core'
 import { BatteryCharging } from 'lucide-react'
 import type { Device } from '../../api'
-import { connectionColors, connections, desktops } from '../../device-ui'
+import { connections, connectionTones, desktops } from '../../device-ui'
+import { MfBadge, MfSpinner } from '../../ui/Primitives'
 
 export function StatusLine({ device }: { device: Device }) {
   const platformTag = device.ssh_managed
@@ -15,29 +15,26 @@ export function StatusLine({ device }: { device: Device }) {
           : '对话'
 
   return (
-    <Group gap={6} wrap="wrap">
-      <Badge size="xs" variant="dot" color={connectionColors[device.conn_state]}>
+    <div className="flex items-center gap-1.5 flex-wrap">
+      <MfBadge tone={connectionTones[device.conn_state]} size="sm" dot>
         {connections[device.conn_state]}
-      </Badge>
-      <Badge size="xs" variant="default">{platformTag}</Badge>
+      </MfBadge>
+      <MfBadge tone="muted" size="sm">{platformTag}</MfBadge>
       {device.battery_pct !== null && (
-        <Badge
-          size="xs"
-          variant="light"
-          color={device.charging ? 'teal' : 'gray'}
-          leftSection={device.charging ? <BatteryCharging size={11} /> : undefined}
-        >
+        <MfBadge tone={device.charging ? 'ok' : 'muted'} size="sm">
+          {device.charging && <BatteryCharging size={11} />}
           {device.battery_pct}%
-        </Badge>
+        </MfBadge>
       )}
       {device.task_state === 'running' && (
-        <Badge size="xs" variant="light" color="indigo" leftSection={<Loader size={10} />}>
+        <MfBadge tone="info" size="sm">
+          <MfSpinner size={10} />
           执行中
-        </Badge>
+        </MfBadge>
       )}
       {device.conn_state === 'sleeping' && (
-        <Text size="xs" c="dimmed">{desktops[device.desktop_state]}</Text>
+        <span className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>{desktops[device.desktop_state]}</span>
       )}
-    </Group>
+    </div>
   )
 }

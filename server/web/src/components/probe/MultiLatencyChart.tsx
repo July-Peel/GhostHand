@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Box, Button, Group, RangeSlider, SegmentedControl, Stack, Switch, Text } from '@mantine/core'
-import { LineChart } from '@mantine/charts'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { KeyboardEvent, PointerEvent } from 'react'
+import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import type { DeviceTcpSeries, ProbeWindowKey, TcpHistoryPoint } from '../../services/probes'
+import { useMaofanTheme } from '../../theme'
+import { MfButton, MfSegmented, MfSwitch } from '../../ui/Primitives'
 
 const RANGE_OPTIONS: { value: ProbeWindowKey; label: string }[] = [
   { value: '1h', label: '1小时' },
@@ -11,11 +13,27 @@ const RANGE_OPTIONS: { value: ProbeWindowKey; label: string }[] = [
   { value: '30d', label: '30天' },
 ]
 
+const FALLBACK_COLORS = [
+  '#18a3ba',
+  '#e67e22',
+  '#25b865',
+  '#38bdf8',
+  '#c084fc',
+  '#f472b6',
+  '#facc15',
+  '#60a5fa',
+]
+
 const hmFmt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 const mdHmFmt = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 
 function formatTime(ts: number, spanMs: number): string {
   return spanMs > 36 * 3_600_000 ? mdHmFmt.format(ts) : hmFmt.format(ts)
+}
+
+function resolveSeriesColor(color: string | null | undefined, idx: number): string {
+  if (color && !color.includes('.')) return color
+  return FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
 }
 
 function smoothSeriesMs(points: TcpHistoryPoint[]): (number | null)[] {
@@ -51,6 +69,123 @@ function smoothSeriesMs(points: TcpHistoryPoint[]): (number | null)[] {
   return smoothed
 }
 
+function ZoomRangeSlider({
+  value,
+  minRange = 5,
+  onChange,
+}: {
+  value: [number, number]
+  minRange?: number
+  onChange: (next: [number, number]) => void
+}) {
+  const trackRef = useRef<HTMLDivElement>(null)
+  const draggingRef = useRef<'start' | 'end' | null>(null)
+
+  function pctFromClientX(clientX: number): number {
+    const rect = trackRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0) return 0
+    const raw = ((clientX - rect.left) / rect.width) * 100
+    return Math.round(Math.max(0, Math.min(100, raw)))
+  }
+
+  function applyThumb(which: 'start' | 'end', pct: number) {
+    if (which === 'start') {
+      const nextStart = Math.max(0, Math.min(value[1] - minRange, pct))
+      onChange([nextStart, value[1]])
+    } else {
+      const nextEnd = Math.min(100, Math.max(value[0] + minRange, pct))
+      onChange([value[0], nextEnd])
+    }
+  }
+
+  function onTrackPointerDown(e: PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return
+    const pct = pctFromClientX(e.clientX)
+    const distStart = Math.abs(pct - value[0])
+    const distEnd = Math.abs(pct - value[1])
+    const which: 'start' | 'end' = distStart <= distEnd ? 'start' : 'end'
+    draggingRef.current = which
+    e.currentTarget.setPointerCapture(e.pointerId)
+    applyThumb(which, pct)
+  }
+
+  function onTrackPointerMove(e: PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return
+    applyThumb(draggingRef.current, pctFromClientX(e.clientX))
+  }
+
+  function onTrackPointerUp(e: PointerEvent<HTMLDivElement>) {
+    if (!draggingRef.current) return
+    draggingRef.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+  }
+
+  function onThumbKeyDown(which: 'start' | 'end', e: KeyboardEvent<HTMLDivElement>) {
+    const step = e.shiftKey ? 10 : 2
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      applyThumb(which, (which === 'start' ? value[0] : value[1]) - step)
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      applyThumb(which, (which === 'start' ? value[0] : value[1]) + step)
+    }
+  }
+
+  return (
+    <div
+      ref={trackRef}
+      className="relative h-6 flex items-center select-none cursor-pointer touch-none"
+      aria-label="时间范围缩放"
+      onPointerDown={onTrackPointerDown}
+      onPointerMove={onTrackPointerMove}
+      onPointerUp={onTrackPointerUp}
+      onPointerCancel={onTrackPointerUp}
+    >
+      <div
+        className="w-full h-1.5 rounded-full relative"
+        style={{ background: 'var(--mf-muted-bg)' }}
+      >
+        <div
+          className="absolute top-0 bottom-0 rounded-full"
+          style={{
+            left: `${value[0]}%`,
+            right: `${100 - value[1]}%`,
+            background: 'var(--mf-accent)',
+          }}
+        />
+      </div>
+      {(['start', 'end'] as const).map(which => {
+        const pos = which === 'start' ? value[0] : value[1]
+        return (
+          <div
+            key={which}
+            role="slider"
+            tabIndex={0}
+            aria-label={which === 'start' ? '缩放起点' : '缩放终点'}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pos}
+            onKeyDown={e => onThumbKeyDown(which, e)}
+            onPointerDown={e => {
+              e.stopPropagation()
+              draggingRef.current = which
+              trackRef.current?.setPointerCapture(e.pointerId)
+            }}
+            className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full border-2 shadow-sm cursor-ew-resize"
+            style={{
+              left: `${pos}%`,
+              background: 'var(--mf-card)',
+              borderColor: 'var(--mf-accent)',
+            }}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
 export function MultiLatencyChart({
   data,
   windowKey,
@@ -62,6 +197,7 @@ export function MultiLatencyChart({
   onChangeWindow: (next: ProbeWindowKey) => void
   initialFocusTargetId?: string | null
 }) {
+  const { resolvedDark } = useMaofanTheme()
   const [despike, setDespike] = useState(false)
   const [hiddenIds, setHiddenIds] = useState<Record<string, boolean>>({})
   const [zoom, setZoom] = useState<[number, number]>([0, 100])
@@ -69,6 +205,14 @@ export function MultiLatencyChart({
   useEffect(() => {
     setZoom([0, 100])
   }, [data.device_id, windowKey])
+
+  const seriesColorMap = useMemo(() => {
+    const map = new Map<string, string>()
+    data.series.forEach((item, idx) => {
+      map.set(item.target_id, resolveSeriesColor(item.color, idx))
+    })
+    return map
+  }, [data.series])
 
   const visibleSeries = useMemo(
     () => data.series.filter(s => !hiddenIds[s.target_id]),
@@ -110,86 +254,157 @@ export function MultiLatencyChart({
       .map(([, row]) => row)
   }, [visibleSeries, viewFrom, viewTo, despike])
 
-  const seriesConfig = useMemo(
-    () => visibleSeries.map(item => ({
-      name: item.target_id,
-      label: item.label,
-      color: item.color || 'indigo.6',
-    })),
-    [visibleSeries],
-  )
+  const gridStroke = resolvedDark ? 'rgba(152, 162, 179, 0.14)' : 'rgba(110, 119, 129, 0.16)'
+  const tickFill = resolvedDark ? '#98a2b3' : '#6e7781'
+  const isZoomed = zoom[0] > 0 || zoom[1] < 100
 
   return (
-    <Stack gap="sm">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Box style={{ overflowX: 'auto', maxWidth: '100%' }}>
-          <SegmentedControl
-            size="xs"
+    <div className="flex flex-col gap-3">
+      <div className="flex items-center justify-between flex-wrap gap-2.5">
+        <div className="overflow-x-auto max-w-full">
+          <MfSegmented
             value={windowKey}
-            onChange={v => onChangeWindow(v as ProbeWindowKey)}
-            data={RANGE_OPTIONS}
+            onChange={onChangeWindow}
+            options={RANGE_OPTIONS}
           />
-        </Box>
-        <Switch size="xs" label="削峰平滑" checked={despike} onChange={e => setDespike(e.currentTarget.checked)} />
-      </Group>
+        </div>
+        <div className="flex items-center gap-3">
+          {isZoomed && (
+            <MfButton size="xs" variant="ghost" onClick={() => setZoom([0, 100])}>
+              重置缩放
+            </MfButton>
+          )}
+          <div className="flex items-center gap-2">
+            <span className="text-[12.5px] font-medium" style={{ color: 'var(--mf-muted)' }}>
+              削峰平滑
+            </span>
+            <MfSwitch checked={despike} onChange={setDespike} ariaLabel="削峰平滑" />
+          </div>
+        </div>
+      </div>
 
       {data.series.length === 0 ? (
-        <Text size="sm" c="dimmed" ta="center" py="xl">暂无监测数据</Text>
+        <div className="py-12 text-center text-[13px]" style={{ color: 'var(--mf-muted)' }}>
+          暂无监测数据
+        </div>
       ) : chartData.length === 0 ? (
-        <Text size="sm" c="dimmed" ta="center" py="xl">当前时间范围内无采样</Text>
+        <div className="py-12 text-center text-[13px]" style={{ color: 'var(--mf-muted)' }}>
+          当前时间范围内无采样
+        </div>
       ) : (
-        <LineChart
-          h={280}
-          data={chartData}
-          dataKey="time"
-          series={seriesConfig}
-          curveType="monotone"
-          connectNulls={false}
-          withDots={false}
-          unit=" ms"
-          gridAxis="xy"
-          strokeWidth={2}
-          tooltipAnimationDuration={120}
-        />
+        <div className="w-full h-[280px]">
+          <ResponsiveContainer width="100%" height="100%">
+            <LineChart data={chartData} margin={{ top: 8, right: 12, left: -4, bottom: 2 }}>
+              <CartesianGrid stroke={gridStroke} strokeDasharray="3 3" />
+              <XAxis
+                dataKey="time"
+                tick={{ fontSize: 11, fill: tickFill }}
+                tickLine={false}
+                axisLine={false}
+                minTickGap={28}
+              />
+              <YAxis
+                tick={{ fontSize: 11, fill: tickFill }}
+                tickLine={false}
+                axisLine={false}
+                unit=" ms"
+                width={56}
+              />
+              <Tooltip
+                animationDuration={120}
+                content={({ active, payload, label }) => {
+                  if (!active || !payload || payload.length === 0) return null
+                  return (
+                    <div
+                      className="rounded-[11px] border px-3 py-2 text-[12px] tabular-nums min-w-[140px]"
+                      style={{
+                        background: 'var(--mf-card)',
+                        borderColor: 'var(--mf-border)',
+                        boxShadow: 'var(--mf-shadow-lg)',
+                        color: 'var(--mf-ink)',
+                      }}
+                    >
+                      <div className="font-medium mb-1.5" style={{ color: 'var(--mf-muted)' }}>
+                        {String(label ?? '')}
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        {payload.map(entry => (
+                          <div key={String(entry.dataKey)} className="flex items-center justify-between gap-4">
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <span
+                                className="inline-block w-2.5 h-1 rounded-full flex-none"
+                                style={{ background: entry.color || 'var(--mf-accent)' }}
+                              />
+                              <span className="truncate">{String(entry.name ?? '')}</span>
+                            </span>
+                            <span className="font-semibold flex-none">
+                              {entry.value !== null && entry.value !== undefined ? `${entry.value} ms` : '—'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                }}
+              />
+              {visibleSeries.map(item => (
+                <Line
+                  key={item.target_id}
+                  type="monotone"
+                  dataKey={item.target_id}
+                  name={item.label}
+                  stroke={seriesColorMap.get(item.target_id) ?? '#18a3ba'}
+                  strokeWidth={2}
+                  dot={false}
+                  activeDot={{ r: 3.5, strokeWidth: 0 }}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
+              ))}
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
       )}
 
       {data.series.length > 0 && (
-        <RangeSlider
-          size="xs"
-          min={0}
-          max={100}
-          minRange={5}
-          label={null}
-          value={zoom}
-          onChange={setZoom}
-          aria-label="时间范围缩放"
-        />
+        <div className="px-1">
+          <ZoomRangeSlider value={zoom} minRange={5} onChange={setZoom} />
+        </div>
       )}
 
       {data.series.length > 0 && (
-        <Group gap={6} wrap="wrap">
-          {data.series.map(item => {
+        <div className="flex items-center flex-wrap gap-1.5">
+          {data.series.map((item, idx) => {
             const hidden = Boolean(hiddenIds[item.target_id])
             const lossPct = item.summary.failure_rate_pct ?? item.summary.timeout_rate_pct
             const focused = initialFocusTargetId === item.target_id
+            const color = resolveSeriesColor(item.color, idx)
             return (
-              <Button
+              <button
                 key={item.target_id}
-                size="compact-xs"
-                variant={focused ? 'light' : 'default'}
-                style={{ opacity: hidden ? 0.45 : 1 }}
-                leftSection={
-                  <Box w={10} h={3} style={{ borderRadius: 2, background: item.color }} />
-                }
+                type="button"
+                className="mf-btn xs tabular-nums"
+                style={{
+                  opacity: hidden ? 0.42 : 1,
+                  borderColor: focused ? 'var(--mf-accent)' : undefined,
+                  background: focused ? 'var(--mf-info-bg)' : undefined,
+                  color: focused ? 'var(--mf-info-fg)' : undefined,
+                }}
                 onClick={() => setHiddenIds(prev => ({ ...prev, [item.target_id]: !prev[item.target_id] }))}
               >
-                {item.label}
-                {lossPct !== null && lossPct !== undefined && lossPct > 0 ? ` · 丢${Math.round(lossPct)}%` : ''}
-              </Button>
+                <span
+                  className="inline-block w-2.5 h-[3px] rounded-full flex-none"
+                  style={{ background: color }}
+                />
+                <span>{item.label}</span>
+                {lossPct !== null && lossPct !== undefined && lossPct > 0 && (
+                  <span style={{ color: 'var(--mf-warn-fg)' }}>· 丢{Math.round(lossPct)}%</span>
+                )}
+              </button>
             )
           })}
-        </Group>
+        </div>
       )}
-    </Stack>
+    </div>
   )
 }

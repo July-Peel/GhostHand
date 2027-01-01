@@ -1,28 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  ActionIcon,
-  Alert,
-  Badge,
-  Box,
-  Button,
-  Checkbox,
-  Code,
-  ColorInput,
-  Group,
-  Loader,
-  NumberInput,
-  Paper,
-  Select,
-  SimpleGrid,
-  Stack,
-  Text,
-  TextInput,
-  Tooltip,
-} from '@mantine/core'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
 import { Pencil, Plus, Trash2 } from 'lucide-react'
 import { devicesKey, errorText } from '../../api'
 import {
@@ -33,6 +11,18 @@ import {
 } from '../../services/probes'
 import type { ProbeFamily, ProbeTargetPreset, ProbeTargetPresetInput } from '../../services/probes'
 import { isDevMockEnabled, setDevMockEnabled } from '../../mocks/probes'
+import { notifications } from '../../ui/Toast'
+import {
+  MfAlert,
+  MfBadge,
+  MfButton,
+  MfField,
+  MfInput,
+  MfModal,
+  MfSelect,
+  MfSpinner,
+  MfSwitch,
+} from '../../ui/Primitives'
 
 const PRESET_COLORS = [
   '#38bdf8',
@@ -57,14 +47,15 @@ export function ProbePresetSettings({
   const client = useQueryClient()
   const [mockOn, setMockOn] = useState(isDevMockEnabled)
   const [editing, setEditing] = useState<'closed' | 'create' | ProbeTargetPreset>('closed')
+  const [deletingPreset, setDeletingPreset] = useState<ProbeTargetPreset | null>(null)
   const [formError, setFormError] = useState('')
 
   const [label, setLabel] = useState('')
   const [host, setHost] = useState('')
-  const [port, setPort] = useState<number | string>(443)
+  const [port, setPort] = useState<string>('443')
   const [family, setFamily] = useState<ProbeFamily>('auto')
-  const [intervalSec, setIntervalSec] = useState<number | string>(15)
-  const [timeoutMs, setTimeoutMs] = useState<number | string>(2000)
+  const [intervalSec, setIntervalSec] = useState<string>('15')
+  const [timeoutMs, setTimeoutMs] = useState<string>('2000')
   const [color, setColor] = useState(PRESET_COLORS[0])
 
   const query = useQuery({
@@ -79,10 +70,10 @@ export function ProbePresetSettings({
     setFormError('')
     setLabel('')
     setHost('')
-    setPort(443)
+    setPort('443')
     setFamily('auto')
-    setIntervalSec(15)
-    setTimeoutMs(2000)
+    setIntervalSec('15')
+    setTimeoutMs('2000')
     setColor(PRESET_COLORS[presets.length % PRESET_COLORS.length])
     setEditing('create')
     onDirty(true)
@@ -92,10 +83,10 @@ export function ProbePresetSettings({
     setFormError('')
     setLabel(preset.label)
     setHost(preset.host)
-    setPort(preset.port)
+    setPort(String(preset.port))
     setFamily(preset.family)
-    setIntervalSec(Math.max(5, Math.round(preset.interval_ms / 1000)))
-    setTimeoutMs(preset.timeout_ms)
+    setIntervalSec(String(Math.max(5, Math.round(preset.interval_ms / 1000))))
+    setTimeoutMs(String(preset.timeout_ms))
     setColor(preset.color || PRESET_COLORS[0])
     setEditing(preset)
     onDirty(true)
@@ -134,13 +125,17 @@ export function ProbePresetSettings({
   const deleteMut = useMutation({
     mutationFn: (id: string) => probeService.deletePreset(id, csrf),
     onSuccess: () => {
+      setDeletingPreset(null)
       notifications.show({ message: '已删除全局目标', color: 'teal' })
       void client.invalidateQueries({ queryKey: probePresetsKey })
       void client.invalidateQueries({ queryKey: ['probe-config'] })
       void client.invalidateQueries({ queryKey: ['probe-series'] })
       void client.invalidateQueries({ queryKey: devicesKey })
     },
-    onError: err => notifications.show({ message: errorText(err), color: 'red' }),
+    onError: err => {
+      setDeletingPreset(null)
+      notifications.show({ message: errorText(err), color: 'red' })
+    },
   })
 
   const busy = createMut.isPending || updateMut.isPending || deleteMut.isPending
@@ -191,126 +186,256 @@ export function ProbePresetSettings({
     }
   }
 
-  function confirmDelete(preset: ProbeTargetPreset) {
-    modals.openConfirmModal({
-      title: `删除「${preset.label}」`,
-      children: <Text size="sm">已绑定的 {preset.bound_devices} 台设备将停止探测此目标，并删除其历史记录。</Text>,
-      labels: { confirm: '确认删除', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => deleteMut.mutate(preset.preset_id),
-    })
-  }
-
   return (
-    <Stack gap="md">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Text fw={600} size="sm">全局 TCPing 目标库</Text>
-        <Button size="xs" leftSection={<Plus size={14} />} disabled={busy || editing === 'create'} onClick={openCreate}>
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+          全局 TCPing 目标库
+        </div>
+        <MfButton
+          size="sm"
+          variant="primary"
+          leftIcon={<Plus size={14} />}
+          disabled={busy || editing === 'create'}
+          onClick={openCreate}
+        >
           添加目标
-        </Button>
-      </Group>
+        </MfButton>
+      </div>
 
       {editing !== 'closed' && (
-        <Paper withBorder p="md" radius="md">
-          <form onSubmit={handleSubmit}>
-            <Stack gap="sm">
-              <Text fw={600} size="sm">{editing === 'create' ? '新增全局目标' : `编辑：${editing.label}`}</Text>
-              <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="xs">
-                <TextInput size="xs" label="名称" placeholder="广州联通" maxLength={80} required value={label} onChange={e => setLabel(e.currentTarget.value)} />
-                <TextInput size="xs" label="主机 / IP" placeholder="223.5.5.5" maxLength={253} required value={host} onChange={e => setHost(e.currentTarget.value)} />
-                <NumberInput size="xs" label="TCP 端口" min={1} max={65535} required value={port} onChange={setPort} />
-                <Select
-                  size="xs"
-                  label="地址族"
-                  value={family}
-                  onChange={v => v && setFamily(v as ProbeFamily)}
-                  data={[
-                    { value: 'auto', label: '自动' },
-                    { value: 'ipv4', label: 'IPv4' },
-                    { value: 'ipv6', label: 'IPv6' },
-                  ]}
-                />
-                <NumberInput size="xs" label="周期 (秒)" min={5} max={3600} value={intervalSec} onChange={setIntervalSec} />
-                <NumberInput size="xs" label="超时 (ms)" min={250} max={10000} value={timeoutMs} onChange={setTimeoutMs} />
-              </SimpleGrid>
+        <div className="mf-card-subtle">
+          <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+            <div className="text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+              {editing === 'create' ? '新增全局目标' : `编辑：${editing.label}`}
+            </div>
 
-              <ColorInput
-                size="xs"
-                label="曲线颜色"
-                swatches={PRESET_COLORS}
-                value={color}
-                onChange={setColor}
-                maw={220}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <MfInput
+                label="名称"
+                placeholder="广州联通"
+                maxLength={80}
+                required
+                value={label}
+                onChange={e => setLabel(e.currentTarget.value)}
               />
+              <MfInput
+                label="主机 / IP"
+                placeholder="223.5.5.5"
+                maxLength={253}
+                required
+                value={host}
+                onChange={e => setHost(e.currentTarget.value)}
+              />
+              <MfInput
+                type="number"
+                label="TCP 端口"
+                min={1}
+                max={65535}
+                required
+                value={port}
+                onChange={e => setPort(e.currentTarget.value)}
+              />
+              <MfSelect
+                label="地址族"
+                value={family}
+                onChange={e => setFamily(e.currentTarget.value as ProbeFamily)}
+                options={[
+                  { value: 'auto', label: '自动' },
+                  { value: 'ipv4', label: 'IPv4' },
+                  { value: 'ipv6', label: 'IPv6' },
+                ]}
+              />
+              <MfInput
+                type="number"
+                label="周期 (秒)"
+                min={5}
+                max={3600}
+                value={intervalSec}
+                onChange={e => setIntervalSec(e.currentTarget.value)}
+              />
+              <MfInput
+                type="number"
+                label="超时 (ms)"
+                min={250}
+                max={10000}
+                value={timeoutMs}
+                onChange={e => setTimeoutMs(e.currentTarget.value)}
+              />
+            </div>
 
-              {formError && <Alert color="red" variant="light" py={6}>{formError}</Alert>}
+            <MfField label="曲线颜色">
+              <div className="flex items-center flex-wrap gap-2">
+                <div className="flex items-center gap-1.5">
+                  {PRESET_COLORS.map(swatch => (
+                    <button
+                      key={swatch}
+                      type="button"
+                      aria-label={`选择颜色 ${swatch}`}
+                      onClick={() => setColor(swatch)}
+                      className="w-6 h-6 rounded-full cursor-pointer transition-transform"
+                      style={{
+                        background: swatch,
+                        border: color.toLowerCase() === swatch.toLowerCase()
+                          ? '2px solid var(--mf-ink)'
+                          : '2px solid transparent',
+                        transform: color.toLowerCase() === swatch.toLowerCase() ? 'scale(1.1)' : undefined,
+                      }}
+                    />
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="color"
+                    aria-label="自定义曲线颜色"
+                    value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : PRESET_COLORS[0]}
+                    onChange={e => setColor(e.currentTarget.value)}
+                    className="w-8 h-8 rounded-[8px] border p-0.5 cursor-pointer bg-transparent"
+                    style={{ borderColor: 'var(--mf-border)' }}
+                  />
+                  <input
+                    type="text"
+                    value={color}
+                    onChange={e => setColor(e.currentTarget.value)}
+                    className="mf-field-input !w-[108px]"
+                    style={{ fontFamily: 'var(--mf-mono)' }}
+                    aria-label="颜色色值"
+                  />
+                </div>
+              </div>
+            </MfField>
 
-              <Group justify="flex-end" gap="xs">
-                <Button size="xs" variant="default" onClick={closeEditor} disabled={busy}>取消</Button>
-                <Button size="xs" type="submit" loading={busy}>保存</Button>
-              </Group>
-            </Stack>
+            {formError && <MfAlert tone="danger">{formError}</MfAlert>}
+
+            <div className="flex items-center justify-end gap-2">
+              <MfButton size="sm" onClick={closeEditor} disabled={busy}>
+                取消
+              </MfButton>
+              <MfButton size="sm" variant="primary" type="submit" loading={busy}>
+                保存
+              </MfButton>
+            </div>
           </form>
-        </Paper>
+        </div>
       )}
 
-      {query.isPending && <Loader size="xs" />}
+      {query.isPending && (
+        <div className="py-4 flex items-center justify-center">
+          <MfSpinner size={18} />
+        </div>
+      )}
       {query.error instanceof ProbeServerUnsupportedError && (
-        <Alert color="yellow" variant="light">当前服务端暂不支持全局 TCPing 目标库</Alert>
+        <MfAlert tone="warn">当前服务端暂不支持全局 TCPing 目标库</MfAlert>
       )}
       {query.isError && !(query.error instanceof ProbeServerUnsupportedError) && (
-        <Alert color="red" variant="light">{errorText(query.error)}</Alert>
+        <MfAlert tone="danger">{errorText(query.error)}</MfAlert>
       )}
 
       {!query.isPending && !query.isError && presets.length === 0 && (
-        <Text size="sm" c="dimmed" ta="center" py="md">暂无全局目标</Text>
+        <div className="py-6 text-center text-[13px]" style={{ color: 'var(--mf-muted)' }}>
+          暂无全局目标
+        </div>
       )}
 
       {presets.length > 0 && (
-        <Stack gap="xs">
+        <div className="flex flex-col gap-2">
           {presets.map(preset => (
-            <Paper key={preset.preset_id} withBorder p="xs" radius="sm">
-              <Group justify="space-between" wrap="wrap" gap="xs">
-                <Group gap="xs" miw={0} flex={1}>
-                  <Box w={10} h={10} style={{ borderRadius: '50%', background: preset.color, flexShrink: 0 }} />
-                  <Text size="sm" fw={600}>{preset.label}</Text>
-                  <Code fz="xs">{formatEndpoint(preset.host, preset.port)}</Code>
-                  <Badge size="xs" variant="default">{preset.family.toUpperCase()}</Badge>
-                  <Text size="xs" c="dimmed" className="tabular-nums">
-                    {Math.round(preset.interval_ms / 1000)}s · {preset.bound_devices} 台设备
-                  </Text>
-                </Group>
-                <Group gap={4}>
-                  <Tooltip label="编辑">
-                    <ActionIcon size="sm" variant="subtle" color="gray" disabled={busy} onClick={() => openEdit(preset)}>
-                      <Pencil size={14} />
-                    </ActionIcon>
-                  </Tooltip>
-                  <Tooltip label="删除">
-                    <ActionIcon size="sm" variant="subtle" color="red" disabled={busy} onClick={() => confirmDelete(preset)}>
-                      <Trash2 size={14} />
-                    </ActionIcon>
-                  </Tooltip>
-                </Group>
-              </Group>
-            </Paper>
+            <div
+              key={preset.preset_id}
+              className="mf-card-subtle flex items-center justify-between flex-wrap gap-2 !py-2.5 !px-3.5"
+            >
+              <div className="flex items-center flex-wrap gap-2 min-w-0 flex-1">
+                <span
+                  className="inline-block w-2.5 h-2.5 rounded-full flex-none"
+                  style={{ background: preset.color }}
+                />
+                <span className="text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+                  {preset.label}
+                </span>
+                <code
+                  className="text-[12px] px-1.5 py-0.5 rounded-[6px]"
+                  style={{ fontFamily: 'var(--mf-mono)', background: 'var(--mf-card)', color: 'var(--mf-ink)' }}
+                >
+                  {formatEndpoint(preset.host, preset.port)}
+                </code>
+                <MfBadge size="sm" tone="muted">{preset.family.toUpperCase()}</MfBadge>
+                <span className="text-[12px] tabular-nums" style={{ color: 'var(--mf-muted)' }}>
+                  {Math.round(preset.interval_ms / 1000)}s · {preset.bound_devices} 台设备
+                </span>
+              </div>
+              <div className="flex items-center gap-1 flex-none">
+                <button
+                  type="button"
+                  className="mf-icon-btn sm ghost"
+                  title="编辑"
+                  aria-label="编辑"
+                  disabled={busy}
+                  onClick={() => openEdit(preset)}
+                >
+                  <Pencil size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="mf-icon-btn sm ghost"
+                  title="删除"
+                  aria-label="删除"
+                  disabled={busy}
+                  style={{ color: 'var(--mf-danger-fg)' }}
+                  onClick={() => setDeletingPreset(preset)}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            </div>
           ))}
-        </Stack>
+        </div>
       )}
 
       {import.meta.env.DEV && (
-        <Checkbox
-          size="xs"
-          label="开发模式 Mock 夹具"
-          checked={mockOn}
-          onChange={e => {
-            const next = e.currentTarget.checked
-            setMockOn(next)
-            setDevMockEnabled(next)
-            onToggleMock()
-          }}
-        />
+        <div className="pt-2 border-t" style={{ borderColor: 'var(--mf-border)' }}>
+          <MfSwitch
+            label="开发模式 Mock 夹具"
+            checked={mockOn}
+            onChange={next => {
+              setMockOn(next)
+              setDevMockEnabled(next)
+              onToggleMock()
+            }}
+          />
+        </div>
       )}
-    </Stack>
+
+      <MfModal
+        opened={Boolean(deletingPreset)}
+        onClose={() => !deleteMut.isPending && setDeletingPreset(null)}
+        title={deletingPreset ? `删除「${deletingPreset.label}」` : ''}
+        size="sm"
+      >
+        {deletingPreset && (
+          <div className="flex flex-col gap-4">
+            <div className="text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+              已绑定的 {deletingPreset.bound_devices} 台设备将停止探测此目标，并删除其历史记录。
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <MfButton
+                size="sm"
+                disabled={deleteMut.isPending}
+                onClick={() => setDeletingPreset(null)}
+              >
+                取消
+              </MfButton>
+              <MfButton
+                size="sm"
+                variant="danger-solid"
+                loading={deleteMut.isPending}
+                onClick={() => deleteMut.mutate(deletingPreset.preset_id)}
+              >
+                确认删除
+              </MfButton>
+            </div>
+          </div>
+        )}
+      </MfModal>
+    </div>
   )
 }

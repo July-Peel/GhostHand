@@ -1,26 +1,979 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * GhostHand Maofan Design System
+ * Faithfully modeled after huladabang/luci-theme-maofan
+ * ============================================================================ */
+
+:root {
+  --mf-bg: #f4f6f9;
+  --mf-card: #ffffff;
+  --mf-card-subtle: #f6f8fa;
+  --mf-ink: #1f2328;
+  --mf-muted: #6e7781;
+  --mf-border: #e6eaf0;
+  --mf-border-strong: #d8dee6;
+  --mf-accent: #18a3ba;
+  --mf-down: #e67e22;
+  --mf-up: #18a3ba;
+  --mf-green: #1d8f4c;
+  --mf-yellow: #b07400;
+  --mf-warn: #d48806;
+  --mf-danger: #d93036;
+  --mf-ok-bg: #e7f8ee;
+  --mf-ok-fg: #1d8f4c;
+  --mf-warn-bg: #fff5d6;
+  --mf-warn-fg: #9a6700;
+  --mf-danger-bg: #ffebec;
+  --mf-danger-fg: #cf222e;
+  --mf-info-bg: #e6f6fa;
+  --mf-info-fg: #117a8c;
+  --mf-muted-bg: #f1f3f6;
+  --mf-muted-fg: #59636e;
+  --mf-primary: #2c2f34;
+  --mf-primary-hover: #191c20;
+  --mf-primary-fg: #ffffff;
+  --mf-shadow: 0 2px 10px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
+  --mf-shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --mf-glass-bg: rgba(255, 255, 255, 0.82);
+  --mf-glass-border: rgba(255, 255, 255, 0.78);
+  --mf-input-bg: #ffffff;
+  --mf-glass-input: rgba(255, 255, 255, 0.94);
+  --mf-switch-off: #cbd5e1;
+  --mf-font: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --mf-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Cascadia Mono", monospace;
+  --mf-card-pad: 18px 20px;
+  --mf-sidebar-w: 228px;
+}
+
+html[data-darkmode="true"] {
+  --mf-bg: #141619;
+  --mf-card: #1d2025;
+  --mf-card-subtle: #252931;
+  --mf-ink: #eef1f5;
+  --mf-muted: #98a2b3;
+  --mf-border: #2c313b;
+  --mf-border-strong: #383e4b;
+  --mf-accent: #3ccae0;
+  --mf-down: #f39c4b;
+  --mf-up: #3ccae0;
+  --mf-green: #52dc8b;
+  --mf-yellow: #f5cd64;
+  --mf-warn: #f5c451;
+  --mf-danger: #ff777d;
+  --mf-ok-bg: rgba(44, 200, 109, 0.14);
+  --mf-ok-fg: #52dc8b;
+  --mf-warn-bg: rgba(245, 196, 81, 0.15);
+  --mf-warn-fg: #f5cd64;
+  --mf-danger-bg: rgba(255, 107, 114, 0.16);
+  --mf-danger-fg: #ff858b;
+  --mf-info-bg: rgba(60, 202, 224, 0.14);
+  --mf-info-fg: #58d5e8;
+  --mf-muted-bg: rgba(152, 162, 179, 0.14);
+  --mf-muted-fg: #a6b0bf;
+  --mf-primary: #3a3f4a;
+  --mf-primary-hover: #49505e;
+  --mf-primary-fg: #f4f6f9;
+  --mf-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+  --mf-shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.24);
+  --mf-glass-bg: rgba(24, 28, 34, 0.80);
+  --mf-glass-border: rgba(255, 255, 255, 0.11);
+  --mf-input-bg: #1d2025;
+  --mf-glass-input: rgba(18, 21, 26, 0.84);
+  --mf-switch-off: #3e4553;
+}
+
+html[data-density="compact"] {
+  --mf-card-pad: 13px 15px;
+}
+
 html,
 body,
 #root {
   height: 100%;
   margin: 0;
+  padding: 0;
+  background: var(--mf-bg);
+  color: var(--mf-ink);
+  font-family: var(--mf-font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
+/* ============================================================================
+ * Maofan Cards, Status Banner, KPI Cards, Badges, Progress
+ * ============================================================================ */
+.mf-card {
+  background: var(--mf-card);
+  border: 1px solid var(--mf-border);
+  border-radius: 16px;
+  padding: var(--mf-card-pad);
+  box-shadow: var(--mf-shadow);
+  min-width: 0;
+}
+
+.mf-card-subtle {
+  background: var(--mf-card-subtle);
+  border: 1px solid var(--mf-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  min-width: 0;
+}
+
+.mf-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 16px;
+  background: var(--mf-ok-bg);
+  color: var(--mf-ok-fg);
+  border-radius: 12px;
+  font-size: 13px;
+}
+
+.mf-status.is-warn {
+  background: var(--mf-warn-bg);
+  color: var(--mf-warn-fg);
+}
+
+.mf-status.is-down {
+  background: var(--mf-danger-bg);
+  color: var(--mf-danger-fg);
+}
+
+.mf-status.is-info {
+  background: var(--mf-info-bg);
+  color: var(--mf-info-fg);
+}
+
+.mf-pulse-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  background: #25b865;
+  box-shadow: 0 0 0 3px rgba(37, 184, 101, 0.22);
+}
+
+.mf-pulse-dot.is-warn {
+  background: var(--mf-warn);
+  box-shadow: 0 0 0 3px rgba(212, 136, 6, 0.22);
+}
+
+.mf-pulse-dot.is-down {
+  background: var(--mf-danger);
+  box-shadow: 0 0 0 3px rgba(229, 72, 77, 0.22);
+}
+
+.mf-pulse-dot.is-muted {
+  background: var(--mf-muted);
+  box-shadow: none;
+}
+
+.mf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.mf-badge.sm {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.mf-badge.ok {
+  background: var(--mf-ok-bg);
+  color: var(--mf-ok-fg);
+}
+
+.mf-badge.warn {
+  background: var(--mf-warn-bg);
+  color: var(--mf-warn-fg);
+}
+
+.mf-badge.danger {
+  background: var(--mf-danger-bg);
+  color: var(--mf-danger-fg);
+}
+
+.mf-badge.info {
+  background: var(--mf-info-bg);
+  color: var(--mf-info-fg);
+}
+
+.mf-badge.muted {
+  background: var(--mf-muted-bg);
+  color: var(--mf-muted-fg);
+}
+
+.mf-badge.primary {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+}
+
+/* Progress bar */
+.mf-bar-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--mf-muted-bg);
+  overflow: hidden;
+}
+
+.mf-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mf-accent);
+  transition: width 0.3s ease;
+}
+
+.mf-bar-fill.ok {
+  background: #25b865;
+}
+
+.mf-bar-fill.warn {
+  background: #f0b429;
+}
+
+.mf-bar-fill.danger {
+  background: var(--mf-danger);
+}
+
+.mf-bar-fill.down {
+  background: var(--mf-down);
+}
+
+/* ============================================================================
+ * Maofan 3-Tier Restrained Buttons
+ * ============================================================================ */
+.mf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--mf-border);
+  background: var(--mf-card);
+  color: var(--mf-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.mf-btn:hover:not(:disabled) {
+  background: var(--mf-card-subtle);
+  border-color: var(--mf-border-strong);
+}
+
+.mf-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.mf-btn.sm {
+  min-height: 29px;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.mf-btn.xs {
+  min-height: 25px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  border-radius: 7px;
+}
+
+.mf-btn.lg {
+  min-height: 42px;
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  border-radius: 11px;
+}
+
+.mf-btn.primary {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  border-color: transparent;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+}
+
+.mf-btn.primary:hover:not(:disabled) {
+  background: var(--mf-primary-hover);
+}
+
+.mf-btn.accent {
+  background: var(--mf-accent);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.mf-btn.accent:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.mf-btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--mf-muted);
+}
+
+.mf-btn.ghost:hover:not(:disabled) {
+  background: var(--mf-card-subtle);
+  color: var(--mf-ink);
+}
+
+.mf-btn.danger {
+  background: var(--mf-danger-bg);
+  color: var(--mf-danger-fg);
+  border-color: transparent;
+}
+
+.mf-btn.danger:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.mf-btn.danger-solid {
+  background: var(--mf-danger);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.mf-btn.ok {
+  background: var(--mf-ok-bg);
+  color: var(--mf-ok-fg);
+  border-color: transparent;
+}
+
+.mf-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--mf-border);
+  background: var(--mf-card-subtle);
+  color: var(--mf-muted);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.mf-icon-btn.sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.mf-icon-btn.ghost {
+  border-color: transparent;
+  background: transparent;
+}
+
+.mf-icon-btn:hover:not(:disabled) {
+  color: var(--mf-ink);
+  border-color: var(--mf-border-strong);
+  background: var(--mf-card-subtle);
+}
+
+.mf-icon-btn.active {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  border-color: transparent;
+}
+
+.mf-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+ * Maofan Form Controls, iOS Switch, Pill Segmented & Capsule Tabs
+ * ============================================================================ */
+.mf-field-input,
+.mf-field-select,
+.mf-field-textarea {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--mf-border);
+  background: var(--mf-input-bg);
+  color: var(--mf-ink);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+.mf-field-textarea {
+  padding: 9px 12px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.mf-field-input:focus,
+.mf-field-select:focus,
+.mf-field-textarea:focus {
+  border-color: var(--mf-accent);
+  box-shadow: 0 0 0 3px rgba(24, 163, 186, 0.16);
+}
+
+.mf-field-input.is-error,
+.mf-field-select.is-error,
+.mf-field-textarea.is-error {
+  border-color: var(--mf-danger);
+  box-shadow: 0 0 0 2px rgba(229, 72, 77, 0.15);
+}
+
+.mf-field-input:disabled,
+.mf-field-select:disabled,
+.mf-field-textarea:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* iOS Toggle Switch (exact Maofan 38x22 geometry) */
+.mf-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  flex: none;
+  border-radius: 999px;
+  border: 0;
+  padding: 0;
+  background: var(--mf-switch-off);
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.mf-switch[aria-checked="true"] {
+  background: #25b865;
+}
+
+.mf-switch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mf-switch-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.26);
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.mf-switch[aria-checked="true"] .mf-switch-knob {
+  transform: translateX(16px);
+}
+
+/* Segmented Pill Control */
+.mf-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  background: var(--mf-card-subtle);
+  border: 1px solid var(--mf-border);
+  border-radius: 10px;
+  gap: 2px;
+}
+
+.mf-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--mf-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mf-seg-btn:hover:not(.is-active) {
+  color: var(--mf-ink);
+}
+
+.mf-seg-btn.is-active {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+}
+
+/* Capsule Tabs */
+.mf-tabs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--mf-card);
+  border: 1px solid var(--mf-border);
+  border-radius: 12px;
+  box-shadow: var(--mf-shadow);
+}
+
+.mf-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mf-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mf-tab-btn:hover:not(.is-active) {
+  background: var(--mf-card-subtle);
+  color: var(--mf-ink);
+}
+
+.mf-tab-btn.is-active {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
+}
+
+/* Sun / Moon Pill Toggle */
+.mf-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--mf-card-subtle);
+  border: 1px solid var(--mf-border);
+  gap: 2px;
+  flex: none;
+}
+
+.mf-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--mf-muted);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mf-mode-btn:hover {
+  color: var(--mf-ink);
+}
+
+.mf-mode-btn.is-active {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+}
+
+/* ============================================================================
+ * Maofan Borderless Tables
+ * ============================================================================ */
+.mf-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.mf-table thead th {
+  background: var(--mf-card-subtle);
+  color: var(--mf-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 9px 12px;
+  text-align: left;
+  white-space: nowrap;
+  border: 0;
+}
+
+.mf-table thead th:first-child {
+  border-radius: 9px 0 0 9px;
+}
+
+.mf-table thead th:last-child {
+  border-radius: 0 9px 9px 0;
+}
+
+.mf-table tbody td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--mf-border);
+  font-size: 13px;
+  vertical-align: middle;
+  color: var(--mf-ink);
+}
+
+html[data-density="compact"] .mf-table tbody td {
+  padding: 7px 10px;
+}
+
+.mf-table tbody tr:hover td {
+  background: var(--mf-card-subtle);
+}
+
+.mf-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* ============================================================================
+ * Maofan Fixed Collapsible Sidebar (228px -> 68px) & Top Nav Mode
+ * ============================================================================ */
+.mf-shell {
+  display: flex;
+  height: 100dvh;
+  width: 100%;
+  overflow: hidden;
+  background: var(--mf-bg);
+}
+
+.mf-sidebar {
+  width: var(--mf-sidebar-w);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  padding: 18px 14px 14px;
+  background: var(--mf-card);
+  border-right: 1px solid var(--mf-border);
+  transition: width 0.18s ease, padding 0.18s ease;
+  overflow: hidden;
+  z-index: 40;
+}
+
+.mf-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 10px 6px 18px;
+  margin-bottom: 12px;
+  border: 0;
+  border-bottom: 1px solid var(--mf-border);
+  background: transparent;
+  cursor: pointer;
+  color: var(--mf-ink);
+  text-decoration: none;
+}
+
+.mf-brand-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-start;
+  max-width: 100%;
+  padding-right: 28px;
+}
+
+.mf-brand-name {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.6px;
+  line-height: 1.1;
+  color: var(--mf-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mf-brand-pill {
+  position: absolute;
+  top: -7px;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--mf-card-subtle);
+  border: 1px solid var(--mf-border);
+  color: var(--mf-accent);
+}
+
+.mf-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 39px;
+  padding: 8px 12px;
+  margin: 2px 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--mf-ink);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mf-nav-item:hover:not(.is-active) {
+  background: var(--mf-card-subtle);
+}
+
+.mf-nav-item.is-active {
+  background: var(--mf-primary);
+  color: var(--mf-primary-fg);
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.14);
+}
+
+.mf-sidebar-foot {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--mf-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+@media (min-width: 801px) {
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar {
+    width: 68px;
+    padding: 16px 10px 14px;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand {
+    padding: 4px 0 16px;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-wrap {
+    padding-right: 0;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-name,
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-label,
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar-section-label,
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-meta {
+    display: none;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-brand-pill {
+    position: static;
+    width: 34px;
+    height: 34px;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-nav-item {
+    justify-content: center;
+    padding: 9px 0;
+    gap: 0;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-sidebar-foot {
+    flex-direction: column;
+    align-items: center;
+  }
+  html[data-sidebar="collapsed"]:not([data-nav="top"]) .mf-mode-btn:not(.is-active) {
+    display: none;
+  }
+}
+
+/* ============================================================================
+ * Maofan Fullscreen Ambient Gradient Login Page (4 Zero-Footprint Presets)
+ * ============================================================================ */
+.mf-login-body {
+  position: relative;
+  min-height: 100dvh;
+  width: 100%;
+  overflow-x: hidden;
+  --mf-grad-bg: linear-gradient(135deg, #dff0f5 0%, #eef5f2 50%, #e4ecf4 100%);
+  --mf-orb-1: rgba(24, 163, 186, 0.38);
+  --mf-orb-2: rgba(37, 184, 101, 0.30);
+}
+
+html[data-darkmode="true"] .mf-login-body {
+  --mf-grad-bg: linear-gradient(135deg, #0d161b 0%, #131c22 52%, #11191d 100%);
+  --mf-orb-1: rgba(60, 202, 224, 0.24);
+  --mf-orb-2: rgba(44, 200, 109, 0.18);
+}
+
+.mf-login-body[data-gradient="1"] {
+  --mf-grad-bg: linear-gradient(135deg, #f8ece2 0%, #f3efe9 52%, #e6eef4 100%);
+  --mf-orb-1: rgba(230, 126, 34, 0.30);
+  --mf-orb-2: rgba(24, 163, 186, 0.26);
+}
+
+html[data-darkmode="true"] .mf-login-body[data-gradient="1"] {
+  --mf-grad-bg: linear-gradient(135deg, #1b1615 0%, #17181d 52%, #11181e 100%);
+  --mf-orb-1: rgba(243, 156, 75, 0.22);
+  --mf-orb-2: rgba(60, 202, 224, 0.18);
+}
+
+.mf-login-body[data-gradient="2"] {
+  --mf-grad-bg: linear-gradient(135deg, #e2edf6 0%, #eaecf7 50%, #f2edf4 100%);
+  --mf-orb-1: rgba(59, 130, 246, 0.28);
+  --mf-orb-2: rgba(139, 92, 246, 0.22);
+}
+
+html[data-darkmode="true"] .mf-login-body[data-gradient="2"] {
+  --mf-grad-bg: linear-gradient(135deg, #101520 0%, #151724 52%, #181422 100%);
+  --mf-orb-1: rgba(96, 165, 250, 0.22);
+  --mf-orb-2: rgba(167, 139, 250, 0.18);
+}
+
+.mf-login-body[data-gradient="3"] {
+  --mf-grad-bg: linear-gradient(135deg, #e5efe9 0%, #eef2f0 52%, #e8edf2 100%);
+  --mf-orb-1: rgba(34, 197, 94, 0.26);
+  --mf-orb-2: rgba(20, 184, 166, 0.24);
+}
+
+html[data-darkmode="true"] .mf-login-body[data-gradient="3"] {
+  --mf-grad-bg: linear-gradient(135deg, #0f1915 0%, #131b19 52%, #12181d 100%);
+  --mf-orb-1: rgba(52, 211, 153, 0.20);
+  --mf-orb-2: rgba(45, 212, 191, 0.16);
+}
+
+.mf-login-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.mf-login-gradient {
+  position: absolute;
+  inset: 0;
+  background: var(--mf-grad-bg);
+  transition: background 0.5s ease;
+}
+
+.mf-login-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(88px);
+  pointer-events: none;
+}
+
+.mf-login-orb.orb-1 {
+  width: 580px;
+  height: 580px;
+  top: -160px;
+  right: 6%;
+  background: radial-gradient(circle, var(--mf-orb-1) 0%, transparent 72%);
+}
+
+.mf-login-orb.orb-2 {
+  width: 540px;
+  height: 540px;
+  bottom: -180px;
+  left: 8%;
+  background: radial-gradient(circle, var(--mf-orb-2) 0%, transparent 72%);
+}
+
+.mf-login-stage {
+  position: relative;
+  z-index: 1;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 16px 64px;
+}
+
+.mf-login-card {
+  width: min(404px, 100%);
+  padding: 30px 30px 28px;
+  border-radius: 22px;
+  background: var(--mf-glass-bg);
+  border: 1px solid var(--mf-glass-border);
+  box-shadow: var(--mf-shadow-lg);
+  backdrop-filter: blur(24px) saturate(155%);
+  -webkit-backdrop-filter: blur(24px) saturate(155%);
+}
+
+.mf-login-error {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--mf-danger-bg);
+  color: var(--mf-danger-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  animation: mf-shake 0.34s ease;
+}
+
+@keyframes mf-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-5px); }
+  75% { transform: translateX(5px); }
+}
+
+@keyframes mf-spin {
+  to { transform: rotate(360deg); }
+}
+
+.mf-spin {
+  animation: mf-spin 0.85s linear infinite;
+}
+
+/* ============================================================================
+ * GhostHand Domain Helpers (Markdown, Mentions, Terminal, Heartbeat Strip)
+ * ============================================================================ */
 .gh-mention-tag {
   display: inline-block;
-  padding: 0 5px;
-  border-radius: var(--mantine-radius-xs);
-  background: var(--mantine-color-indigo-light);
-  color: var(--mantine-color-indigo-light-color);
-  font-weight: 500;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--mf-info-bg);
+  color: var(--mf-info-fg);
+  font-weight: 600;
 }
 
 .gh-markdown {
-  font-size: var(--mantine-font-size-sm);
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.65;
   word-break: break-word;
 }
 
@@ -45,16 +998,16 @@ body,
 .gh-markdown blockquote {
   margin: 0.5em 0;
   padding: 0.25em 0.75em;
-  border-left: 3px solid var(--mantine-color-default-border);
-  color: var(--mantine-color-dimmed);
+  border-left: 3px solid var(--mf-border-strong);
+  color: var(--mf-muted);
 }
 
 .gh-markdown code {
-  font-family: var(--mantine-font-family-monospace);
+  font-family: var(--mf-mono);
   font-size: 0.88em;
   padding: 1px 5px;
-  border-radius: var(--mantine-radius-xs);
-  background: var(--mantine-color-default-hover);
+  border-radius: 5px;
+  background: var(--mf-card-subtle);
 }
 
 .gh-markdown pre {
@@ -72,7 +1025,7 @@ body,
 
 .gh-markdown img {
   max-width: 100%;
-  border-radius: var(--mantine-radius-sm);
+  border-radius: 10px;
 }
 
 .gh-terminal-box {
@@ -80,9 +1033,9 @@ body,
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  border-radius: var(--mantine-radius-md);
+  border-radius: 12px;
   overflow: hidden;
-  border: 1px solid var(--mantine-color-default-border);
+  border: 1px solid var(--mf-border);
   background: #111318;
   color: #e4e7ec;
 }
@@ -142,19 +1095,19 @@ body,
   width: 3px;
   height: 12px;
   border-radius: 1.5px;
-  background: var(--mantine-color-default-border);
+  background: var(--mf-border);
 }
 
 .gh-hb-bar[data-tone="ok"] {
-  background: var(--mantine-color-teal-6);
+  background: #25b865;
 }
 
 .gh-hb-bar[data-tone="warn"] {
-  background: var(--mantine-color-yellow-6);
+  background: #f0b429;
 }
 
 .gh-hb-bar[data-tone="err"] {
-  background: var(--mantine-color-red-6);
+  background: var(--mf-danger);
 }
 
 @media (max-width: 48em) {

@@ -2,7 +2,7 @@ use axum::{
     extract::{ConnectInfo, Extension, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 
 use super::{ApiError, AppState, AuthSession};
+use crate::auth::{build_set_cookie, is_https_request, REMEMBER_SESSION_TTL_SECS};
 use crate::config::ServerConfig;
 
 #[derive(Clone)]
@@ -168,9 +169,18 @@ pub(super) async fn protect(
 pub(super) async fn activity(
     AuthSession(session): AuthSession,
     State(state): State<AppState>,
-) -> Result<StatusCode, ApiError> {
-    state.auth.activity(&session).await?;
-    Ok(StatusCode::NO_CONTENT)
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let extended = state.auth.activity(&session).await?;
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if extended {
+        let secure = is_https_request(&headers, state.config.secure_origin);
+        let cookie = build_set_cookie(&session.token, REMEMBER_SESSION_TTL_SECS, secure);
+        if let Ok(val) = HeaderValue::from_str(&cookie) {
+            resp.headers_mut().insert(header::SET_COOKIE, val);
+        }
+    }
+    Ok(resp)
 }
 
 #[derive(Deserialize)]

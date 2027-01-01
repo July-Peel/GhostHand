@@ -2,39 +2,11 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  Accordion,
-  ActionIcon,
-  Alert,
-  Anchor,
-  Badge,
-  Box,
-  Button,
-  Card,
-  Center,
-  Code,
-  CopyButton,
-  FileButton,
-  Group,
-  Image,
-  Loader,
-  Modal,
-  Paper,
-  Progress,
-  SimpleGrid,
-  Stack,
-  Text,
-  Textarea,
-  Timeline,
-  Tooltip,
-  UnstyledButton,
-} from '@mantine/core'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
-import {
   ArrowUp,
   BatteryCharging,
   Camera,
   Check,
+  ChevronDown,
   CircleAlert,
   Copy,
   Download,
@@ -60,6 +32,8 @@ import type { PendingImage } from './chat-images'
 import type { TerminalShell } from './terminal-modal'
 import { useDraftsStore } from './state/drafts'
 import type { DraftAttachment } from './state/drafts'
+import { MfAlert, MfBadge, MfButton, MfModal, MfProgress, MfSpinner } from './ui/Primitives'
+import { notifications } from './ui/Toast'
 
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
 
@@ -103,6 +77,35 @@ const taskErrors: Record<string, string> = {
 
 const commandIcons = { 'device.battery': Zap, 'device.info': Info, 'screen.capture': Camera }
 type PendingAttachment = DraftAttachment
+
+function InlineCopyButton({ value, ariaLabel }: { value: string; ariaLabel: string }) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<number | undefined>(undefined)
+
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+
+  async function doCopy() {
+    try {
+      await navigator.clipboard.writeText(value)
+      setCopied(true)
+      window.clearTimeout(timer.current)
+      timer.current = window.setTimeout(() => setCopied(false), 1500)
+    } catch { /* ignore */ }
+  }
+
+  return (
+    <button
+      type="button"
+      className="mf-icon-btn sm ghost"
+      title={copied ? '已复制' : '复制'}
+      aria-label={ariaLabel}
+      onClick={() => void doCopy()}
+      style={copied ? { color: 'var(--mf-ok-fg)' } : undefined}
+    >
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+    </button>
+  )
+}
 
 export function Conversation({
   device,
@@ -156,8 +159,10 @@ export function Conversation({
   const [preparing, setPreparing] = useState(false)
   const preparingRef = useRef(false)
   const [dragging, setDragging] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const restoredScroll = useRef(false)
   const pinned = useRef(storedDraft?.scrollTop === null || storedDraft?.scrollTop === undefined)
   const olderPosition = useRef<{ height: number; top: number } | null>(null)
@@ -241,6 +246,13 @@ export function Conversation({
     },
     onError: err => notifications.show({ message: errorText(err), color: 'red' }),
   })
+
+  useLayoutEffect(() => {
+    const input = composerRef.current
+    if (!input) return
+    input.style.height = 'auto'
+    input.style.height = `${Math.min(input.scrollHeight, 150)}px`
+  }, [draft])
 
   useLayoutEffect(() => {
     const caret = mentionCaret.current
@@ -422,326 +434,316 @@ export function Conversation({
     void history.fetchNextPage()
   }
 
-  function openClearConfirm() {
-    modals.openConfirmModal({
-      title: `清空「${device.name}」对话`,
-      children: <Text size="sm">将清除所有聊天记录、附件与当前模型上下文，无法恢复。</Text>,
-      labels: { confirm: '确认清空', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => clear.mutate(),
-    })
-  }
-
   const canSend = Boolean(draft.trim() || pendingImages.length > 0) && !clear.isPending && !preparing
 
   return (
-    <Box style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-      <Group
-        px="md"
-        py="xs"
-        justify="space-between"
-        wrap="nowrap"
-        gap="sm"
-        style={{ borderBottom: '1px solid var(--mantine-color-default-border)', flexShrink: 0 }}
+    <div className="flex h-full min-h-0 flex-col">
+      <div
+        className="flex flex-none items-center justify-between gap-3 border-b px-4 py-2.5"
+        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
       >
-        <Group gap="xs" wrap="nowrap" miw={0}>
+        <div className="flex min-w-0 items-center gap-2">
           <DeviceIcon device={device} size="sm" />
-          <Text fw={600} size="sm" truncate title={sessionTitle || device.name}>{device.name}</Text>
+          <span
+            className="truncate text-[14px] font-semibold"
+            style={{ color: 'var(--mf-ink)' }}
+            title={sessionTitle || device.name}
+          >
+            {device.name}
+          </span>
           {isFreeChat ? (
-            <Badge size="xs" variant="light" color="violet" visibleFrom="xs">{device.os_version}</Badge>
+            <MfBadge size="sm" tone="info" className="hidden sm:inline-flex">{device.os_version}</MfBadge>
           ) : (
             <Connection state={device.conn_state} />
           )}
           {device.task_state === 'running' && (
-            <Badge size="xs" color="indigo" leftSection={<Loader size={10} />}>
+            <MfBadge size="sm" tone="info">
+              <MfSpinner size={10} />
               {isFreeChat ? '思考中' : '执行中'}
-            </Badge>
+            </MfBadge>
           )}
-        </Group>
+        </div>
 
-        <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
+        <div className="flex flex-none items-center gap-1.5">
           {isSSHDevice && (
-            <Button
-              size="compact-xs"
-              variant={terminalOnline ? 'light' : 'default'}
-              color={terminalOnline ? 'teal' : 'gray'}
+            <MfButton
+              size="xs"
+              variant={terminalOnline ? 'ok' : 'default'}
               loading={sshConnection.isPending}
               disabled={device.revoked}
-              leftSection={terminalOnline ? <PlugZap size={13} /> : <Plug size={13} />}
+              leftIcon={terminalOnline ? <PlugZap size={13} /> : <Plug size={13} />}
               onClick={() => sshConnection.mutate(canDisconnectSSH ? 'disconnect' : 'connect')}
             >
               {canDisconnectSSH ? '断开' : '连接'}
-            </Button>
+            </MfButton>
           )}
 
           {isAgentAICapable && !device.revoked && (
-            <Tooltip label={device.auto_approve ? '免确认执行（点击切换）' : '敏感操作需确认（点击切换）'}>
-              <Button
-                size="compact-xs"
-                variant={device.auto_approve ? 'light' : 'default'}
-                color={device.auto_approve ? 'orange' : 'gray'}
-                disabled={policy.isPending}
-                leftSection={device.auto_approve ? <Zap size={12} /> : <Shield size={12} />}
-                onClick={() => policy.mutate(!device.auto_approve)}
-              >
-                {device.auto_approve ? '免确认' : '需确认'}
-              </Button>
-            </Tooltip>
+            <MfButton
+              size="xs"
+              disabled={policy.isPending}
+              title={device.auto_approve ? '免确认执行（点击切换）' : '敏感操作需确认（点击切换）'}
+              leftIcon={device.auto_approve ? <Zap size={12} /> : <Shield size={12} />}
+              style={device.auto_approve ? { background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'transparent' } : undefined}
+              onClick={() => policy.mutate(!device.auto_approve)}
+            >
+              {device.auto_approve ? '免确认' : '需确认'}
+            </MfButton>
           )}
 
-          {!isFreeChat && <Box visibleFrom="sm"><Battery device={device} /></Box>}
+          {!isFreeChat && (
+            <div className="hidden sm:inline-flex">
+              <Battery device={device} />
+            </div>
+          )}
 
-          <Tooltip label="清空记录">
-            <ActionIcon
-              variant="subtle"
-              color="gray"
-              size="sm"
-              aria-label="清空记录"
-              disabled={clear.isPending}
-              onClick={openClearConfirm}
-            >
-              <Trash2 size={15} />
-            </ActionIcon>
-          </Tooltip>
-        </Group>
-      </Group>
+          <button
+            type="button"
+            className="mf-icon-btn sm ghost"
+            title="清空记录"
+            aria-label="清空记录"
+            disabled={clear.isPending}
+            onClick={() => setClearConfirmOpen(true)}
+          >
+            <Trash2 size={15} />
+          </button>
+        </div>
+      </div>
 
       {isSSHDevice && !device.revoked && (
-        <Box px="md" pt="xs" style={{ flexShrink: 0 }}>
+        <div className="flex-none px-4 pt-2.5">
           <SSHFeedback connection={ssh} busy={sshConnection.isPending} />
-        </Box>
+        </div>
       )}
 
-      <Box
+      <div
         ref={scroller}
-        flex={1}
-        style={{ minHeight: 0, overflowY: 'auto' }}
+        className="min-h-0 flex-1 overflow-y-auto"
         onScroll={event => {
           const node = event.currentTarget
           pinned.current = node.scrollHeight - node.scrollTop - node.clientHeight < 56
           setStoredScrollTop(device.id, node.scrollTop)
         }}
       >
-        <Stack maw={840} mx="auto" p={{ base: 'sm', sm: 'md' }} gap="sm" aria-label="对话记录">
+        <div className="mx-auto flex max-w-[840px] flex-col gap-3 p-3 sm:p-4" aria-label="对话记录">
           {history.hasNextPage && (
-            <Center>
-              <Button variant="subtle" size="xs" leftSection={<ArrowUp size={13} />} loading={history.isFetchingNextPage} onClick={loadOlder}>
+            <div className="flex justify-center">
+              <MfButton
+                variant="ghost"
+                size="xs"
+                leftIcon={<ArrowUp size={13} />}
+                loading={history.isFetchingNextPage}
+                onClick={loadOlder}
+              >
                 加载更早消息
-              </Button>
-            </Center>
+              </MfButton>
+            </div>
           )}
 
           {history.isPending && (
-            <Center py="xl"><Loader size="sm" /></Center>
+            <div className="flex justify-center py-8"><MfSpinner size={18} /></div>
           )}
 
           {history.isError && (
-            <Center py="xl">
-              <Stack align="center" gap="xs">
-                <Text size="sm" c="red">{errorText(history.error)}</Text>
-                <Button size="xs" variant="default" onClick={() => void history.refetch()}>重试</Button>
-              </Stack>
-            </Center>
+            <div className="flex flex-col items-center gap-2 py-8">
+              <div className="text-[13px]" style={{ color: 'var(--mf-danger-fg)' }}>{errorText(history.error)}</div>
+              <MfButton size="xs" onClick={() => void history.refetch()}>重试</MfButton>
+            </div>
           )}
 
           {history.isSuccess && messages.length === 0 && (
-            <Center py="xl">
-              <Text size="sm" c="dimmed">发送消息开始对话</Text>
-            </Center>
+            <div className="flex justify-center py-8">
+              <span className="text-[13px]" style={{ color: 'var(--mf-muted)' }}>发送消息开始对话</span>
+            </div>
           )}
 
           {messages.map(message => (
             <MessageItem key={message.id} message={message} device={device} session={session} mentionTokens={mentionTokens} />
           ))}
-        </Stack>
-      </Box>
+        </div>
+      </div>
 
-      <Box
-        className="gh-safe-bottom"
-        px={{ base: 'xs', sm: 'md' }}
-        py="xs"
-        style={{ borderTop: '1px solid var(--mantine-color-default-border)', flexShrink: 0 }}
+      <div
+        className="gh-safe-bottom flex-none border-t px-2.5 py-2.5 sm:px-4"
+        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
         onDragOver={dragImages}
         onDragLeave={event => {
           if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false)
         }}
         onDrop={dropImages}
       >
-        <Box maw={840} mx="auto" pos="relative">
+        <div className="relative mx-auto max-w-[840px]">
           {(activeMention || suggestions.length > 0) && (
-            <Paper
-              withBorder
-              shadow="md"
-              p={4}
-              radius="md"
-              mb="xs"
+            <div
+              className="absolute bottom-full left-0 right-0 z-20 mb-2 max-h-[220px] overflow-y-auto rounded-[12px] border p-1"
               style={{
-                position: 'absolute',
-                bottom: '100%',
-                left: 0,
-                right: 0,
-                maxHeight: 220,
-                overflowY: 'auto',
-                zIndex: 20,
+                background: 'var(--mf-card)',
+                borderColor: 'var(--mf-border)',
+                boxShadow: 'var(--mf-shadow-lg)',
               }}
             >
               {activeMention && (
-                <Stack id={mentionListID} gap={2} role="listbox" aria-label="引用设备">
+                <div id={mentionListID} className="flex flex-col gap-0.5" role="listbox" aria-label="引用设备">
                   {mentionOptions.map((target, index) => (
-                    <UnstyledButton
+                    <button
                       key={target.id}
                       id={`${mentionListID}-${index}`}
+                      type="button"
                       role="option"
                       tabIndex={-1}
                       ref={index === activeMentionIndex ? activeMentionRef : undefined}
                       aria-selected={index === activeMentionIndex}
                       onPointerDown={e => e.preventDefault()}
                       onClick={() => completeMention(target)}
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left transition-colors"
                       style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '6px 8px',
-                        borderRadius: 'var(--mantine-radius-sm)',
-                        background: index === activeMentionIndex ? 'var(--mantine-color-indigo-light)' : undefined,
+                        background: index === activeMentionIndex ? 'var(--mf-info-bg)' : 'transparent',
+                        color: 'var(--mf-ink)',
                       }}
                     >
-                      <Group gap="xs" wrap="nowrap" miw={0}>
+                      <div className="flex min-w-0 items-center gap-2">
                         <DeviceIcon device={target} size="sm" />
-                        <Text size="sm" fw={500} truncate>{target.name}</Text>
-                        {target.group && <Text size="xs" c="dimmed">{target.group}</Text>}
-                      </Group>
+                        <span className="truncate text-[13px] font-medium">{target.name}</span>
+                        {target.group && (
+                          <span className="text-[11.5px]" style={{ color: 'var(--mf-muted)' }}>{target.group}</span>
+                        )}
+                      </div>
                       <Connection state={target.conn_state} />
-                    </UnstyledButton>
+                    </button>
                   ))}
-                </Stack>
+                </div>
               )}
 
               {suggestions.length > 0 && (
-                <Stack gap={2}>
+                <div className="flex flex-col gap-0.5">
                   {suggestions.map(command => (
-                    <UnstyledButton
+                    <button
                       key={command.slash}
+                      type="button"
                       disabled={send.isPending || preparing}
                       onClick={() => submit(command.slash)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '6px 8px',
-                        borderRadius: 'var(--mantine-radius-sm)',
-                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-[8px] border-0 bg-transparent px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--mf-card-subtle)] disabled:opacity-50"
+                      style={{ color: 'var(--mf-ink)' }}
                     >
-                      <Group gap="xs">
-                        <Terminal size={14} />
-                        <Text size="sm">{command.title}</Text>
-                      </Group>
-                      <Code fz="xs">{command.slash}</Code>
-                    </UnstyledButton>
+                      <span className="flex items-center gap-2 text-[13px]">
+                        <Terminal size={14} style={{ color: 'var(--mf-muted)' }} />
+                        {command.title}
+                      </span>
+                      <code
+                        className="rounded-[5px] px-1.5 py-0.5 text-[11.5px]"
+                        style={{ background: 'var(--mf-card-subtle)', color: 'var(--mf-muted)', fontFamily: 'var(--mf-mono)' }}
+                      >
+                        {command.slash}
+                      </code>
+                    </button>
                   ))}
-                </Stack>
+                </div>
               )}
-            </Paper>
+            </div>
           )}
 
-          <Stack gap={6}>
+          <div className="flex flex-col gap-1.5">
             {availableCommands.length > 0 && (
-              <Group gap={6} wrap="nowrap" style={{ overflowX: 'auto' }}>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                 {availableCommands.map(command => {
                   const Icon = commandIcons[command.capability]
                   return (
-                    <Button
+                    <MfButton
                       key={command.slash}
-                      size="compact-xs"
-                      variant="default"
-                      radius="xl"
-                      leftSection={<Icon size={12} />}
+                      size="xs"
+                      className="flex-none !rounded-full"
+                      leftIcon={<Icon size={12} />}
                       disabled={send.isPending || preparing}
                       onClick={() => submit(command.slash)}
-                      style={{ flexShrink: 0 }}
                     >
                       {command.title}
-                    </Button>
+                    </MfButton>
                   )
                 })}
-              </Group>
+              </div>
             )}
 
             {(imageError || send.isError) && (
-              <Text size="xs" c="red" role="alert">{imageError || errorText(send.error)}</Text>
+              <div className="text-[12px]" style={{ color: 'var(--mf-danger-fg)' }} role="alert">
+                {imageError || errorText(send.error)}
+              </div>
             )}
 
             <form onSubmit={submitForm}>
-              <Paper
-                withBorder
-                radius="lg"
-                p="xs"
+              <div
+                className="rounded-[16px] border p-2 transition-colors"
                 style={{
-                  borderColor: dragging ? 'var(--mantine-color-indigo-5)' : undefined,
-                  background: dragging ? 'var(--mantine-color-indigo-light)' : undefined,
+                  borderColor: dragging ? 'var(--mf-accent)' : 'var(--mf-border)',
+                  background: dragging ? 'var(--mf-info-bg)' : 'var(--mf-card-subtle)',
                 }}
               >
-                <Stack gap="xs">
+                <div className="flex flex-col gap-2">
                   {pendingImages.length > 0 && (
-                    <Group gap="xs" wrap="wrap">
+                    <div className="flex flex-wrap gap-2">
                       {pendingImages.map(image => (
-                        <Box key={image.id} pos="relative">
-                          <UnstyledButton onClick={() => setImagePreview(image)} aria-label={'预览 ' + image.file.name}>
-                            <Image src={image.preview} alt={image.file.name} w={56} h={56} radius="sm" fit="cover" />
-                          </UnstyledButton>
-                          <ActionIcon
-                            size={18}
-                            radius="xl"
-                            variant="filled"
-                            color="dark"
-                            pos="absolute"
-                            top={-6}
-                            right={-6}
+                        <div key={image.id} className="relative">
+                          <button
+                            type="button"
+                            className="block cursor-pointer border-0 bg-transparent p-0"
+                            onClick={() => setImagePreview(image)}
+                            aria-label={'预览 ' + image.file.name}
+                          >
+                            <img
+                              src={image.preview}
+                              alt={image.file.name}
+                              className="h-[56px] w-[56px] rounded-[8px] object-cover"
+                            />
+                          </button>
+                          <button
+                            type="button"
                             disabled={send.isPending}
                             aria-label={'移除 ' + image.file.name}
                             onClick={() => { removeStoredImage(device.id, image.id); setImageError('') }}
+                            className="absolute -top-1.5 -right-1.5 flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded-full border-0 p-0 disabled:opacity-50"
+                            style={{ background: 'var(--mf-primary)', color: 'var(--mf-primary-fg)' }}
                           >
                             <X size={11} />
-                          </ActionIcon>
-                        </Box>
+                          </button>
+                        </div>
                       ))}
-                    </Group>
+                    </div>
                   )}
 
-                  <Group align="flex-end" gap="xs" wrap="nowrap">
-                    <FileButton multiple accept={acceptedChatImages} onChange={files => void addImages(files)}>
-                      {props => (
-                        <Tooltip label="添加图片">
-                          <ActionIcon
-                            {...props}
-                            variant="subtle"
-                            color="gray"
-                            size="lg"
-                            radius="xl"
-                            disabled={send.isPending || clear.isPending || preparing}
-                            loading={preparing}
-                            aria-label="添加图片"
-                          >
-                            <Plus size={18} />
-                          </ActionIcon>
-                        </Tooltip>
-                      )}
-                    </FileButton>
+                  <div className="flex items-end gap-2">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      multiple
+                      accept={acceptedChatImages}
+                      className="hidden"
+                      onChange={e => {
+                        const files = e.currentTarget.files ? Array.from(e.currentTarget.files) : []
+                        e.currentTarget.value = ''
+                        if (files.length > 0) void addImages(files)
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="mf-icon-btn ghost !rounded-full"
+                      title="添加图片"
+                      aria-label="添加图片"
+                      disabled={send.isPending || clear.isPending || preparing}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      {preparing ? <MfSpinner size={16} /> : <Plus size={18} />}
+                    </button>
 
-                    <Textarea
+                    <textarea
                       ref={composerRef}
-                      flex={1}
-                      variant="unstyled"
-                      autosize
-                      minRows={1}
-                      maxRows={6}
+                      rows={1}
                       maxLength={2000}
                       aria-label="消息内容"
                       aria-controls={activeMention ? mentionListID : undefined}
                       aria-activedescendant={activeMention ? `${mentionListID}-${activeMentionIndex}` : undefined}
                       placeholder={isFreeChat ? '输入消息，@ 引用设备' : '输入指令或任务，@ 引用设备，/ 快捷指令'}
                       value={draft}
+                      className="min-w-0 flex-1 resize-none border-0 bg-transparent px-1 py-1.5 text-[13.5px] leading-relaxed outline-none"
+                      style={{ color: 'var(--mf-ink)', maxHeight: 150, fontFamily: 'inherit' }}
                       onChange={event => {
                         setDraft(event.currentTarget.value)
                         dismissSlash(false)
@@ -755,29 +757,54 @@ export function Conversation({
                       onPaste={pasteImages}
                     />
 
-                    <ActionIcon
+                    <button
                       type="submit"
-                      variant="filled"
-                      size="lg"
-                      radius="xl"
-                      loading={send.isPending}
-                      disabled={!canSend}
+                      disabled={!canSend || send.isPending}
                       aria-label="发送"
+                      className="flex h-[34px] w-[34px] flex-none cursor-pointer items-center justify-center rounded-full border-0 transition-opacity disabled:cursor-not-allowed disabled:opacity-45"
+                      style={{ background: 'var(--mf-primary)', color: 'var(--mf-primary-fg)' }}
                     >
-                      <Send size={16} />
-                    </ActionIcon>
-                  </Group>
-                </Stack>
-              </Paper>
+                      {send.isPending ? <MfSpinner size={15} /> : <Send size={15} />}
+                    </button>
+                  </div>
+                </div>
+              </div>
             </form>
-          </Stack>
-        </Box>
-      </Box>
+          </div>
+        </div>
+      </div>
 
       {imagePreview && (
         <ImagePreview src={imagePreview.preview} name={imagePreview.file.name} close={() => setImagePreview(null)} />
       )}
-    </Box>
+
+      <MfModal
+        opened={clearConfirmOpen}
+        onClose={() => setClearConfirmOpen(false)}
+        title={`清空「${device.name}」对话`}
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            将清除所有聊天记录、附件与当前模型上下文，无法恢复。
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setClearConfirmOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="danger-solid"
+              loading={clear.isPending}
+              onClick={() => {
+                setClearConfirmOpen(false)
+                clear.mutate()
+              }}
+            >
+              确认清空
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }
 
@@ -796,11 +823,11 @@ function MessageItem({
 
   if (message.type === 'system') {
     return (
-      <Center>
-        <Text size="xs" c="dimmed" ta="center">
+      <div className="flex justify-center">
+        <span className="text-center text-[12px]" style={{ color: 'var(--mf-muted)' }}>
           {time} · {message.text}
-        </Text>
-      </Center>
+        </span>
+      </div>
     )
   }
 
@@ -817,33 +844,28 @@ function MessageItem({
 
   if (message.sender === 'agent') {
     return (
-      <Box maw={{ base: '96%', sm: '85%' }}>
-        <Paper withBorder p="sm" radius="md">
+      <div className="max-w-[96%] sm:max-w-[85%]">
+        <div className="mf-card !rounded-[14px] !p-3.5">
           <MarkdownContent text={message.text} />
-          <Group justify="space-between" mt={6} gap="xs">
-            <Text size="xs" c="dimmed" className="tabular-nums">{time}</Text>
-            <CopyButton value={message.text} timeout={1500}>
-              {({ copied, copy }) => (
-                <Tooltip label={copied ? '已复制' : '复制'}>
-                  <ActionIcon variant="subtle" color={copied ? 'teal' : 'gray'} size="xs" onClick={copy} aria-label="复制消息">
-                    {copied ? <Check size={12} /> : <Copy size={12} />}
-                  </ActionIcon>
-                </Tooltip>
-              )}
-            </CopyButton>
-          </Group>
-        </Paper>
-      </Box>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--mf-muted)' }}>{time}</span>
+            <InlineCopyButton value={message.text} ariaLabel="复制消息" />
+          </div>
+        </div>
+      </div>
     )
   }
 
   return (
-    <Box ml="auto" maw={{ base: '90%', sm: '78%' }}>
-      <Paper p="sm" radius="md" bg="indigo.6" c="white">
-        <Text size="sm" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{text}</Text>
-        <Text size="10px" ta="right" mt={4} opacity={0.78} className="tabular-nums">{time}</Text>
-      </Paper>
-    </Box>
+    <div className="ml-auto max-w-[90%] sm:max-w-[78%]">
+      <div
+        className="rounded-[14px] px-3.5 py-2.5 shadow-sm"
+        style={{ background: 'var(--mf-primary)', color: 'var(--mf-primary-fg)' }}
+      >
+        <div className="text-[13.5px] whitespace-pre-wrap break-words">{text}</div>
+        <div className="mt-1 text-right text-[10.5px] opacity-75 tabular-nums">{time}</div>
+      </div>
+    </div>
   )
 }
 
@@ -853,24 +875,37 @@ function UserImageMessage({ text, time, images }: { text: ReactNode; time: strin
   const full = selected ? api.attachment(selected.id, 'content') : ''
 
   return (
-    <Box ml="auto" maw={{ base: '90%', sm: '78%' }}>
-      <Paper p="sm" radius="md" bg="indigo.6" c="white">
-        <Stack gap="xs">
-          {text && <Text size="sm" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{text}</Text>}
+    <div className="ml-auto max-w-[90%] sm:max-w-[78%]">
+      <div
+        className="rounded-[14px] px-3.5 py-2.5 shadow-sm"
+        style={{ background: 'var(--mf-primary)', color: 'var(--mf-primary-fg)' }}
+      >
+        <div className="flex flex-col gap-2">
+          {text && <div className="text-[13.5px] whitespace-pre-wrap break-words">{text}</div>}
           {images.length > 0 ? (
-            <Group gap="xs" wrap="wrap">
+            <div className="flex flex-wrap gap-2">
               {images.map(image => (
-                <UnstyledButton key={image.id} aria-label={'预览 ' + image.name} onClick={() => setPreviewID(image.id)}>
-                  <Image src={api.attachment(image.id, 'thumb')} alt={image.name} w={84} h={84} radius="sm" fit="cover" />
-                </UnstyledButton>
+                <button
+                  key={image.id}
+                  type="button"
+                  className="block cursor-pointer border-0 bg-transparent p-0"
+                  aria-label={'预览 ' + image.name}
+                  onClick={() => setPreviewID(image.id)}
+                >
+                  <img
+                    src={api.attachment(image.id, 'thumb')}
+                    alt={image.name}
+                    className="h-[84px] w-[84px] rounded-[8px] object-cover"
+                  />
+                </button>
               ))}
-            </Group>
-          ) : !text && <Text size="xs" opacity={0.8}>图片已过期</Text>}
-          <Text size="10px" ta="right" opacity={0.78} className="tabular-nums">{time}</Text>
-        </Stack>
-      </Paper>
+            </div>
+          ) : !text && <div className="text-[12px] opacity-80">图片已过期</div>}
+          <div className="text-right text-[10.5px] opacity-75 tabular-nums">{time}</div>
+        </div>
+      </div>
       {selected && <ImagePreview src={full} name={selected.name} download={full + '?download=1'} close={() => setPreviewID(null)} />}
-    </Box>
+    </div>
   )
 }
 
@@ -923,60 +958,97 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
   const pendingText = { pause: '暂停中', resume: '继续中', cancel: '终止中', force: '强制终止中' }
   const error = card.error_code && card.state === 'failed' ? taskErrors[card.error_code] ?? card.error_code : null
 
-  const statusColor =
-    card.state === 'succeeded' ? 'teal'
-      : card.state === 'failed' ? 'red'
-      : card.state === 'running' ? 'indigo'
-      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired', 'unknown'].includes(card.state) ? 'yellow'
-      : 'gray'
+  const badgeTone: 'ok' | 'danger' | 'info' | 'warn' | 'muted' =
+    card.state === 'succeeded' ? 'ok'
+      : card.state === 'failed' ? 'danger'
+      : card.state === 'running' ? 'info'
+      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired', 'unknown'].includes(card.state) ? 'warn'
+      : 'muted'
+
+  const progressTone: 'ok' | 'danger' | 'warn' | 'accent' =
+    card.state === 'succeeded' ? 'ok'
+      : card.state === 'failed' ? 'danger'
+      : ['queued', 'paused', 'waiting_user', 'cancelling', 'expired', 'unknown'].includes(card.state) ? 'warn'
+      : 'accent'
 
   const pct = stepTotal > 0 ? Math.min(100, Math.round((stepIndex / stepTotal) * 100)) : 0
   const hasActions = (controllable && !card.control && (card.state === 'running' || card.state === 'paused'))
     || canCancel || (device.is_demo && card.state === 'queued')
     || awaitingForce || canRetry
   const defaultOpen = remoteSteps.length > 0 || needsReview || toolSteps.some(event => event.status === 'failed')
+  const [stepsOpen, setStepsOpen] = useState(defaultOpen)
 
   return (
-    <Card padding="sm" maw={{ base: '100%', sm: '85%' }}>
-      <Stack gap="xs">
-        <Group justify="space-between" align="flex-start" wrap="wrap" gap="xs">
-          <Group gap="xs" miw={0} flex={1}>
-            <Text fw={600} size="sm" truncate>{card.title}</Text>
-            {device.is_demo && <Badge size="xs" variant="outline" color="gray">模拟</Badge>}
-          </Group>
-          <Group gap="xs" style={{ flexShrink: 0 }}>
-            {elapsed !== null && <Text size="xs" c="dimmed" className="tabular-nums">{elapsed.toFixed(1)}s</Text>}
-            <Badge size="xs" color={statusColor}>{card.control ? pendingText[card.control] : stateText[card.state]}</Badge>
-          </Group>
-        </Group>
+    <div className="mf-card max-w-full sm:max-w-[85%] !rounded-[14px] !p-3.5">
+      <div className="flex flex-col gap-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>{card.title}</span>
+            {device.is_demo && <MfBadge size="sm" tone="muted">模拟</MfBadge>}
+          </div>
+          <div className="flex flex-none items-center gap-2">
+            {elapsed !== null && (
+              <span className="text-[11.5px] tabular-nums" style={{ color: 'var(--mf-muted)' }}>{elapsed.toFixed(1)}s</span>
+            )}
+            <MfBadge size="sm" tone={badgeTone}>
+              {card.control ? pendingText[card.control] : stateText[card.state]}
+            </MfBadge>
+          </div>
+        </div>
 
         {stepTotal > 0 && (
-          <Stack gap={4}>
-            <Progress value={pct} size="xs" color={statusColor} animated={card.state === 'running'} />
-            {subtitle && <Text size="xs" c="dimmed" truncate>{subtitle}</Text>}
-          </Stack>
+          <div className="flex flex-col gap-1">
+            <MfProgress value={pct} tone={progressTone} />
+            {subtitle && (
+              <div className="truncate text-[12px]" style={{ color: 'var(--mf-muted)' }}>{subtitle}</div>
+            )}
+          </div>
         )}
 
         {card.stalled && (
-          <Alert color="yellow" variant="light" py={6} icon={<CircleAlert size={14} />}>
-            <Text size="xs">暂未收到任务心跳</Text>
-          </Alert>
+          <MfAlert tone="warn" icon={<CircleAlert size={14} />} className="!py-1.5">
+            <span className="text-[12px]">暂未收到任务心跳</span>
+          </MfAlert>
         )}
 
         {(control.isError || error) && (
-          <Alert color="red" variant="light" py={6} icon={<CircleAlert size={14} />}>
-            <Text size="xs">{control.isError ? errorText(control.error) : error}</Text>
-          </Alert>
+          <MfAlert tone="danger" icon={<CircleAlert size={14} />} className="!py-1.5">
+            <span className="text-[12px]">{control.isError ? errorText(control.error) : error}</span>
+          </MfAlert>
         )}
 
         {card.timeline.length > 0 && (
-          <Accordion variant="filled" radius="sm" defaultValue={defaultOpen ? 'steps' : undefined}>
-            <Accordion.Item value="steps">
-              <Accordion.Control py={4}>
-                <Text size="xs" fw={500}>执行步骤 ({card.timeline.length})</Text>
-              </Accordion.Control>
-              <Accordion.Panel>
-                <Timeline active={card.timeline.length} bulletSize={14} lineWidth={2}>
+          <div
+            className="overflow-hidden rounded-[10px] border"
+            style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card-subtle)' }}
+          >
+            <button
+              type="button"
+              className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3 py-2 text-left text-[12px] font-medium"
+              style={{ color: 'var(--mf-ink)' }}
+              aria-expanded={stepsOpen}
+              onClick={() => setStepsOpen(v => !v)}
+            >
+              <span>执行步骤 ({card.timeline.length})</span>
+              <ChevronDown
+                size={14}
+                style={{
+                  color: 'var(--mf-muted)',
+                  transform: stepsOpen ? 'rotate(180deg)' : undefined,
+                  transition: 'transform 0.16s ease',
+                }}
+              />
+            </button>
+            {stepsOpen && (
+              <div
+                className="border-t px-3 py-2.5"
+                style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
+              >
+                <div className="relative flex flex-col gap-2 pl-4">
+                  <span
+                    className="pointer-events-none absolute top-1.5 bottom-1.5 left-[5px] w-[1.5px]"
+                    style={{ background: 'var(--mf-border)' }}
+                  />
                   {card.timeline.map(event => {
                     const tool = event.step_key.startsWith('tool:')
                     const pending = tool && pendingToolStates.has(event.status)
@@ -987,47 +1059,60 @@ function TaskMessage({ card, device, session }: { card: TaskCard; device: Device
                     const meta = tool || ((event.attempt > 0 || event.step_key === 'remote_tool') && event.status !== 'running')
                       ? `${(duration / 1000).toFixed(2)}s`
                       : timeFormat.format(event.created_at)
-                    const color = event.status === 'succeeded' ? 'teal' : event.status === 'failed' ? 'red' : 'indigo'
+                    const dotColor = event.status === 'succeeded'
+                      ? 'var(--mf-ok-fg)'
+                      : event.status === 'failed'
+                        ? 'var(--mf-danger)'
+                        : 'var(--mf-accent)'
                     return (
-                      <Timeline.Item key={event.seq} color={color}>
-                        <Group justify="space-between" gap="xs" wrap="nowrap">
-                          <Text size="xs" style={{ wordBreak: 'break-word' }}>{label.filter(Boolean).join(' · ')}</Text>
-                          <Text size="10px" c="dimmed" className="tabular-nums" style={{ flexShrink: 0 }}>{meta}</Text>
-                        </Group>
-                      </Timeline.Item>
+                      <div key={event.seq} className="relative flex items-start justify-between gap-2">
+                        <span
+                          className="absolute -left-[15px] top-1.5 h-[9px] w-[9px] rounded-full"
+                          style={{ background: dotColor }}
+                        />
+                        <span className="text-[12px] break-words" style={{ color: 'var(--mf-ink)' }}>
+                          {label.filter(Boolean).join(' · ')}
+                        </span>
+                        <span
+                          className="flex-none text-[10.5px] tabular-nums"
+                          style={{ color: 'var(--mf-muted)' }}
+                        >
+                          {meta}
+                        </span>
+                      </div>
                     )
                   })}
-                </Timeline>
-              </Accordion.Panel>
-            </Accordion.Item>
-          </Accordion>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {hasActions && (
-          <Group gap="xs" justify="flex-end">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             {controllable && !card.control && card.state === 'running' && (
-              <Button size="compact-xs" variant="default" disabled={control.isPending} onClick={() => control.mutate('pause')}>暂停</Button>
+              <MfButton size="xs" disabled={control.isPending} onClick={() => control.mutate('pause')}>暂停</MfButton>
             )}
             {controllable && !card.control && card.state === 'paused' && (
-              <Button size="compact-xs" variant="light" disabled={control.isPending} onClick={() => control.mutate('resume')}>继续</Button>
+              <MfButton size="xs" variant="accent" disabled={control.isPending} onClick={() => control.mutate('resume')}>继续</MfButton>
             )}
             {(canCancel || (device.is_demo && card.state === 'queued')) && (
-              <Button size="compact-xs" variant="subtle" color="red" disabled={control.isPending} onClick={() => control.mutate('cancel')}>
+              <MfButton size="xs" variant="danger" disabled={control.isPending} onClick={() => control.mutate('cancel')}>
                 {card.state === 'queued' ? '撤回' : '终止'}
-              </Button>
+              </MfButton>
             )}
             {awaitingForce && (
-              <Button size="compact-xs" variant="filled" color="red" disabled={control.isPending} onClick={() => control.mutate('force')}>
+              <MfButton size="xs" variant="danger-solid" disabled={control.isPending} onClick={() => control.mutate('force')}>
                 强制终止
-              </Button>
+              </MfButton>
             )}
             {canRetry && (
-              <Button size="compact-xs" variant="light" disabled={control.isPending} onClick={() => control.mutate('retry')}>重试</Button>
+              <MfButton size="xs" variant="primary" disabled={control.isPending} onClick={() => control.mutate('retry')}>重试</MfButton>
             )}
-          </Group>
+          </div>
         )}
-      </Stack>
-    </Card>
+      </div>
+    </div>
   )
 }
 
@@ -1052,22 +1137,22 @@ function StatusMessage({ card }: { card: StatusCard }) {
   }
 
   return (
-    <Card padding="sm" maw={{ base: '100%', sm: '80%' }}>
-      <Stack gap="xs">
-        <Group gap="xs">
+    <div className="mf-card max-w-full sm:max-w-[80%] !rounded-[14px] !p-3.5">
+      <div className="flex flex-col gap-2.5">
+        <div className="flex items-center gap-2" style={{ color: 'var(--mf-ink)' }}>
           {card.battery_pct === null ? <Info size={16} /> : <BatteryCharging size={16} />}
-          <Text fw={600} size="sm">{card.title}</Text>
-        </Group>
-        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing={6}>
+          <span className="text-[13.5px] font-semibold">{card.title}</span>
+        </div>
+        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
           {rows.map(([k, v]) => (
-            <Group key={k} gap={6} wrap="nowrap">
-              <Text size="xs" c="dimmed" w={64} style={{ flexShrink: 0 }}>{k}</Text>
-              <Text size="xs" truncate>{v}</Text>
-            </Group>
+            <div key={k} className="flex items-baseline gap-2 min-w-0">
+              <span className="w-[64px] flex-none text-[12px]" style={{ color: 'var(--mf-muted)' }}>{k}</span>
+              <span className="truncate text-[12.5px]" style={{ color: 'var(--mf-ink)' }}>{v}</span>
+            </div>
           ))}
-        </SimpleGrid>
-      </Stack>
-    </Card>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -1076,22 +1161,37 @@ function ScreenshotMessage({ card }: { card: MediaCard }) {
   const full = api.attachment(card.id, 'content')
 
   return (
-    <Card padding="xs" maw={420}>
-      <Stack gap={6}>
-        <UnstyledButton aria-label="预览截图" onClick={() => setPreview(true)}>
-          <Image src={api.attachment(card.id, 'thumb')} alt="屏幕截图" radius="sm" fit="contain" mah={260} />
-        </UnstyledButton>
-        <Group justify="space-between" px={4}>
-          <Text size="xs" c="dimmed">
+    <div className="mf-card max-w-[420px] !rounded-[14px] !p-2.5">
+      <div className="flex flex-col gap-1.5">
+        <button
+          type="button"
+          className="block cursor-pointer border-0 bg-transparent p-0"
+          aria-label="预览截图"
+          onClick={() => setPreview(true)}
+        >
+          <img
+            src={api.attachment(card.id, 'thumb')}
+            alt="屏幕截图"
+            className="max-h-[260px] w-full rounded-[10px] object-contain"
+          />
+        </button>
+        <div className="flex items-center justify-between px-1">
+          <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
             {card.device_name ? `[${card.device_name}] ` : ''}{Math.max(1, Math.round(card.size / 1024))} KB
-          </Text>
-          <Anchor href={full + '?download=1'} download={card.name} size="xs">
-            <Group gap={4}><Download size={13} />下载</Group>
-          </Anchor>
-        </Group>
-      </Stack>
+          </span>
+          <a
+            href={full + '?download=1'}
+            download={card.name}
+            className="inline-flex items-center gap-1 text-[12px] font-medium hover:underline"
+            style={{ color: 'var(--mf-accent)' }}
+          >
+            <Download size={13} />
+            下载
+          </a>
+        </div>
+      </div>
       {preview && <ImagePreview src={full} name={card.name} title="截图预览" download={full + '?download=1'} close={() => setPreview(false)} />}
-    </Card>
+    </div>
   )
 }
 
@@ -1109,18 +1209,27 @@ function ImagePreview({
   close: () => void
 }) {
   return (
-    <Modal opened onClose={close} title={title} size="xl">
-      <Stack gap="sm">
-        <Image src={src} alt={name} fit="contain" mah="72vh" radius="sm" />
+    <MfModal opened onClose={close} title={title} size="xl">
+      <div className="flex flex-col gap-3">
+        <img
+          src={src}
+          alt={name}
+          className="max-h-[72vh] w-full rounded-[10px] object-contain"
+        />
         {download && (
-          <Group justify="flex-end">
-            <Button component="a" href={download} download={name} size="xs" variant="default" leftSection={<Download size={14} />}>
+          <div className="flex justify-end">
+            <a
+              href={download}
+              download={name}
+              className="mf-btn sm no-underline"
+            >
+              <Download size={14} />
               下载原图
-            </Button>
-          </Group>
+            </a>
+          </div>
         )}
-      </Stack>
-    </Modal>
+      </div>
+    </MfModal>
   )
 }
 
@@ -1144,49 +1253,67 @@ function ConfirmationMessage({ card, device, session }: { card: ConfirmCard; dev
   const busy = decision.isPending || approveAll.isPending
   const crossDevice = Boolean(card.target_device_id && card.target_device_id !== device.id)
   const status = { pending: '待确认', approved: '已确认', denied: '已拒绝', cancelled: '已关闭' }[card.decision]
-  const color = card.decision === 'pending' ? 'yellow' : card.decision === 'approved' ? 'teal' : 'gray'
+  const tone: 'warn' | 'ok' | 'muted' = card.decision === 'pending' ? 'warn' : card.decision === 'approved' ? 'ok' : 'muted'
   const title = card.device_name ? `[${card.device_name}] 操作确认` : '操作确认'
 
   return (
-    <Card
-      padding="sm"
-      maw={{ base: '100%', sm: '85%' }}
-      style={{ borderColor: card.decision === 'pending' ? 'var(--mantine-color-yellow-5)' : undefined }}
+    <div
+      className="mf-card max-w-full sm:max-w-[85%] !rounded-[14px] !p-3.5"
+      style={{ borderColor: card.decision === 'pending' ? 'var(--mf-warn)' : undefined }}
     >
-      <Stack gap="xs">
-        <Group justify="space-between" gap="xs">
-          <Group gap="xs">
-            <CircleAlert size={16} color="var(--mantine-color-yellow-6)" />
-            <Text fw={600} size="sm">{title}</Text>
-          </Group>
-          <Badge size="xs" color={color}>{status}</Badge>
-        </Group>
+      <div className="flex flex-col gap-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CircleAlert size={16} style={{ color: 'var(--mf-warn)' }} />
+            <span className="text-[13.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>{title}</span>
+          </div>
+          <MfBadge size="sm" tone={tone}>{status}</MfBadge>
+        </div>
 
-        {crossDevice && <Text size="xs" c="dimmed">目标设备：<Code fz="xs">{card.target_device_id}</Code></Text>}
-        <Text size="sm">{card.summary}</Text>
+        {crossDevice && (
+          <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+            目标设备：
+            <code
+              className="rounded-[5px] px-1.5 py-0.5 text-[11.5px]"
+              style={{ background: 'var(--mf-card-subtle)', color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+            >
+              {card.target_device_id}
+            </code>
+          </div>
+        )}
+        <div className="text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>{card.summary}</div>
 
         {card.attachment_id && (
-          <Anchor href={api.attachment(card.attachment_id, 'content')} target="_blank" rel="noreferrer">
-            <Image src={api.attachment(card.attachment_id, 'thumb')} alt="操作截图" radius="sm" mah={200} fit="contain" />
-          </Anchor>
+          <a href={api.attachment(card.attachment_id, 'content')} target="_blank" rel="noreferrer" className="block">
+            <img
+              src={api.attachment(card.attachment_id, 'thumb')}
+              alt="操作截图"
+              className="max-h-[200px] rounded-[10px] object-contain"
+            />
+          </a>
         )}
 
         {card.decision === 'pending' && (
-          <Group justify="flex-end" gap="xs" wrap="wrap">
-            <Button size="xs" variant="default" disabled={busy} onClick={() => decision.mutate(false)}>拒绝</Button>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <MfButton size="sm" disabled={busy} onClick={() => decision.mutate(false)}>拒绝</MfButton>
             {!crossDevice && !card.device_name && device.id !== FREE_CHAT_ID && !device.revoked && (
-              <Button size="xs" variant="light" color="orange" disabled={busy} onClick={() => approveAll.mutate()}>
+              <MfButton
+                size="sm"
+                disabled={busy}
+                style={{ background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'transparent' }}
+                onClick={() => approveAll.mutate()}
+              >
                 确认并免确认
-              </Button>
+              </MfButton>
             )}
-            <Button size="xs" disabled={busy} onClick={() => decision.mutate(true)}>确认执行</Button>
-          </Group>
+            <MfButton size="sm" variant="primary" disabled={busy} onClick={() => decision.mutate(true)}>确认执行</MfButton>
+          </div>
         )}
 
         {(decision.isError || approveAll.isError) && (
-          <Alert color="red" variant="light">{errorText(decision.error ?? approveAll.error)}</Alert>
+          <MfAlert tone="danger">{errorText(decision.error ?? approveAll.error)}</MfAlert>
         )}
-      </Stack>
-    </Card>
+      </div>
+    </div>
   )
 }

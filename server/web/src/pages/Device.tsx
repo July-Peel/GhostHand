@@ -1,23 +1,6 @@
 import { useState } from 'react'
+import type { ReactNode } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import {
-  ActionIcon,
-  Alert,
-  Badge,
-  Button,
-  Card,
-  Code,
-  Container,
-  Group,
-  SimpleGrid,
-  Stack,
-  Switch,
-  Text,
-  TextInput,
-  Title,
-} from '@mantine/core'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
 import { AlertCircle, Check, Pencil, Trash2, X } from 'lucide-react'
 import { api, devicesKey, errorText, messagesKey } from '../api'
 import type { Device, Session } from '../api'
@@ -27,15 +10,17 @@ import { BrowserExtensionSection, DeviceOperations, SSHSection } from '../agent-
 import { RDPSection } from '../rdp-ui'
 import { isDeviceProbeEligibleClient } from '../services/probes'
 import { deviceProbePath, useRouter } from '../app/router'
+import { MfAlert, MfBadge, MfButton, MfInput, MfModal, MfSpinner, MfSwitch } from '../ui/Primitives'
+import { notifications } from '../ui/Toast'
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
-function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
+function InfoRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <Stack gap={2}>
-      <Text size="xs" c="dimmed">{label}</Text>
-      <div>{children}</div>
-    </Stack>
+    <div className="flex flex-col gap-0.5 min-w-0">
+      <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>{label}</div>
+      <div className="text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>{children}</div>
+    </div>
   )
 }
 
@@ -51,6 +36,7 @@ export function DevicePage({
   const { navigate } = useRouter()
   const client = useQueryClient()
   const [editingName, setEditingName] = useState<string | null>(null)
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
 
   const rename = useMutation({
     mutationFn: (value: string) => api.renameDevice(device.id, value, session.csrf_token),
@@ -88,35 +74,28 @@ export function DevicePage({
   const canDelete = device.conn_state !== 'online'
   const probeEligibility = isDeviceProbeEligibleClient(device)
 
-  function openDeleteConfirm() {
-    modals.openConfirmModal({
-      title: `删除「${device.name}」`,
-      children: (
-        <Text size="sm">
-          将永久清除该设备的所有聊天记录、任务历史、探针数据与附件，无法恢复。
-        </Text>
-      ),
-      labels: { confirm: '确认删除', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => removeDevice.mutate(),
-    })
-  }
-
   return (
-    <Container size="md" py={{ base: 'md', sm: 'lg' }} px={{ base: 'sm', sm: 'md' }}>
-      <Stack gap="md">
-        <Card padding="md">
-          <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
-            <Group gap="sm" wrap="nowrap" flex={1} miw={0}>
+    <div className="mx-auto w-full max-w-[920px] px-3 py-4 sm:px-5 sm:py-6">
+      <div className="flex flex-col gap-4">
+        <div className="mf-card">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
               <DeviceIcon device={device} size="lg" />
-              <Stack gap={2} flex={1} miw={0}>
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
                 {editingName === null ? (
-                  <Group gap={6} wrap="nowrap">
-                    <Title order={4} lineClamp={1}>{device.name}</Title>
-                    <ActionIcon variant="subtle" color="gray" size="sm" aria-label="重命名" onClick={() => setEditingName(device.name)}>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <h2 className="m-0 truncate text-[17px] font-bold" style={{ color: 'var(--mf-ink)' }}>
+                      {device.name}
+                    </h2>
+                    <button
+                      type="button"
+                      className="mf-icon-btn sm ghost"
+                      aria-label="重命名"
+                      onClick={() => setEditingName(device.name)}
+                    >
                       <Pencil size={14} />
-                    </ActionIcon>
-                  </Group>
+                    </button>
+                  </div>
                 ) : (
                   <form
                     onSubmit={e => {
@@ -124,117 +103,186 @@ export function DevicePage({
                       if (!rename.isPending && editingName.trim()) rename.mutate(editingName)
                     }}
                   >
-                    <Group gap={6} wrap="nowrap">
-                      <TextInput
-                        size="xs"
-                        autoFocus
-                        aria-label="设备名称"
-                        value={editingName}
+                    <div className="flex items-center gap-1.5">
+                      <div className="min-w-0 flex-1 max-w-[280px]">
+                        <MfInput
+                          autoFocus
+                          aria-label="设备名称"
+                          value={editingName}
+                          disabled={rename.isPending}
+                          className="!min-h-[30px] !py-1 !text-[13px]"
+                          onChange={e => setEditingName(Array.from(e.currentTarget.value).slice(0, 80).join(''))}
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="mf-icon-btn sm active"
+                        disabled={rename.isPending || !editingName.trim()}
+                        aria-label="保存"
+                      >
+                        {rename.isPending ? <MfSpinner size={13} /> : <Check size={14} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="mf-icon-btn sm ghost"
                         disabled={rename.isPending}
-                        onChange={e => setEditingName(Array.from(e.currentTarget.value).slice(0, 80).join(''))}
-                      />
-                      <ActionIcon type="submit" size="sm" variant="filled" loading={rename.isPending} disabled={!editingName.trim()} aria-label="保存">
-                        <Check size={14} />
-                      </ActionIcon>
-                      <ActionIcon type="button" size="sm" variant="subtle" color="gray" disabled={rename.isPending} onClick={() => { rename.reset(); setEditingName(null) }} aria-label="取消">
+                        onClick={() => { rename.reset(); setEditingName(null) }}
+                        aria-label="取消"
+                      >
                         <X size={14} />
-                      </ActionIcon>
-                    </Group>
-                    {rename.isError && <Text size="xs" c="red" mt={4}>{errorText(rename.error)}</Text>}
+                      </button>
+                    </div>
+                    {rename.isError && (
+                      <div className="mt-1 text-[12px]" style={{ color: 'var(--mf-danger-fg)' }}>
+                        {errorText(rename.error)}
+                      </div>
+                    )}
                   </form>
                 )}
-                <Group gap={6} wrap="wrap">
-                  <Text size="xs" c="dimmed">{device.os_version} · {device.arch}</Text>
-                  <Code fz="xs">{device.id}</Code>
-                </Group>
-              </Stack>
-            </Group>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+                    {device.os_version} · {device.arch}
+                  </span>
+                  <code
+                    className="rounded-[6px] px-1.5 py-0.5 text-[11.5px]"
+                    style={{
+                      background: 'var(--mf-card-subtle)',
+                      color: 'var(--mf-muted)',
+                      fontFamily: 'var(--mf-mono)',
+                    }}
+                  >
+                    {device.id}
+                  </code>
+                </div>
+              </div>
+            </div>
             <Connection state={device.conn_state} />
-          </Group>
-        </Card>
+          </div>
+        </div>
 
-        <Card padding="md">
-          <Stack gap="md">
-            <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="md">
+        <div className="mf-card">
+          <div className="flex flex-col gap-4">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
               <InfoRow label="电量">
-                {device.battery_pct !== null ? <Battery device={device} /> : <Text size="sm" c="dimmed">—</Text>}
+                {device.battery_pct !== null
+                  ? <Battery device={device} />
+                  : <span style={{ color: 'var(--mf-muted)' }}>—</span>}
               </InfoRow>
               <InfoRow label={device.platform === 'android' ? '屏幕' : '桌面'}>
-                <Text size="sm">{desktops[device.desktop_state]}</Text>
+                <span>{desktops[device.desktop_state]}</span>
               </InfoRow>
               <InfoRow label={device.platform === 'android' ? '无障碍执行器' : '执行器'}>
-                <Text size="sm">{helpers[device.helper_state]}</Text>
+                <span>{helpers[device.helper_state]}</span>
               </InfoRow>
               <InfoRow label="分组">
-                <Text size="sm">{device.group || '未分组'}</Text>
+                <span>{device.group || '未分组'}</span>
               </InfoRow>
               <InfoRow label="最后在线">
-                <Text size="sm" className="tabular-nums">
+                <span className="tabular-nums">
                   {device.last_seen_at ? dateFormat.format(device.last_seen_at) : '—'}
-                </Text>
+                </span>
               </InfoRow>
               <InfoRow label="网络探针">
                 {probeEligibility.eligible ? (
-                  <Button variant="subtle" size="compact-xs" px={0} onClick={() => navigate(deviceProbePath(device.id))}>
+                  <button
+                    type="button"
+                    className="cursor-pointer border-0 bg-transparent p-0 text-[13.5px] font-medium hover:underline"
+                    style={{ color: 'var(--mf-accent)' }}
+                    onClick={() => navigate(deviceProbePath(device.id))}
+                  >
                     {device.probe?.enabled ? '已开启' : '未开启'}
-                  </Button>
+                  </button>
                 ) : (
-                  <Text size="sm" c="dimmed">不支持</Text>
+                  <span style={{ color: 'var(--mf-muted)' }}>不支持</span>
                 )}
               </InfoRow>
-            </SimpleGrid>
+            </div>
 
             {!device.is_demo && !device.revoked && (device.platform === 'windows' || device.platform === 'linux' || device.platform === 'android') && (
-              <Switch
-                label="免确认自动执行"
-                checked={device.auto_approve}
-                disabled={policy.isPending}
-                onChange={e => policy.mutate(e.currentTarget.checked)}
-              />
+              <div className="border-t pt-3" style={{ borderColor: 'var(--mf-border)' }}>
+                <MfSwitch
+                  label="免确认自动执行"
+                  checked={device.auto_approve}
+                  disabled={policy.isPending}
+                  onChange={checked => policy.mutate(checked)}
+                />
+              </div>
             )}
 
-            {device.is_demo && <Badge variant="outline" color="gray" w="fit-content">模拟设备</Badge>}
-          </Stack>
-        </Card>
+            {device.is_demo && (
+              <div>
+                <MfBadge tone="muted">模拟设备</MfBadge>
+              </div>
+            )}
+          </div>
+        </div>
 
         {!device.is_demo && device.platform === 'windows' && (
-          <Card padding="md"><BrowserExtensionSection device={device} session={session} /></Card>
+          <div className="mf-card"><BrowserExtensionSection device={device} session={session} /></div>
         )}
         {!device.is_demo && device.platform === 'windows' && (
-          <Card padding="md"><RDPSection device={device} session={session} /></Card>
+          <div className="mf-card"><RDPSection device={device} session={session} /></div>
         )}
         {!device.is_demo && device.ssh_managed && (
-          <Card padding="md"><SSHSection device={device} devices={devices} session={session} /></Card>
+          <div className="mf-card"><SSHSection device={device} devices={devices} session={session} /></div>
         )}
         {!device.is_demo && !device.ssh_managed && (
-          <Card padding="md"><DeviceOperations device={device} session={session} /></Card>
+          <div className="mf-card"><DeviceOperations device={device} session={session} /></div>
         )}
 
-        <Card padding="md">
-          <Group justify="space-between" align="center" wrap="wrap" gap="sm">
-            <Stack gap={2}>
-              <Text fw={600} size="sm">删除设备</Text>
-              {!canDelete && <Text size="xs" c="dimmed">需先断开连接或吊销凭证</Text>}
-            </Stack>
-            <Button
-              color="red"
-              variant="light"
-              size="xs"
-              leftSection={<Trash2 size={14} />}
+        <div className="mf-card">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col gap-0.5">
+              <div className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>删除设备</div>
+              {!canDelete && (
+                <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>需先断开连接或吊销凭证</div>
+              )}
+            </div>
+            <MfButton
+              variant="danger"
+              size="sm"
+              leftIcon={<Trash2 size={14} />}
               disabled={!canDelete || removeDevice.isPending}
               loading={removeDevice.isPending}
-              onClick={openDeleteConfirm}
+              onClick={() => setDeleteConfirmOpen(true)}
             >
               删除设备
-            </Button>
-          </Group>
+            </MfButton>
+          </div>
           {removeDevice.isError && (
-            <Alert mt="sm" color="red" icon={<AlertCircle size={15} />} variant="light">
+            <MfAlert tone="danger" icon={<AlertCircle size={15} />} className="mt-3">
               {errorText(removeDevice.error)}
-            </Alert>
+            </MfAlert>
           )}
-        </Card>
-      </Stack>
-    </Container>
+        </div>
+      </div>
+
+      <MfModal
+        opened={deleteConfirmOpen}
+        onClose={() => setDeleteConfirmOpen(false)}
+        title={`删除「${device.name}」`}
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            将永久清除该设备的所有聊天记录、任务历史、探针数据与附件，无法恢复。
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setDeleteConfirmOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="danger-solid"
+              loading={removeDevice.isPending}
+              onClick={() => {
+                setDeleteConfirmOpen(false)
+                removeDevice.mutate()
+              }}
+            >
+              确认删除
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }

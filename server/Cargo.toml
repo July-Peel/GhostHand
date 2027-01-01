@@ -20,6 +20,7 @@ argon2 = "0.5"
 axum = { version = "0.7", features = ["ws", "multipart"] }
 base64.workspace = true
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = "1"
 futures-util = "0.3"
 gh-js-host.workspace = true
 gh-music.workspace = true
@@ -39,6 +40,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle = "2"
+tar = "0.4"
 thiserror.workspace = true
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
@@ -47,6 +49,7 @@ tower = "0.5"
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 quircs = "0.10.2"

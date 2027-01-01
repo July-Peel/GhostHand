@@ -1,33 +1,23 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Accordion,
-  ActionIcon,
-  Alert,
-  Anchor,
-  Badge,
-  Button,
-  Code,
-  Group,
-  Loader,
-  NumberInput,
-  Paper,
-  PasswordInput,
-  Select,
-  SimpleGrid,
-  Stack,
-  Text,
-  Textarea,
-  TextInput,
-} from '@mantine/core'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
-import { AlertCircle, Download, RefreshCw } from 'lucide-react'
+import { AlertCircle, ChevronDown, Download, RefreshCw } from 'lucide-react'
 import { agentAPI, browserExtensionKey, connectionKey, sshKey } from './agent-api'
 import type { OperationKind, PendingHostKey, SSHAuthKind } from './agent-api'
 import { devicesKey, errorText, FREE_CHAT_ID } from './api'
 import type { Device, Session } from './api'
-import { connectionColors, connections } from './device-ui'
+import { connections } from './device-ui'
+import {
+  MfAlert,
+  MfBadge,
+  MfButton,
+  MfInput,
+  MfModal,
+  MfPasswordInput,
+  MfSelect,
+  MfSpinner,
+  MfTextarea,
+} from './ui/Primitives'
+import { notifications } from './ui/Toast'
 
 const formatDate = (time: number) => new Date(time).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'medium' })
 const platformLabels: Record<Device['platform'], string> = { windows: 'Windows', linux: 'Linux', android: 'Android', chat: '闲聊' }
@@ -36,6 +26,8 @@ export function BrowserExtensionSection({ device, session }: { device: Device; s
   const client = useQueryClient()
   const key = browserExtensionKey(device.id)
   const online = device.conn_state === 'online' || device.conn_state === 'unstable'
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false)
+
   const status = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => agentAPI.browserExtension(device.id, signal),
@@ -64,67 +56,87 @@ export function BrowserExtensionSection({ device, session }: { device: Device; s
     : data.connected ? `已连接 v${data.version}`
     : installed ? '已安装（未连接）'
     : data.registered || data.bundle_present ? '存在残留' : '未安装'
-  const tone = online && !status.isFetching && !status.isError
-    ? data?.connected ? 'teal' : installed || leftovers ? 'yellow' : 'gray'
-    : 'gray'
-
-  function confirmUninstall() {
-    modals.openConfirmModal({
-      title: '卸载 Chrome 插件',
-      children: <Text size="sm">确认卸载该设备上的 GhostHand Chrome 扩展并清理注册表？</Text>,
-      labels: { confirm: '确认卸载', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => change.mutate('uninstall'),
-    })
-  }
+  const tone: 'ok' | 'warn' | 'muted' = online && !status.isFetching && !status.isError
+    ? data?.connected ? 'ok' : installed || leftovers ? 'warn' : 'muted'
+    : 'muted'
 
   return (
-    <Stack gap="sm">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Group gap="xs">
-          <Text fw={600} size="sm">Chrome 插件</Text>
-          <Badge size="xs" variant="dot" color={tone}>{summary}</Badge>
-        </Group>
-        <ActionIcon
-          variant="subtle"
-          color="gray"
-          size="sm"
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>Chrome 插件</span>
+          <MfBadge size="sm" dot tone={tone}>{summary}</MfBadge>
+        </div>
+        <button
+          type="button"
+          className="mf-icon-btn sm ghost"
           disabled={!online || status.isFetching || change.isPending}
           onClick={() => void status.refetch()}
           aria-label="刷新 Chrome 插件状态"
         >
-          <RefreshCw size={14} />
-        </ActionIcon>
-      </Group>
+          <RefreshCw size={14} className={status.isFetching ? 'mf-spin' : ''} />
+        </button>
+      </div>
 
-      <Group gap="xs" wrap="wrap">
-        <Button
-          variant="default"
-          size="xs"
+      <div className="flex flex-wrap items-center gap-2">
+        <MfButton
+          size="sm"
           loading={change.isPending && change.variables === 'install'}
           disabled={busy || installed || locked || device.helper_state !== 'ready'}
           onClick={() => change.mutate('install')}
         >
           {installed ? '已安装' : '安装插件'}
-        </Button>
-        <Button
-          variant="light"
-          color="red"
-          size="xs"
+        </MfButton>
+        <MfButton
+          variant="danger"
+          size="sm"
           loading={change.isPending && change.variables === 'uninstall'}
           disabled={busy || (!installed && !leftovers)}
-          onClick={confirmUninstall}
+          onClick={() => setConfirmUninstallOpen(true)}
         >
           卸载
-        </Button>
-      </Group>
+        </MfButton>
+      </div>
 
-      {online && !installed && locked && <Text size="xs" c="dimmed">请先解锁桌面后再安装</Text>}
-      {online && !installed && !locked && device.helper_state !== 'ready' && <Text size="xs" c="dimmed">等待执行器就绪</Text>}
-      {online && status.isError && <Alert color="red" variant="light">{errorText(status.error)}</Alert>}
-      {data?.error && online && !status.isFetching && !status.isError && <Text size="xs" c="red">{data.error}</Text>}
-      {change.isError && <Alert color="red" variant="light">{errorText(change.error)}</Alert>}
-    </Stack>
+      {online && !installed && locked && (
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>请先解锁桌面后再安装</div>
+      )}
+      {online && !installed && !locked && device.helper_state !== 'ready' && (
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>等待执行器就绪</div>
+      )}
+      {online && status.isError && <MfAlert tone="danger">{errorText(status.error)}</MfAlert>}
+      {data?.error && online && !status.isFetching && !status.isError && (
+        <div className="text-[12px]" style={{ color: 'var(--mf-danger-fg)' }}>{data.error}</div>
+      )}
+      {change.isError && <MfAlert tone="danger">{errorText(change.error)}</MfAlert>}
+
+      <MfModal
+        opened={confirmUninstallOpen}
+        onClose={() => setConfirmUninstallOpen(false)}
+        title="卸载 Chrome 插件"
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            确认卸载该设备上的 GhostHand Chrome 扩展并清理注册表？
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setConfirmUninstallOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="danger-solid"
+              loading={change.isPending && change.variables === 'uninstall'}
+              onClick={() => {
+                setConfirmUninstallOpen(false)
+                change.mutate('uninstall')
+              }}
+            >
+              确认卸载
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }
 
@@ -185,44 +197,54 @@ export function SSHFeedback({ connection, busy }: { connection: ReturnType<typeo
   return (
     <>
       {error && (
-        <Alert color="red" variant="light" icon={<AlertCircle size={15} />}>
+        <MfAlert tone="danger" icon={<AlertCircle size={15} />}>
           {errorText(error)}
-        </Alert>
+        </MfAlert>
       )}
       {pending && data && !status.isError ? (
-        <Alert color="yellow" variant="light" title="确认主机指纹" key={pending.generation}>
-          <Stack gap="xs">
-            <Text size="xs">
-              <Code fz="xs">{data.username}@{data.host}:{data.port}</Code>
-            </Text>
-            <Code block fz="xs">{pending.host_key_fp}</Code>
-            <Group gap="xs">
-              <Button size="compact-xs" disabled={busy || status.isFetching} onClick={() => action.mutate(pending)}>
+        <MfAlert tone="warn" title="确认主机指纹" key={pending.generation}>
+          <div className="flex flex-col gap-2 mt-1">
+            <div className="text-[12px]">
+              <code
+                className="rounded-[5px] px-1.5 py-0.5"
+                style={{ background: 'var(--mf-card)', color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+              >
+                {data.username}@{data.host}:{data.port}
+              </code>
+            </div>
+            <pre
+              className="m-0 overflow-x-auto rounded-[8px] px-2.5 py-2 text-[11.5px]"
+              style={{ background: 'var(--mf-card)', color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+            >
+              {pending.host_key_fp}
+            </pre>
+            <div className="flex items-center gap-2">
+              <MfButton size="xs" variant="primary" disabled={busy || status.isFetching} onClick={() => action.mutate(pending)}>
                 信任并连接
-              </Button>
-              <Button size="compact-xs" variant="subtle" color="gray" disabled={busy} onClick={() => action.mutate('disconnect')}>
+              </MfButton>
+              <MfButton size="xs" variant="ghost" disabled={busy} onClick={() => action.mutate('disconnect')}>
                 取消
-              </Button>
-            </Group>
-          </Stack>
-        </Alert>
+              </MfButton>
+            </div>
+          </div>
+        </MfAlert>
       ) : !error && waiting ? (
-        <Group gap="xs">
-          <Loader size="xs" />
-          <Text size="xs" c="dimmed">
+        <div className="flex items-center gap-2">
+          <MfSpinner size={14} />
+          <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
             {phase === 'reconnecting' && data?.keep_connected
               ? data.retry_at && data.retry_at > Date.now()
                 ? 'SSH 已断开，将于 ' + new Date(data.retry_at).toLocaleTimeString() + ' 第 ' + (data.retry_count || 1) + ' 次重连'
                 : 'SSH 已断开，等待发起节点在线后自动重连…'
               : '正在建立 SSH 连接…'}
-          </Text>
-        </Group>
+          </span>
+        </div>
       ) : !error && reason ? (
-        <Alert color="red" variant="light" icon={<AlertCircle size={15} />}>
+        <MfAlert tone="danger" icon={<AlertCircle size={15} />}>
           {sshErrors[reason] ?? reason}
-        </Alert>
+        </MfAlert>
       ) : !error && !data?.enabled && !phase && action.data?.phase === 'awaiting_host_key' ? (
-        <Text size="xs" c="dimmed">{action.data.message}</Text>
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>{action.data.message}</div>
       ) : null}
     </>
   )
@@ -235,19 +257,20 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
   const { status, action } = connection
   const hostAgents = devices.filter(d => (d.platform === 'linux' || d.platform === 'windows') && !d.is_demo && !d.revoked && !d.ssh_managed && d.id !== FREE_CHAT_ID && d.id !== device.id)
   const [host, setHost] = useState('')
-  const [port, setPort] = useState<number | string>(22)
+  const [port, setPort] = useState<string>('22')
   const [username, setUsername] = useState('')
   const [authKind, setAuthKind] = useState<SSHAuthKind>('password')
   const [secret, setSecret] = useState('')
   const [hostAgentID, setHostAgentID] = useState('')
   const [editingInit, setEditingInit] = useState(false)
+  const [editOpen, setEditOpen] = useState(false)
 
   const data = status.data
   useEffect(() => {
     if (!data || editingInit) return
     setEditingInit(true)
     setHost(data.host)
-    setPort(data.port)
+    setPort(String(data.port))
     setUsername(data.username)
     setAuthKind(data.auth_kind)
     setHostAgentID(data.host_agent_id)
@@ -276,86 +299,140 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
   const busy = action.isPending || save.isPending || !!device.revoked
 
   return (
-    <Stack gap="sm">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Text fw={600} size="sm">SSH 连接</Text>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>SSH 连接</span>
         {data && (
-          <Group gap="xs">
-            <Button
-              size="xs"
-              variant="default"
+          <div className="flex items-center gap-2">
+            <MfButton
+              size="sm"
               loading={action.isPending && action.variables !== 'disconnect'}
               disabled={busy}
               onClick={() => action.mutate('connect')}
             >
               {device.conn_state === 'online' || device.conn_state === 'unstable' ? '重连' : '连接'}
-            </Button>
-            <Button
-              size="xs"
-              variant="subtle"
-              color="gray"
+            </MfButton>
+            <MfButton
+              size="sm"
+              variant="ghost"
               loading={action.isPending && action.variables === 'disconnect'}
               disabled={busy || !(data.enabled || data.keep_connected || data.phase === 'connecting' || data.phase === 'authenticating')}
               onClick={() => action.mutate('disconnect')}
             >
               断开
-            </Button>
-          </Group>
+            </MfButton>
+          </div>
         )}
-      </Group>
+      </div>
 
-      {status.isPending && <Loader size="xs" />}
+      {status.isPending && <MfSpinner size={15} />}
       <SSHFeedback connection={connection} busy={busy} />
 
       {data && (
         <>
-          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-            <Group gap={6}><Text size="xs" c="dimmed">地址</Text><Code fz="xs">{data.username}@{data.host}:{data.port}</Code></Group>
-            <Group gap={6}><Text size="xs" c="dimmed">发起节点</Text><Text size="xs">{data.host_agent_id ? (data.host_agent_name || data.host_agent_id) : '服务端直连'}</Text></Group>
-          </SimpleGrid>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 text-[12.5px]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span style={{ color: 'var(--mf-muted)' }}>地址</span>
+              <code
+                className="rounded-[6px] px-1.5 py-0.5 text-[11.5px] truncate"
+                style={{ background: 'var(--mf-card-subtle)', color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+              >
+                {data.username}@{data.host}:{data.port}
+              </code>
+            </div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span style={{ color: 'var(--mf-muted)' }}>发起节点</span>
+              <span style={{ color: 'var(--mf-ink)' }}>
+                {data.host_agent_id ? (data.host_agent_name || data.host_agent_id) : '服务端直连'}
+              </span>
+            </div>
+          </div>
           {data.enabled && data.sftp_available === false && (
-            <Alert color="yellow" variant="light">目标未通过 SFTP 检查。终端和命令仍可使用，请检查远端文件子系统。</Alert>
+            <MfAlert tone="warn">目标未通过 SFTP 检查。终端和命令仍可使用，请检查远端文件子系统。</MfAlert>
           )}
           {data.host_key_fp && (
-            <Group gap={6}><Text size="xs" c="dimmed">指纹</Text><Code fz="xs">{data.host_key_fp}</Code></Group>
+            <div className="flex items-center gap-1.5 text-[12.5px] min-w-0">
+              <span className="flex-none" style={{ color: 'var(--mf-muted)' }}>指纹</span>
+              <code
+                className="rounded-[6px] px-1.5 py-0.5 text-[11.5px] break-all"
+                style={{ background: 'var(--mf-card-subtle)', color: 'var(--mf-ink)', fontFamily: 'var(--mf-mono)' }}
+              >
+                {data.host_key_fp}
+              </code>
+            </div>
           )}
 
-          <Accordion variant="separated" radius="sm">
-            <Accordion.Item value="ssh-edit">
-              <Accordion.Control>
-                <Text size="xs" fw={500}>编辑配置与凭据</Text>
-              </Accordion.Control>
-              <Accordion.Panel>
+          <div
+            className="overflow-hidden rounded-[12px] border"
+            style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card-subtle)' }}
+          >
+            <button
+              type="button"
+              className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 py-2.5 text-left text-[12.5px] font-medium"
+              style={{ color: 'var(--mf-ink)' }}
+              aria-expanded={editOpen}
+              onClick={() => setEditOpen(v => !v)}
+            >
+              <span>编辑配置与凭据</span>
+              <ChevronDown
+                size={15}
+                style={{
+                  color: 'var(--mf-muted)',
+                  transform: editOpen ? 'rotate(180deg)' : undefined,
+                  transition: 'transform 0.16s ease',
+                }}
+              />
+            </button>
+            {editOpen && (
+              <div className="border-t px-3.5 py-3" style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}>
                 <form onSubmit={e => { e.preventDefault(); if (!busy) save.mutate() }}>
-                  <Stack gap="xs">
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-                      <TextInput size="xs" label="主机地址" value={host} onChange={e => setHost(e.currentTarget.value)} required />
-                      <NumberInput size="xs" label="端口" min={1} max={65535} value={port} onChange={setPort} required />
-                    </SimpleGrid>
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-                      <TextInput size="xs" label="用户名" value={username} onChange={e => setUsername(e.currentTarget.value)} required />
-                      <Select
-                        size="xs"
+                  <div className="flex flex-col gap-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <MfInput label="主机地址" value={host} onChange={e => setHost(e.currentTarget.value)} required />
+                      <MfInput
+                        type="number"
+                        label="端口"
+                        min={1}
+                        max={65535}
+                        value={port}
+                        onChange={e => setPort(e.currentTarget.value)}
+                        required
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <MfInput label="用户名" value={username} onChange={e => setUsername(e.currentTarget.value)} required />
+                      <MfSelect
                         label="认证方式"
                         value={authKind}
-                        onChange={v => v && setAuthKind(v as SSHAuthKind)}
-                        data={[
+                        onChange={e => setAuthKind(e.currentTarget.value as SSHAuthKind)}
+                        options={[
                           { value: 'password', label: '密码' },
                           { value: 'private_key', label: 'SSH 私钥' },
                         ]}
                       />
-                    </SimpleGrid>
+                    </div>
                     {authKind === 'password' ? (
-                      <PasswordInput size="xs" label="新密码" placeholder="留空保持不变" autoComplete="new-password" value={secret} onChange={e => setSecret(e.currentTarget.value)} />
+                      <MfPasswordInput
+                        label="新密码"
+                        placeholder="留空保持不变"
+                        autoComplete="new-password"
+                        value={secret}
+                        onChange={e => setSecret(e.currentTarget.value)}
+                      />
                     ) : (
-                      <Textarea size="xs" label="新私钥" placeholder="留空保持不变" minRows={3} value={secret} onChange={e => setSecret(e.currentTarget.value)} />
+                      <MfTextarea
+                        label="新私钥"
+                        placeholder="留空保持不变"
+                        rows={3}
+                        value={secret}
+                        onChange={e => setSecret(e.currentTarget.value)}
+                      />
                     )}
-                    <Select
-                      size="xs"
+                    <MfSelect
                       label="发起节点"
                       value={hostAgentID}
-                      onChange={v => setHostAgentID(v ?? '')}
-                      data={[
+                      onChange={e => setHostAgentID(e.currentTarget.value)}
+                      options={[
                         { value: '', label: '服务端直连' },
                         ...hostAgents.map(agent => ({
                           value: agent.id,
@@ -363,20 +440,20 @@ export function SSHSection({ device, devices, session }: { device: Device; devic
                         })),
                       ]}
                     />
-                    {save.isError && <Alert color="red" variant="light">{errorText(save.error)}</Alert>}
-                    <Group justify="flex-end">
-                      <Button size="xs" type="submit" loading={save.isPending} disabled={busy || !host.trim() || !username.trim()}>
+                    {save.isError && <MfAlert tone="danger">{errorText(save.error)}</MfAlert>}
+                    <div className="flex justify-end">
+                      <MfButton size="sm" variant="primary" type="submit" loading={save.isPending} disabled={busy || !host.trim() || !username.trim()}>
                         保存配置
-                      </Button>
-                    </Group>
-                  </Stack>
+                      </MfButton>
+                    </div>
+                  </div>
                 </form>
-              </Accordion.Panel>
-            </Accordion.Item>
-          </Accordion>
+              </div>
+            )}
+          </div>
         </>
       )}
-    </Stack>
+    </div>
   )
 }
 
@@ -408,10 +485,14 @@ function operationPending(state: keyof typeof operationStates) {
   return state === 'queued' || state === 'accepted' || state === 'running'
 }
 
+type ConfirmOpKind = 'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | 'clear'
+
 export function DeviceOperations({ device, session }: { device: Device; session: Session }) {
   const client = useQueryClient()
   const key = connectionKey(device.id)
-  const [hours, setHours] = useState<number | string>(4)
+  const [hours, setHours] = useState<string>('4')
+  const [confirmKind, setConfirmKind] = useState<ConfirmOpKind | null>(null)
+
   const history = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => agentAPI.history(device.id, signal),
@@ -446,157 +527,201 @@ export function DeviceOperations({ device, session }: { device: Device; session:
   const online = device.conn_state === 'online'
   const maintenancePending = updatePending || outstanding('android.apk_update') || outstanding('device.reboot')
 
-  function confirmOp(kind: 'revoke' | 'agent.rollback' | 'agent.uninstall' | 'device.reboot' | 'clear') {
-    const map = {
-      'agent.uninstall': { title: '卸载节点', body: `节点将删除服务、程序及本地配置，需重新安装配对。`, color: 'red' },
-      'device.reboot': { title: '重启手机', body: `确定重启「${device.name}」？`, color: 'orange' },
-      'clear': { title: '清除运维记录', body: '将清除已结束的运维记录与日志。', color: 'red' },
-      'revoke': { title: '吊销凭证', body: '将立即断开设备，需重新配对或恢复接入。', color: 'red' },
-      'agent.rollback': { title: '回滚版本', body: '将重启 Core 并恢复上一版本。', color: 'orange' },
-    }[kind]
-    modals.openConfirmModal({
-      title: map.title,
-      children: <Text size="sm">{map.body}</Text>,
-      labels: { confirm: '确认', cancel: '取消' },
-      confirmProps: { color: map.color },
-      onConfirm: () => action.mutate(kind),
-    })
-  }
+  const confirmConfig = confirmKind
+    ? {
+        'agent.uninstall': { title: '卸载节点', body: '节点将删除服务、程序及本地配置，需重新安装配对。', danger: true },
+        'device.reboot': { title: '重启手机', body: `确定重启「${device.name}」？`, danger: false },
+        'clear': { title: '清除运维记录', body: '将清除已结束的运维记录与日志。', danger: true },
+        'revoke': { title: '吊销凭证', body: '将立即断开设备，需重新配对或恢复接入。', danger: true },
+        'agent.rollback': { title: '回滚版本', body: '将重启 Core 并恢复上一版本。', danger: false },
+      }[confirmKind]
+    : null
 
   return (
-    <Stack gap="sm">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Group gap="xs">
-          <Text fw={600} size="sm">远程运维</Text>
-          {data?.version && <Badge size="xs" variant="default">Core {data.version}</Badge>}
-        </Group>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>远程运维</span>
+          {data?.version && <MfBadge size="sm" tone="muted">Core {data.version}</MfBadge>}
+        </div>
         {data?.revoked && (
-          <Group gap="xs">
-            <Badge size="xs" color="red">凭证已吊销</Badge>
-            <Button size="compact-xs" variant="light" disabled={action.isPending} onClick={() => action.mutate('restore')}>
+          <div className="flex items-center gap-2">
+            <MfBadge size="sm" tone="danger">凭证已吊销</MfBadge>
+            <MfButton size="xs" variant="ok" disabled={action.isPending} onClick={() => action.mutate('restore')}>
               恢复接入
-            </Button>
-          </Group>
+            </MfButton>
+          </div>
         )}
-      </Group>
+      </div>
 
-      {history.isPending && <Loader size="xs" />}
+      {history.isPending && <MfSpinner size={15} />}
       {history.isError && (
-        <Alert color="red" variant="light">
-          <Group justify="space-between">
-            <Text size="xs">{errorText(history.error)}</Text>
-            <Button size="compact-xs" variant="subtle" onClick={() => void history.refetch()}>重试</Button>
-          </Group>
-        </Alert>
+        <MfAlert tone="danger">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px]">{errorText(history.error)}</span>
+            <MfButton size="xs" variant="ghost" onClick={() => void history.refetch()}>重试</MfButton>
+          </div>
+        </MfAlert>
       )}
 
-      <Group gap="xs" wrap="wrap" align="flex-end">
-        <NumberInput
-          size="xs"
-          w={90}
-          min={1}
-          max={168}
-          suffix="h"
-          aria-label="日志小时数"
-          value={hours}
-          onChange={setHours}
-        />
-        <Button size="xs" variant="default" disabled={busy || outstanding('log.collect')} onClick={() => action.mutate('log.collect')}>
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex w-[84px] items-center">
+          <input
+            type="number"
+            min={1}
+            max={168}
+            aria-label="日志小时数"
+            value={hours}
+            onChange={e => setHours(e.currentTarget.value)}
+            className="mf-field-input !min-h-[29px] !py-1 !pl-2.5 !pr-6 !text-[12px] tabular-nums"
+          />
+          <span
+            className="pointer-events-none absolute right-2.5 text-[11.5px]"
+            style={{ color: 'var(--mf-muted)' }}
+          >
+            h
+          </span>
+        </div>
+        <MfButton size="sm" disabled={busy || outstanding('log.collect')} onClick={() => action.mutate('log.collect')}>
           拉取日志
-        </Button>
+        </MfButton>
         {supportsMaintenance && (
-          <Button
-            size="xs"
-            variant="default"
+          <MfButton
+            size="sm"
             loading={updatePending || (action.isPending && action.variables === 'agent.update')}
             disabled={busy || !data?.can_update || !online || maintenancePending || outstanding('agent.restart') || outstanding('agent.rollback')}
             onClick={() => action.mutate('agent.update')}
           >
             {android ? '升级 Core' : '升级节点'}
-          </Button>
+          </MfButton>
         )}
-        <Button size="xs" variant="default" disabled={busy || maintenancePending || outstanding('agent.restart')} onClick={() => action.mutate('agent.restart')}>
+        <MfButton size="sm" disabled={busy || maintenancePending || outstanding('agent.restart')} onClick={() => action.mutate('agent.restart')}>
           重启 Core
-        </Button>
+        </MfButton>
         {(device.platform === 'windows' || android) && (
-          <Button size="xs" variant="default" disabled={busy || maintenancePending || outstanding('helper.restart')} onClick={() => action.mutate('helper.restart')}>
+          <MfButton size="sm" disabled={busy || maintenancePending || outstanding('helper.restart')} onClick={() => action.mutate('helper.restart')}>
             {android ? '重启 APK' : '重启执行器'}
-          </Button>
+          </MfButton>
         )}
         {android && (
           <>
-            <Button size="xs" variant="default" disabled={busy || !online || !data?.can_update || maintenancePending} onClick={() => action.mutate('android.apk_update')}>
+            <MfButton size="sm" disabled={busy || !online || !data?.can_update || maintenancePending} onClick={() => action.mutate('android.apk_update')}>
               升级 APK
-            </Button>
-            <Button size="xs" variant="default" disabled={busy || !online || outstanding('device.wake')} onClick={() => action.mutate('device.wake')}>
+            </MfButton>
+            <MfButton size="sm" disabled={busy || !online || outstanding('device.wake')} onClick={() => action.mutate('device.wake')}>
               唤醒
-            </Button>
-            <Button size="xs" variant="default" disabled={busy || !online || outstanding('device.screen_off')} onClick={() => action.mutate('device.screen_off')}>
+            </MfButton>
+            <MfButton size="sm" disabled={busy || !online || outstanding('device.screen_off')} onClick={() => action.mutate('device.screen_off')}>
               熄屏
-            </Button>
-            <Button size="xs" variant="light" color="orange" disabled={busy || !online || maintenancePending} onClick={() => confirmOp('device.reboot')}>
+            </MfButton>
+            <MfButton
+              size="sm"
+              disabled={busy || !online || maintenancePending}
+              style={{ background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'transparent' }}
+              onClick={() => setConfirmKind('device.reboot')}
+            >
               重启手机
-            </Button>
+            </MfButton>
           </>
         )}
         {device.platform === 'windows' && (
-          <Button size="xs" variant="default" disabled={busy || updatePending || outstanding('agent.rollback')} onClick={() => confirmOp('agent.rollback')}>
+          <MfButton size="sm" disabled={busy || updatePending || outstanding('agent.rollback')} onClick={() => setConfirmKind('agent.rollback')}>
             回滚
-          </Button>
+          </MfButton>
         )}
-        <Button size="xs" variant="subtle" color="red" disabled={busy} onClick={() => confirmOp('revoke')}>
+        <MfButton size="sm" variant="danger" disabled={busy} onClick={() => setConfirmKind('revoke')}>
           吊销
-        </Button>
+        </MfButton>
         {supportsMaintenance && (
-          <Button
-            size="xs"
-            variant="light"
-            color="red"
+          <MfButton
+            size="sm"
+            variant="danger"
             disabled={busy || !data?.can_uninstall || data.operations.some(op => operationPending(op.state))}
-            onClick={() => confirmOp('agent.uninstall')}
+            onClick={() => setConfirmKind('agent.uninstall')}
           >
             卸载
-          </Button>
+          </MfButton>
         )}
         {hasClearableOperations && (
-          <Button size="xs" variant="subtle" color="gray" disabled={action.isPending} onClick={() => confirmOp('clear')}>
+          <MfButton size="sm" variant="ghost" disabled={action.isPending} onClick={() => setConfirmKind('clear')}>
             清除记录
-          </Button>
+          </MfButton>
         )}
-      </Group>
+      </div>
 
-      {action.isError && <Alert color="red" variant="light">{errorText(action.error)}</Alert>}
+      {action.isError && <MfAlert tone="danger">{errorText(action.error)}</MfAlert>}
 
       {data && data.operations.length > 0 && (
-        <Stack gap={6}>
+        <div className="flex flex-col gap-1.5">
           {data.operations.map(op => {
-            const stateColor = op.state === 'succeeded' ? 'teal' : op.state === 'failed' ? 'red' : operationPending(op.state) ? 'indigo' : 'gray'
+            const stateTone: 'ok' | 'danger' | 'info' | 'muted' = op.state === 'succeeded'
+              ? 'ok'
+              : op.state === 'failed'
+                ? 'danger'
+                : operationPending(op.state)
+                  ? 'info'
+                  : 'muted'
             return (
-              <Paper key={op.id} withBorder p="xs" radius="sm">
-                <Group justify="space-between" wrap="wrap" gap="xs">
-                  <Group gap="xs">
-                    <Text size="xs" fw={600}>{operationNames[op.kind]}</Text>
-                    <Badge size="xs" color={stateColor}>
+              <div key={op.id} className="mf-card-subtle !py-2 !px-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className="text-[12.5px] font-semibold" style={{ color: 'var(--mf-ink)' }}>
+                      {operationNames[op.kind]}
+                    </span>
+                    <MfBadge size="sm" tone={stateTone}>
                       {op.kind === 'agent.uninstall' && op.state === 'succeeded' ? '已接管清理' : operationStates[op.state]}
-                    </Badge>
+                    </MfBadge>
                     {op.detail && (op.state === 'failed' || op.state === 'unknown' || op.kind === 'agent.update' || op.kind === 'android.apk_update') && (
-                      <Text size="xs" c="dimmed">{op.detail}</Text>
+                      <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>{op.detail}</span>
                     )}
-                  </Group>
-                  <Group gap="xs">
-                    <Text size="xs" c="dimmed" className="tabular-nums">{formatDate(op.finished_at ?? op.created_at)}</Text>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <span className="text-[12px] tabular-nums" style={{ color: 'var(--mf-muted)' }}>
+                      {formatDate(op.finished_at ?? op.created_at)}
+                    </span>
                     {op.log_available && (
-                      <Anchor href={agentAPI.logURL(device.id, op.id)} size="xs">
-                        <Group gap={3}><Download size={12} />日志</Group>
-                      </Anchor>
+                      <a
+                        href={agentAPI.logURL(device.id, op.id)}
+                        className="inline-flex items-center gap-1 text-[12px] font-medium hover:underline"
+                        style={{ color: 'var(--mf-accent)' }}
+                      >
+                        <Download size={12} />
+                        日志
+                      </a>
                     )}
-                  </Group>
-                </Group>
-              </Paper>
+                  </div>
+                </div>
+              </div>
             )
           })}
-        </Stack>
+        </div>
       )}
-    </Stack>
+
+      <MfModal
+        opened={confirmConfig !== null}
+        onClose={() => setConfirmKind(null)}
+        title={confirmConfig?.title}
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>{confirmConfig?.body}</p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setConfirmKind(null)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant={confirmConfig?.danger ? 'danger-solid' : 'primary'}
+              loading={action.isPending}
+              onClick={() => {
+                const target = confirmKind
+                setConfirmKind(null)
+                if (target) action.mutate(target)
+              }}
+            >
+              确认
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }

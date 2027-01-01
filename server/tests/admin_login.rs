@@ -313,7 +313,7 @@ async fn direct_mcp_only_accepts_bearer_clients_from_the_configured_peer() {
     let srv = spawn_server(config).await.unwrap();
     let auth = &srv.state.auth;
     let session = auth
-        .login(PASSWORD, None, "127.0.0.1", "test")
+        .login(PASSWORD, None, false, "127.0.0.1", "test")
         .await
         .unwrap();
     let (_, token) = auth.issue_mcp_token(&session).await.unwrap();
@@ -429,4 +429,133 @@ async fn bootstrap_fails_closed_for_missing_or_blocked_password() {
     config.password_blocklist = Some(file);
     config.admin_password = PASSWORD.into();
     assert!(ghosthand_server::init_app(config).await.is_err());
+}
+
+#[tokio::test]
+async fn remembered_session_survives_idle_and_renews_on_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ServerConfig::for_test(dir.path().into());
+    config.admin_password = PASSWORD.into();
+    let srv = spawn_server(config).await.unwrap();
+    let base = format!("http://{}/api", srv.local_addr);
+    let web = Client::builder().cookie_store(true).build().unwrap();
+
+    let response = web
+        .post(format!("{base}/login"))
+        .json(&json!({"password": PASSWORD, "remember": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    assert!(
+        cookie.contains("HttpOnly")
+            && cookie.contains("SameSite=Strict")
+            && cookie.contains("Max-Age=2592000")
+    );
+    let info: Value = response.json().await.unwrap();
+    let csrf = info["csrf_token"].as_str().unwrap().to_owned();
+
+    let db = &srv.state.stores.main;
+    // Simulate closing the tab for 2 hours: idle timeout must not invalidate persistent sessions,
+    // while sensitive endpoints still require recent password verification.
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE sessions SET last_activity=last_activity-7200000, verified_at=verified_at-301000",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    srv.state.auth.expire_sessions().await.unwrap();
+    assert_eq!(
+        web.get(format!("{base}/session")).send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(
+        web.get(format!("{base}/pairing")).send().await.unwrap().status(),
+        428
+    );
+
+    // When a persistent session crosses the halfway mark (< 15 days left),
+    // real user activity slides expires_at back to 30 days and refreshes Set-Cookie.
+    let five_days_ms = 5 * 24 * 3600 * 1000i64;
+    let now = gh_protocol::now_unix_ms();
+    db.write(move |tx| {
+        tx.execute("UPDATE sessions SET expires_at=?1", [now + five_days_ms])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let act = web
+        .post(format!("{base}/session/activity"))
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act.status(), 204);
+    let refreshed_cookie = act.headers()["set-cookie"].to_str().unwrap();
+    assert!(refreshed_cookie.contains("Max-Age=2592000"));
+    let new_expires: i64 = db
+        .read(|c| c.query_row("SELECT expires_at FROM sessions", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert!(new_expires > now + 29 * 24 * 3600 * 1000);
+
+    // Once expires_at passes, the persistent session expires and is cleaned up.
+    db.write(move |tx| {
+        tx.execute("UPDATE sessions SET expires_at=?1", [now - 1000])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        web.get(format!("{base}/session")).send().await.unwrap().status(),
+        401
+    );
+    srv.state.auth.expire_sessions().await.unwrap();
+    let remaining: i64 = db
+        .read(|c| c.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0)))
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+    let expired_logs: i64 = db
+        .read(|c| {
+            c.query_row(
+                "SELECT count(*) FROM audit_logs WHERE action='auth.expired'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(expired_logs, 1);
+
+    // Explicit logout immediately revokes a persistent session.
+    let relogin: Value = web
+        .post(format!("{base}/login"))
+        .json(&json!({"password": PASSWORD, "remember": true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        web.post(format!("{base}/logout"))
+            .header("X-CSRF-Token", relogin["csrf_token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        web.get(format!("{base}/session")).send().await.unwrap().status(),
+        401
+    );
+    srv.stop().await;
 }

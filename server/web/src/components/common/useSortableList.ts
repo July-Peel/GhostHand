@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, RefObject } from 'react'
-import { useDrag, useReducedMotion, useWindowEvent } from '@mantine/hooks'
 
 const DRAG_THRESHOLD_PX = 5
 const SWAP_COOLDOWN_MS = 160
@@ -46,6 +45,23 @@ function arrayMove<T>(list: readonly T[], from: number, to: number): T[] {
   return next
 }
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() =>
+    typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches)
+    setReduced(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  return reduced
+}
+
 export function useSortableList<T>({
   items,
   getId,
@@ -56,14 +72,16 @@ export function useSortableList<T>({
   onCommit,
   onBlockedDrop,
 }: UseSortableListOptions<T>) {
-  const reducedMotion = useReducedMotion()
+  const reducedMotion = usePrefersReducedMotion()
   const [draftIds, setDraftIds] = useState<string[] | null>(null)
   const [activeDrag, setActiveDrag] = useState<ActiveDragSnapshot<T> | null>(null)
 
+  const containerElRef = useRef<HTMLElement | null>(null)
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map())
   const prevRectsRef = useRef<Map<string, DOMRect>>(new Map())
   const overlayRef = useRef<HTMLDivElement | null>(null)
   const justDraggedAtRef = useRef<number>(0)
+  const cleanupDragListenersRef = useRef<(() => void) | null>(null)
 
   const pressedRef = useRef<{
     id: string
@@ -138,6 +156,10 @@ export function useSortableList<T>({
     return result
   }, [draftIds, items, itemsById, getId])
 
+  const registerContainer = useCallback((el: HTMLElement | null) => {
+    containerElRef.current = el
+  }, [])
+
   const registerOverlay = useCallback((el: HTMLDivElement | null) => {
     overlayRef.current = el
     const s = sessionRef.current
@@ -196,6 +218,7 @@ export function useSortableList<T>({
 
   useEffect(() => {
     return () => {
+      cleanupDragListenersRef.current?.()
       stopAutoScroll()
       document.body.style.cursor = ''
     }
@@ -329,105 +352,26 @@ export function useSortableList<T>({
     setActiveDrag(null)
   }, [stopAutoScroll])
 
-  // Native Mantine v9 useWindowEvent for Escape cancellation.
-  useWindowEvent('keydown', e => {
-    if (e.key === 'Escape' && sessionRef.current) {
+  useEffect(() => {
+    if (disabled && sessionRef.current) {
       const cancelFn = sessionRef.current.cancel
       finishSession(false)
       cancelFn()
     }
-  })
+  }, [disabled, finishSession])
 
-  // Native Mantine v9 useDrag handles pointer lifecycle, threshold, and body user-select lock.
-  const drag = useDrag(
-    state => {
-      if (state.first) {
-        const pressed = pressedRef.current
-        if (!pressed) {
-          state.cancel()
-          return
-        }
-        const { items: curItems, getId: curGetId } = latestRef.current
-        const draggedItem = curItems.find(item => curGetId(item) === pressed.id)
-        if (!draggedItem) {
-          pressedRef.current = null
-          state.cancel()
-          return
-        }
-
-        const initialIds = curItems.map(curGetId)
-        const s = {
-          id: pressed.id,
-          offsetX: pressed.offsetX,
-          offsetY: pressed.offsetY,
-          currentX: state.xy[0],
-          currentY: state.xy[1],
-          initialIds,
-          draftIds: initialIds.slice(),
-          blockedReason: null as string | null,
-          blockedTargetId: null as string | null,
-          lastSwapAt: 0,
-          lastSwapPair: '',
-          autoScrollRaf: null as number | null,
-          cancel: state.cancel,
-        }
-        sessionRef.current = s
-        document.body.style.cursor = 'grabbing'
-        setDraftIds(s.draftIds)
-        setActiveDrag({
-          id: pressed.id,
-          item: draggedItem,
-          width: pressed.width,
-          height: pressed.height,
-          blockedReason: null,
-          blockedTargetId: null,
-        })
-
-        const tickAutoScroll = () => {
-          const cur = sessionRef.current
-          if (!cur) return
-          const scroller = latestRef.current.scrollContainerRef?.current
-          if (scroller) {
-            const rect = scroller.getBoundingClientRect()
-            const edge = 56
-            let delta = 0
-            if (cur.currentY < rect.top + edge) {
-              delta = -Math.ceil(((rect.top + edge - cur.currentY) / edge) * 12)
-            } else if (cur.currentY > rect.bottom - edge) {
-              delta = Math.ceil(((cur.currentY - (rect.bottom - edge)) / edge) * 12)
-            }
-            if (delta !== 0) {
-              scroller.scrollTop += delta
-              evaluateHitAndSwap(cur.currentX, cur.currentY)
-            }
-          }
-          cur.autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
-        }
-
-        if (latestRef.current.scrollContainerRef?.current) {
-          s.autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
-        }
+  // Escape key cancellation.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && sessionRef.current) {
+        const cancelFn = sessionRef.current.cancel
+        finishSession(false)
+        cancelFn()
       }
-
-      const s = sessionRef.current
-      if (!s) return
-
-      s.currentX = state.xy[0]
-      s.currentY = state.xy[1]
-
-      if (state.active) {
-        if (overlayRef.current) {
-          overlayRef.current.style.transform = `translate3d(${s.currentX - s.offsetX}px, ${s.currentY - s.offsetY}px, 0)`
-        }
-        evaluateHitAndSwap(s.currentX, s.currentY)
-      }
-
-      if (state.last) {
-        finishSession(!state.canceled)
-      }
-    },
-    { threshold: DRAG_THRESHOLD_PX, enabled: !disabled },
-  )
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [finishSession])
 
   const onContainerPointerDownCapture = useCallback((e: ReactPointerEvent<HTMLElement>) => {
     if (latestRef.current.disabled || e.button !== 0 || sessionRef.current) {
@@ -446,6 +390,7 @@ export function useSortableList<T>({
       pressedRef.current = null
       return
     }
+
     const rect = itemEl.getBoundingClientRect()
     pressedRef.current = {
       id,
@@ -454,7 +399,155 @@ export function useSortableList<T>({
       width: rect.width,
       height: rect.height,
     }
-  }, [])
+
+    const pointerId = e.pointerId
+    const startX = e.clientX
+    const startY = e.clientY
+    let started = false
+    let lockedUserSelect = false
+    const prevUserSelect = document.body.style.userSelect
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('blur', onWindowBlur)
+      if (lockedUserSelect) {
+        document.body.style.userSelect = prevUserSelect
+        lockedUserSelect = false
+      }
+      if (cleanupDragListenersRef.current === cleanup) {
+        cleanupDragListenersRef.current = null
+      }
+    }
+
+    const onPointerMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
+
+      if (!started) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD_PX) {
+          return
+        }
+        const pressed = pressedRef.current
+        if (!pressed || latestRef.current.disabled) {
+          pressedRef.current = null
+          cleanup()
+          return
+        }
+        const { items: curItems, getId: curGetId } = latestRef.current
+        const draggedItem = curItems.find(item => curGetId(item) === pressed.id)
+        if (!draggedItem) {
+          pressedRef.current = null
+          cleanup()
+          return
+        }
+
+        started = true
+        lockedUserSelect = true
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'grabbing'
+
+        const initialIds = curItems.map(curGetId)
+        const s = {
+          id: pressed.id,
+          offsetX: pressed.offsetX,
+          offsetY: pressed.offsetY,
+          currentX: ev.clientX,
+          currentY: ev.clientY,
+          initialIds,
+          draftIds: initialIds.slice(),
+          blockedReason: null as string | null,
+          blockedTargetId: null as string | null,
+          lastSwapAt: 0,
+          lastSwapPair: '',
+          autoScrollRaf: null as number | null,
+          cancel: cleanup,
+        }
+        sessionRef.current = s
+        setDraftIds(s.draftIds)
+        setActiveDrag({
+          id: pressed.id,
+          item: draggedItem,
+          width: pressed.width,
+          height: pressed.height,
+          blockedReason: null,
+          blockedTargetId: null,
+        })
+
+        const tickAutoScroll = () => {
+          const cur = sessionRef.current
+          if (!cur) return
+          const scroller = latestRef.current.scrollContainerRef?.current
+          if (scroller) {
+            const scrollerRect = scroller.getBoundingClientRect()
+            const edge = 56
+            let delta = 0
+            if (cur.currentY < scrollerRect.top + edge) {
+              delta = -Math.ceil(((scrollerRect.top + edge - cur.currentY) / edge) * 12)
+            } else if (cur.currentY > scrollerRect.bottom - edge) {
+              delta = Math.ceil(((cur.currentY - (scrollerRect.bottom - edge)) / edge) * 12)
+            }
+            if (delta !== 0) {
+              scroller.scrollTop += delta
+              evaluateHitAndSwap(cur.currentX, cur.currentY)
+            }
+          }
+          cur.autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
+        }
+
+        if (latestRef.current.scrollContainerRef?.current) {
+          s.autoScrollRaf = window.requestAnimationFrame(tickAutoScroll)
+        }
+      }
+
+      const s = sessionRef.current
+      if (!s) return
+
+      s.currentX = ev.clientX
+      s.currentY = ev.clientY
+
+      if (overlayRef.current) {
+        overlayRef.current.style.transform = `translate3d(${s.currentX - s.offsetX}px, ${s.currentY - s.offsetY}px, 0)`
+      }
+      evaluateHitAndSwap(s.currentX, s.currentY)
+    }
+
+    const onPointerUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
+      if (started) {
+        finishSession(true)
+      } else {
+        pressedRef.current = null
+      }
+    }
+
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
+      if (started) {
+        finishSession(false)
+      } else {
+        pressedRef.current = null
+      }
+    }
+
+    const onWindowBlur = () => {
+      cleanup()
+      if (started) {
+        finishSession(false)
+      } else {
+        pressedRef.current = null
+      }
+    }
+
+    cleanupDragListenersRef.current?.()
+    cleanupDragListenersRef.current = cleanup
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('blur', onWindowBlur)
+  }, [evaluateHitAndSwap, finishSession])
 
   const wasJustDragging = useCallback(() => Date.now() - justDraggedAtRef.current < 220, [])
 
@@ -463,7 +556,7 @@ export function useSortableList<T>({
     activeDrag,
     isDragging: activeDrag !== null,
     containerProps: {
-      ref: drag.ref,
+      ref: registerContainer,
       onPointerDownCapture: onContainerPointerDownCapture,
     },
     registerOverlay,

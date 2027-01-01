@@ -2,34 +2,16 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ActionIcon,
-  Alert,
-  AppShell,
-  Badge,
-  Box,
-  Burger,
-  Button,
-  Center,
-  Group,
-  Kbd,
-  Loader,
-  Menu,
-  Text,
-  Tooltip,
-  UnstyledButton,
-} from '@mantine/core'
-import { useDisclosure, useMediaQuery } from '@mantine/hooks'
-import { Spotlight, spotlight } from '@mantine/spotlight'
-import type { SpotlightActionData } from '@mantine/spotlight'
-import {
   AlertCircle,
   Bot,
   LayoutGrid,
   LogOut,
+  Menu as MenuIcon,
+  Palette,
   Plus,
   Search,
   Settings,
-  User,
+  X,
 } from 'lucide-react'
 import { api, devicesKey, errorText, FREE_CHAT_ID, sessionKey } from '../api'
 import type { Device, Session } from '../api'
@@ -62,6 +44,22 @@ import { useDraftsStore } from '../state/drafts'
 import { useOverviewStore } from '../state/overview'
 import { usePlayerStore } from '../state/player'
 import { useProbeStore } from '../state/probeStore'
+import { useMaofanTheme } from '../theme'
+import { MfAlert, MfModal, MfSpinner } from '../ui/Primitives'
+
+function useIsCompactViewport(query = '(max-width: 800px)') {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia(query).matches : false,
+  )
+  useEffect(() => {
+    const mq = window.matchMedia(query)
+    const onChange = () => setMatches(mq.matches)
+    onChange()
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [query])
+  return matches
+}
 
 export function WorkspaceShell({
   session,
@@ -72,8 +70,13 @@ export function WorkspaceShell({
 }) {
   const client = useQueryClient()
   const { route, navigate } = useRouter()
-  const [mobileNavOpened, { toggle: toggleMobileNav, close: closeMobileNav }] = useDisclosure(false)
-  const isCompactSplit = useMediaQuery('(max-width: 62em)') ?? false
+  const { navLayout, showFooter, runtime } = useMaofanTheme()
+  const [mobileNavOpened, setMobileNavOpened] = useState(false)
+  const [searchOpened, setSearchOpened] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
+  const isMobile = useIsCompactViewport('(max-width: 800px)')
+  const isCompactSplit = useIsCompactViewport('(max-width: 992px)')
+
   const [paneState, setPaneState] = useState<{
     deviceId: string
     terminal: boolean
@@ -83,6 +86,17 @@ export function WorkspaceShell({
 
   const workspaceRouteDeviceId =
     route.kind === 'device_terminal' || route.kind === 'device_files' ? route.deviceId : ''
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setSearchOpened(v => !v)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   useEffect(() => {
     if (route.kind === 'device_terminal' || route.kind === 'device_files') {
@@ -208,7 +222,9 @@ export function WorkspaceShell({
   })
 
   function goTo(to: string) {
-    closeMobileNav()
+    setMobileNavOpened(false)
+    setSearchOpened(false)
+    setSearchQuery('')
     navigate(to)
   }
 
@@ -219,51 +235,26 @@ export function WorkspaceShell({
 
   const onlineCount = devices.filter(d => d.conn_state === 'online' || d.conn_state === 'unstable').length
 
-  const spotlightActions = useMemo<SpotlightActionData[]>(() => {
-    const base: SpotlightActionData[] = [
-      {
-        id: 'nav-overview',
-        label: '设备总览',
-        description: '查看所有在线设备与状态',
-        leftSection: <LayoutGrid size={16} />,
-        onClick: () => goTo('/'),
-      },
-      {
-        id: 'nav-add',
-        label: '添加设备',
-        description: '接入 Windows / Linux / Android / SSH',
-        leftSection: <Plus size={16} />,
-        onClick: () => goTo('/devices/new'),
-      },
-      {
-        id: 'nav-settings',
-        label: '系统设置',
-        description: '模型、存储、安全、MCP、音频与探针',
-        leftSection: <Settings size={16} />,
-        onClick: () => goTo(settingsPath('model')),
-      },
-    ]
-    if (freeChatDevice) {
-      base.splice(1, 0, {
-        id: 'nav-free-chat',
-        label: '随意闲聊',
-        description: freeChatDevice.os_version || '直连大模型',
-        leftSection: <Bot size={16} />,
-        onClick: () => goTo('/chat'),
-      })
-    }
-    for (const d of devices) {
-      base.push({
+  const searchItems = useMemo(() => {
+    const items: { id: string; label: string; desc: string; icon: ReactNode; right?: ReactNode; to: string }[] = [
+      { id: 'overview', label: '设备总览', desc: '仪表盘与全部在线设备', icon: <LayoutGrid size={16} />, to: '/' },
+      ...(freeChatDevice ? [{ id: 'free-chat', label: '随意闲聊', desc: freeChatDevice.os_version || '直连大模型', icon: <Bot size={16} />, to: '/chat' }] : []),
+      { id: 'pairing', label: '添加设备', desc: '接入 Windows / Linux / Android / SSH', icon: <Plus size={16} />, to: '/devices/new' },
+      { id: 'themes', label: '外观与主题包', desc: '切换主题包、导入自定义主题与界面布局', icon: <Palette size={16} />, to: settingsPath('appearance') },
+      { id: 'settings', label: '系统设置', desc: '模型、存储、安全、MCP、音频与探针', icon: <Settings size={16} />, to: settingsPath('model') },
+      ...devices.map(d => ({
         id: `dev-${d.id}`,
         label: d.name,
-        description: [d.group || '未分组', d.os_version || d.arch].filter(Boolean).join(' · '),
-        leftSection: <DeviceIcon device={d} size="sm" />,
-        rightSection: <Connection state={d.conn_state} />,
-        onClick: () => goTo(deviceChatPath(d.id)),
-      })
-    }
-    return base
-  }, [devices, freeChatDevice])
+        desc: [d.group || '未分组', d.os_version || d.arch].filter(Boolean).join(' · '),
+        icon: <DeviceIcon device={d} size="sm" />,
+        right: <Connection state={d.conn_state} />,
+        to: deviceChatPath(d.id),
+      })),
+    ]
+    const needle = searchQuery.trim().toLowerCase()
+    if (!needle) return items
+    return items.filter(it => it.label.toLowerCase().includes(needle) || it.desc.toLowerCase().includes(needle))
+  }, [devices, freeChatDevice, searchQuery])
 
   const isFullHeightView =
     route.kind === 'device_chat' ||
@@ -313,7 +304,7 @@ export function WorkspaceShell({
 
     if (route.kind === 'free_chat') {
       if (query.isPending) {
-        return <Center h="100%"><Loader size="sm" /></Center>
+        return <div className="flex h-full items-center justify-center"><MfSpinner size={20} /></div>
       }
       if (!freeChatDevice) {
         return (
@@ -341,7 +332,7 @@ export function WorkspaceShell({
     }
 
     if (query.isPending) {
-      return <Center h="100%"><Loader size="sm" /></Center>
+      return <div className="flex h-full items-center justify-center"><MfSpinner size={20} /></div>
     }
     const targetDevice = devices.find(d => d.id === route.deviceId)
     if (!targetDevice) {
@@ -386,26 +377,18 @@ export function WorkspaceShell({
         const mountTerminal = route.kind === 'device_terminal' || split || Boolean(same?.terminal)
         const mountFiles = route.kind === 'device_files' || split || Boolean(same?.files)
         body = (
-          <Box
-            style={{
-              display: 'flex',
-              flexDirection: isCompactSplit ? 'column' : 'row',
-              height: '100%',
-              minHeight: 0,
-              overflow: 'hidden',
-            }}
+          <div
+            className="flex h-full min-h-0 overflow-hidden"
+            style={{ flexDirection: isCompactSplit ? 'column' : 'row' }}
           >
             {mountTerminal && (
-              <Box
+              <div
                 key="terminal"
+                className="flex-1 min-w-0 min-h-0 flex-col"
                 style={{
                   display: split || route.kind === 'device_terminal' ? 'flex' : 'none',
-                  flexDirection: 'column',
-                  flex: 1,
-                  minWidth: 0,
-                  minHeight: 0,
-                  borderRight: split && !isCompactSplit ? '1px solid var(--mantine-color-default-border)' : undefined,
-                  borderBottom: split && isCompactSplit ? '1px solid var(--mantine-color-default-border)' : undefined,
+                  borderRight: split && !isCompactSplit ? '1px solid var(--mf-border)' : undefined,
+                  borderBottom: split && isCompactSplit ? '1px solid var(--mf-border)' : undefined,
                 }}
               >
                 <TerminalPage
@@ -415,17 +398,14 @@ export function WorkspaceShell({
                   canSplit={filesAllowed}
                   onToggleSplit={toggleWorkspaceSplit}
                 />
-              </Box>
+              </div>
             )}
             {mountFiles && (
-              <Box
+              <div
                 key="files"
+                className="flex-1 min-w-0 min-h-0 flex-col"
                 style={{
                   display: split || route.kind === 'device_files' ? 'flex' : 'none',
-                  flexDirection: 'column',
-                  flex: 1,
-                  minWidth: 0,
-                  minHeight: 0,
                 }}
               >
                 <FilesPage
@@ -436,9 +416,9 @@ export function WorkspaceShell({
                   canSplit={terminalAllowed}
                   onToggleSplit={toggleWorkspaceSplit}
                 />
-              </Box>
+              </div>
             )}
-          </Box>
+          </div>
         )
         break
       }
@@ -448,209 +428,243 @@ export function WorkspaceShell({
     }
 
     return (
-      <Box style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+      <div className="flex flex-col h-full min-h-0">
         <DeviceSubNav device={targetDevice} active={activeSection} />
-        <Box style={{ flex: 1, minHeight: 0, overflow: isFullHeightView ? 'hidden' : 'auto' }}>
+        <div className={`flex-1 min-h-0 ${isFullHeightView ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {body}
-        </Box>
-      </Box>
+        </div>
+      </div>
     )
   }
 
+  const showTopNav = !isMobile && navLayout === 'top'
+
   return (
-    <>
-      <AppShell
-        header={{ height: 56 }}
-        navbar={{
-          width: 248,
-          breakpoint: 'sm',
-          collapsed: { desktop: isOverview, mobile: !mobileNavOpened },
-        }}
-        padding={0}
-      >
-        <AppShell.Header>
-          <Group h="100%" px="md" justify="space-between" wrap="nowrap">
-            <Group gap="sm" wrap="nowrap">
-              <Burger
-                opened={mobileNavOpened}
-                onClick={toggleMobileNav}
-                hiddenFrom="sm"
-                size="sm"
-                aria-label="导航菜单"
-              />
-              <UnstyledButton onClick={() => goTo('/')} aria-label="返回设备总览">
-                <Brand />
-              </UnstyledButton>
-              <Badge
-                size="sm"
-                variant="dot"
-                color={onlineCount > 0 ? 'teal' : 'gray'}
-                visibleFrom="xs"
-                className="tabular-nums"
-              >
-                {onlineCount}/{devices.length} 在线
-              </Badge>
-            </Group>
-
-            <Group gap="xs" wrap="nowrap">
-              <Button
-                variant="default"
-                size="xs"
-                radius="md"
-                visibleFrom="sm"
-                leftSection={<Search size={14} />}
-                rightSection={<Kbd size="xs">Ctrl K</Kbd>}
-                onClick={() => spotlight.open()}
-                fw={400}
-                c="dimmed"
-              >
-                快速跳转
-              </Button>
-              <ActionIcon
-                variant="subtle"
-                color="gray"
-                size="lg"
-                hiddenFrom="sm"
-                aria-label="搜索"
-                onClick={() => spotlight.open()}
-              >
-                <Search size={18} />
-              </ActionIcon>
-
-              {freeChatDevice && (
-                <Tooltip label="随意闲聊">
-                  <ActionIcon
-                    variant={route.kind === 'free_chat' ? 'light' : 'subtle'}
-                    color={route.kind === 'free_chat' ? 'indigo' : 'gray'}
-                    size="lg"
-                    visibleFrom="sm"
-                    aria-label="随意闲聊"
-                    onClick={() => goTo('/chat')}
-                  >
-                    <Bot size={18} />
-                  </ActionIcon>
-                </Tooltip>
-              )}
-
-              <Tooltip label="添加设备">
-                <ActionIcon
-                  variant={route.kind === 'pairing' ? 'light' : 'subtle'}
-                  color={route.kind === 'pairing' ? 'indigo' : 'gray'}
-                  size="lg"
-                  visibleFrom="sm"
-                  aria-label="添加设备"
-                  onClick={() => goTo('/devices/new')}
-                >
-                  <Plus size={18} />
-                </ActionIcon>
-              </Tooltip>
-
-              {isOverview && (
-                <Tooltip label="系统设置">
-                  <ActionIcon
-                    variant="subtle"
-                    color="gray"
-                    size="lg"
-                    visibleFrom="sm"
-                    aria-label="系统设置"
-                    onClick={() => goTo(settingsPath('model'))}
-                  >
-                    <Settings size={18} />
-                  </ActionIcon>
-                </Tooltip>
-              )}
-
-              <ColorSchemeToggle />
-
-              <Menu position="bottom-end" width={180}>
-                <Menu.Target>
-                  <Button
-                    variant="subtle"
-                    color="gray"
-                    size="xs"
-                    px="xs"
-                    aria-label="管理菜单"
-                    leftSection={<User size={15} />}
-                  >
-                    <Text size="xs" fw={500} truncate maw={88} visibleFrom="xs">
-                      管理
-                    </Text>
-                  </Button>
-                </Menu.Target>
-                <Menu.Dropdown>
-                  <Menu.Item leftSection={<User size={14} />} onClick={() => goTo(settingsPath('security'))}>
-                    安全与外观
-                  </Menu.Item>
-                  <Menu.Item leftSection={<Settings size={14} />} onClick={() => goTo(settingsPath('model'))}>
-                    系统设置
-                  </Menu.Item>
-                  <Menu.Divider />
-                  <Menu.Item
-                    color="red"
-                    leftSection={<LogOut size={14} />}
-                    disabled={logout.isPending}
-                    onClick={() => logout.mutate()}
-                  >
-                    退出登录
-                  </Menu.Item>
-                </Menu.Dropdown>
-              </Menu>
-            </Group>
-          </Group>
-        </AppShell.Header>
-
-        <AppShell.Navbar>
-          <DeviceRail
-            devices={devices}
-            activeDeviceId={activeDeviceId}
-            isOverview={isOverview}
-            isFreeChat={route.kind === 'free_chat'}
-            isPairing={route.kind === 'pairing'}
-            settingsActive={route.kind === 'settings'}
-            freeChatEnabled={Boolean(freeChatDevice)}
-            onSelectOverview={() => goTo('/')}
-            onSelectFreeChat={() => goTo('/chat')}
-            onSelectDevice={d => goTo(deviceChatPath(d.id))}
-            onSelectPairing={() => goTo('/devices/new')}
-            onSelectSettings={() => goTo(settingsPath('model'))}
-          />
-        </AppShell.Navbar>
-
-        <AppShell.Main
-          style={{
-            height: '100dvh',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-          }}
+    <div className={`mf-shell ${showTopNav ? 'flex-col' : ''}`}>
+      {/* Desktop Top Horizontal Navigation Mode (Maofan data-nav="top") */}
+      {showTopNav && (
+        <header
+          className="h-[60px] flex-none flex items-center justify-between gap-3 px-6 border-b"
+          style={{ background: 'var(--mf-card)', borderColor: 'var(--mf-border)' }}
         >
-          {logout.isError && (
-            <Alert color="red" icon={<AlertCircle size={16} />} radius={0}>
-              {errorText(logout.error)}
-            </Alert>
-          )}
-          <Box
-            style={{
-              flex: 1,
-              minHeight: 0,
-              overflow: isFullHeightView || activeDeviceId ? 'hidden' : 'auto',
-            }}
-          >
-            {renderMainContent()}
-          </Box>
-        </AppShell.Main>
-      </AppShell>
+          <div className="flex items-center gap-4 min-w-0">
+            <button type="button" className="border-0 bg-transparent p-0 cursor-pointer" onClick={() => goTo('/')}>
+              <Brand />
+            </button>
+            <nav className="flex items-center gap-1">
+              <button type="button" className={`mf-nav-item !w-auto !min-h-[34px] !py-1.5 !px-3 ${isOverview ? 'is-active' : ''}`} onClick={() => goTo('/')}>
+                <LayoutGrid size={15} /><span>总览</span>
+              </button>
+              {freeChatDevice && (
+                <button type="button" className={`mf-nav-item !w-auto !min-h-[34px] !py-1.5 !px-3 ${route.kind === 'free_chat' ? 'is-active' : ''}`} onClick={() => goTo('/chat')}>
+                  <Bot size={15} /><span>闲聊</span>
+                </button>
+              )}
+              <button type="button" className={`mf-nav-item !w-auto !min-h-[34px] !py-1.5 !px-3 ${route.kind === 'pairing' ? 'is-active' : ''}`} onClick={() => goTo('/devices/new')}>
+                <Plus size={15} /><span>添加设备</span>
+              </button>
+              <button type="button" className={`mf-nav-item !w-auto !min-h-[34px] !py-1.5 !px-3 ${route.kind === 'settings' ? 'is-active' : ''}`} onClick={() => goTo(settingsPath('appearance'))}>
+                <Settings size={15} /><span>设置</span>
+              </button>
+            </nav>
+          </div>
+          <div className="flex items-center gap-2.5 flex-none">
+            <span className="mf-badge ok sm tabular-nums">{onlineCount}/{devices.length} 在线</span>
+            <button type="button" className="mf-icon-btn" title="快速搜索 (Ctrl+K)" onClick={() => setSearchOpened(true)}>
+              <Search size={15} />
+            </button>
+            <ColorSchemeToggle />
+            <button type="button" className="mf-icon-btn" title="退出登录" disabled={logout.isPending} onClick={() => logout.mutate()}>
+              <LogOut size={15} />
+            </button>
+          </div>
+        </header>
+      )}
 
-      <Spotlight
-        actions={spotlightActions}
-        nothingFound="没有匹配项"
-        highlightQuery
-        shortcut={['mod + K']}
-        searchProps={{
-          leftSection: <Search size={16} />,
-          placeholder: '搜索设备、分组或页面…',
-        }}
-      />
-    </>
+      {/* Desktop Left Collapsible Sidebar */}
+      {!isMobile && !showTopNav && (
+        <DeviceRail
+          devices={devices}
+          activeDeviceId={activeDeviceId}
+          isOverview={isOverview}
+          isFreeChat={route.kind === 'free_chat'}
+          isPairing={route.kind === 'pairing'}
+          settingsActive={route.kind === 'settings'}
+          freeChatEnabled={Boolean(freeChatDevice)}
+          onSelectOverview={() => goTo('/')}
+          onSelectFreeChat={() => goTo('/chat')}
+          onSelectDevice={d => goTo(deviceChatPath(d.id))}
+          onSelectPairing={() => goTo('/devices/new')}
+          onSelectSettings={() => goTo(settingsPath('appearance'))}
+          onOpenSearch={() => setSearchOpened(true)}
+          onLogout={() => logout.mutate()}
+          loggingOut={logout.isPending}
+        />
+      )}
+
+      {/* Main Workspace Column */}
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        {/* Mobile Top Bar */}
+        {isMobile && (
+          <header
+            className="h-[54px] flex-none flex items-center justify-between px-3.5 border-b"
+            style={{ background: 'var(--mf-card)', borderColor: 'var(--mf-border)' }}
+          >
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                className="mf-icon-btn"
+                aria-label="打开导航菜单"
+                onClick={() => setMobileNavOpened(true)}
+              >
+                <MenuIcon size={17} />
+              </button>
+              <button type="button" className="border-0 bg-transparent p-0 cursor-pointer" onClick={() => goTo('/')}>
+                <Brand />
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <button type="button" className="mf-icon-btn" aria-label="快速搜索" onClick={() => setSearchOpened(true)}>
+                <Search size={16} />
+              </button>
+              <ColorSchemeToggle />
+            </div>
+          </header>
+        )}
+
+        {/* Anti-lockout safety banner when browsing via /_builtin or ?theme=default */}
+        {runtime?.override_active && (
+          <div
+            className="flex items-center justify-between gap-3 px-4 py-2 text-[12.5px] border-b flex-none"
+            style={{ background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'var(--mf-border)' }}
+          >
+            <span>
+              当前正处于内置默认主题安全回退模式（全局启用主题：<strong>{runtime.active_theme}</strong>）。
+            </span>
+            <div className="flex items-center gap-2 flex-none">
+              <button
+                type="button"
+                className="mf-btn xs"
+                onClick={() => goTo(settingsPath('appearance'))}
+              >
+                前往主题管理
+              </button>
+              <a href="/?theme=active" className="mf-btn xs primary no-underline">
+                恢复启用主题
+              </a>
+            </div>
+          </div>
+        )}
+
+        {logout.isError && (
+          <div className="p-2 flex-none">
+            <MfAlert tone="danger" icon={<AlertCircle size={15} />}>{errorText(logout.error)}</MfAlert>
+          </div>
+        )}
+
+        <main className={`flex-1 min-h-0 ${isFullHeightView || activeDeviceId ? 'overflow-hidden' : 'overflow-y-auto'}`}>
+          {renderMainContent()}
+        </main>
+
+        {showFooter && !isFullHeightView && (
+          <footer
+            className="flex-none flex items-center justify-between gap-2 px-6 py-2 text-[11px] border-t"
+            style={{ borderColor: 'var(--mf-border)', color: 'var(--mf-muted)', background: 'var(--mf-bg)' }}
+          >
+            <span>GhostHand 2.0 · {runtime?.manifest.name ?? 'Maofan 猫点饭'}</span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                className="border-0 bg-transparent p-0 text-[11px] cursor-pointer hover:underline"
+                style={{ color: 'var(--mf-muted)' }}
+                onClick={() => goTo(settingsPath('appearance'))}
+              >
+                主题管理
+              </button>
+              <a href="/_recovery" className="hover:underline" style={{ color: 'var(--mf-muted)' }}>
+                安全恢复
+              </a>
+            </div>
+          </footer>
+        )}
+      </div>
+
+      {/* Mobile Slide-Over Navigation Drawer */}
+      {isMobile && mobileNavOpened && (
+        <div
+          className="fixed inset-0 z-[900] flex"
+          style={{ background: 'rgba(15, 23, 42, 0.45)', backdropFilter: 'blur(3px)' }}
+          onMouseDown={e => { if (e.target === e.currentTarget) setMobileNavOpened(false) }}
+        >
+          <div className="w-[264px] max-w-[82vw] h-full shadow-xl relative">
+            <button
+              type="button"
+              className="mf-icon-btn sm absolute top-3 right-3 z-10"
+              aria-label="关闭导航菜单"
+              onClick={() => setMobileNavOpened(false)}
+            >
+              <X size={15} />
+            </button>
+            <DeviceRail
+              mobile
+              devices={devices}
+              activeDeviceId={activeDeviceId}
+              isOverview={isOverview}
+              isFreeChat={route.kind === 'free_chat'}
+              isPairing={route.kind === 'pairing'}
+              settingsActive={route.kind === 'settings'}
+              freeChatEnabled={Boolean(freeChatDevice)}
+              onSelectOverview={() => goTo('/')}
+              onSelectFreeChat={() => goTo('/chat')}
+              onSelectDevice={d => goTo(deviceChatPath(d.id))}
+              onSelectPairing={() => goTo('/devices/new')}
+              onSelectSettings={() => goTo(settingsPath('appearance'))}
+              onOpenSearch={() => { setMobileNavOpened(false); setSearchOpened(true) }}
+              onLogout={() => logout.mutate()}
+              loggingOut={logout.isPending}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Command Palette (Ctrl+K) */}
+      <MfModal opened={searchOpened} onClose={() => setSearchOpened(false)} title="快速跳转" size="md">
+        <div className="flex flex-col gap-3">
+          <div className="relative flex items-center">
+            <Search size={15} className="absolute left-3" style={{ color: 'var(--mf-muted)' }} />
+            <input
+              autoFocus
+              className="mf-field-input pl-9"
+              placeholder="搜索设备、分组或页面…"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.currentTarget.value)}
+            />
+          </div>
+          <div className="flex flex-col gap-1 max-h-[340px] overflow-y-auto">
+            {searchItems.length === 0 ? (
+              <div className="py-8 text-center text-[13px]" style={{ color: 'var(--mf-muted)' }}>没有匹配项</div>
+            ) : (
+              searchItems.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="flex items-center justify-between gap-3 w-full px-3 py-2 rounded-[10px] border-0 bg-transparent text-left cursor-pointer hover:bg-[var(--mf-card-subtle)] transition-colors"
+                  onClick={() => goTo(item.to)}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="flex-none" style={{ color: 'var(--mf-muted)' }}>{item.icon}</span>
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-medium truncate" style={{ color: 'var(--mf-ink)' }}>{item.label}</div>
+                      <div className="text-[11.5px] truncate" style={{ color: 'var(--mf-muted)' }}>{item.desc}</div>
+                    </div>
+                  </div>
+                  {item.right && <div className="flex-none">{item.right}</div>}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }

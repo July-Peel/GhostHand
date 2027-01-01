@@ -19,6 +19,7 @@ use crate::http::errors::ApiError;
 use crate::http::sse::CoreEventBus;
 use crate::music::MusicRequestService;
 use crate::probe::{HostStateCache, ProbeLiveHub, ProbeRuntimeRegistry, TcpWindowCache};
+use crate::themes::ThemeManager;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +40,7 @@ pub struct AppState {
     pub probe_host_cache: Arc<HostStateCache>,
     pub probe_live: ProbeLiveHub,
     pub music_requests: Arc<MusicRequestService>,
+    pub themes: Arc<ThemeManager>,
 }
 
 /// Authenticated Web administrator session; automatically enforces `X-CSRF-Token` on `POST`.

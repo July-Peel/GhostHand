@@ -1,7 +1,7 @@
-import { Button, Group, Text } from '@mantine/core'
 import { useQuery } from '@tanstack/react-query'
 import { request } from '../../api'
 import { isDevMockEnabled } from '../../mocks/probes'
+import { MfButton } from '../../ui/Primitives'
 
 type MusicDeviceNode = {
   device_id: string
@@ -19,10 +19,10 @@ export function SourceHealth({ deviceId, onOpenAudioSettings }: { deviceId: stri
 
   if (isDevMockEnabled()) {
     return (
-      <Group justify="space-between" gap="xs">
-        <Text size="xs" c="dimmed">音源：2 个已加载（Mock）</Text>
-        <Button variant="subtle" size="compact-xs" onClick={onOpenAudioSettings}>管理音源</Button>
-      </Group>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs" style={{ color: 'var(--mf-muted)' }}>音源：2 个已加载（Mock）</span>
+        <MfButton variant="ghost" size="xs" onClick={onOpenAudioSettings}>管理音源</MfButton>
+      </div>
     )
   }
 
@@ -30,15 +30,15 @@ export function SourceHealth({ deviceId, onOpenAudioSettings }: { deviceId: stri
   const loaded = node?.loaded_sources?.length ?? 0
 
   return (
-    <Group justify="space-between" gap="xs" wrap="wrap">
-      <Text size="xs" c="dimmed">
+    <div className="flex items-center justify-between flex-wrap gap-2">
+      <span className="text-xs" style={{ color: 'var(--mf-muted)' }}>
         {query.isPending
           ? '读取音源状态…'
           : node
             ? `已加载 ${loaded} 个音源 · ${node.sync_state}${node.detail ? ' · ' + node.detail : ''}`
             : '尚未同步音源'}
-      </Text>
-      <Button variant="subtle" size="compact-xs" onClick={onOpenAudioSettings}>管理音源</Button>
-    </Group>
+      </span>
+      <MfButton variant="ghost" size="xs" onClick={onOpenAudioSettings}>管理音源</MfButton>
+    </div>
   )
 }

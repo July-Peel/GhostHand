@@ -26,7 +26,9 @@ use crate::agents::{
     queue_operation, redeem_pairing, rename_device, restore_device, revoke_device, DeviceOpError,
     PairError,
 };
-use crate::auth::{build_set_cookie, derive_csrf, is_https_request, SESSION_TTL_SECS};
+use crate::auth::{
+    build_set_cookie, derive_csrf, is_https_request, REMEMBER_SESSION_TTL_SECS, SESSION_TTL_SECS,
+};
 use crate::db::health::{check_ready, inspect_health};
 use crate::fleet::{
     builtin_commands, create_ssh_device, get_ssh_status, list_devices_with_probes, reorder_devices,
@@ -36,7 +38,10 @@ use crate::http::errors::ApiError;
 use crate::http::limits::security_headers_middleware;
 use crate::http::session::{AppState, AuthSession, McpAuth, RecentSession};
 use crate::http::sse::CoreSseEvent;
-use crate::http::static_web::serve_static_request;
+use crate::http::static_web::{
+    has_default_theme_override_cookie, render_recovery_page, serve_static_request,
+};
+use crate::themes::{ThemeError, MAX_THEME_ARCHIVE_BYTES};
 use crate::integrations::{
     free_chat_status, handle_mcp_jsonrpc, read_system_settings, save_llm_settings,
     save_webdav_settings, SaveLlmInput, SaveWebDavInput,
@@ -66,6 +71,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/health/db", get(db_health))
+        // Anti-lockout theme recovery page
+        .route("/_recovery", get(theme_recovery))
+        // Theme packs & runtime appearance
+        .route("/api/themes/runtime", get(get_theme_runtime))
+        .route("/api/themes", get(get_themes_list))
+        .route("/api/themes/active", post(post_set_active_theme))
+        .route(
+            "/api/themes/install",
+            post(post_install_theme).layer(axum::extract::DefaultBodyLimit::max(
+                MAX_THEME_ARCHIVE_BYTES + (512 << 10),
+            )),
+        )
+        .route("/api/themes/:short/preview", get(get_theme_preview))
+        .route("/api/themes/:short/delete", post(post_delete_theme))
+        .route(
+            "/api/themes/:short/config",
+            get(get_theme_config).post(post_save_theme_config),
+        )
         // Auth
         .route("/api/login", post(login).layer(axum::extract::DefaultBodyLimit::max(4096)))
         .route("/api/session/activity", post(security::activity))
@@ -253,6 +276,8 @@ async fn db_health(
 struct LoginInput {
     password: String,
     new_password: Option<String>,
+    #[serde(default)]
+    remember: bool,
 }
 
 async fn login(
@@ -264,6 +289,7 @@ async fn login(
     let session = state.auth.login(
         &input.password,
         input.new_password.as_deref(),
+        input.remember,
         &client.ip,
         &client.ua,
     ).await?;
@@ -271,7 +297,12 @@ async fn login(
         state.mcp_streams.close_user(session.user_id).await;
     }
     let secure = is_https_request(&headers, state.config.secure_origin);
-    let cookie = build_set_cookie(&session.token, SESSION_TTL_SECS, secure);
+    let ttl_secs = if session.persistent {
+        REMEMBER_SESSION_TTL_SECS
+    } else {
+        SESSION_TTL_SECS
+    };
+    let cookie = build_set_cookie(&session.token, ttl_secs, secure);
     let body = Json(json!({
         "csrf_token": derive_csrf(&session.token),
         "expires_at": session.expires_at_ms
@@ -425,15 +456,16 @@ async fn mcp_http(
     }
 }
 
-pub(super) async fn session_ended(state: AppState, session: crate::auth::SessionInfo) {
+pub(super) async fn session_ended(state: AppState, mut session: crate::auth::SessionInfo) {
     loop {
         let left = session.expires_at_ms.saturating_sub(now_unix_ms());
         if left <= 0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(left.min(15_000) as u64)).await;
-        if state.auth.verify_session(&session.token).await.is_err() {
-            return;
+        match state.auth.verify_session(&session.token).await {
+            Ok(current) => session = current,
+            Err(_) => return,
         }
     }
 }
@@ -2226,17 +2258,192 @@ async fn get_device_music_downloads(
     Ok(Json(serde_json::to_value(list).unwrap_or_default()))
 }
 
+async fn theme_recovery(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let active = state.themes.active_short();
+    let overridden = state.themes.force_default() || has_default_theme_override_cookie(&headers);
+    render_recovery_page(&active, overridden)
+}
+
+async fn get_theme_runtime(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let overridden = has_default_theme_override_cookie(&headers);
+    let info = state
+        .themes
+        .runtime_info(&state.stores.main, overridden)
+        .await
+        .map_err(map_theme_err)?;
+    Ok(Json(serde_json::to_value(info).unwrap_or_default()))
+}
+
+async fn get_themes_list(
+    AuthSession(_session): AuthSession,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let themes = state
+        .themes
+        .list_themes(&state.stores.main)
+        .await
+        .map_err(map_theme_err)?;
+    let overridden = state.themes.force_default() || has_default_theme_override_cookie(&headers);
+    Ok(Json(json!({
+        "active_theme": state.themes.active_short(),
+        "override_active": overridden,
+        "themes": themes,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SetActiveThemeInput {
+    short: String,
+}
+
+async fn post_set_active_theme(
+    AuthSession(_session): AuthSession,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SetActiveThemeInput>,
+) -> Result<Response, ApiError> {
+    let info = state
+        .themes
+        .set_active(&state.stores.main, &input.short)
+        .await
+        .map_err(map_theme_err)?;
+    let secure = is_https_request(&headers, state.config.secure_origin);
+    let mut clear_cookie =
+        "gh_theme_override=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0".to_owned();
+    if secure {
+        clear_cookie.push_str("; Secure");
+    }
+    let mut resp = Json(serde_json::to_value(info).unwrap_or_default()).into_response();
+    if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, val);
+    }
+    Ok(resp)
+}
+
+async fn post_install_theme(
+    RecentSession(_session): RecentSession,
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let mut filename = String::new();
+    let mut bytes = Vec::new();
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::bad_request("读取主题上传表单失败。"))?
+    {
+        if field.name() == Some("file") || field.file_name().is_some() {
+            filename = field.file_name().unwrap_or("theme.zip").to_owned();
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::bad_request("读取主题包内容失败。"))?;
+            bytes = data.to_vec();
+            break;
+        }
+    }
+    let summary = state
+        .themes
+        .install_archive(&state.stores.main, &filename, &bytes)
+        .await
+        .map_err(map_theme_err)?;
+    Ok(Json(json!({ "theme": summary })))
+}
+
+async fn post_delete_theme(
+    RecentSession(_session): RecentSession,
+    State(state): State<AppState>,
+    Path(short): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .themes
+        .delete_theme(&state.stores.main, &short)
+        .await
+        .map_err(map_theme_err)?;
+    Ok(Json(json!({ "active_theme": state.themes.active_short() })))
+}
+
+async fn get_theme_preview(
+    AuthSession(_session): AuthSession,
+    State(state): State<AppState>,
+    Path(short): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some((bytes, mime)) = state.themes.read_preview(&short) else {
+        return Err(ApiError::not_found("该主题未提供预览图。"));
+    };
+    let mut resp = axum::body::Body::from(bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(mime),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    Ok(resp)
+}
+
+async fn get_theme_config(
+    AuthSession(_session): AuthSession,
+    State(state): State<AppState>,
+    Path(short): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = state
+        .themes
+        .get_config(&state.stores.main, &short)
+        .await
+        .map_err(map_theme_err)?;
+    Ok(Json(json!({ "config": cfg })))
+}
+
+#[derive(Deserialize)]
+struct SaveThemeConfigInput {
+    config: serde_json::Map<String, Value>,
+}
+
+async fn post_save_theme_config(
+    AuthSession(_session): AuthSession,
+    State(state): State<AppState>,
+    Path(short): Path<String>,
+    Json(input): Json<SaveThemeConfigInput>,
+) -> Result<Json<Value>, ApiError> {
+    let cfg = state
+        .themes
+        .save_config(&state.stores.main, &short, input.config)
+        .await
+        .map_err(map_theme_err)?;
+    Ok(Json(json!({ "config": cfg })))
+}
+
+fn map_theme_err(e: ThemeError) -> ApiError {
+    match e {
+        ThemeError::Invalid(msg) => ApiError::bad_request(msg),
+        ThemeError::NotFound(msg) => ApiError::not_found(format!("主题不存在：{msg}")),
+        ThemeError::BuiltinProtected => ApiError::forbidden(e.to_string()),
+        ThemeError::Db(d) => ApiError::from(d),
+        ThemeError::Io(io) => ApiError::internal(format!("主题文件操作失败：{io}")),
+    }
+}
+
 async fn static_fallback(
     State(state): State<AppState>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    let secure = is_https_request(&headers, state.config.secure_origin);
     serve_static_request(
         &method,
         uri.path(),
+        uri.query(),
         &headers,
         state.config.web_dir.as_deref(),
+        &state.themes,
+        secure,
     )
 }
 

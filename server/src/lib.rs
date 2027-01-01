@@ -14,6 +14,7 @@ pub mod integrations;
 pub mod music;
 pub mod probe;
 pub mod shutdown;
+pub mod themes;
 pub mod workbench;
 
 use std::net::SocketAddr;
@@ -33,6 +34,7 @@ use crate::probe::{
     TcpWindowCache,
 };
 use crate::shutdown::ShutdownController;
+use crate::themes::ThemeManager;
 
 pub struct RunningServer {
     pub local_addr: SocketAddr,
@@ -100,6 +102,13 @@ pub async fn init_app(mut config: ServerConfig) -> Result<(AppState, axum::Route
         stores.main.clone(),
         events.clone(),
     ));
+    let themes = ThemeManager::load_or_init(
+        &stores.main,
+        config.themes_dir.clone(),
+        config.force_default_theme,
+    )
+    .await
+    .map_err(|e| format!("init theme manager: {e}"))?;
     let hub = AgentHub::new(
         stores.clone(),
         agent_keys.clone(),
@@ -130,6 +139,7 @@ pub async fn init_app(mut config: ServerConfig) -> Result<(AppState, axum::Route
         probe_host_cache,
         probe_live,
         music_requests,
+        themes,
     };
 
     let router = build_router(state.clone());

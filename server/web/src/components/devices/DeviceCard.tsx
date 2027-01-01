@@ -1,18 +1,3 @@
-import {
-  ActionIcon,
-  Badge,
-  Box,
-  Button,
-  Card,
-  Divider,
-  Group,
-  Progress,
-  SimpleGrid,
-  Stack,
-  Text,
-  Tooltip,
-  UnstyledButton,
-} from '@mantine/core'
 import { Activity, AlertTriangle, ArrowDown, ArrowUp, GripVertical, Info, MessageSquare } from 'lucide-react'
 import type {
   Device,
@@ -25,12 +10,13 @@ import { DeviceIdentity } from './DeviceIdentity'
 import { StatusLine } from './StatusLine'
 import { formatLatencyMs, formatRatePct, TCP_OUTCOME_LABELS } from '../../services/probes'
 import { useProbeStore } from '../../state/probeStore'
+import { MfBadge, MfButton, MfProgress } from '../../ui/Primitives'
 
 const shortTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 const BAR_SLOT_COUNT = 22
 const MAX_CARD_PROBES = 3
 
-function formatBytesAuto(raw: string | number | null | undefined): string {
+export function formatBytesAuto(raw: string | number | null | undefined): string {
   if (raw === null || raw === undefined) return '—'
   const n = typeof raw === 'number' ? raw : Number(raw)
   if (!Number.isFinite(n) || n < 0) return '—'
@@ -55,7 +41,7 @@ function formatBytesPair(usedRaw: string | null | undefined, totalRaw: string | 
   }
 }
 
-function formatRateBps(bps: number | null | undefined): string {
+export function formatRateBps(bps: number | null | undefined): string {
   if (bps === null || bps === undefined || !Number.isFinite(bps) || bps < 0) return '0 B/s'
   const bytesPerSec = bps / 8
   if (bytesPerSec >= 1024 ** 3) return `${(bytesPerSec / (1024 ** 3)).toFixed(2)} GB/s`
@@ -104,54 +90,54 @@ function HostMiniPanel({ host }: { host: DeviceProbeHostSnapshot }) {
   const disk = formatBytesPair(host.disk_used_bytes, host.disk_total_bytes)
 
   return (
-    <Stack gap={6}>
-      <SimpleGrid cols={3} spacing="xs">
-        <Stack gap={2}>
-          <Group justify="space-between" gap={4}>
-            <Text size="xs" c="dimmed">CPU</Text>
-            <Text size="xs" fw={600} className="tabular-nums">
+    <div className="flex flex-col gap-2 text-left">
+      <div className="grid grid-cols-3 gap-2.5">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span style={{ color: 'var(--mf-muted)' }}>CPU</span>
+            <span className="font-semibold tabular-nums" style={{ color: 'var(--mf-ink)' }}>
               {cpuPct !== null ? `${cpuPct.toFixed(cpuPct < 10 ? 1 : 0)}%` : '—'}
-            </Text>
-          </Group>
-          <Progress size="xs" value={cpuPct ?? 0} color={(cpuPct ?? 0) > 85 ? 'red' : 'indigo'} />
-        </Stack>
+            </span>
+          </div>
+          <MfProgress value={cpuPct ?? 0} tone={(cpuPct ?? 0) > 85 ? 'danger' : (cpuPct ?? 0) > 65 ? 'warn' : 'accent'} />
+        </div>
 
-        <Stack gap={2}>
-          <Group justify="space-between" gap={4}>
-            <Text size="xs" c="dimmed">内存</Text>
-            <Text size="xs" fw={600} className="tabular-nums">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span style={{ color: 'var(--mf-muted)' }}>内存</span>
+            <span className="font-semibold tabular-nums" style={{ color: 'var(--mf-ink)' }}>
               {mem.pct !== null ? `${Math.round(mem.pct)}%` : '—'}
-            </Text>
-          </Group>
-          <Progress size="xs" value={mem.pct ?? 0} color={(mem.pct ?? 0) > 85 ? 'orange' : 'teal'} />
-          <Text size="10px" c="dimmed" truncate className="tabular-nums">{mem.text}</Text>
-        </Stack>
+            </span>
+          </div>
+          <MfProgress value={mem.pct ?? 0} tone={(mem.pct ?? 0) > 85 ? 'warn' : 'ok'} />
+          <div className="text-[10.5px] truncate tabular-nums" style={{ color: 'var(--mf-muted)' }}>{mem.text}</div>
+        </div>
 
-        <Stack gap={2}>
-          <Group justify="space-between" gap={4}>
-            <Text size="xs" c="dimmed">磁盘</Text>
-            <Text size="xs" fw={600} className="tabular-nums">
+        <div className="flex flex-col gap-1 min-w-0">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span style={{ color: 'var(--mf-muted)' }}>磁盘</span>
+            <span className="font-semibold tabular-nums" style={{ color: 'var(--mf-ink)' }}>
               {disk.pct !== null ? `${Math.round(disk.pct)}%` : '—'}
-            </Text>
-          </Group>
-          <Progress size="xs" value={disk.pct ?? 0} color={(disk.pct ?? 0) > 90 ? 'red' : 'blue'} />
-          <Text size="10px" c="dimmed" truncate className="tabular-nums">{disk.text}</Text>
-        </Stack>
-      </SimpleGrid>
+            </span>
+          </div>
+          <MfProgress value={disk.pct ?? 0} tone={(disk.pct ?? 0) > 90 ? 'danger' : 'down'} />
+          <div className="text-[10.5px] truncate tabular-nums" style={{ color: 'var(--mf-muted)' }}>{disk.text}</div>
+        </div>
+      </div>
 
-      <Group justify="space-between" gap="xs" className="tabular-nums">
-        <Group gap={4} wrap="nowrap">
-          <ArrowDown size={12} color="var(--mantine-color-teal-6)" />
-          <Text size="xs" fw={500}>{formatRateBps(host.rx_bps)}</Text>
-          <Text size="xs" c="dimmed">({formatBytesAuto(host.rx_total_bytes)})</Text>
-        </Group>
-        <Group gap={4} wrap="nowrap">
-          <ArrowUp size={12} color="var(--mantine-color-blue-6)" />
-          <Text size="xs" fw={500}>{formatRateBps(host.tx_bps)}</Text>
-          <Text size="xs" c="dimmed">({formatBytesAuto(host.tx_total_bytes)})</Text>
-        </Group>
-      </Group>
-    </Stack>
+      <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums pt-0.5">
+        <span className="inline-flex items-center gap-1 min-w-0 truncate">
+          <ArrowDown size={12} style={{ color: 'var(--mf-down)' }} />
+          <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.rx_bps)}</strong>
+          <span style={{ color: 'var(--mf-muted)' }}>({formatBytesAuto(host.rx_total_bytes)})</span>
+        </span>
+        <span className="inline-flex items-center gap-1 min-w-0 truncate">
+          <ArrowUp size={12} style={{ color: 'var(--mf-up)' }} />
+          <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.tx_bps)}</strong>
+          <span style={{ color: 'var(--mf-muted)' }}>({formatBytesAuto(host.tx_total_bytes)})</span>
+        </span>
+      </div>
+    </div>
   )
 }
 
@@ -202,7 +188,7 @@ export function DeviceCard({
         target_id: tcp.representative_target_id,
         label: tcp.representative_label || tcp.representative_endpoint || 'TCPing',
         endpoint: tcp.representative_endpoint || '',
-        color: '#38bdf8',
+        color: '#18a3ba',
         latest_outcome: tcp.latest_outcome,
         current_latency_us: tcp.current_latency_us,
         last_ok_latency_us: tcp.last_ok_latency_us,
@@ -229,100 +215,95 @@ export function DeviceCard({
   const hasAnyProbeContent = Boolean(effectiveHost) || visibleCardTargets.length > 0
 
   return (
-    <Card
+    <div
       ref={cardRef}
-      padding="md"
-      radius="md"
-      withBorder
-      shadow={isOverlay ? 'xl' : undefined}
-      bg={isPlaceholder ? 'var(--mantine-color-indigo-light)' : undefined}
-      bd={
-        isPlaceholder
-          ? '1.5px dashed var(--mantine-color-indigo-5)'
-          : isBlockedTarget
-            ? '1.5px solid var(--mantine-color-orange-5)'
-            : focused && !isOverlay
-              ? '1px solid var(--mantine-color-indigo-5)'
-              : undefined
-      }
-      opacity={isPlaceholder ? 0.38 : device.revoked ? 0.72 : 1}
       data-device-card={isOverlay ? undefined : device.id}
       data-sortable-id={draggable && !isOverlay ? device.id : undefined}
+      className="mf-card flex flex-col gap-3 transition-all"
       style={{
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 10,
+        background: isPlaceholder ? 'var(--mf-info-bg)' : 'var(--mf-card)',
+        borderColor: isPlaceholder
+          ? 'var(--mf-accent)'
+          : isBlockedTarget
+            ? 'var(--mf-warn)'
+            : focused && !isOverlay
+              ? 'var(--mf-accent)'
+              : 'var(--mf-border)',
+        borderStyle: isPlaceholder ? 'dashed' : 'solid',
+        boxShadow: isOverlay ? 'var(--mf-shadow-lg)' : 'var(--mf-shadow)',
+        opacity: isPlaceholder ? 0.45 : device.revoked ? 0.72 : 1,
         cursor: draggable && !isOverlay ? 'grab' : undefined,
         willChange: draggable && !isOverlay ? 'transform' : undefined,
-        transition: 'border-color 150ms ease, opacity 150ms ease',
       }}
     >
-      <Group justify="space-between" align="flex-start" wrap="nowrap" gap="sm">
-        <Group wrap="nowrap" gap="sm" miw={0} flex={1}>
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <DeviceIdentity device={device} />
-          <Box miw={0} flex={1}>
-            <UnstyledButton
-              className="device-card-name-btn"
+          <div className="min-w-0 flex-1">
+            <button
+              type="button"
+              className="device-card-name-btn block max-w-full border-0 bg-transparent p-0 text-left cursor-pointer hover:underline"
               onClick={() => onOpenDetail(device)}
-              style={{ maxWidth: '100%' }}
             >
-              <Text fw={600} size="sm" truncate>{device.name}</Text>
-            </UnstyledButton>
-            <Text size="xs" c="dimmed" truncate title={subtitle}>{subtitle || '—'}</Text>
-          </Box>
-        </Group>
+              <span className="block text-[14.5px] font-semibold truncate" style={{ color: 'var(--mf-ink)' }}>
+                {device.name}
+              </span>
+            </button>
+            <div className="text-[12px] truncate" style={{ color: 'var(--mf-muted)' }} title={subtitle}>
+              {subtitle || '—'}
+            </div>
+          </div>
+        </div>
 
-        <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
-          {uptimeLabel && <Badge size="xs" variant="light" color="teal">{uptimeLabel}</Badge>}
-          {device.is_demo && <Badge size="xs" variant="outline" color="gray">模拟</Badge>}
+        <div className="flex items-center gap-1.5 flex-none">
+          {uptimeLabel && <MfBadge tone="ok" size="sm">{uptimeLabel}</MfBadge>}
+          {device.is_demo && <MfBadge tone="muted" size="sm">模拟</MfBadge>}
           {draggable && (
-            <Tooltip label="拖拽排序" disabled={isOverlay || isPlaceholder}>
-              <ActionIcon
-                size="xs"
-                variant="subtle"
-                color={isOverlay ? 'indigo' : 'gray'}
-                data-drag-handle="true"
-                aria-label={`拖拽排序 ${device.name}`}
-                style={{ cursor: 'grab', touchAction: 'none' }}
-              >
-                <GripVertical size={14} />
-              </ActionIcon>
-            </Tooltip>
+            <button
+              type="button"
+              className="mf-icon-btn sm ghost"
+              data-drag-handle="true"
+              title="拖拽排序"
+              aria-label={`拖拽排序 ${device.name}`}
+              style={{ cursor: 'grab', touchAction: 'none' }}
+            >
+              <GripVertical size={14} />
+            </button>
           )}
-        </Group>
-      </Group>
+        </div>
+      </div>
 
       <StatusLine device={device} />
 
-      <Box flex={1} style={{ opacity: isStale ? 0.7 : 1 }}>
+      <div className="flex-1" style={{ opacity: isStale ? 0.7 : 1 }}>
         {isSSH ? (
-          <Text size="xs" c="dimmed">SSH 节点</Text>
+          <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>SSH 托管节点</div>
         ) : isLegacyServer || isLegacyAgent ? (
-          <Text size="xs" c="dimmed">暂不支持探针</Text>
+          <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>暂不支持探针</div>
         ) : !probe.enabled ? (
-          <Group justify="space-between" gap="xs">
-            <Text size="xs" c="dimmed">探针未开启</Text>
-            <Button variant="subtle" size="compact-xs" onClick={() => onOpenProbe(device, null, 'latency')}>
-              配置
-            </Button>
-          </Group>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>探针未开启</span>
+            <MfButton size="xs" variant="ghost" onClick={() => onOpenProbe(device, null, 'latency')}>配置</MfButton>
+          </div>
         ) : probe.status === 'pending' && probe.reason === 'no_targets' && !effectiveHost ? (
-          <Group justify="space-between" gap="xs">
-            <Text size="xs" c="dimmed">未选监测目标</Text>
-            <Button variant="subtle" size="compact-xs" onClick={() => onOpenProbe(device, null, 'latency')}>
-              选择
-            </Button>
-          </Group>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>未选监测目标</span>
+            <MfButton size="xs" variant="ghost" onClick={() => onOpenProbe(device, null, 'latency')}>选择</MfButton>
+          </div>
         ) : hasAnyProbeContent ? (
-          <Stack gap="xs">
+          <div className="flex flex-col gap-2">
             {effectiveHost && (
-              <UnstyledButton onClick={() => onOpenProbe(device, null, 'host')} style={{ width: '100%' }}>
+              <button
+                type="button"
+                className="w-full border-0 bg-transparent p-0 cursor-pointer"
+                onClick={() => onOpenProbe(device, null, 'host')}
+              >
                 <HostMiniPanel host={effectiveHost} />
-              </UnstyledButton>
+              </button>
             )}
 
             {visibleCardTargets.length > 0 && (
-              <Stack gap={4}>
+              <div className="flex flex-col gap-1">
                 {visibleCardTargets.map(target => {
                   const abnormal = target.latest_outcome !== null && target.latest_outcome !== 'ok'
                   const lossPct = target.failure_rate_pct ?? target.timeout_rate_pct
@@ -336,66 +317,60 @@ export function DeviceCard({
                           ? formatLatencyMs(target.last_ok_latency_us)
                           : '—'
                   return (
-                    <UnstyledButton
+                    <button
                       key={target.target_id}
+                      type="button"
                       onClick={() => onOpenProbe(device, target.target_id, 'latency')}
                       title={`${target.label} (${target.endpoint})`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '3px 6px',
-                        borderRadius: 'var(--mantine-radius-sm)',
-                        background: 'var(--mantine-color-default-hover)',
-                      }}
+                      className="flex items-center justify-between gap-2 w-full px-2 py-1 rounded-[8px] border-0 cursor-pointer transition-colors hover:brightness-95"
+                      style={{ background: 'var(--mf-card-subtle)' }}
                     >
-                      <Text size="xs" truncate maw={84} fw={500}>{target.label}</Text>
+                      <span className="text-[12px] font-medium truncate max-w-[90px]" style={{ color: 'var(--mf-ink)' }}>
+                        {target.label}
+                      </span>
                       <HeartbeatBars bars={target.recent_bars} />
-                      <Group gap={4} wrap="nowrap" className="tabular-nums" style={{ flexShrink: 0 }}>
-                        <Text size="xs" fw={600} c={abnormal ? 'red' : undefined}>{rttText}</Text>
+                      <span className="inline-flex items-center gap-1 tabular-nums flex-none text-[12px] font-semibold">
+                        <span style={{ color: abnormal ? 'var(--mf-danger-fg)' : 'var(--mf-ink)' }}>{rttText}</span>
                         {lossPct !== null && lossPct !== undefined && lossPct > 0 && (
-                          <Text size="10px" c="orange">{Math.round(lossPct)}%</Text>
+                          <span className="text-[10.5px]" style={{ color: 'var(--mf-warn-fg)' }}>{Math.round(lossPct)}%</span>
                         )}
-                      </Group>
-                    </UnstyledButton>
+                      </span>
+                    </button>
                   )
                 })}
-              </Stack>
+              </div>
             )}
 
             {isStale && probe.last_sample_at && (
-              <Group gap={4} c="yellow">
+              <div className="flex items-center gap-1.5 text-[11.5px]" style={{ color: 'var(--mf-warn-fg)' }}>
                 <AlertTriangle size={12} />
-                <Text size="xs">数据过期 · {shortTime.format(probe.last_sample_at)}</Text>
-              </Group>
+                <span>数据过期 · {shortTime.format(probe.last_sample_at)}</span>
+              </div>
             )}
             {!isStale && tcp && tcp.abnormal_target_count > 0 && cardTargets.length === 0 && (
-              <Text size="xs" c="orange">
+              <div className="text-[11.5px]" style={{ color: 'var(--mf-warn-fg)' }}>
                 5分超时率 {formatRatePct(tcp.timeout_rate_pct, tcp.timeout_n, tcp.connection_n)}
-              </Text>
+              </div>
             )}
-          </Stack>
+          </div>
         ) : (
-          <Text size="xs" c="dimmed">等待采样…</Text>
+          <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>等待采样…</div>
         )}
-      </Box>
+      </div>
 
-      <Divider />
-
-      <Group grow gap="xs">
-        <Button variant="light" size="xs" leftSection={<MessageSquare size={14} />} onClick={() => onOpenChat(device)}>
+      <div className="pt-2.5 border-t flex items-center gap-1.5" style={{ borderColor: 'var(--mf-border)' }}>
+        <MfButton variant="primary" size="sm" className="flex-1" leftIcon={<MessageSquare size={13} />} onClick={() => onOpenChat(device)}>
           对话
-        </Button>
+        </MfButton>
         {canOpenProbe && (
-          <Button variant="default" size="xs" leftSection={<Activity size={14} />} onClick={() => onOpenProbe(device, null, 'latency')}>
+          <MfButton size="sm" className="flex-1" leftIcon={<Activity size={13} />} onClick={() => onOpenProbe(device, null, 'latency')}>
             探针
-          </Button>
+          </MfButton>
         )}
-        <Button variant="subtle" color="gray" size="xs" leftSection={<Info size={14} />} onClick={() => onOpenDetail(device)}>
+        <MfButton variant="ghost" size="sm" leftIcon={<Info size={13} />} onClick={() => onOpenDetail(device)}>
           详情
-        </Button>
-      </Group>
-    </Card>
+        </MfButton>
+      </div>
+    </div>
   )
 }

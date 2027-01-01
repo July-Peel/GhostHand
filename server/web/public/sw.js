@@ -1,5 +1,4 @@
-const cacheName = 'ghosthand-static-v2'
-const maxCachedAssets = 32
+const cacheName = 'ghosthand-static-v3'
 
 self.addEventListener('install', event => {
   event.waitUntil(self.skipWaiting())
@@ -7,8 +6,9 @@ self.addEventListener('install', event => {
 
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
+    // Clear legacy theme caches so hot-swapping theme packs never serves stale assets.
     for (const name of await caches.keys()) {
-      if (name.startsWith('ghosthand-static-') && name !== cacheName) {
+      if (name.startsWith('ghosthand-static-')) {
         await caches.delete(name)
       }
     }
@@ -16,34 +16,6 @@ self.addEventListener('activate', event => {
   })())
 })
 
-self.addEventListener('fetch', event => {
-  const { request } = event
-  if (request.method !== 'GET') return
-
-  const url = new URL(request.url)
-  // Strictly cache only same-origin immutable static assets under /assets/ with no signed query params.
-  // Never cache /api/*, HTML navigations, SSE streams, auth cookies, or signed/query URLs.
-  if (
-    url.origin !== self.location.origin ||
-    !url.pathname.startsWith('/assets/') ||
-    url.search !== ''
-  ) {
-    return
-  }
-
-  event.respondWith((async () => {
-    const cache = await caches.open(cacheName)
-    const existing = await cache.match(request)
-    if (existing) return existing
-
-    const response = await fetch(request)
-    if (response.ok && response.type === 'basic') {
-      await cache.put(request, response.clone())
-      const entries = await cache.keys()
-      for (const entry of entries.slice(0, Math.max(0, entries.length - maxCachedAssets))) {
-        await cache.delete(entry)
-      }
-    }
-    return response
-  })())
+self.addEventListener('fetch', () => {
+  // Pass through to network so theme pack switching & /_builtin fallback are always immediate.
 })

@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { ActionIcon, Badge, Box, Button, Code, Collapse, Group, Paper, Stack, Text } from '@mantine/core'
 import { ChevronDown, ChevronRight, Download, Play } from 'lucide-react'
 import type { MusicCandidate, MusicQuality, RecordingGroup } from '../../services/music'
 import { formatDurationMs } from '../../services/music'
+import { MfBadge, MfButton } from '../../ui/Primitives'
 
 const VERSION_LABELS: Record<string, string> = {
   original: '原版',
@@ -43,11 +43,15 @@ export function TrackList({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
 
   if (groups.length === 0) {
-    return <Text size="sm" c="dimmed" ta="center" py="lg">输入歌手或歌名搜索</Text>
+    return (
+      <div className="text-[13px] text-center py-6" style={{ color: 'var(--mf-muted)' }}>
+        输入歌手或歌名搜索
+      </div>
+    )
   }
 
   return (
-    <Stack gap="xs" role="list" aria-label="搜索结果">
+    <div className="flex flex-col gap-2" role="list" aria-label="搜索结果">
       {groups.map(group => {
         const primary = group.variants[0]
         const isExpanded = Boolean(expanded[group.group_key])
@@ -56,93 +60,116 @@ export function TrackList({
         const isPlaying = playingTrackId === primary.track_id
 
         return (
-          <Paper key={group.group_key} withBorder p="xs" radius="sm" role="listitem">
-            <Group justify="space-between" wrap="nowrap" gap="sm" align="center">
-              <Group gap="xs" wrap="nowrap" miw={0} flex={1}>
-                <ActionIcon
-                  variant="subtle"
-                  color="gray"
-                  size="sm"
+          <div key={group.group_key} className="mf-card-subtle !p-3" role="listitem">
+            <div className="flex items-center justify-between flex-nowrap gap-3">
+              <div className="flex items-center flex-nowrap gap-2 min-w-0 flex-1">
+                <button
+                  type="button"
+                  className="mf-icon-btn sm ghost"
                   disabled={!hasMultiple}
                   aria-expanded={isExpanded}
                   aria-label="展开多平台"
                   onClick={() => setExpanded(prev => ({ ...prev, [group.group_key]: !prev[group.group_key] }))}
                 >
                   {hasMultiple ? (isExpanded ? <ChevronDown size={15} /> : <ChevronRight size={15} />) : null}
-                </ActionIcon>
+                </button>
 
-                <Box miw={0} flex={1}>
-                  <Group gap={6} wrap="wrap">
-                    <Text size="sm" fw={600} truncate>{group.title}</Text>
-                    <Badge size="xs" variant="light" color={group.version_tag === 'original' ? 'teal' : 'gray'}>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--mf-ink)' }}>
+                      {group.title}
+                    </span>
+                    <MfBadge size="sm" tone={group.version_tag === 'original' ? 'ok' : 'muted'}>
                       {VERSION_LABELS[group.version_tag] ?? group.version_tag}
-                    </Badge>
-                    {hasMultiple && <Badge size="xs" variant="default">{group.variants.length} 源</Badge>}
-                  </Group>
-                  <Text size="xs" c="dimmed" truncate className="tabular-nums">
+                    </MfBadge>
+                    {hasMultiple && (
+                      <MfBadge size="sm" tone="muted">
+                        {group.variants.length} 源
+                      </MfBadge>
+                    )}
+                  </div>
+                  <div className="text-xs truncate tabular-nums mt-0.5" style={{ color: 'var(--mf-muted)' }}>
                     {group.artist} · {group.album || '未知专辑'} · {formatDurationMs(group.duration_ms)}
-                  </Text>
+                  </div>
                   {primary.qualities.length > 0 && (
-                    <Group gap={4} mt={4} wrap="wrap">
+                    <div className="flex items-center gap-1 mt-1.5 flex-wrap">
                       {primary.qualities.map(q => (
-                        <Badge key={q.quality} size="xs" variant={q.verified ? 'light' : 'outline'} color={q.verified ? 'indigo' : 'gray'}>
+                        <MfBadge key={q.quality} size="sm" tone={q.verified ? 'info' : 'muted'}>
                           {q.quality.toUpperCase()}
-                        </Badge>
+                        </MfBadge>
                       ))}
-                    </Group>
+                    </div>
                   )}
-                </Box>
-              </Group>
+                </div>
+              </div>
 
-              <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
-                <Button
-                  size="compact-xs"
-                  variant={isPlaying ? 'filled' : 'light'}
-                  leftSection={<Play size={13} />}
+              <div className="flex items-center gap-1.5 flex-nowrap flex-none">
+                <MfButton
+                  size="xs"
+                  variant={isPlaying ? 'primary' : 'default'}
+                  leftIcon={<Play size={13} />}
                   disabled={busy}
                   onClick={() => onPlay(primary, bestQuality)}
                 >
                   {isPlaying ? '播放中' : '播放'}
-                </Button>
-                <ActionIcon
-                  variant="default"
-                  size="sm"
+                </MfButton>
+                <button
+                  type="button"
+                  className="mf-icon-btn sm"
                   disabled={busy}
                   aria-label="下载"
+                  title="下载"
                   onClick={() => onOpenDownload(primary)}
                 >
                   <Download size={14} />
-                </ActionIcon>
-              </Group>
-            </Group>
+                </button>
+              </div>
+            </div>
 
-            {hasMultiple && (
-              <Collapse expanded={isExpanded}>
-                <Stack gap={6} mt="xs" pt="xs" style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}>
-                  {group.variants.map(variant => {
-                    const vq = preferredQuality(variant)
-                    return (
-                      <Group key={variant.track_id} justify="space-between" wrap="wrap" gap="xs" pl="lg">
-                        <Group gap="xs" wrap="wrap">
-                          <Badge size="xs" variant="default">{PLATFORM_NAMES[variant.platform] ?? variant.platform}</Badge>
-                          <Code fz="xs">{variant.track_id}</Code>
-                          <Text size="xs" c="dimmed">
-                            {variant.qualities.map(q => q.quality.toUpperCase()).join(' / ')}
-                          </Text>
-                        </Group>
-                        <Group gap={6}>
-                          <Button size="compact-xs" variant="subtle" disabled={busy} onClick={() => onPlay(variant, vq)}>播放</Button>
-                          <Button size="compact-xs" variant="subtle" color="gray" disabled={busy} onClick={() => onOpenDownload(variant)}>下载</Button>
-                        </Group>
-                      </Group>
-                    )
-                  })}
-                </Stack>
-              </Collapse>
+            {hasMultiple && isExpanded && (
+              <div
+                className="flex flex-col gap-1.5 mt-2.5 pt-2.5 border-t"
+                style={{ borderColor: 'var(--mf-border)' }}
+              >
+                {group.variants.map(variant => {
+                  const vq = preferredQuality(variant)
+                  return (
+                    <div key={variant.track_id} className="flex items-center justify-between flex-wrap gap-2 pl-7">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <MfBadge size="sm" tone="muted">
+                          {PLATFORM_NAMES[variant.platform] ?? variant.platform}
+                        </MfBadge>
+                        <code
+                          className="text-xs px-1.5 py-0.5 rounded"
+                          style={{
+                            fontFamily: 'var(--mf-mono)',
+                            background: 'var(--mf-card)',
+                            border: '1px solid var(--mf-border)',
+                            color: 'var(--mf-ink)',
+                          }}
+                        >
+                          {variant.track_id}
+                        </code>
+                        <span className="text-xs" style={{ color: 'var(--mf-muted)' }}>
+                          {variant.qualities.map(q => q.quality.toUpperCase()).join(' / ')}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <MfButton size="xs" variant="ghost" disabled={busy} onClick={() => onPlay(variant, vq)}>
+                          播放
+                        </MfButton>
+                        <MfButton size="xs" variant="ghost" disabled={busy} onClick={() => onOpenDownload(variant)}>
+                          下载
+                        </MfButton>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
             )}
-          </Paper>
+          </div>
         )
       })}
-    </Stack>
+    </div>
   )
 }

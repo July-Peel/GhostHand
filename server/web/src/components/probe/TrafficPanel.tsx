@@ -1,4 +1,3 @@
-import { Paper, SimpleGrid, Stack, Text } from '@mantine/core'
 import type { HostHistoryPoint, HostSnapshot } from '../../services/probes'
 import { bpsToMBps } from '../../services/probes'
 
@@ -29,28 +28,31 @@ export function TrafficPanel({
     }, null)
   }
 
-  const items: [string, string][] = [
-    ['当前下行', formatMBps(latest?.rx_bps)],
-    ['当前上行', formatMBps(latest?.tx_bps)],
-    ['峰值下行', formatMBps(peak('rx_bps'))],
-    ['峰值上行', formatMBps(peak('tx_bps'))],
-    ['累计接收', formatGiB(latest?.rx_total_bytes)],
-    ['累计发送', formatGiB(latest?.tx_total_bytes)],
+  const items: { label: string; value: string; color?: string }[] = [
+    { label: '当前下行', value: formatMBps(latest?.rx_bps), color: 'var(--mf-down)' },
+    { label: '当前上行', value: formatMBps(latest?.tx_bps), color: 'var(--mf-up)' },
+    { label: '峰值下行', value: formatMBps(peak('rx_bps')), color: 'var(--mf-down)' },
+    { label: '峰值上行', value: formatMBps(peak('tx_bps')), color: 'var(--mf-up)' },
+    { label: '累计接收', value: formatGiB(latest?.rx_total_bytes) },
+    { label: '累计发送', value: formatGiB(latest?.tx_total_bytes) },
   ]
 
   return (
-    <Paper withBorder p="md" radius="md">
-      <Stack gap="sm">
-        <Text fw={600} size="sm">网络吞吐</Text>
-        <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="xs">
-          {items.map(([k, v]) => (
-            <Stack key={k} gap={2}>
-              <Text size="xs" c="dimmed">{k}</Text>
-              <Text size="sm" fw={600} className="tabular-nums">{v}</Text>
-            </Stack>
-          ))}
-        </SimpleGrid>
-      </Stack>
-    </Paper>
+    <div className="mf-card flex flex-col gap-3">
+      <div className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>网络吞吐</div>
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 tabular-nums">
+        {items.map(item => (
+          <div key={item.label} className="mf-card-subtle flex flex-col gap-0.5">
+            <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>{item.label}</div>
+            <div
+              className="text-[15px] font-semibold"
+              style={{ color: item.value === '—' ? 'var(--mf-muted)' : (item.color ?? 'var(--mf-ink)') }}
+            >
+              {item.value}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
   )
 }

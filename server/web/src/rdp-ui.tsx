@@ -1,27 +1,13 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  Accordion,
-  Alert,
-  Badge,
-  Button,
-  Checkbox,
-  Group,
-  NumberInput,
-  PasswordInput,
-  SimpleGrid,
-  Stack,
-  Text,
-  TextInput,
-} from '@mantine/core'
-import { modals } from '@mantine/modals'
-import { notifications } from '@mantine/notifications'
-import { AlertCircle } from 'lucide-react'
+import { AlertCircle, ChevronDown } from 'lucide-react'
 import { agentAPI, rdpKey } from './agent-api'
 import type { RDPAction, RDPStatus } from './agent-api'
 import { devicesKey, errorText } from './api'
 import type { Device, Session } from './api'
 import { desktops } from './device-ui'
+import { MfAlert, MfBadge, MfButton, MfInput, MfModal, MfPasswordInput } from './ui/Primitives'
+import { notifications } from './ui/Toast'
 
 const rdpErrors: Record<string, string> = {
   E_RDP_NOT_SUPPORTED: '当前 Windows 版本不支持远程桌面服务端。',
@@ -57,6 +43,9 @@ export function RDPSection({ device, session }: { device: Device; session: Sessi
   const client = useQueryClient()
   const queryKey = rdpKey(device.id)
   const online = device.conn_state === 'online' || device.conn_state === 'unstable'
+  const [unlockConfirmOpen, setUnlockConfirmOpen] = useState(false)
+  const [openPanel, setOpenPanel] = useState<'preflight' | 'credentials' | null>(null)
+
   const status = useQuery({
     queryKey,
     queryFn: ({ signal }) => agentAPI.rdpStatus(device.id, signal),
@@ -83,116 +72,182 @@ export function RDPSection({ device, session }: { device: Device; session: Sessi
 
   function handleUnlockClick() {
     if (data?.suspended) {
-      modals.openConfirmModal({
-        title: '确认手动解锁',
-        children: <Text size="sm">自动解锁已暂停，是否仍使用当前凭据尝试一次解锁？</Text>,
-        labels: { confirm: '确认解锁', cancel: '取消' },
-        onConfirm: () => action.mutate({ kind: 'unlock', confirmed: true }),
-      })
+      setUnlockConfirmOpen(true)
     } else {
       action.mutate({ kind: 'unlock' })
     }
   }
 
   return (
-    <Stack gap="sm">
-      <Group justify="space-between" wrap="wrap" gap="xs">
-        <Group gap="xs">
-          <Text fw={600} size="sm">远程解锁 (RDP)</Text>
-          <Badge size="xs" variant="default">{desktops[device.desktop_state]}</Badge>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[14px] font-semibold" style={{ color: 'var(--mf-ink)' }}>远程解锁 (RDP)</span>
+          <MfBadge size="sm" tone="muted">{desktops[device.desktop_state]}</MfBadge>
           {data?.preflight && (
-            <Badge size="xs" variant="dot" color={data.preflight.ok ? 'teal' : 'yellow'}>
+            <MfBadge size="sm" dot tone={data.preflight.ok ? 'ok' : 'warn'}>
               {data.preflight.ok ? '环境正常' : '需调整'}
-            </Badge>
+            </MfBadge>
           )}
-        </Group>
-        <Group gap="xs">
-          <Button
-            size="xs"
-            variant="default"
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <MfButton
+            size="sm"
             loading={unlocking}
             disabled={!online || !data?.configured || busy}
             onClick={handleUnlockClick}
           >
             解锁桌面
-          </Button>
+          </MfButton>
           {device.desktop_state === 'unlocked' && (
-            <Button
-              size="xs"
-              variant="default"
+            <MfButton
+              size="sm"
               loading={action.isPending && action.variables.kind === 'lock'}
               disabled={!online || busy}
               onClick={() => action.mutate({ kind: 'lock' })}
             >
               锁屏
-            </Button>
+            </MfButton>
           )}
-          <Button
-            size="xs"
-            variant="subtle"
-            color="gray"
+          <MfButton
+            size="sm"
+            variant="ghost"
             loading={action.isPending && action.variables.kind === 'preflight'}
             disabled={!online || !data || busy}
             onClick={() => action.mutate({ kind: 'preflight' })}
           >
             环境检测
-          </Button>
-        </Group>
-      </Group>
+          </MfButton>
+        </div>
+      </div>
 
-      {unlocking && <Text size="xs" c="dimmed">{stages[data?.stage ?? 'preflight'] ?? stages.preflight}</Text>}
+      {unlocking && (
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
+          {stages[data?.stage ?? 'preflight'] ?? stages.preflight}
+        </div>
+      )}
       {data?.suspended && (
-        <Alert color="red" variant="light" icon={<AlertCircle size={15} />}>
+        <MfAlert tone="danger" icon={<AlertCircle size={15} />}>
           自动解锁已暂停，凭据连续被拒，请更新密码。
-        </Alert>
+        </MfAlert>
       )}
       {preflight && preflight.firewall_rdp_inbound_open !== false && (
-        <Alert color="yellow" variant="light">
+        <MfAlert tone="warn">
           {preflight.firewall_rdp_inbound_open
             ? '检测到 RDP 端口可能允许外部入站，建议限制为本机回环。'
             : '无法确认 RDP 防火墙入站规则。'}
-        </Alert>
+        </MfAlert>
       )}
       {data?.blank_password && preflight?.blank_password_restricted && (
-        <Alert color="yellow" variant="light">
+        <MfAlert tone="warn">
           Windows 安全策略限制空密码远程登录，请设置密码后更新凭据。
-        </Alert>
+        </MfAlert>
       )}
       {!!data?.last_unlock_at && (
-        <Text size="xs" c="dimmed">
+        <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>
           最近解锁：{new Date(data.last_unlock_at).toLocaleString('zh-CN')} · {data.last_result === 'ok' ? '成功' : resultText(data.last_result)}
-        </Text>
+        </div>
       )}
-      {action.isError && <Alert color="red" variant="light">{errorText(action.error)}</Alert>}
-      {action.isSuccess && !action.data.ok && <Alert color="red" variant="light">{resultText(action.data.code)}</Alert>}
+      {action.isError && <MfAlert tone="danger">{errorText(action.error)}</MfAlert>}
+      {action.isSuccess && !action.data.ok && <MfAlert tone="danger">{resultText(action.data.code)}</MfAlert>}
       {status.isError && (
-        <Alert color="red" variant="light">
-          <Group justify="space-between">
-            <Text size="xs">{errorText(status.error)}</Text>
-            <Button size="compact-xs" variant="subtle" onClick={() => void status.refetch()}>重试</Button>
-          </Group>
-        </Alert>
+        <MfAlert tone="danger">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px]">{errorText(status.error)}</span>
+            <MfButton size="xs" variant="ghost" onClick={() => void status.refetch()}>重试</MfButton>
+          </div>
+        </MfAlert>
       )}
 
       {(preflight || data) && (
-        <Accordion variant="separated" radius="sm">
+        <div className="flex flex-col gap-2">
           {preflight && (
-            <Accordion.Item value="preflight">
-              <Accordion.Control><Text size="xs" fw={500}>环境检测报告</Text></Accordion.Control>
-              <Accordion.Panel><RDPPreflightReport preflight={preflight} /></Accordion.Panel>
-            </Accordion.Item>
+            <div
+              className="overflow-hidden rounded-[12px] border"
+              style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card-subtle)' }}
+            >
+              <button
+                type="button"
+                className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 py-2.5 text-left text-[12.5px] font-medium"
+                style={{ color: 'var(--mf-ink)' }}
+                aria-expanded={openPanel === 'preflight'}
+                onClick={() => setOpenPanel(cur => cur === 'preflight' ? null : 'preflight')}
+              >
+                <span>环境检测报告</span>
+                <ChevronDown
+                  size={15}
+                  style={{
+                    color: 'var(--mf-muted)',
+                    transform: openPanel === 'preflight' ? 'rotate(180deg)' : undefined,
+                    transition: 'transform 0.16s ease',
+                  }}
+                />
+              </button>
+              {openPanel === 'preflight' && (
+                <div className="border-t px-3.5 py-3" style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}>
+                  <RDPPreflightReport preflight={preflight} />
+                </div>
+              )}
+            </div>
           )}
           {data && (
-            <Accordion.Item value="credentials">
-              <Accordion.Control><Text size="xs" fw={500}>解锁凭据与策略</Text></Accordion.Control>
-              <Accordion.Panel>
-                <RDPCredentials key={device.id} device={device.id} csrf={session.csrf_token} data={data} busy={busy} />
-              </Accordion.Panel>
-            </Accordion.Item>
+            <div
+              className="overflow-hidden rounded-[12px] border"
+              style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card-subtle)' }}
+            >
+              <button
+                type="button"
+                className="flex w-full cursor-pointer items-center justify-between border-0 bg-transparent px-3.5 py-2.5 text-left text-[12.5px] font-medium"
+                style={{ color: 'var(--mf-ink)' }}
+                aria-expanded={openPanel === 'credentials'}
+                onClick={() => setOpenPanel(cur => cur === 'credentials' ? null : 'credentials')}
+              >
+                <span>解锁凭据与策略</span>
+                <ChevronDown
+                  size={15}
+                  style={{
+                    color: 'var(--mf-muted)',
+                    transform: openPanel === 'credentials' ? 'rotate(180deg)' : undefined,
+                    transition: 'transform 0.16s ease',
+                  }}
+                />
+              </button>
+              {openPanel === 'credentials' && (
+                <div className="border-t px-3.5 py-3" style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}>
+                  <RDPCredentials key={device.id} device={device.id} csrf={session.csrf_token} data={data} busy={busy} />
+                </div>
+              )}
+            </div>
           )}
-        </Accordion>
+        </div>
       )}
-    </Stack>
+
+      <MfModal
+        opened={unlockConfirmOpen}
+        onClose={() => setUnlockConfirmOpen(false)}
+        title="确认手动解锁"
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            自动解锁已暂停，是否仍使用当前凭据尝试一次解锁？
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setUnlockConfirmOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="primary"
+              onClick={() => {
+                setUnlockConfirmOpen(false)
+                action.mutate({ kind: 'unlock', confirmed: true })
+              }}
+            >
+              确认解锁
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </div>
   )
 }
 
@@ -212,28 +267,31 @@ function RDPPreflightReport({ preflight: p }: { preflight: NonNullable<NonNullab
   ]
 
   return (
-    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
       {rows.map(([k, v]) => (
-        <Group key={k} gap={6} wrap="nowrap">
-          <Text size="xs" c="dimmed" w={82} style={{ flexShrink: 0 }}>{k}</Text>
-          <Text size="xs">{v}</Text>
-        </Group>
+        <div key={k} className="flex items-baseline gap-2 min-w-0">
+          <span className="w-[82px] flex-none text-[12px]" style={{ color: 'var(--mf-muted)' }}>{k}</span>
+          <span className="text-[12.5px] break-words" style={{ color: 'var(--mf-ink)' }}>{v}</span>
+        </div>
       ))}
-    </SimpleGrid>
+    </div>
   )
 }
 
 function RDPCredentials({ device, csrf, data, busy }: { device: string; csrf: string; data: RDPStatus; busy: boolean }) {
   const client = useQueryClient()
   const form = useRef<HTMLFormElement>(null)
-  const password = useRef<HTMLInputElement>(null)
   const [blankEdit, setBlankEdit] = useState<{ version: string; checked: boolean } | null>(null)
-  const [port, setPort] = useState<number | string>(data.rdp_port)
+  const [passwordEdit, setPasswordEdit] = useState<{ version: string; value: string } | null>(null)
+  const [port, setPort] = useState<string>(String(data.rdp_port))
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
+
   const version = JSON.stringify([
     data.configured, data.username, data.domain, data.blank_password, data.rdp_port,
     data.auto_unlock, data.auto_relock, data.keep_system_awake,
   ])
   const blankPassword = blankEdit?.version === version ? blankEdit.checked : data.blank_password
+  const passwordValue = passwordEdit?.version === version ? passwordEdit.value : ''
   const passwordHint = !data.configured ? '无密码可留空' : data.blank_password ? '当前为无密码账号' : '留空保留原密码'
 
   const save = useMutation({
@@ -241,8 +299,8 @@ function RDPCredentials({ device, csrf, data, busy }: { device: string; csrf: st
       if (remove) return agentAPI.rdpConfig(device, { clear: true }, csrf)
       const fields = new FormData(form.current!)
       const explicitBlank = fields.has('blank_password')
-      const secret = explicitBlank ? '' : (password.current?.value ?? '')
-      if (password.current) password.current.value = ''
+      const secret = explicitBlank ? '' : passwordValue
+      setPasswordEdit(null)
       return agentAPI.rdpConfig(device, {
         username: String(fields.get('username') ?? ''),
         domain: String(fields.get('domain') ?? ''),
@@ -256,67 +314,143 @@ function RDPCredentials({ device, csrf, data, busy }: { device: string; csrf: st
     },
     onSuccess: (_, removed) => {
       setBlankEdit(null)
+      setPasswordEdit(null)
       notifications.show({ message: removed ? '已清除解锁凭据' : '已保存解锁配置', color: 'teal' })
       return client.invalidateQueries({ queryKey: rdpKey(device) })
     },
   })
 
-  function confirmClear() {
-    modals.openConfirmModal({
-      title: '清除解锁凭据',
-      children: <Text size="sm">确定清除该设备保存的 Windows 解锁凭据？</Text>,
-      labels: { confirm: '确认清除', cancel: '取消' },
-      confirmProps: { color: 'red' },
-      onConfirm: () => save.mutate(true),
-    })
-  }
-
   return (
-    <form key={version} ref={form} onSubmit={e => { e.preventDefault(); save.mutate(false) }}>
-      <Stack gap="xs">
-        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-          <TextInput size="xs" label="Windows 用户名" name="username" required maxLength={200} defaultValue={data.username} autoComplete="off" />
-          <TextInput size="xs" label="域 / 计算机名" name="domain" maxLength={200} defaultValue={data.domain} placeholder="选填" autoComplete="off" />
-        </SimpleGrid>
-        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-          <PasswordInput
-            size="xs"
-            label="Windows 密码"
-            ref={password}
-            autoComplete="new-password"
-            disabled={blankPassword}
-            placeholder={blankPassword ? '无密码' : passwordHint}
-          />
-          <NumberInput size="xs" label="RDP 端口" min={1} max={65535} value={port} onChange={setPort} required />
-        </SimpleGrid>
-        <Checkbox
-          size="xs"
-          name="blank_password"
-          label="无密码账号"
-          checked={blankPassword}
-          onChange={e => {
-            const checked = e.currentTarget.checked
-            if (checked && password.current) password.current.value = ''
-            setBlankEdit({ version, checked })
-          }}
-        />
-        <Checkbox size="xs" name="auto_unlock" label="遇到锁屏时自动解锁" defaultChecked={data.auto_unlock} />
-        <Checkbox size="xs" name="auto_relock" label="任务结束后自动锁屏" defaultChecked={data.auto_relock} />
-        <Checkbox size="xs" name="keep_system_awake" label="保持系统不睡眠" defaultChecked={data.keep_system_awake} />
+    <>
+      <form key={version} ref={form} onSubmit={e => { e.preventDefault(); save.mutate(false) }}>
+        <div className="flex flex-col gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <MfInput
+              label="Windows 用户名"
+              name="username"
+              required
+              maxLength={200}
+              defaultValue={data.username}
+              autoComplete="off"
+            />
+            <MfInput
+              label="域 / 计算机名"
+              name="domain"
+              maxLength={200}
+              defaultValue={data.domain}
+              placeholder="选填"
+              autoComplete="off"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <MfPasswordInput
+              label="Windows 密码"
+              autoComplete="new-password"
+              disabled={blankPassword}
+              placeholder={blankPassword ? '无密码' : passwordHint}
+              value={passwordValue}
+              onChange={e => setPasswordEdit({ version, value: e.currentTarget.value })}
+            />
+            <MfInput
+              type="number"
+              label="RDP 端口"
+              min={1}
+              max={65535}
+              value={port}
+              onChange={e => setPort(e.currentTarget.value)}
+              required
+            />
+          </div>
+          <div className="flex flex-col gap-2 pt-0.5">
+            <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer" style={{ color: 'var(--mf-ink)' }}>
+              <input
+                type="checkbox"
+                name="blank_password"
+                checked={blankPassword}
+                style={{ accentColor: 'var(--mf-accent)' }}
+                onChange={e => {
+                  const checked = e.currentTarget.checked
+                  if (checked) setPasswordEdit(null)
+                  setBlankEdit({ version, checked })
+                }}
+              />
+              <span>无密码账号</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer" style={{ color: 'var(--mf-ink)' }}>
+              <input
+                type="checkbox"
+                name="auto_unlock"
+                defaultChecked={data.auto_unlock}
+                style={{ accentColor: 'var(--mf-accent)' }}
+              />
+              <span>遇到锁屏时自动解锁</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer" style={{ color: 'var(--mf-ink)' }}>
+              <input
+                type="checkbox"
+                name="auto_relock"
+                defaultChecked={data.auto_relock}
+                style={{ accentColor: 'var(--mf-accent)' }}
+              />
+              <span>任务结束后自动锁屏</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-[12.5px] cursor-pointer" style={{ color: 'var(--mf-ink)' }}>
+              <input
+                type="checkbox"
+                name="keep_system_awake"
+                defaultChecked={data.keep_system_awake}
+                style={{ accentColor: 'var(--mf-accent)' }}
+              />
+              <span>保持系统不睡眠</span>
+            </label>
+          </div>
 
-        {save.isError && <Alert color="red" variant="light">{errorText(save.error)}</Alert>}
+          {save.isError && <MfAlert tone="danger">{errorText(save.error)}</MfAlert>}
 
-        <Group justify="flex-end" gap="xs">
-          {data.configured && (
-            <Button size="xs" variant="light" color="red" disabled={busy || save.isPending} onClick={confirmClear}>
-              清除凭据
-            </Button>
-          )}
-          <Button size="xs" type="submit" loading={save.isPending} disabled={busy}>
-            保存配置
-          </Button>
-        </Group>
-      </Stack>
-    </form>
+          <div className="flex justify-end gap-2">
+            {data.configured && (
+              <MfButton
+                size="sm"
+                variant="danger"
+                disabled={busy || save.isPending}
+                onClick={() => setClearConfirmOpen(true)}
+              >
+                清除凭据
+              </MfButton>
+            )}
+            <MfButton size="sm" variant="primary" type="submit" loading={save.isPending} disabled={busy}>
+              保存配置
+            </MfButton>
+          </div>
+        </div>
+      </form>
+
+      <MfModal
+        opened={clearConfirmOpen}
+        onClose={() => setClearConfirmOpen(false)}
+        title="清除解锁凭据"
+        size="sm"
+      >
+        <div className="flex flex-col gap-4">
+          <p className="m-0 text-[13.5px]" style={{ color: 'var(--mf-ink)' }}>
+            确定清除该设备保存的 Windows 解锁凭据？
+          </p>
+          <div className="flex justify-end gap-2">
+            <MfButton size="sm" onClick={() => setClearConfirmOpen(false)}>取消</MfButton>
+            <MfButton
+              size="sm"
+              variant="danger-solid"
+              loading={save.isPending}
+              onClick={() => {
+                setClearConfirmOpen(false)
+                save.mutate(true)
+              }}
+            >
+              确认清除
+            </MfButton>
+          </div>
+        </div>
+      </MfModal>
+    </>
   )
 }
