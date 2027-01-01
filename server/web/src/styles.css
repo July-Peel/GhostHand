@@ -87,30 +87,33 @@ html[data-density="compact"] {
   --mf-card-pad: 13px 15px;
 }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  background: var(--mf-bg);
-  color: var(--mf-ink);
-  font-family: var(--mf-font);
-  font-size: 14px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-}
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background: var(--mf-bg);
+    color: var(--mf-ink);
+    font-family: var(--mf-font);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
+@layer components {
 /* ============================================================================
  * Maofan Cards, Status Banner, KPI Cards, Badges, Progress
  * ============================================================================ */
@@ -231,8 +234,10 @@ body,
 
 /* Progress bar */
 .mf-bar-track {
-  flex: 1;
+  display: block;
+  width: 100%;
   height: 6px;
+  flex: none;
   border-radius: 999px;
   background: var(--mf-muted-bg);
   overflow: hidden;
@@ -1114,4 +1119,5 @@ html[data-darkmode="true"] .mf-login-body[data-gradient="3"] {
   .gh-safe-bottom {
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
+}
 }
