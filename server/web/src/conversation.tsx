@@ -443,18 +443,18 @@ export function Conversation({
         style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
       >
         <div className="flex min-w-0 items-center gap-2">
-          <DeviceIcon device={device} size="sm" />
-          <span
-            className="truncate text-[14px] font-semibold"
-            style={{ color: 'var(--mf-ink)' }}
-            title={sessionTitle || device.name}
-          >
-            {device.name}
-          </span>
-          {isFreeChat ? (
-            <MfBadge size="sm" tone="info" className="hidden sm:inline-flex">{device.os_version}</MfBadge>
-          ) : (
-            <Connection state={device.conn_state} />
+          {isFreeChat && (
+            <>
+              <DeviceIcon device={device} size="sm" />
+              <span
+                className="truncate text-[14px] font-semibold"
+                style={{ color: 'var(--mf-ink)' }}
+                title={sessionTitle || device.name}
+              >
+                {device.name}
+              </span>
+              <MfBadge size="sm" tone="info" className="hidden sm:inline-flex">{device.os_version}</MfBadge>
+            </>
           )}
           {device.task_state === 'running' && (
             <MfBadge size="sm" tone="info">
