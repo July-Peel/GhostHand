@@ -12,7 +12,7 @@ use crate::db::legacy::{
     MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V17_MIGRATION, MAIN_V18_MIGRATION,
     MAIN_V18_NEW_TABLES, MAIN_V19_MIGRATION, MAIN_V20_MIGRATION, MAIN_V21_MIGRATION,
     MAIN_V22_MIGRATION, MAIN_V23_MIGRATION, MAIN_V23_NEW_TABLES, METRICS_TARGET_VERSION,
-    METRICS_V1_MIGRATION, METRICS_V1_TABLES,
+    METRICS_V1_MIGRATION, METRICS_V1_TABLES, METRICS_V2_MIGRATION, METRICS_V2_NEW_TABLES,
 };
 
 #[derive(Debug, Error)]
@@ -29,7 +29,7 @@ pub enum MigrateError {
     UnsupportedMainVersion(i32),
     #[error("legacy schema version {0} (< 15) must first be upgraded to v15 on a backup before migrating to 2.0")]
     LegacyVersionNeedsV15First(i32),
-    #[error("metrics database schema version {0} is unsupported (expected 0 or 1)")]
+    #[error("metrics database schema version {0} is unsupported (expected 0..=2)")]
     UnsupportedMetricsVersion(i32),
     #[error("database user_version is 0 but business tables already exist: {0:?}")]
     DirtyVersionZero(Vec<String>),
@@ -186,13 +186,25 @@ pub fn verify_critical_columns(conn: &Connection) -> Result<(), MigrateError> {
     verify_main_schema(conn, MAIN_TARGET_VERSION)
 }
 
+fn verify_metrics_schema_at(conn: &Connection, version: i32) -> Result<(), MigrateError> {
+    if !(1..=METRICS_TARGET_VERSION).contains(&version) {
+        return Err(MigrateError::UnsupportedMetricsVersion(version));
+    }
+    verify_expected_tables(conn, METRICS_V1_TABLES)?;
+    let mut scripts = vec![METRICS_V1_MIGRATION];
+    if version >= 2 {
+        verify_expected_tables(conn, METRICS_V2_NEW_TABLES)?;
+        scripts.push(METRICS_V2_MIGRATION);
+    }
+    verify_manifest(conn, &scripts)
+}
+
 pub fn verify_metrics_schema(conn: &Connection) -> Result<(), MigrateError> {
     let version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version != METRICS_TARGET_VERSION {
         return Err(MigrateError::UnsupportedMetricsVersion(version));
     }
-    verify_expected_tables(conn, METRICS_V1_TABLES)?;
-    verify_manifest(conn, &[METRICS_V1_MIGRATION])
+    verify_metrics_schema_at(conn, version)
 }
 
 pub fn check_integrity(conn: &Connection) -> Result<(), MigrateError> {
@@ -291,7 +303,7 @@ pub fn migrate_main_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     Ok(MAIN_TARGET_VERSION)
 }
 
-/// Migrate `metrics.db` from v0 to v1, or verify existing v1 (4 tables).
+/// Migrate `metrics.db` from v0/v1 to v2, or verify existing v2 (5 tables).
 pub fn migrate_metrics_db(conn: &mut Connection) -> Result<i32, MigrateError> {
     configure_connection(conn)?;
     let initial: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -300,7 +312,7 @@ pub fn migrate_metrics_db(conn: &mut Connection) -> Result<i32, MigrateError> {
             let tables = list_user_tables(conn)?;
             if !tables.is_empty() { return Err(MigrateError::DirtyVersionZero(tables.into_iter().collect())); }
         }
-        METRICS_TARGET_VERSION => verify_metrics_schema(conn)?,
+        1..=METRICS_TARGET_VERSION => verify_metrics_schema_at(conn, initial)?,
         _ => return Err(MigrateError::UnsupportedMetricsVersion(initial)),
     }
     enable_wal(conn)?;
@@ -318,10 +330,14 @@ pub fn migrate_metrics_db(conn: &mut Connection) -> Result<i32, MigrateError> {
             }
             tx.execute_batch(METRICS_V1_MIGRATION)?;
         }
-        v if v == METRICS_TARGET_VERSION => {}
+        1..=METRICS_TARGET_VERSION => {}
         other => {
             return Err(MigrateError::UnsupportedMetricsVersion(other));
         }
+    }
+
+    if version < 2 {
+        tx.execute_batch(METRICS_V2_MIGRATION)?;
     }
 
     verify_metrics_schema(&tx)?;

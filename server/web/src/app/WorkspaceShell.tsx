@@ -27,6 +27,7 @@ import {
   deviceChatPath,
   deviceDetailPath,
   deviceProbePath,
+  deviceSmsPath,
   settingsPath,
   useRouter,
 } from './router'
@@ -39,6 +40,7 @@ import { ProbePage } from '../pages/Probe'
 import { TerminalPage } from '../pages/Terminal'
 import { FilesPage } from '../pages/Files'
 import { MusicPage } from '../pages/Music'
+import { SmsPage } from '../pages/Sms'
 import { SettingsPage } from '../pages/Settings'
 import { useDraftsStore } from '../state/drafts'
 import { useOverviewStore } from '../state/overview'
@@ -74,6 +76,7 @@ export function WorkspaceShell({
   const [mobileNavOpened, setMobileNavOpened] = useState(false)
   const [searchOpened, setSearchOpened] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [chatHeaderSlot, setChatHeaderSlot] = useState<HTMLDivElement | null>(null)
   const isMobile = useIsCompactViewport('(max-width: 800px)')
   const isCompactSplit = useIsCompactViewport('(max-width: 992px)')
 
@@ -184,7 +187,8 @@ export function WorkspaceShell({
     route.kind === 'device_probe' ||
     route.kind === 'device_terminal' ||
     route.kind === 'device_files' ||
-    route.kind === 'device_music'
+    route.kind === 'device_music' ||
+    route.kind === 'device_sms'
       ? route.deviceId
       : null
 
@@ -282,6 +286,7 @@ export function WorkspaceShell({
               ...(targetId ? { target: targetId } : {}),
             }),
           )}
+          onOpenSms={d => goTo(deviceSmsPath(d.id))}
           onToggleMock={handleToggleMock}
         />
       )
@@ -339,13 +344,14 @@ export function WorkspaceShell({
       return <RouteError title="设备不存在" message={`ID: ${route.deviceId}`} />
     }
 
-    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_files' | 'device_music', DeviceSection> = {
+    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_files' | 'device_music' | 'device_sms', DeviceSection> = {
       device: 'detail',
       device_chat: 'chat',
       device_probe: 'probe',
       device_terminal: 'terminal',
       device_files: 'files',
       device_music: 'music',
+      device_sms: 'sms',
     }
     const activeSection = sectionMap[route.kind]
 
@@ -361,6 +367,7 @@ export function WorkspaceShell({
             devices={devices}
             commands={commands}
             session={session}
+            headerSlot={chatHeaderSlot}
             onBack={() => goTo('/')}
           />
         )
@@ -425,11 +432,14 @@ export function WorkspaceShell({
       case 'device_music':
         body = <MusicPage key={targetDevice.id} device={targetDevice} session={session} />
         break
+      case 'device_sms':
+        body = <SmsPage key={targetDevice.id} device={targetDevice} session={session} />
+        break
     }
 
     return (
       <div className="flex flex-col h-full min-h-0">
-        <DeviceSubNav device={targetDevice} active={activeSection} />
+        <DeviceSubNav device={targetDevice} active={activeSection} chatActionsRef={setChatHeaderSlot} />
         <div className={`flex-1 min-h-0 ${isFullHeightView ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {body}
         </div>
@@ -571,7 +581,7 @@ export function WorkspaceShell({
             className="flex-none flex items-center justify-between gap-2 px-6 py-2 text-[11px] border-t"
             style={{ borderColor: 'var(--mf-border)', color: 'var(--mf-muted)', background: 'var(--mf-bg)' }}
           >
-            <span>GhostHand 2.0 · {runtime?.manifest.name ?? 'Maofan 猫点饭'}</span>
+            <span>GhostHand 2.10 · {runtime?.manifest.name ?? 'Maofan 猫点饭'}</span>
             <div className="flex items-center gap-3">
               <button
                 type="button"

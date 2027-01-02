@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
@@ -113,12 +114,14 @@ export function Conversation({
   commands,
   session,
   opened,
+  headerSlot,
 }: {
   device: Device
   devices: Device[]
   commands: Command[]
   session: Session
   opened: boolean
+  headerSlot?: HTMLDivElement | null
   back: () => void
   onOpenDetails?: () => void
   onOpenProbe?: () => void
@@ -436,79 +439,101 @@ export function Conversation({
 
   const canSend = Boolean(draft.trim() || pendingImages.length > 0) && !clear.isPending && !preparing
 
+  const deviceChatActions = (
+    <>
+      {device.task_state === 'running' && (
+        <MfBadge size="sm" tone="info">
+          <MfSpinner size={10} />
+          执行中
+        </MfBadge>
+      )}
+
+      {isSSHDevice && (
+        <MfButton
+          size="xs"
+          variant={terminalOnline ? 'ok' : 'default'}
+          loading={sshConnection.isPending}
+          disabled={device.revoked}
+          leftIcon={terminalOnline ? <PlugZap size={13} /> : <Plug size={13} />}
+          onClick={() => sshConnection.mutate(canDisconnectSSH ? 'disconnect' : 'connect')}
+        >
+          {canDisconnectSSH ? '断开' : '连接'}
+        </MfButton>
+      )}
+
+      {isAgentAICapable && !device.revoked && (
+        <MfButton
+          size="xs"
+          disabled={policy.isPending}
+          title={device.auto_approve ? '免确认执行（点击切换）' : '敏感操作需确认（点击切换）'}
+          leftIcon={device.auto_approve ? <Zap size={12} /> : <Shield size={12} />}
+          style={device.auto_approve ? { background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'transparent' } : undefined}
+          onClick={() => policy.mutate(!device.auto_approve)}
+        >
+          {device.auto_approve ? '免确认' : '需确认'}
+        </MfButton>
+      )}
+
+      {device.battery_pct !== null && (
+        <div className="hidden sm:inline-flex">
+          <Battery device={device} />
+        </div>
+      )}
+
+      <button
+        type="button"
+        className="mf-icon-btn sm ghost"
+        title="清空记录"
+        aria-label="清空记录"
+        disabled={clear.isPending}
+        onClick={() => setClearConfirmOpen(true)}
+      >
+        <Trash2 size={15} />
+      </button>
+    </>
+  )
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div
-        className="flex flex-none items-center justify-between gap-3 border-b px-4 py-2.5"
-        style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {isFreeChat && (
-            <>
-              <DeviceIcon device={device} size="sm" />
-              <span
-                className="truncate text-[14px] font-semibold"
-                style={{ color: 'var(--mf-ink)' }}
-                title={sessionTitle || device.name}
-              >
-                {device.name}
-              </span>
-              <MfBadge size="sm" tone="info" className="hidden sm:inline-flex">{device.os_version}</MfBadge>
-            </>
-          )}
-          {device.task_state === 'running' && (
-            <MfBadge size="sm" tone="info">
-              <MfSpinner size={10} />
-              {isFreeChat ? '思考中' : '执行中'}
-            </MfBadge>
-          )}
-        </div>
+      {!isFreeChat && headerSlot && createPortal(deviceChatActions, headerSlot)}
 
-        <div className="flex flex-none items-center gap-1.5">
-          {isSSHDevice && (
-            <MfButton
-              size="xs"
-              variant={terminalOnline ? 'ok' : 'default'}
-              loading={sshConnection.isPending}
-              disabled={device.revoked}
-              leftIcon={terminalOnline ? <PlugZap size={13} /> : <Plug size={13} />}
-              onClick={() => sshConnection.mutate(canDisconnectSSH ? 'disconnect' : 'connect')}
+      {isFreeChat && (
+        <div
+          className="flex flex-none items-center justify-between gap-3 border-b px-4 py-2.5"
+          style={{ borderColor: 'var(--mf-border)', background: 'var(--mf-card)' }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <DeviceIcon device={device} size="sm" />
+            <span
+              className="truncate text-[14px] font-semibold"
+              style={{ color: 'var(--mf-ink)' }}
+              title={sessionTitle || device.name}
             >
-              {canDisconnectSSH ? '断开' : '连接'}
-            </MfButton>
-          )}
+              {device.name}
+            </span>
+            <MfBadge size="sm" tone="info" className="hidden sm:inline-flex">{device.os_version}</MfBadge>
+            {device.task_state === 'running' && (
+              <MfBadge size="sm" tone="info">
+                <MfSpinner size={10} />
+                思考中
+              </MfBadge>
+            )}
+          </div>
 
-          {isAgentAICapable && !device.revoked && (
-            <MfButton
-              size="xs"
-              disabled={policy.isPending}
-              title={device.auto_approve ? '免确认执行（点击切换）' : '敏感操作需确认（点击切换）'}
-              leftIcon={device.auto_approve ? <Zap size={12} /> : <Shield size={12} />}
-              style={device.auto_approve ? { background: 'var(--mf-warn-bg)', color: 'var(--mf-warn-fg)', borderColor: 'transparent' } : undefined}
-              onClick={() => policy.mutate(!device.auto_approve)}
+          <div className="flex flex-none items-center gap-1.5">
+            <button
+              type="button"
+              className="mf-icon-btn sm ghost"
+              title="清空记录"
+              aria-label="清空记录"
+              disabled={clear.isPending}
+              onClick={() => setClearConfirmOpen(true)}
             >
-              {device.auto_approve ? '免确认' : '需确认'}
-            </MfButton>
-          )}
-
-          {!isFreeChat && (
-            <div className="hidden sm:inline-flex">
-              <Battery device={device} />
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="mf-icon-btn sm ghost"
-            title="清空记录"
-            aria-label="清空记录"
-            disabled={clear.isPending}
-            onClick={() => setClearConfirmOpen(true)}
-          >
-            <Trash2 size={15} />
-          </button>
+              <Trash2 size={15} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {isSSHDevice && !device.revoked && (
         <div className="flex-none px-4 pt-2.5">

@@ -124,6 +124,32 @@ export type HostSnapshot = {
   rx_bps: number | null
   tx_bps: number | null
   uptime_s: number | null
+  today_rx_bytes?: string | null
+  today_tx_bytes?: string | null
+  month_rx_bytes?: string | null
+  month_tx_bytes?: string | null
+  traffic_total_rx_bytes?: string | null
+  traffic_total_tx_bytes?: string | null
+}
+
+export type TrafficDay = {
+  day: string
+  rx_bytes: string
+  tx_bytes: string
+}
+
+export type TrafficCalendar = {
+  device_id: string
+  month: string
+  today: string
+  month_rx_bytes: string
+  month_tx_bytes: string
+  today_rx_bytes: string
+  today_tx_bytes: string
+  total_rx_bytes: string
+  total_tx_bytes: string
+  earliest_month: string | null
+  days: TrafficDay[]
 }
 
 export type DeviceProbeDetail = {
@@ -223,6 +249,8 @@ export const probeTargetHistoryKey = (
 ) => ['probe-target-history', deviceId, targetId, window] as const
 export const probeHostHistoryKey = (deviceId: string, window: ProbeWindowKey) =>
   ['probe-host-history', deviceId, window] as const
+export const probeTrafficCalendarKey = (deviceId: string, month: string) =>
+  ['probe-traffic-calendar', deviceId, month] as const
 
 export const PROBE_WINDOW_MS: Record<ProbeWindowKey, number> = {
   '5m': 5 * 60 * 1000,
@@ -545,6 +573,24 @@ export const probeService = {
     try {
       return await request<HostMetricsHistory>(
         `${deviceProbeBase(deviceId)}/history?${qs.toString()}`,
+        { signal },
+      )
+    } catch (err) {
+      wrapLegacyNotFound(err)
+    }
+  },
+
+  async getTrafficCalendar(
+    deviceId: string,
+    month?: string,
+    signal?: AbortSignal,
+  ): Promise<TrafficCalendar> {
+    const qs = new URLSearchParams()
+    if (month) qs.set('month', month)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    try {
+      return await request<TrafficCalendar>(
+        `${deviceProbeBase(deviceId)}/traffic/calendar${suffix}`,
         { signal },
       )
     } catch (err) {

@@ -13,6 +13,7 @@ export type ParsedRoute =
   | { kind: 'device_terminal'; deviceId: string }
   | { kind: 'device_files'; deviceId: string }
   | { kind: 'device_music'; deviceId: string }
+  | { kind: 'device_sms'; deviceId: string }
   | { kind: 'settings'; section: SettingsSection }
   | { kind: 'not_found'; path: string }
 
@@ -54,6 +55,7 @@ export function parseRoute(pathname: string): ParsedRoute {
       case 'terminal': return { kind: 'device_terminal', deviceId }
       case 'files': return { kind: 'device_files', deviceId }
       case 'music': return { kind: 'device_music', deviceId }
+      case 'sms': return { kind: 'device_sms', deviceId }
       default: return { kind: 'not_found', path: pathname }
     }
   }
@@ -90,6 +92,7 @@ export const deviceProbePath = (id: string, query?: { tab?: 'host' | 'latency'; 
 export const deviceTerminalPath = (id: string, shell?: string) =>
   `/devices/${encodeURIComponent(id)}/terminal` + (shell ? `?shell=${encodeURIComponent(shell)}` : '')
 export const deviceMusicPath = (id: string) => `/devices/${encodeURIComponent(id)}/music`
+export const deviceSmsPath = (id: string) => `/devices/${encodeURIComponent(id)}/sms`
 export const settingsPath = (section: SettingsSection = 'appearance') => `/settings/${section}`
 
 type NavigationGuard = (nextRoute: ParsedRoute) => boolean

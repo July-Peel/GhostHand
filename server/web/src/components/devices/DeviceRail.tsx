@@ -52,9 +52,10 @@ export function DeviceRail({
 }) {
   const { sidebarCollapsed, toggleSidebar } = useMaofanTheme()
   const collapsed = !mobile && sidebarCollapsed
+  const showDeviceList = !isOverview
   const sortedDevices = useMemo(
-    () => [...devices].sort((a, b) => deviceRailPriority(a) - deviceRailPriority(b)),
-    [devices],
+    () => (showDeviceList ? [...devices].sort((a, b) => deviceRailPriority(a) - deviceRailPriority(b)) : []),
+    [devices, showDeviceList],
   )
   const onlineCount = devices.filter(d => d.conn_state === 'online' || d.conn_state === 'unstable').length
 
@@ -121,54 +122,60 @@ export function DeviceRail({
         </button>
       </div>
 
-      {collapsed ? (
-        <div className="my-2.5 mx-2 border-t flex-none" style={{ borderColor: 'var(--mf-border)' }} />
-      ) : (
-        <div
-          className="mf-sidebar-section-label mt-3 mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between flex-none"
-          style={{ color: 'var(--mf-muted)' }}
-        >
-          <span>设备列表</span>
-          <span className="tabular-nums">{devices.length}</span>
-        </div>
-      )}
-
-      <div className={`mf-rail-scroll flex-1 min-h-0 overflow-y-auto flex flex-col ${collapsed ? 'items-center gap-1' : 'gap-0.5 pr-0.5'}`}>
-        {sortedDevices.map(device => {
-          const active = activeDeviceId === device.id
-          return (
-            <button
-              key={device.id}
-              type="button"
-              className={`mf-nav-item ${active ? 'is-active' : ''}`}
-              title={`${device.name}${device.os_version ? ` · ${device.os_version}` : ''}`}
-              onClick={() => onSelectDevice(device)}
+      {showDeviceList ? (
+        <>
+          {collapsed ? (
+            <div className="my-2.5 mx-2 border-t flex-none" style={{ borderColor: 'var(--mf-border)' }} />
+          ) : (
+            <div
+              className="mf-sidebar-section-label mt-3 mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider flex items-center justify-between flex-none"
+              style={{ color: 'var(--mf-muted)' }}
             >
-              <span className="relative flex-none">
-                <DeviceIdentity device={device} compact />
-                <span
-                  className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2"
-                  style={{
-                    background: connectionColors[device.conn_state],
-                    borderColor: active ? 'var(--mf-primary)' : 'var(--mf-card)',
-                  }}
-                />
-              </span>
-              {!collapsed && (
-                <span className="mf-nav-label min-w-0 flex-1 flex flex-col leading-tight">
-                  <span className="truncate text-[13px] font-medium">{device.name}</span>
-                  <span
-                    className="truncate text-[11px]"
-                    style={{ color: active ? 'rgba(255,255,255,0.7)' : 'var(--mf-muted)' }}
-                  >
-                    {device.os_version || device.arch || '设备'}
+              <span>设备列表</span>
+              <span className="tabular-nums">{devices.length}</span>
+            </div>
+          )}
+
+          <div className={`mf-rail-scroll flex-1 min-h-0 overflow-y-auto flex flex-col ${collapsed ? 'items-center gap-1' : 'gap-0.5 pr-0.5'}`}>
+            {sortedDevices.map(device => {
+              const active = activeDeviceId === device.id
+              return (
+                <button
+                  key={device.id}
+                  type="button"
+                  className={`mf-nav-item ${active ? 'is-active' : ''}`}
+                  title={`${device.name}${device.os_version ? ` · ${device.os_version}` : ''}`}
+                  onClick={() => onSelectDevice(device)}
+                >
+                  <span className="relative flex-none">
+                    <DeviceIdentity device={device} compact />
+                    <span
+                      className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2"
+                      style={{
+                        background: connectionColors[device.conn_state],
+                        borderColor: active ? 'var(--mf-primary)' : 'var(--mf-card)',
+                      }}
+                    />
                   </span>
-                </span>
-              )}
-            </button>
-          )
-        })}
-      </div>
+                  {!collapsed && (
+                    <span className="mf-nav-label min-w-0 flex-1 flex flex-col leading-tight">
+                      <span className="truncate text-[13px] font-medium">{device.name}</span>
+                      <span
+                        className="truncate text-[11px]"
+                        style={{ color: active ? 'rgba(255,255,255,0.7)' : 'var(--mf-muted)' }}
+                      >
+                        {device.os_version || device.arch || '设备'}
+                      </span>
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </>
+      ) : (
+        <div className="flex-1 min-h-0" />
+      )}
 
       <div
         className={`pt-2.5 mt-2 border-t flex flex-col flex-none ${collapsed ? 'items-center gap-1' : 'gap-0.5'}`}

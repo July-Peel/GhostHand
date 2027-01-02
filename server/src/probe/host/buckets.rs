@@ -2,12 +2,15 @@
 //! (Stage 3 §3.5).
 
 use gh_protocol::{now_unix_ms, ProbeHostSamplePayload};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 use crate::db::{DbError, SqliteStore};
 use crate::probe::host::cursor::{
     bounded_counter_delta, HostCursorState, HostSnapshotDto, HostStateCache,
+};
+use crate::probe::host::traffic::{
+    add_daily_traffic_in_tx, read_device_traffic_totals_in_tx, MAX_GAP_TRAFFIC_DELTA_BYTES,
 };
 use crate::probe::tcping::rollup::{align_bucket, history_step_ms, STEP_1H_MS, STEP_1M_MS};
 
@@ -97,7 +100,7 @@ pub async fn ingest_host_sample(
         _ => None,
     };
 
-    let snapshot = HostSnapshotDto {
+    let mut snapshot = HostSnapshotDto {
         revision: payload.revision,
         sample_no: payload.sample_no,
         sampled_at: payload.sampled_at,
@@ -114,6 +117,12 @@ pub async fn ingest_host_sample(
         rx_bps: payload.rx_bps,
         tx_bps: payload.tx_bps,
         uptime_s: payload.uptime_s,
+        today_rx_bytes: None,
+        today_tx_bytes: None,
+        month_rx_bytes: None,
+        month_tx_bytes: None,
+        traffic_total_rx_bytes: None,
+        traffic_total_tx_bytes: None,
     };
 
     let mut segments: Vec<(i64, i64, f64, i64, Option<f64>, f64, i64, i64, i64, i64)> = Vec::new();
@@ -184,8 +193,10 @@ pub async fn ingest_host_sample(
 
     let dev = device_id.to_owned();
     let epoch = payload.counter_epoch.clone();
-    let rx_str = payload.rx_total_bytes.map(|v| v.to_string());
-    let tx_str = payload.tx_total_bytes.map(|v| v.to_string());
+    let curr_rx = payload.rx_total_bytes;
+    let curr_tx = payload.tx_total_bytes;
+    let rx_str = curr_rx.map(|v| v.to_string());
+    let tx_str = curr_tx.map(|v| v.to_string());
     let (disk_u, disk_t) = match (payload.disk_used_bytes, payload.disk_total_bytes) {
         (Some(u), Some(t)) if t > 0 => (Some(u as i64), Some(t as i64)),
         _ => (None, None),
@@ -193,7 +204,7 @@ pub async fn ingest_host_sample(
     let rev = payload.revision as i64;
     let sno = payload.sample_no as i64;
 
-    let inserted = metrics
+    let inserted_totals = metrics
         .write(move |tx| {
             let stale: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM metric_cursor WHERE device_id = ?1
@@ -201,8 +212,17 @@ pub async fn ingest_host_sample(
                 params![dev, conn_gen as i64, sno, rev], |r| r.get(0),
             )?;
             if stale {
-                return Ok(false);
+                return Ok(None);
             }
+            let prev_db_cursor: Option<(Option<String>, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT counter_epoch, rx_counter, tx_counter FROM metric_cursor WHERE device_id = ?1",
+                    params![dev],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let mut recorded_daily_from_segments = false;
             for (bms, cov, cpu_ms, cpu_v, cpu_pk, mem_ms, mem_v, rxb, txb, net_v) in segments {
                 tx.execute(
                     "INSERT INTO metric_buckets(
@@ -248,6 +268,29 @@ pub async fn ingest_host_sample(
                         net_v.min(STEP_1M_MS),
                     ],
                 )?;
+                if net_v > 0 {
+                    recorded_daily_from_segments = true;
+                    add_daily_traffic_in_tx(tx, &dev, bms, rxb, txb, now)?;
+                }
+            }
+
+            // Reconnect / server-restart catch-up: when the continuous minute-bucket stream had a
+            // gap but the host OS kept the same `counter_epoch`, still credit the counter delta so
+            // persistent daily/monthly traffic never drops bytes across brief outages or restarts.
+            if !recorded_daily_from_segments && !epoch.is_empty() {
+                if let Some((Some(prev_epoch), prev_rx_s, prev_tx_s)) = prev_db_cursor {
+                    if prev_epoch == epoch {
+                        let prev_rx = prev_rx_s.as_deref().and_then(|s| s.parse::<u64>().ok());
+                        let prev_tx = prev_tx_s.as_deref().and_then(|s| s.parse::<u64>().ok());
+                        let gap_rx = bounded_counter_delta(true, prev_rx, curr_rx)
+                            .filter(|v| *v <= MAX_GAP_TRAFFIC_DELTA_BYTES);
+                        let gap_tx = bounded_counter_delta(true, prev_tx, curr_tx)
+                            .filter(|v| *v <= MAX_GAP_TRAFFIC_DELTA_BYTES);
+                        if let (Some(drx), Some(dtx)) = (gap_rx, gap_tx) {
+                            add_daily_traffic_in_tx(tx, &dev, now, drx as i64, dtx as i64, now)?;
+                        }
+                    }
+                }
             }
 
             tx.execute(
@@ -265,12 +308,21 @@ pub async fn ingest_host_sample(
                     seen_at = excluded.seen_at",
                 params![dev, conn_gen as i64, rev, sno, epoch, rx_str, tx_str, now],
             )?;
-            Ok(true)
+
+            let totals = read_device_traffic_totals_in_tx(tx, &dev, now)?;
+            Ok(Some(totals))
         })
         .await?;
-    if !inserted {
+    let Some(totals) = inserted_totals else {
         return Ok(None);
-    }
+    };
+
+    snapshot.today_rx_bytes = Some(totals.today_rx_bytes.to_string());
+    snapshot.today_tx_bytes = Some(totals.today_tx_bytes.to_string());
+    snapshot.month_rx_bytes = Some(totals.month_rx_bytes.to_string());
+    snapshot.month_tx_bytes = Some(totals.month_tx_bytes.to_string());
+    snapshot.traffic_total_rx_bytes = Some(totals.total_rx_bytes.to_string());
+    snapshot.traffic_total_tx_bytes = Some(totals.total_tx_bytes.to_string());
 
     if !cache.set_cursor_and_latest(
         device_id,

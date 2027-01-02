@@ -2,7 +2,7 @@
 
 pub const MAIN_LEGACY_VERSION: i32 = 15;
 pub const MAIN_TARGET_VERSION: i32 = 23;
-pub const METRICS_TARGET_VERSION: i32 = 1;
+pub const METRICS_TARGET_VERSION: i32 = 2;
 
 /// Exact 15-step replay order matching `backend/internal/db/db.go`.
 pub const LEGACY_MAIN_MIGRATIONS: &[(&str, i32, &str)] = &[
@@ -32,6 +32,7 @@ pub const MAIN_V21_MIGRATION: &str = include_str!("../../migrations/main/021_adm
 pub const MAIN_V22_MIGRATION: &str = include_str!("../../migrations/main/022_persistent_sessions.sql");
 pub const MAIN_V23_MIGRATION: &str = include_str!("../../migrations/main/023_themes.sql");
 pub const METRICS_V1_MIGRATION: &str = include_str!("../../migrations/metrics/001_metrics.sql");
+pub const METRICS_V2_MIGRATION: &str = include_str!("../../migrations/metrics/002_traffic_daily.sql");
 
 /// All 30 legacy v15 business tables.
 pub const LEGACY_V15_TABLES: &[&str] = &[
@@ -88,3 +89,6 @@ pub const METRICS_V1_TABLES: &[&str] = &[
     "metric_buckets",
     "metric_cursor",
 ];
+
+/// Persistent daily traffic table introduced in `metrics.db` v2.
+pub const METRICS_V2_NEW_TABLES: &[&str] = &["traffic_daily"];

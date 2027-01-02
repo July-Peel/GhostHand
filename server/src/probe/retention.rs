@@ -71,6 +71,7 @@ pub async fn process_purge_queue(
                 tx.execute("DELETE FROM tcping_buckets WHERE device_id = ?1", params![dev])?;
                 tx.execute("DELETE FROM metric_buckets WHERE device_id = ?1", params![dev])?;
                 tx.execute("DELETE FROM metric_cursor WHERE device_id = ?1", params![dev])?;
+                tx.execute("DELETE FROM traffic_daily WHERE device_id = ?1", params![dev])?;
                 Ok(())
             })
             .await

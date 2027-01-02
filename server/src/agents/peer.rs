@@ -18,6 +18,7 @@ pub(crate) enum ReplySource {
     Speech,
     PlaybackStatus,
     Files { target: String, generation: u64 },
+    Sms,
     Ssh { target: String, generation: u64 },
 }
 
@@ -137,6 +138,7 @@ pub struct ConnectedPeer {
     pub music_strict_quality: bool,
     pub terminal_operations: bool,
     pub(crate) file_operations: bool,
+    pub(crate) sms_operations: bool,
     pub(crate) ssh_relay_v1: bool,
     /// Rust Core 2.x 用 Base64 传输 PTY 字节，旧版 Go Core 直接收发文本。
     pub(crate) terminal_base64: bool,
@@ -185,6 +187,7 @@ impl ConnectedPeer {
             music_strict_quality: false,
             terminal_operations,
             file_operations: false,
+            sms_operations: false,
             ssh_relay_v1: false,
             terminal_base64: false,
             tx,

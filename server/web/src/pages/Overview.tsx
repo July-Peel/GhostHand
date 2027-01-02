@@ -53,6 +53,7 @@ export function OverviewPage({
   onOpenDetail,
   onOpenChat,
   onOpenProbe,
+  onOpenSms,
   onToggleMock,
 }: {
   devices: Device[]
@@ -66,6 +67,7 @@ export function OverviewPage({
   onOpenDetail: (device: Device) => void
   onOpenChat: (device: Device) => void
   onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
+  onOpenSms: (device: Device) => void
   onToggleMock: () => void
 }) {
   const client = useQueryClient()
@@ -150,6 +152,7 @@ export function OverviewPage({
     items: visibleDevices,
     getId: d => d.id,
     disabled: !canDragCards,
+    handleOnly: true,
     layout: 'grid',
     scrollContainerRef: scrollerRef,
     canSwap: (dragged, target) => {
@@ -418,6 +421,7 @@ export function OverviewPage({
                 onOpenDetail={d => rememberAnd(d, () => onOpenDetail(d))}
                 onOpenChat={d => rememberAnd(d, () => onOpenChat(d))}
                 onOpenProbe={(d, targetId, tab) => rememberAnd(d, () => onOpenProbe(d, targetId, tab))}
+                onOpenSms={d => rememberAnd(d, () => onOpenSms(d))}
               />
             ))}
           </div>
@@ -451,6 +455,7 @@ export function OverviewPage({
               onOpenDetail={() => {}}
               onOpenChat={() => {}}
               onOpenProbe={() => {}}
+              onOpenSms={() => {}}
             />
           </div>
         </div>,

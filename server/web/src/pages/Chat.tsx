@@ -8,12 +8,14 @@ export function ChatPage({
   devices,
   commands,
   session,
+  headerSlot,
   onBack,
 }: {
   device: Device
   devices: Device[]
   commands: Command[]
   session: Session
+  headerSlot?: HTMLDivElement | null
   onBack?: () => void
 }) {
   const { navigate } = useRouter()
@@ -28,6 +30,7 @@ export function ChatPage({
         commands={commands}
         session={session}
         opened
+        headerSlot={isFreeChat ? null : headerSlot}
         back={() => (onBack ? onBack() : navigate('/'))}
         onOpenDetails={isFreeChat ? undefined : () => navigate(deviceDetailPath(device.id))}
         onOpenProbe={isFreeChat ? undefined : () => navigate(deviceProbePath(device.id))}

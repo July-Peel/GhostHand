@@ -138,10 +138,56 @@ pub fn websocket_url(server_origin: &str) -> String {
     format!("{ws_base}{AGENT_SOCKET_PATH}")
 }
 
-/// 计算带 0.8~1.2 随机抖动的指数退避等待时长（1s → 2s → 4s … 上限 20s，对齐 Go `connection.go`）。
-pub fn next_backoff(attempt: u32) -> Duration {
-    use rand::Rng;
-    let base_ms = ((1u64 << attempt.min(5)).min(20)) * 1000;
-    let factor: f64 = rand::thread_rng().gen_range(0.8..=1.2);
-    Duration::from_millis((base_ms as f64 * factor).round() as u64)
+/// 正常在线会话刚断开时的短时快速恢复窗口（1s → 5s → 15s），
+/// 用于覆盖服务端重启、反代重载与 Wi-Fi/5G 切换，避免误触发 3 分钟长退避。
+pub const FAST_RECONNECT_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+];
+
+/// 分阶段重连退避等待时长（按连续失败次数 `failure_count`，从 1 开始计数）：
+/// - 第 1~5 次：固定 3 分钟；
+/// - 第 6~15 次：固定 5 分钟；
+/// - 第 16 次起：从 10 分钟起每次 +10 分钟递增，最高 60 分钟（10 → 20 → 30 → 40 → 50 → 60）。
+pub fn next_backoff(failure_count: u32) -> Duration {
+    let mins: u64 = match failure_count {
+        0 => return Duration::ZERO,
+        1..=5 => 3,
+        6..=15 => 5,
+        n => u64::from(n - 15).saturating_mul(10).min(60),
+    };
+    Duration::from_secs(mins * 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_backoff_schedule_matches_tiers() {
+        assert_eq!(
+            FAST_RECONNECT_DELAYS,
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+            ]
+        );
+        assert_eq!(next_backoff(0), Duration::ZERO);
+        for attempt in 1..=5 {
+            assert_eq!(next_backoff(attempt), Duration::from_secs(3 * 60));
+        }
+        for attempt in 6..=15 {
+            assert_eq!(next_backoff(attempt), Duration::from_secs(5 * 60));
+        }
+        assert_eq!(next_backoff(16), Duration::from_secs(10 * 60));
+        assert_eq!(next_backoff(17), Duration::from_secs(20 * 60));
+        assert_eq!(next_backoff(18), Duration::from_secs(30 * 60));
+        assert_eq!(next_backoff(19), Duration::from_secs(40 * 60));
+        assert_eq!(next_backoff(20), Duration::from_secs(50 * 60));
+        assert_eq!(next_backoff(21), Duration::from_secs(60 * 60));
+        assert_eq!(next_backoff(100), Duration::from_secs(60 * 60));
+        assert_eq!(next_backoff(u32::MAX), Duration::from_secs(60 * 60));
+    }
 }

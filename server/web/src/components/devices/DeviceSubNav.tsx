@@ -1,4 +1,5 @@
-import { Activity, FolderOpen, Info, MessageSquare, Music2, Terminal } from 'lucide-react'
+import type { Ref } from 'react'
+import { Activity, FolderOpen, Info, Mail, MessageSquare, Music2, Terminal } from 'lucide-react'
 import type { Device } from '../../api'
 import { isDeviceProbeEligibleClient } from '../../services/probes'
 import {
@@ -7,20 +8,30 @@ import {
   deviceFilesPath,
   deviceMusicPath,
   deviceProbePath,
+  deviceSmsPath,
   deviceTerminalPath,
   useRouter,
 } from '../../app/router'
 import { DeviceIdentity } from './DeviceIdentity'
 import { Connection } from '../../device-ui'
 
-export type DeviceSection = 'chat' | 'probe' | 'music' | 'terminal' | 'files' | 'detail'
+export type DeviceSection = 'chat' | 'probe' | 'music' | 'terminal' | 'files' | 'detail' | 'sms'
 
-export function DeviceSubNav({ device, active }: { device: Device; active: DeviceSection }) {
+export function DeviceSubNav({
+  device,
+  active,
+  chatActionsRef,
+}: {
+  device: Device
+  active: DeviceSection
+  chatActionsRef?: Ref<HTMLDivElement>
+}) {
   const { navigate } = useRouter()
   const probeOk = isDeviceProbeEligibleClient(device).eligible
   const musicOk = !device.is_demo && !device.revoked && (device.platform === 'windows' || device.platform === 'android')
   const terminalOk = !device.is_demo
   const filesOk = !device.is_demo && !device.revoked && device.platform !== 'chat'
+  const smsOk = !device.is_demo && !device.revoked && device.platform === 'android'
   const terminalOnline = device.conn_state === 'online' || device.conn_state === 'unstable'
 
   const items: { id: DeviceSection; label: string; icon: React.ReactNode; disabled?: boolean }[] = [
@@ -30,6 +41,7 @@ export function DeviceSubNav({ device, active }: { device: Device; active: Devic
     ...(terminalOk ? [{ id: 'terminal' as const, label: '终端', icon: <Terminal size={14} />, disabled: !terminalOnline && active !== 'terminal' }] : []),
     ...(filesOk ? [{ id: 'files' as const, label: '文件', icon: <FolderOpen size={14} />, disabled: !terminalOnline && active !== 'files' }] : []),
     { id: 'detail', label: '详情', icon: <Info size={14} /> },
+    ...(smsOk ? [{ id: 'sms' as const, label: '短信', icon: <Mail size={14} />, disabled: !terminalOnline && active !== 'sms' }] : []),
   ]
 
   function go(sec: DeviceSection) {
@@ -41,6 +53,7 @@ export function DeviceSubNav({ device, active }: { device: Device; active: Devic
       case 'terminal': navigate(deviceTerminalPath(device.id, device.platform === 'windows' ? 'powershell' : 'sh')); break
       case 'files': navigate(deviceFilesPath(device.id)); break
       case 'detail': navigate(deviceDetailPath(device.id)); break
+      case 'sms': navigate(deviceSmsPath(device.id)); break
     }
   }
 
@@ -57,6 +70,9 @@ export function DeviceSubNav({ device, active }: { device: Device; active: Devic
           </div>
         </div>
         <Connection state={device.conn_state} />
+        {active === 'chat' && chatActionsRef && (
+          <div ref={chatActionsRef} className="flex items-center gap-1.5 flex-none" />
+        )}
       </div>
 
       <div className="mf-seg flex-none" role="tablist" aria-label="设备功能切换">

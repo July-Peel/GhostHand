@@ -3,6 +3,8 @@
 
 pub mod buckets;
 pub mod cursor;
+pub mod traffic;
 
 pub use buckets::*;
 pub use cursor::*;
+pub use traffic::*;

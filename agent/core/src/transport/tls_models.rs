@@ -1,6 +1,7 @@
 //! Core 控制器 TLS 证书固定与单次会话结束状态的数据模型定义。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::client::WebPkiServerVerifier;
 
@@ -22,6 +23,8 @@ pub struct SessionOutcome {
     pub needs_re_enroll: bool,
     /// 是否由控制端触发或本地关闭信号引起的正常停止。
     pub graceful_shutdown: bool,
+    /// 若本次连接完成了 `welcome` 握手进入在线态，记录握手成功后的在线时长；未完成握手则为 `None`。
+    pub connected_duration: Option<Duration>,
     /// 退出原因摘要（已脱敏，不含任何令牌）。
     pub reason: String,
 }

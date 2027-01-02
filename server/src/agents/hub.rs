@@ -380,6 +380,7 @@ impl AgentHub {
         // 按当前宿主连接选择终端协议。不能通过内容猜测，普通文本也可能是合法的 Base64。
         peer.terminal_base64 = hello.ssh_relay_v1 || hello.agent_version.trim().trim_start_matches('v').starts_with("2.");
         peer.file_operations = hello.file_operations && !is_ssh;
+        peer.sms_operations = hello.sms_operations && !is_ssh && hello.platform == Platform::Android;
         peer.ssh_relay_v1 = hello.ssh_relay_v1 && !is_ssh && matches!(hello.platform, Platform::Windows | Platform::Linux);
         peer.browser_supported =
             hello.desktop_operations && hello.platform == gh_protocol::Platform::Windows && !is_ssh;
@@ -736,6 +737,21 @@ impl AgentHub {
                             attachment_id: String::new(),
                             error: reply.error,
                         }, ReplySource::Files { target: reply.target_device_id, generation: reply.generation });
+                    }
+                }
+                MessageType::SmsResult if peer.sms_operations && env.seq == 0 => {
+                    if let Ok(reply) = env.parse_payload::<gh_protocol::SmsResultPayload>() {
+                        peer.complete_scoped_pending(
+                            conn_gen,
+                            gh_protocol::MCPResult {
+                                call_id: reply.call_id,
+                                task_id: String::new(),
+                                data: reply.data,
+                                attachment_id: String::new(),
+                                error: reply.error,
+                            },
+                            ReplySource::Sms,
+                        );
                     }
                 }
                 MessageType::SshMcpResult if env.seq == 0 => {

@@ -26,7 +26,7 @@ use crate::identity::current_platform;
 use crate::platform::platform_supports_audio;
 use crate::probe::{ProbeReporter, ProbeSupervisor};
 use crate::tasks::{session, TaskInventory};
-use crate::transport::connect::{ensure_paired, next_backoff};
+use crate::transport::connect::{ensure_paired, next_backoff, FAST_RECONNECT_DELAYS};
 use crate::transport::heartbeat::HeartbeatPolicy;
 use crate::transport::journal::{
     ConnectionJournal, TaskJournal, TaskJournalEntry, UploadStage,
@@ -118,6 +118,34 @@ fn persist_durable_op_intent(
     let _ = crate::integrations::write_durable_op_intent(op_id, kind_label, &stage);
 }
 
+/// 等待重连退避时长；Android 端使用 `CLOCK_BOOTTIME_ALARM` 定时器以免息屏休眠拉长等待，
+/// 同时持续响应退出信号和独立运维重启指令。返回 `false` 表示主循环应退出。
+async fn sleep_reconnect(
+    wait: Duration,
+    use_android_alarm: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    detached_rx: &mut tokio::sync::mpsc::UnboundedReceiver<DetachedOpOutcome>,
+    pending_detached: &mut Vec<DetachedOpOutcome>,
+) -> bool {
+    if wait.is_zero() {
+        return true;
+    }
+    let mut timer = crate::platform::android::HeartbeatTicker::new(wait, use_android_alarm);
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => return false,
+            Some(done) = detached_rx.recv() => {
+                if done.decision.request_process_restart {
+                    persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
+                    return false;
+                }
+                pending_detached.push(done);
+            }
+            _ = timer.tick() => return true,
+        }
+    }
+}
+
 /// 运行带自动重连、令牌轮换应用与鉴权失配重配的 Core 主循环，同进程内保留 `ConnectionJournal`。
 pub async fn run_core_loop(
     mut cfg: CoreConfig,
@@ -125,6 +153,9 @@ pub async fn run_core_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut attempt: u32 = 0;
+    let mut fast_recovery_armed = false;
+    let mut fast_retry: usize = 0;
+    let is_android = current_platform() == Platform::Android;
     let mut journal = ConnectionJournal::new();
     let mut task_journal = TaskJournal::open(TaskJournal::default_path(&cfg.audio_root));
     let interrupted_uploads = task_journal.recover_interrupted_uploads();
@@ -154,23 +185,24 @@ pub async fn run_core_loop(
         }
 
         if let Err(err) = ensure_paired(&mut cfg).await {
-            tracing::warn!(error = %err, "agent pairing failed; backing off");
-            let wait = next_backoff(attempt);
             attempt = attempt.saturating_add(1);
-            let sleep = tokio::time::sleep(wait);
-            tokio::pin!(sleep);
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break 'outer,
-                    Some(done) = detached_rx.recv() => {
-                        if done.decision.request_process_restart {
-                            persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
-                            break 'outer;
-                        }
-                        pending_detached.push(done);
-                    }
-                    _ = &mut sleep => break,
-                }
+            let wait = next_backoff(attempt);
+            tracing::warn!(
+                error = %err,
+                attempt,
+                backoff_secs = wait.as_secs(),
+                "agent pairing failed; backing off"
+            );
+            if !sleep_reconnect(
+                wait,
+                is_android,
+                &mut shutdown_rx,
+                &mut detached_rx,
+                &mut pending_detached,
+            )
+            .await
+            {
+                break 'outer;
             }
             continue;
         }
@@ -191,44 +223,80 @@ pub async fn run_core_loop(
             // 将服务端下发的新轮换令牌立即应用到内存配置，供下次重连及 HTTP 请求使用（不落明文到日志）。
             cfg.token = next_token;
         }
-        if outcome.needs_re_enroll {
+        let wait = if outcome.needs_re_enroll {
             tracing::warn!(reason = %outcome.reason, "controller rejected agent session; resetting credentials for re-enrollment");
             journal.reset_for_fresh_session();
             ctx.tasks.clear();
             cfg.device_id.clear();
             cfg.token.clear();
             first_connect = true;
+            fast_recovery_armed = false;
+            fast_retry = 0;
             attempt = attempt.saturating_add(1);
+            next_backoff(attempt)
         } else if outcome.graceful_shutdown {
             break;
         } else {
             first_connect = !journal.welcomed;
-            if outcome.reason.is_empty() {
+            if outcome
+                .connected_duration
+                .is_some_and(|dur| dur >= Duration::from_secs(2))
+            {
+                // 正常在线后服务端掉线：清零长退避计数，开启 1s → 5s → 15s 快速恢复窗口。
                 attempt = 0;
+                fast_recovery_armed = true;
+                fast_retry = 1;
+                let delay = FAST_RECONNECT_DELAYS[0];
+                tracing::warn!(
+                    error = %outcome.reason,
+                    fast_retry,
+                    backoff_secs = delay.as_secs(),
+                    "WSS session ended; starting fast reconnect"
+                );
+                delay
+            } else if outcome.reason.is_empty() {
+                attempt = 0;
+                fast_recovery_armed = false;
+                fast_retry = 0;
+                FAST_RECONNECT_DELAYS[0]
+            } else if fast_recovery_armed && fast_retry < FAST_RECONNECT_DELAYS.len() {
+                let delay = FAST_RECONNECT_DELAYS[fast_retry];
+                fast_retry += 1;
+                tracing::warn!(
+                    error = %outcome.reason,
+                    fast_retry,
+                    backoff_secs = delay.as_secs(),
+                    "WSS fast reconnect failed; retrying shortly"
+                );
+                delay
             } else {
-                tracing::warn!(error = %outcome.reason, "WSS session ended; scheduling reconnect");
+                fast_recovery_armed = false;
+                fast_retry = 0;
                 attempt = attempt.saturating_add(1);
+                let delay = next_backoff(attempt);
+                tracing::warn!(
+                    error = %outcome.reason,
+                    attempt,
+                    backoff_secs = delay.as_secs(),
+                    "WSS reconnect failed; backing off"
+                );
+                delay
             }
-        }
+        };
 
         if *shutdown_rx.borrow() {
             break;
         }
-        let wait = next_backoff(attempt);
-        let sleep = tokio::time::sleep(wait);
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => break 'outer,
-                Some(done) = detached_rx.recv() => {
-                    if done.decision.request_process_restart {
-                        persist_durable_op_intent(&done.op_id, &done.kind_label, &done.decision);
-                        break 'outer;
-                    }
-                    pending_detached.push(done);
-                }
-                _ = &mut sleep => break,
-            }
+        if !sleep_reconnect(
+            wait,
+            is_android,
+            &mut shutdown_rx,
+            &mut detached_rx,
+            &mut pending_detached,
+        )
+        .await
+        {
+            break 'outer;
         }
     }
     ctx.audio.work.stop();
@@ -279,6 +347,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: false,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: err.to_string(),
             };
         }
@@ -364,6 +433,7 @@ async fn run_single_connection_inner(
         task_inventory: true,
         desktop_operations: matches!(platform, Platform::Windows),
         file_operations: true,
+        sms_operations: matches!(platform, Platform::Android),
         ssh_relay_v1: matches!(platform, Platform::Windows | Platform::Linux),
         terminal_operations: matches!(
             platform,
@@ -394,6 +464,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: false,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: err,
             };
         }
@@ -403,6 +474,7 @@ async fn run_single_connection_inner(
             rotated_token: None,
             needs_re_enroll: false,
             graceful_shutdown: false,
+            connected_duration: None,
             reason: "hello delivery failed or timed out".into(),
         };
     }
@@ -417,6 +489,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: true,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: "controller rejected hello".into(),
             };
         }
@@ -425,6 +498,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: false,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: "welcome missing or timed out".into(),
             };
         }
@@ -436,6 +510,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: false,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: "unexpected first frame from controller (expected welcome)".into(),
             };
         }
@@ -447,6 +522,7 @@ async fn run_single_connection_inner(
                 rotated_token: None,
                 needs_re_enroll: false,
                 graceful_shutdown: false,
+                connected_duration: None,
                 reason: "invalid welcome payload".into(),
             };
         }
@@ -455,7 +531,7 @@ async fn run_single_connection_inner(
     if welcome.conn_gen == 0 || (!welcome.token_rotate.is_empty() && gh_protocol::token_hash(&welcome.token_rotate).is_err())
         || (!welcome.core_update_id.is_empty() && !gh_protocol::is_valid_ulid(&welcome.core_update_id)) {
         return SessionOutcome {
-            rotated_token: None, needs_re_enroll: false, graceful_shutdown: false,
+            rotated_token: None, needs_re_enroll: false, graceful_shutdown: false, connected_duration: None,
             reason: "invalid welcome identity or rotation metadata".into(),
         };
     }
@@ -466,13 +542,14 @@ async fn run_single_connection_inner(
             rotated_token: None,
             needs_re_enroll: true,
             graceful_shutdown: false,
+            connected_duration: None,
             reason: err.into(),
         };
     }
     if !(15..=270).contains(&welcome.heartbeat_sec)
         || (welcome.heartbeat_max_sec != 0 && welcome.heartbeat_max_sec < welcome.heartbeat_sec) {
         return SessionOutcome {
-            rotated_token: None, needs_re_enroll: false, graceful_shutdown: false,
+            rotated_token: None, needs_re_enroll: false, graceful_shutdown: false, connected_duration: None,
             reason: "invalid negotiated heartbeat".into(),
         };
     }
@@ -483,6 +560,7 @@ async fn run_single_connection_inner(
     if let Some(token) = rotated_token.as_ref() { session_config.token.clone_from(token); }
     let cfg = &session_config;
     journal.welcomed = true;
+    let connected_at = std::time::Instant::now();
     if platform == Platform::Android {
         crate::platform::android::release_wake_lock("ghosthand_reconnect");
     }
@@ -609,6 +687,7 @@ async fn run_single_connection_inner(
     let mut needs_re_enroll = false;
     let mut music_requests = tokio::task::JoinSet::<()>::new();
     let mut file_requests = tokio::task::JoinSet::<()>::new();
+    let mut sms_requests = tokio::task::JoinSet::<()>::new();
     let mut core_ops =
         tokio::task::JoinSet::<(String, String, crate::integrations::CoreOpDecision)>::new();
     let loop_reason: String = loop {
@@ -667,6 +746,7 @@ async fn run_single_connection_inner(
                 }
             }
             Some(_) = file_requests.join_next(), if !file_requests.is_empty() => {}
+            Some(_) = sms_requests.join_next(), if !sms_requests.is_empty() => {}
             Some(done) = detached_rx.recv() => {
                 task_wake.begin();
                 let DetachedOpOutcome {
@@ -1519,6 +1599,44 @@ async fn run_single_connection_inner(
                             if busy { request.await; } else { file_requests.spawn(request); }
                         }
                     }
+                    MessageType::SmsRequest if env.seq == 0 => {
+                        if let Ok(call) = env.parse_payload::<gh_protocol::SmsCall>() {
+                            let out = outbound.clone();
+                            let busy = sms_requests.len() >= 4;
+                            let request = async move {
+                                let action = async {
+                                    if busy {
+                                        return Err("设备短信操作繁忙，请稍后重试。".to_owned());
+                                    }
+                                    crate::integrations::handle_sms_request(call.request).await
+                                };
+                                let result = tokio::time::timeout(
+                                    std::time::Duration::from_secs(25),
+                                    action,
+                                )
+                                .await
+                                .unwrap_or_else(|_| Err("短信读取超时，请稍后重试。".to_owned()));
+                                let reply = gh_protocol::SmsResultPayload {
+                                    call_id: call.id,
+                                    data: result
+                                        .as_ref()
+                                        .ok()
+                                        .and_then(|v| serde_json::value::to_raw_value(v).ok()),
+                                    error: result.err().unwrap_or_default(),
+                                };
+                                if let Ok(frame) = Envelope::new(MessageType::SmsResult, &reply) {
+                                    if let Ok(raw) = serde_json::to_string(&frame) {
+                                        let _ = out.send_normal(raw).await;
+                                    }
+                                }
+                            };
+                            if busy {
+                                request.await;
+                            } else {
+                                sms_requests.spawn(request);
+                            }
+                        }
+                    }
                     MessageType::TerminalOpen => {
                         if let Ok(tf) = env.parse_payload::<gh_protocol::TerminalFrame>() {
                             let result = if tf.target_device_id.trim().is_empty() {
@@ -1802,6 +1920,7 @@ async fn run_single_connection_inner(
     task_journal.recover_interrupted_uploads();
     music_requests.abort_all();
     file_requests.abort_all();
+    sms_requests.abort_all();
     terminals.close_all();
     drop(relay_guard);
     probe_supervisor.stop_all().await;
@@ -1810,6 +1929,7 @@ async fn run_single_connection_inner(
         rotated_token,
         needs_re_enroll,
         graceful_shutdown,
+        connected_duration: Some(connected_at.elapsed()),
         reason: loop_reason,
     }
 }

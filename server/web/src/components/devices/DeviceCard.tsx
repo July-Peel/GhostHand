@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, ArrowDown, ArrowUp, GripVertical, Info, MessageSquare } from 'lucide-react'
+import { Activity, AlertTriangle, ArrowDown, ArrowUp, Info, Mail, MessageSquare } from 'lucide-react'
 import type {
   Device,
   DeviceCardBarPoint,
@@ -89,6 +89,12 @@ function HostMiniPanel({ host }: { host: DeviceProbeHostSnapshot }) {
   const mem = formatBytesPair(host.mem_used_bytes, host.mem_total_bytes)
   const disk = formatBytesPair(host.disk_used_bytes, host.disk_total_bytes)
 
+  const hasTrafficSummary =
+    host.month_rx_bytes !== undefined && host.month_rx_bytes !== null &&
+    host.month_tx_bytes !== undefined && host.month_tx_bytes !== null
+  const rxCumulative = host.traffic_total_rx_bytes ?? host.rx_total_bytes
+  const txCumulative = host.traffic_total_tx_bytes ?? host.tx_total_bytes
+
   return (
     <div className="flex flex-col gap-2 text-left">
       <div className="grid grid-cols-3 gap-2.5">
@@ -125,17 +131,45 @@ function HostMiniPanel({ host }: { host: DeviceProbeHostSnapshot }) {
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-2 text-[11.5px] tabular-nums pt-0.5">
-        <span className="inline-flex items-center gap-1 min-w-0 truncate">
-          <ArrowDown size={12} style={{ color: 'var(--mf-down)' }} />
-          <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.rx_bps)}</strong>
-          <span style={{ color: 'var(--mf-muted)' }}>({formatBytesAuto(host.rx_total_bytes)})</span>
-        </span>
-        <span className="inline-flex items-center gap-1 min-w-0 truncate">
-          <ArrowUp size={12} style={{ color: 'var(--mf-up)' }} />
-          <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.tx_bps)}</strong>
-          <span style={{ color: 'var(--mf-muted)' }}>({formatBytesAuto(host.tx_total_bytes)})</span>
-        </span>
+      <div className="grid grid-cols-2 gap-2 text-[11.5px] tabular-nums pt-0.5">
+        <div className="flex flex-col min-w-0">
+          <span className="inline-flex items-center gap-1 min-w-0 truncate">
+            <ArrowDown size={12} className="flex-none" style={{ color: 'var(--mf-down)' }} />
+            <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.rx_bps)}</strong>
+          </span>
+          <span
+            className="text-[10.5px] truncate"
+            style={{ color: 'var(--mf-muted)' }}
+            title={
+              hasTrafficSummary
+                ? `下行 · 今日 ${formatBytesAuto(host.today_rx_bytes)} · 本月 ${formatBytesAuto(host.month_rx_bytes)} · 累计 ${formatBytesAuto(rxCumulative)}`
+                : `下行累计 ${formatBytesAuto(host.rx_total_bytes)}`
+            }
+          >
+            {hasTrafficSummary
+              ? `(月 ${formatBytesAuto(host.month_rx_bytes)} · 总 ${formatBytesAuto(rxCumulative)})`
+              : `(${formatBytesAuto(host.rx_total_bytes)})`}
+          </span>
+        </div>
+        <div className="flex flex-col items-end min-w-0 text-right">
+          <span className="inline-flex items-center gap-1 min-w-0 truncate">
+            <ArrowUp size={12} className="flex-none" style={{ color: 'var(--mf-up)' }} />
+            <strong className="font-semibold" style={{ color: 'var(--mf-ink)' }}>{formatRateBps(host.tx_bps)}</strong>
+          </span>
+          <span
+            className="text-[10.5px] truncate max-w-full"
+            style={{ color: 'var(--mf-muted)' }}
+            title={
+              hasTrafficSummary
+                ? `上行 · 今日 ${formatBytesAuto(host.today_tx_bytes)} · 本月 ${formatBytesAuto(host.month_tx_bytes)} · 累计 ${formatBytesAuto(txCumulative)}`
+                : `上行累计 ${formatBytesAuto(host.tx_total_bytes)}`
+            }
+          >
+            {hasTrafficSummary
+              ? `(月 ${formatBytesAuto(host.month_tx_bytes)} · 总 ${formatBytesAuto(txCumulative)})`
+              : `(${formatBytesAuto(host.tx_total_bytes)})`}
+          </span>
+        </div>
       </div>
     </div>
   )
@@ -153,6 +187,7 @@ export function DeviceCard({
   onOpenDetail,
   onOpenChat,
   onOpenProbe,
+  onOpenSms,
 }: {
   device: Device
   showGroup?: boolean
@@ -165,6 +200,7 @@ export function DeviceCard({
   onOpenDetail: (device: Device) => void
   onOpenChat: (device: Device) => void
   onOpenProbe: (device: Device, targetId?: string | null, tab?: 'host' | 'latency') => void
+  onOpenSms: (device: Device) => void
 }) {
   const liveSummary = useProbeStore(state => state.summaries[device.id])
   const liveHost = useProbeStore(state => state.hostSnapshots[device.id] ?? null)
@@ -210,6 +246,7 @@ export function DeviceCard({
   const isLegacyServer = probe === undefined
   const isLegacyAgent = !isSSH && !isLegacyServer && !probe.supported
   const canOpenProbe = !isSSH && !device.is_demo && !device.revoked && !isLegacyAgent
+  const canOpenSms = !isSSH && !device.is_demo && !device.revoked && device.platform === 'android'
   const isStale = probe?.status === 'stale'
   const uptimeLabel = formatUptimeBadge(effectiveHost?.uptime_s)
   const hasAnyProbeContent = Boolean(effectiveHost) || visibleCardTargets.length > 0
@@ -232,11 +269,15 @@ export function DeviceCard({
         borderStyle: isPlaceholder ? 'dashed' : 'solid',
         boxShadow: isOverlay ? 'var(--mf-shadow-lg)' : 'var(--mf-shadow)',
         opacity: isPlaceholder ? 0.45 : device.revoked ? 0.72 : 1,
-        cursor: draggable && !isOverlay ? 'grab' : undefined,
         willChange: draggable && !isOverlay ? 'transform' : undefined,
       }}
     >
-      <div className="flex items-start justify-between gap-2.5">
+      <div
+        data-drag-handle={draggable && !isOverlay ? 'true' : undefined}
+        title={draggable && !isOverlay ? '按住此处可拖拽排序' : undefined}
+        className="flex items-start justify-between gap-2.5 select-none"
+        style={draggable && !isOverlay ? { cursor: 'grab', touchAction: 'none' } : undefined}
+      >
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <DeviceIdentity device={device} />
           <div className="min-w-0 flex-1">
@@ -258,22 +299,56 @@ export function DeviceCard({
         <div className="flex items-center gap-1.5 flex-none">
           {uptimeLabel && <MfBadge tone="ok" size="sm">{uptimeLabel}</MfBadge>}
           {device.is_demo && <MfBadge tone="muted" size="sm">模拟</MfBadge>}
-          {draggable && (
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <StatusLine device={device} />
+        </div>
+        <div className="flex items-center gap-1 flex-none">
+          <button
+            type="button"
+            className="mf-icon-btn sm"
+            title="对话"
+            aria-label={`与 ${device.name} 对话`}
+            onClick={() => onOpenChat(device)}
+          >
+            <MessageSquare size={14} />
+          </button>
+          {canOpenProbe && (
             <button
               type="button"
-              className="mf-icon-btn sm ghost"
-              data-drag-handle="true"
-              title="拖拽排序"
-              aria-label={`拖拽排序 ${device.name}`}
-              style={{ cursor: 'grab', touchAction: 'none' }}
+              className="mf-icon-btn sm"
+              title="探针"
+              aria-label={`查看 ${device.name} 探针`}
+              onClick={() => onOpenProbe(device, null, 'latency')}
             >
-              <GripVertical size={14} />
+              <Activity size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="mf-icon-btn sm"
+            title="详情"
+            aria-label={`查看 ${device.name} 详情`}
+            onClick={() => onOpenDetail(device)}
+          >
+            <Info size={14} />
+          </button>
+          {canOpenSms && (
+            <button
+              type="button"
+              className="mf-icon-btn sm"
+              title="短信"
+              aria-label={`查看 ${device.name} 短信`}
+              onClick={() => onOpenSms(device)}
+            >
+              <Mail size={14} />
             </button>
           )}
         </div>
       </div>
-
-      <StatusLine device={device} />
 
       <div className="flex-1" style={{ opacity: isStale ? 0.7 : 1 }}>
         {isSSH ? (
@@ -356,20 +431,6 @@ export function DeviceCard({
         ) : (
           <div className="text-[12px]" style={{ color: 'var(--mf-muted)' }}>等待采样…</div>
         )}
-      </div>
-
-      <div className="pt-2.5 border-t flex items-center gap-1.5" style={{ borderColor: 'var(--mf-border)' }}>
-        <MfButton variant="primary" size="sm" className="flex-1" leftIcon={<MessageSquare size={13} />} onClick={() => onOpenChat(device)}>
-          对话
-        </MfButton>
-        {canOpenProbe && (
-          <MfButton size="sm" className="flex-1" leftIcon={<Activity size={13} />} onClick={() => onOpenProbe(device, null, 'latency')}>
-            探针
-          </MfButton>
-        )}
-        <MfButton variant="ghost" size="sm" leftIcon={<Info size={13} />} onClick={() => onOpenDetail(device)}>
-          详情
-        </MfButton>
       </div>
     </div>
   )

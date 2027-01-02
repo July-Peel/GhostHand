@@ -44,6 +44,12 @@ export type DeviceProbeHostSnapshot = {
   rx_bps: number | null
   tx_bps: number | null
   uptime_s: number | null
+  today_rx_bytes?: string | null
+  today_tx_bytes?: string | null
+  month_rx_bytes?: string | null
+  month_tx_bytes?: string | null
+  traffic_total_rx_bytes?: string | null
+  traffic_total_tx_bytes?: string | null
 }
 
 export type DeviceProbeSummary = {

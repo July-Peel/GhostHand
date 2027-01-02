@@ -136,6 +136,8 @@ pub enum MessageType {
     SshMcpResult,
     FileRequest,
     FileResult,
+    SmsRequest,
+    SmsResult,
     TerminalOpen,
     TerminalInput,
     TerminalResize,
@@ -218,6 +220,8 @@ impl MessageType {
             Self::SshMcpResult => "ssh.mcp_result",
             Self::FileRequest => "files.request",
             Self::FileResult => "files.result",
+            Self::SmsRequest => "sms.request",
+            Self::SmsResult => "sms.result",
             Self::TerminalOpen => "terminal.open",
             Self::TerminalInput => "terminal.input",
             Self::TerminalResize => "terminal.resize",
@@ -297,6 +301,8 @@ impl MessageType {
             "ssh.mcp_result" => Self::SshMcpResult,
             "files.request" => Self::FileRequest,
             "files.result" => Self::FileResult,
+            "sms.request" => Self::SmsRequest,
+            "sms.result" => Self::SmsResult,
             "terminal.open" => Self::TerminalOpen,
             "terminal.input" => Self::TerminalInput,
             "terminal.resize" => Self::TerminalResize,
@@ -352,6 +358,8 @@ impl MessageType {
                 | Self::TtsConfigSyncResult
                 | Self::FileRequest
                 | Self::FileResult
+                | Self::SmsRequest
+                | Self::SmsResult
                 | Self::TerminalOpen
                 | Self::TerminalInput
                 | Self::TerminalResize
@@ -711,6 +719,8 @@ pub struct HelloPayload {
     pub terminal_operations: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_operations: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sms_operations: bool,
     /// Version 1 supports native multiplexing, scoped MCP, PTY and SFTP.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ssh_relay_v1: bool,

@@ -10,7 +10,8 @@ use futures_util::{SinkExt, StreamExt};
 use ghosthand_server::config::ServerConfig;
 use ghosthand_server::db::{
     inspect_health, verify_readonly_data_dir, LEGACY_MAIN_MIGRATIONS, LEGACY_V15_TABLES,
-    MAIN_TARGET_VERSION, MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V18_NEW_TABLES, METRICS_V1_TABLES,
+    MAIN_TARGET_VERSION, MAIN_V16_MIGRATION, MAIN_V16_NEW_TABLES, MAIN_V18_NEW_TABLES,
+    METRICS_V1_TABLES, METRICS_V2_NEW_TABLES,
 };
 use ghosthand_server::spawn_server;
 use gh_protocol::{
@@ -80,7 +81,10 @@ async fn legacy_v15_upgrades_cleanly_to_v16_preserving_data_and_restarts_idempot
         })
         .await
         .unwrap();
-    assert_eq!(metric_table_count, METRICS_V1_TABLES.len());
+    assert_eq!(
+        metric_table_count,
+        METRICS_V1_TABLES.len() + METRICS_V2_NEW_TABLES.len()
+    );
     srv2.stop().await;
 
     // 只读体检命令必须在不创建或写入任何文件的前提下通过（D2 回归）。
@@ -159,6 +163,7 @@ async fn simulated_agent_tcping_fixed_case_persists_across_restart_and_ssh_is_bl
         terminal_operations: true,
         ssh_relay_v1: true,
         file_operations: false,
+        sms_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
             helper_state: "none".into(),
@@ -563,6 +568,7 @@ async fn legacy_agent_outbox_ops_quick_commands_and_signed_core_update_loop() {
         terminal_operations: true,
         ssh_relay_v1: true,
         file_operations: false,
+        sms_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
             helper_state: "none".into(),
@@ -1045,6 +1051,7 @@ async fn retired_probe_targets_purge_history_and_disappear_from_device_page() {
         terminal_operations: true,
         ssh_relay_v1: true,
         file_operations: false,
+        sms_operations: false,
         pending_task_results: vec![],
         state: DeviceState {
             helper_state: "none".into(),

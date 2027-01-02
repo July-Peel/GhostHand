@@ -13,6 +13,7 @@ import {
   ProbeServerUnsupportedError,
   probeService,
   probeTargetHistoryKey,
+  probeTrafficCalendarKey,
   selectRepresentativeTarget,
 } from '../services/probes'
 import type { DeviceProbeDetail, ProbeTarget, ProbeTargetMutationInput, ProbeWindowKey } from '../services/probes'
@@ -24,6 +25,7 @@ import { TcpSummary } from '../components/probe/TcpSummary'
 import { LossChart } from '../components/probe/LossChart'
 import { MultiLatencyChart } from '../components/probe/MultiLatencyChart'
 import { HostMetrics } from '../components/probe/HostMetrics'
+import { TrafficCalendar } from '../components/probe/TrafficCalendar'
 import { settingsPath, useRouter } from '../app/router'
 import { notifications } from '../ui/Toast'
 import { MfAlert, MfBadge, MfButton, MfModal, MfSpinner } from '../ui/Primitives'
@@ -150,6 +152,7 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
         } else if (tab === 'host') {
           void client.invalidateQueries({ queryKey: probeHostHistoryKey(device.id, windowKey) }, { cancelRefetch: false })
         }
+        void client.invalidateQueries({ queryKey: probeTrafficCalendarKey(device.id, 'current') }, { cancelRefetch: false })
       }, 1500)
     })
     return () => {
@@ -637,6 +640,10 @@ export function ProbePage({ device, session }: { device: Device; session: Sessio
                 />
               )}
             </div>
+
+            {config.host_supported && (
+              <TrafficCalendar deviceId={device.id} enabled={eligibility.eligible && config.host_supported} />
+            )}
           </>
         )}
       </div>

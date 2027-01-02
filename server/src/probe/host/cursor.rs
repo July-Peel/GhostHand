@@ -24,6 +24,18 @@ pub struct HostSnapshotDto {
     pub rx_bps: Option<u64>,
     pub tx_bps: Option<u64>,
     pub uptime_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_rx_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today_tx_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_rx_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month_tx_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_total_rx_bytes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_total_tx_bytes: Option<String>,
 }
 
 #[derive(Debug, Clone)]

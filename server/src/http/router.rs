@@ -54,9 +54,9 @@ use crate::probe::{
     build_device_probe_detail, check_probe_access, create_probe_preset, create_probe_target,
     delete_probe_preset, list_probe_presets, parse_raw_cursor, process_purge_queue,
     purge_retired_targets, query_device_tcping_series, query_host_history, query_target_history,
-    reorder_probe_targets, retire_probe_target, sync_device_preset_bindings,
+    query_traffic_calendar, reorder_probe_targets, retire_probe_target, sync_device_preset_bindings,
     target_belongs_to_device, update_device_probe_config, update_probe_preset,
-    update_probe_target, PresetRepoError, ProbeAccessError, ProbeConfigError,
+    update_probe_target, is_valid_month_key, PresetRepoError, ProbeAccessError, ProbeConfigError,
     ProbeLiveEvent, ProbeTargetPresetInput, TargetPatch, TargetRepoError,
 };
 use crate::workbench::attachments;
@@ -124,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/devices/reorder", post(post_reorder_devices))
         .route("/api/devices/:device/files", post(crate::http::files::files)
             .layer(axum::extract::DefaultBodyLimit::max(512 * 1024)))
+        .route("/api/devices/:device/sms", post(crate::http::sms::sms)
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024)))
         .route("/api/devices/:device/rename", post(post_rename_device))
         .route("/api/devices/:device/policy", post(post_device_policy))
         .route(
@@ -212,6 +214,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/devices/:device/probe/history",
             get(get_probe_host_history),
+        )
+        .route(
+            "/api/devices/:device/probe/traffic/calendar",
+            get(get_probe_traffic_calendar),
         )
         // Music Sources, TTS & 2.0 Web Music Requests
         .route(
@@ -1785,6 +1791,33 @@ async fn get_probe_host_history(
     let metrics = state.stores.metrics_store()?;
     let history = query_host_history(metrics, &device, q.from, q.to, &q.step).await?;
     Ok(Json(serde_json::to_value(history).unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct TrafficCalendarQuery {
+    #[serde(default)]
+    month: String,
+}
+
+async fn get_probe_traffic_calendar(
+    AuthSession(_): AuthSession,
+    State(state): State<AppState>,
+    Path(device): Path<String>,
+    Query(q): Query<TrafficCalendarQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let trimmed = q.month.trim().to_owned();
+    let requested = if trimmed.is_empty() {
+        None
+    } else if is_valid_month_key(&trimmed) {
+        Some(trimmed)
+    } else {
+        return Err(ApiError::bad_request("月份格式须为 YYYY-MM（例如 2027-01）。"));
+    };
+    let _auth_dev =
+        map_probe_access_err(check_probe_access(&state.stores.main, &device, false).await)?;
+    let metrics = state.stores.metrics_store()?;
+    let calendar = query_traffic_calendar(metrics, &device, requested).await?;
+    Ok(Json(serde_json::to_value(calendar).unwrap_or_default()))
 }
 
 async fn get_probe_presets(

@@ -18,6 +18,8 @@ export type UseSortableListOptions<T> = {
   items: T[]
   getId: (item: T) => string
   disabled?: boolean
+  /** When true, dragging can only start from elements marked with `data-drag-handle`. */
+  handleOnly?: boolean
   /** Layout mode affects hit-testing margin and edge behavior. */
   layout: 'grid' | 'vertical'
   /** Optional scroll container for edge auto-scrolling while dragging. */
@@ -66,6 +68,7 @@ export function useSortableList<T>({
   items,
   getId,
   disabled = false,
+  handleOnly = false,
   layout,
   scrollContainerRef,
   canSwap,
@@ -111,6 +114,7 @@ export function useSortableList<T>({
     items,
     getId,
     disabled,
+    handleOnly,
     layout,
     reducedMotion,
     scrollContainerRef,
@@ -122,6 +126,7 @@ export function useSortableList<T>({
     items,
     getId,
     disabled,
+    handleOnly,
     layout,
     reducedMotion,
     scrollContainerRef,
@@ -385,8 +390,9 @@ export function useSortableList<T>({
       return
     }
     const id = itemEl.dataset.sortableId
-    const fromHandle = Boolean(target?.closest('[data-drag-handle]'))
-    if (!id || (!fromHandle && target?.closest(INTERACTIVE_SELECTOR))) {
+    const handleEl = target?.closest<HTMLElement>('[data-drag-handle]')
+    const fromHandle = Boolean(handleEl && itemEl.contains(handleEl))
+    if (!id || (latestRef.current.handleOnly && !fromHandle) || (!fromHandle && target?.closest(INTERACTIVE_SELECTOR))) {
       pressedRef.current = null
       return
     }
