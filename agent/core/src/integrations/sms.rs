@@ -18,9 +18,9 @@ use gh_protocol::{
 use rusqlite::{params_from_iter, types::Value, Connection, OpenFlags};
 
 const SMS_DB_CANDIDATES: &[&str] = &[
-    "/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
-    "/data/data/com.android.providers.telephony/databases/mmssms.db",
     "/data/user/0/com.android.providers.telephony/databases/mmssms.db",
+    "/data/data/com.android.providers.telephony/databases/mmssms.db",
+    "/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
 ];
 
 pub async fn handle_sms_request(request: SmsRequest) -> Result<serde_json::Value, String> {
@@ -60,13 +60,85 @@ fn handle_sms_blocking(request: SmsRequest) -> Result<serde_json::Value, String>
 }
 
 fn find_sms_db() -> Result<PathBuf, String> {
-    for raw in SMS_DB_CANDIDATES {
-        let path = Path::new(raw);
-        if fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-            return Ok(path.to_path_buf());
+    let candidates: Vec<PathBuf> = SMS_DB_CANDIDATES.iter().map(PathBuf::from).collect();
+    select_best_sms_db(&candidates)
+}
+
+/// Choose the active `mmssms.db` across Android CE (`/data/user/0`) and DE (`/data/user_de/0`).
+/// Modern Android (15+) keeps an empty shell DB in DE for Direct Boot while storing real SMS in CE,
+/// whereas older releases may keep the active DB in DE. Deduplicate by inode and prefer whichever
+/// database has actual SMS records with the newest timestamp.
+fn select_best_sms_db(candidates: &[PathBuf]) -> Result<PathBuf, String> {
+    let mut existing: Vec<(PathBuf, u64)> = Vec::new();
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
+    #[cfg(not(unix))]
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+
+    for path in candidates {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !seen_inodes.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let canon = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            if !seen_paths.insert(canon) {
+                continue;
+            }
+        }
+        existing.push((path.clone(), meta.len()));
+    }
+
+    if existing.is_empty() {
+        return Err(
+            "未找到系统短信数据库（mmssms.db），请确认设备已授权 Root 且短信服务可用。".to_owned(),
+        );
+    }
+    if existing.len() == 1 {
+        return Ok(existing.into_iter().next().unwrap().0);
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_rank: (bool, i64, i64, u64, std::cmp::Reverse<usize>) =
+        (false, i64::MIN, -1, 0, std::cmp::Reverse(usize::MAX));
+
+    for (idx, (path, file_len)) in existing.iter().enumerate() {
+        let (count, max_date) = probe_sms_db_stats(path).unwrap_or((0, 0));
+        let rank = (
+            count > 0,
+            max_date,
+            count,
+            *file_len,
+            std::cmp::Reverse(idx),
+        );
+        if rank > best_rank {
+            best_rank = rank;
+            best_idx = idx;
         }
     }
-    Err("未找到系统短信数据库（mmssms.db），请确认设备已授权 Root 且短信服务可用。".to_owned())
+
+    Ok(existing.swap_remove(best_idx).0)
+}
+
+fn probe_sms_db_stats(db_path: &Path) -> Result<(i64, i64), String> {
+    with_sms_db_readonly(db_path, |conn| {
+        conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(COALESCE(date, 0)), 0) FROM sms",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map_err(|err| format!("探测短信库失败：{err}"))
+    })
 }
 
 struct TempDirGuard(PathBuf);
@@ -342,4 +414,57 @@ fn mark_sms_read(db_path: &Path, ids: &[i64], read: bool) -> Result<SmsSetReadRe
         read,
         ids: matched_ids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_sms_db(path: &Path, rows: &[(i64, &str, &str, i64, i64)]) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sms (
+                _id INTEGER PRIMARY KEY,
+                thread_id INTEGER,
+                address TEXT,
+                body TEXT,
+                date INTEGER,
+                type INTEGER,
+                read INTEGER
+            );",
+        )
+        .unwrap();
+        for (id, addr, body, date, read) in rows {
+            conn.execute(
+                "INSERT INTO sms(_id, thread_id, address, body, date, type, read)
+                 VALUES (?1, 1, ?2, ?3, ?4, 1, ?5)",
+                rusqlite::params![id, addr, body, date, read],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn select_best_sms_db_prefers_populated_and_newest_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_de = dir.path().join("de_mmssms.db");
+        let active_ce = dir.path().join("ce_mmssms.db");
+        let older_db = dir.path().join("old_mmssms.db");
+
+        create_sms_db(&empty_de, &[]);
+        create_sms_db(&older_db, &[(1, "10086", "old", 1_000_000, 1)]);
+        create_sms_db(
+            &active_ce,
+            &[
+                (1, "118100", "code 123456", 2_000_000, 0),
+                (2, "10010", "hello", 2_500_000, 1),
+            ],
+        );
+
+        let chosen = select_best_sms_db(&[empty_de.clone(), active_ce.clone()]).unwrap();
+        assert_eq!(chosen, active_ce);
+
+        let chosen_latest = select_best_sms_db(&[older_db, empty_de, active_ce.clone()]).unwrap();
+        assert_eq!(chosen_latest, active_ce);
+    }
 }
