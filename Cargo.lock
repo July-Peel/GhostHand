@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "gh-files"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "base64 0.22.1",
  "rustix",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "gh-js-host"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "aes 0.8.4",
  "base64 0.22.1",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "gh-music"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "gh-js-host",
  "gh-protocol",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "gh-probe"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "gh-protocol",
  "libc",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "gh-protocol"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "gh-tts"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-core"
-version = "2.0.6"
+version = "2.10.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-launcher"
-version = "2.0.5"
+version = "2.10.0"
 dependencies = [
  "gh-protocol",
  "serde",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "ghosthand-server"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -4596,7 +4596,7 @@ checksum = "0637d3a5566a82fa5214bae89087bc8c9fb94cd8e8a3c07feb691bb8d9c632db"
 
 [[package]]
 name = "xtask"
-version = "2.0.0-alpha.1"
+version = "2.10.0"
 dependencies = [
  "flate2",
  "gh-protocol",

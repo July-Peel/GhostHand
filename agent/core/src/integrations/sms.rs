@@ -215,7 +215,8 @@ fn has_sub_id_column(conn: &Connection) -> bool {
     let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
         return false;
     };
-    rows.flatten().any(|name| name == "sub_id")
+    let has_sub_id = rows.flatten().any(|name| name == "sub_id");
+    has_sub_id
 }
 
 fn escape_like_pattern(input: &str) -> String {
