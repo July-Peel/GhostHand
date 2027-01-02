@@ -21,8 +21,11 @@ import { isDeviceProbeEligibleClient } from '../services/probes'
 import { Brand, ColorSchemeToggle } from '../main'
 import { Connection, DeviceIcon } from '../device-ui'
 import { DeviceRail } from '../components/devices/DeviceRail'
-import { DeviceSubNav } from '../components/devices/DeviceSubNav'
-import type { DeviceSection } from '../components/devices/DeviceSubNav'
+import {
+  DeviceSubNav,
+  resolveDeviceSwitchPath,
+  routeToDeviceSection,
+} from '../components/devices/DeviceSubNav'
 import {
   deviceChatPath,
   deviceDetailPath,
@@ -71,8 +74,8 @@ export function WorkspaceShell({
   onPasswordChanged: () => void
 }) {
   const client = useQueryClient()
-  const { route, navigate } = useRouter()
-  const { navLayout, showFooter, runtime } = useMaofanTheme()
+  const { pathname, search, route, navigate } = useRouter()
+  const { navLayout, runtime } = useMaofanTheme()
   const [mobileNavOpened, setMobileNavOpened] = useState(false)
   const [searchOpened, setSearchOpened] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
@@ -181,6 +184,7 @@ export function WorkspaceShell({
     : undefined
 
   const isOverview = route.kind === 'overview'
+  const activeDeviceSection = routeToDeviceSection(route)
   const activeDeviceId =
     route.kind === 'device' ||
     route.kind === 'device_chat' ||
@@ -232,6 +236,16 @@ export function WorkspaceShell({
     navigate(to)
   }
 
+  function handleSelectDevice(device: Device) {
+    if (device.id === activeDeviceId) {
+      setMobileNavOpened(false)
+      setSearchOpened(false)
+      setSearchQuery('')
+      return
+    }
+    goTo(resolveDeviceSwitchPath(device, activeDeviceSection, search))
+  }
+
   function handleToggleMock() {
     useProbeStore.getState().clearAll()
     void client.invalidateQueries({ queryKey: devicesKey })
@@ -252,13 +266,13 @@ export function WorkspaceShell({
         desc: [d.group || '未分组', d.os_version || d.arch].filter(Boolean).join(' · '),
         icon: <DeviceIcon device={d} size="sm" />,
         right: <Connection state={d.conn_state} />,
-        to: deviceChatPath(d.id),
+        to: d.id === activeDeviceId ? pathname + search : resolveDeviceSwitchPath(d, activeDeviceSection, search),
       })),
     ]
     const needle = searchQuery.trim().toLowerCase()
     if (!needle) return items
     return items.filter(it => it.label.toLowerCase().includes(needle) || it.desc.toLowerCase().includes(needle))
-  }, [devices, freeChatDevice, searchQuery])
+  }, [devices, freeChatDevice, searchQuery, activeDeviceId, activeDeviceSection, pathname, search])
 
   const isFullHeightView =
     route.kind === 'device_chat' ||
@@ -344,21 +358,12 @@ export function WorkspaceShell({
       return <RouteError title="设备不存在" message={`ID: ${route.deviceId}`} />
     }
 
-    const sectionMap: Record<'device' | 'device_chat' | 'device_probe' | 'device_terminal' | 'device_files' | 'device_music' | 'device_sms', DeviceSection> = {
-      device: 'detail',
-      device_chat: 'chat',
-      device_probe: 'probe',
-      device_terminal: 'terminal',
-      device_files: 'files',
-      device_music: 'music',
-      device_sms: 'sms',
-    }
-    const activeSection = sectionMap[route.kind]
+    const activeSection = activeDeviceSection ?? 'chat'
 
     let body: ReactNode
     switch (route.kind) {
       case 'device':
-        body = <DevicePage device={targetDevice} devices={devices} session={session} />
+        body = <DevicePage key={targetDevice.id} device={targetDevice} devices={devices} session={session} />
         break
       case 'device_chat':
         body = (
@@ -503,7 +508,7 @@ export function WorkspaceShell({
           freeChatEnabled={Boolean(freeChatDevice)}
           onSelectOverview={() => goTo('/')}
           onSelectFreeChat={() => goTo('/chat')}
-          onSelectDevice={d => goTo(deviceChatPath(d.id))}
+          onSelectDevice={handleSelectDevice}
           onSelectPairing={() => goTo('/devices/new')}
           onSelectSettings={() => goTo(settingsPath('appearance'))}
           onOpenSearch={() => setSearchOpened(true)}
@@ -575,28 +580,6 @@ export function WorkspaceShell({
         <main className={`flex-1 min-h-0 ${isFullHeightView || activeDeviceId ? 'overflow-hidden' : 'overflow-y-auto'}`}>
           {renderMainContent()}
         </main>
-
-        {showFooter && !isFullHeightView && (
-          <footer
-            className="flex-none flex items-center justify-between gap-2 px-6 py-2 text-[11px] border-t"
-            style={{ borderColor: 'var(--mf-border)', color: 'var(--mf-muted)', background: 'var(--mf-bg)' }}
-          >
-            <span>GhostHand 2.10 · {runtime?.manifest.name ?? 'Maofan 猫点饭'}</span>
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                className="border-0 bg-transparent p-0 text-[11px] cursor-pointer hover:underline"
-                style={{ color: 'var(--mf-muted)' }}
-                onClick={() => goTo(settingsPath('appearance'))}
-              >
-                主题管理
-              </button>
-              <a href="/_recovery" className="hover:underline" style={{ color: 'var(--mf-muted)' }}>
-                安全恢复
-              </a>
-            </div>
-          </footer>
-        )}
       </div>
 
       {/* Mobile Slide-Over Navigation Drawer */}
@@ -626,7 +609,7 @@ export function WorkspaceShell({
               freeChatEnabled={Boolean(freeChatDevice)}
               onSelectOverview={() => goTo('/')}
               onSelectFreeChat={() => goTo('/chat')}
-              onSelectDevice={d => goTo(deviceChatPath(d.id))}
+              onSelectDevice={handleSelectDevice}
               onSelectPairing={() => goTo('/devices/new')}
               onSelectSettings={() => goTo(settingsPath('appearance'))}
               onOpenSearch={() => { setMobileNavOpened(false); setSearchOpened(true) }}

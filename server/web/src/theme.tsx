@@ -44,7 +44,6 @@ export type MaofanThemeContextValue = {
   brandTitle: string
   loginGradient: string
   compactDensity: boolean
-  showFooter: boolean
   runtime: ThemeRuntimeInfo | undefined
 }
 
@@ -72,7 +71,6 @@ export function MaofanThemeProvider({ children }: { children: ReactNode }) {
     ? cfg.login_gradient
     : '0'
   const compactDensity = Boolean(cfg.compact_density)
-  const showFooter = cfg.show_footer !== false
 
   const setColorScheme = useCallback((next: ColorSchemePreference) => {
     setColorSchemeState(next)
@@ -146,7 +144,6 @@ export function MaofanThemeProvider({ children }: { children: ReactNode }) {
     brandTitle,
     loginGradient,
     compactDensity,
-    showFooter,
     runtime,
   }), [
     colorScheme,
@@ -160,7 +157,6 @@ export function MaofanThemeProvider({ children }: { children: ReactNode }) {
     brandTitle,
     loginGradient,
     compactDensity,
-    showFooter,
     runtime,
   ])
 

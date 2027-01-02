@@ -114,14 +114,6 @@ pub fn builtin_default_manifest() -> ThemeManifest {
                 description: "收紧卡片内边距与表格行高，适合高信息密度展示。".to_owned(),
                 options: vec![],
             },
-            ThemeConfigField {
-                key: "show_footer".to_owned(),
-                label: "显示底部状态页脚".to_owned(),
-                field_type: "boolean".to_owned(),
-                default: json!(true),
-                description: "在页面底部展示精简版本与主题信息栏。".to_owned(),
-                options: vec![],
-            },
         ],
     }
 }
